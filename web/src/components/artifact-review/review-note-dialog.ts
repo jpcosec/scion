@@ -35,6 +35,7 @@ export class ScionReviewNoteDialog extends LitElement {
   @query('textarea') private textarea?: HTMLTextAreaElement;
 
   private resolve: ((note: string | null) => void) | null = null;
+  private trackingViewport = false;
 
   static override styles = css`
     sl-dialog::part(panel) {
@@ -43,9 +44,9 @@ export class ScionReviewNoteDialog extends LitElement {
     .quote {
       border-left: 3px solid var(--scion-review-hl-line, #ca8a04);
       background: var(--scion-review-hl-bg, #fef08a);
-      color: var(--scion-text, #0f172a);
+      color: var(--scion-review-hl-text, #0f172a);
       padding: 0.3rem 0.55rem;
-      border-radius: 0 0.25rem 0.25rem 0;
+      border-radius: 0 var(--scion-radius-sm) var(--scion-radius-sm) 0;
       margin-bottom: 0.6rem;
       font-size: 0.8125rem;
       overflow-wrap: anywhere;
@@ -68,6 +69,42 @@ export class ScionReviewNoteDialog extends LitElement {
       color: var(--sl-input-color, #0f172a);
       resize: vertical;
     }
+    /* 16px or more on a touch screen: iOS Safari zooms in on a field
+       under 16px when it takes focus and keeps the zoom after the keyboard
+       closes, leaving the pinned review toolbar above the visible area
+       (viewport.ts stands down while the page is zoomed). */
+    @media (pointer: coarse) {
+      textarea {
+        font-size: max(16px, 0.875rem);
+      }
+    }
+    /* On phones and touch screens, size and position the dialog against the
+       visual viewport (tracking window.visualViewport height and offsetTop
+       while open, with 100dvh as fallback) so the on-screen keyboard on
+       iOS Safari and Android Chrome never covers the textarea, hint row,
+       or action buttons. Desktop layout is unaffected. */
+    @media (max-width: 768px), (pointer: coarse) {
+      sl-dialog {
+        --header-spacing: 0.875rem 1rem;
+        --body-spacing: 0.75rem 1rem;
+        --footer-spacing: 0.75rem 1rem;
+      }
+      sl-dialog::part(base) {
+        top: var(--note-dialog-vv-top, 0px);
+        bottom: auto;
+        height: var(--note-dialog-vv-height, 100dvh);
+        padding: max(env(safe-area-inset-top), 0.5rem) 0.75rem
+          max(0.5rem, calc(env(safe-area-inset-bottom, 0px) * (1 - var(--scion-kb-open, 0))));
+        box-sizing: border-box;
+      }
+      sl-dialog::part(panel) {
+        max-width: 100%;
+        max-height: 100%;
+      }
+      sl-dialog::part(body) {
+        min-height: 0;
+      }
+    }
     textarea:focus {
       outline: none;
       border-color: var(--sl-color-primary-600, #0284c7);
@@ -86,7 +123,7 @@ export class ScionReviewNoteDialog extends LitElement {
       font-size: 0.6875rem;
       border: 1px solid var(--scion-border, #cbd5e1);
       border-bottom-width: 2px;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
       padding: 0 0.3rem;
     }
     .footer {
@@ -103,12 +140,25 @@ export class ScionReviewNoteDialog extends LitElement {
     }
   `;
 
+  override connectedCallback(): void {
+    super.connectedCallback();
+    if (this.open) {
+      this.startVisualViewportTracking();
+    }
+  }
+
+  override disconnectedCallback(): void {
+    this.stopVisualViewportTracking();
+    super.disconnectedCallback();
+  }
+
   /** Opens the dialog for req; resolves with the note, or null when cancelled. */
   ask(req: NoteRequest): Promise<string | null> {
     this.finish(null);
     this.req = req;
     this.value = req.note;
     this.open = true;
+    this.startVisualViewportTracking();
     return new Promise((resolve) => {
       this.resolve = resolve;
     });
@@ -118,7 +168,52 @@ export class ScionReviewNoteDialog extends LitElement {
     const r = this.resolve;
     this.resolve = null;
     this.open = false;
+    this.stopVisualViewportTracking();
     r?.(note);
+  }
+
+  private syncVisualViewport(): void {
+    if (!this.open) return;
+    const vv = window.visualViewport;
+    if (!vv) return;
+    this.style.setProperty('--note-dialog-vv-height', `${vv.height}px`);
+    this.style.setProperty('--note-dialog-vv-top', `${vv.offsetTop}px`);
+  }
+
+  private scrollTextareaIntoView(): void {
+    if (!this.open || !this.textarea) return;
+    if (typeof this.textarea.scrollIntoView === 'function') {
+      this.textarea.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  private readonly onVisualViewportChange = (): void => {
+    if (!this.open) return;
+    this.syncVisualViewport();
+    if (this.shadowRoot?.activeElement === this.textarea) {
+      this.scrollTextareaIntoView();
+    }
+  };
+
+  private startVisualViewportTracking(): void {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    this.syncVisualViewport();
+    if (this.trackingViewport) return;
+    this.trackingViewport = true;
+    vv.addEventListener('resize', this.onVisualViewportChange);
+    vv.addEventListener('scroll', this.onVisualViewportChange);
+  }
+
+  private stopVisualViewportTracking(): void {
+    const vv = window.visualViewport;
+    if (vv && this.trackingViewport) {
+      vv.removeEventListener('resize', this.onVisualViewportChange);
+      vv.removeEventListener('scroll', this.onVisualViewportChange);
+    }
+    this.trackingViewport = false;
+    this.style.removeProperty('--note-dialog-vv-height');
+    this.style.removeProperty('--note-dialog-vv-top');
   }
 
   private onKeydown(e: KeyboardEvent): void {
@@ -128,11 +223,35 @@ export class ScionReviewNoteDialog extends LitElement {
     }
   }
 
-  private onShow = (): void => {
-    requestAnimationFrame(() => {
-      this.textarea?.focus();
-      this.textarea?.select();
-    });
+  private onTextareaFocus = (): void => {
+    if (!this.open) return;
+    this.syncVisualViewport();
+    this.scrollTextareaIntoView();
+  };
+
+  private focusTextarea(): void {
+    if (!this.open || !this.textarea) return;
+    if (this.shadowRoot?.activeElement !== this.textarea) {
+      this.textarea.focus({ preventScroll: true });
+      this.textarea.select();
+    }
+  }
+
+  private onInitialFocus = (e: Event): void => {
+    if (e.target !== e.currentTarget) return;
+    e.preventDefault();
+    this.focusTextarea();
+  };
+
+  private onAfterShow = (e: Event): void => {
+    if (e.target !== e.currentTarget || !this.open) return;
+    this.syncVisualViewport();
+    this.focusTextarea();
+  };
+
+  private onAfterHide = (e: Event): void => {
+    if (e.target !== e.currentTarget || this.open) return;
+    this.stopVisualViewportTracking();
   };
 
   override render(): TemplateResult {
@@ -142,7 +261,9 @@ export class ScionReviewNoteDialog extends LitElement {
     return html`<sl-dialog
       label=${label}
       ?open=${this.open}
-      @sl-after-show=${this.onShow}
+      @sl-initial-focus=${this.onInitialFocus}
+      @sl-after-show=${this.onAfterShow}
+      @sl-after-hide=${this.onAfterHide}
       @sl-request-close=${(): void => this.finish(null)}
     >
       ${req?.quote
@@ -153,6 +274,7 @@ export class ScionReviewNoteDialog extends LitElement {
       <textarea
         aria-label="Note"
         .value=${this.value}
+        @focus=${this.onTextareaFocus}
         @input=${(e: Event): void => {
           this.value = (e.target as HTMLTextAreaElement).value;
         }}

@@ -183,7 +183,7 @@ func acceptanceSetup(t *testing.T) acceptanceFixture {
 		Slug:            "acc-branch-b",
 		Name:            "AccBranchAgentB",
 		ProjectID:       projectB,
-		MessageMode:     store.MessageModeBranch,
+		MessageMode:     store.MessageModeDirect,
 		Ancestry:        []string{ownerB.ID},
 		Phase:           "running",
 		RuntimeBrokerID: brokerID,
@@ -293,7 +293,7 @@ func (d *acceptanceDispatcher) DispatchAgentProvision(_ context.Context, _ *stor
 	return nil
 }
 
-func (d *acceptanceDispatcher) DispatchAgentReprovision(_ context.Context, _ *store.Agent) error {
+func (d *acceptanceDispatcher) DispatchAgentReprovision(_ context.Context, _ *store.Agent, _ ReprovisionOptions) error {
 	return nil
 }
 func (d *acceptanceDispatcher) DispatchAgentStart(_ context.Context, agent *store.Agent, _ string, cont bool) error {

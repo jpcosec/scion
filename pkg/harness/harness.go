@@ -25,6 +25,9 @@ import (
 )
 
 func New(harnessName string) api.Harness {
+	if harnessName == config.ShellHarnessConfigName {
+		return &Shell{}
+	}
 	if h := newFromEmbedFS(harnessName); h != nil {
 		return h
 	}
@@ -41,6 +44,7 @@ func newFromEmbedFS(name string) api.Harness {
 		return nil
 	}
 	config.ApplyAgentPluginsSidecarFS(&entry, harnessesEmbed.FS, name)
+	config.ApplyUsageSidecarFS(&entry, harnessesEmbed.FS, name)
 	entry.Harness = name
 	return NewDeclarativeGenericHarness(entry)
 }

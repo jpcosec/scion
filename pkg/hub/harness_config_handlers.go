@@ -292,6 +292,9 @@ func (s *Server) createHarnessConfig(w http.ResponseWriter, r *http.Request) {
 		ValidationError(w, "name is required", nil)
 		return
 	}
+	if refuseNonComponentResourceName(w, req.Name) {
+		return
+	}
 	if req.Harness == "" {
 		ValidationError(w, "harness is required", nil)
 		return
@@ -344,6 +347,15 @@ func (s *Server) createHarnessConfig(w http.ResponseWriter, r *http.Request) {
 	slug = api.Slugify(slug)
 	if slug == "" {
 		ValidationError(w, "slug is empty after normalization", nil)
+		return
+	}
+	if refuseReservedHarnessConfigSlug(w, slug) {
+		return
+	}
+	if refuseReservedHarnessType(w, req.Harness) {
+		return
+	}
+	if s.refuseGlobalHarnessConfigName(ctx, w, createScope, req.Name, slug) {
 		return
 	}
 
@@ -399,7 +411,7 @@ func (s *Server) createHarnessConfig(w http.ResponseWriter, r *http.Request) {
 	// available. Finalize commits them.
 	if len(req.Files) > 0 && stor != nil {
 		uploadID := api.NewUUID()
-		uploadURLs, err := s.generateHarnessConfigUploadURLs(ctx, stor, hc, req.Files, uploadID, requestBaseURL(r))
+		uploadURLs, err := s.generateHarnessConfigUploadURLs(ctx, stor, hc, req.Files, uploadID, s.requestBaseURL(r))
 		if err == nil {
 			response.UploadURLs = uploadURLs
 			response.UploadID = uploadID
@@ -592,11 +604,124 @@ func (s *Server) getHarnessConfig(w http.ResponseWriter, r *http.Request, hc *st
 	// once, above the switch, in handleHarnessConfigByID.
 
 	resp := HarnessConfigWithCapabilities{HarnessConfig: *hc}
+	s.populateHarnessConfigCapabilities(ctx, &resp.HarnessConfig)
 	if identity := GetIdentityFromContext(ctx); identity != nil {
 		resp.Cap = s.authzService.ComputeCapabilities(ctx, identity, harnessConfigResource(hc))
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// populateHarnessConfigCapabilities backfills Config.Capabilities and
+// Config.Usage from stored config.yaml, agent-plugins.yaml, and usage.yaml
+// when a row predates those fields being derived onto HarnessConfigData.
+func (s *Server) populateHarnessConfigCapabilities(ctx context.Context, hc *store.HarnessConfig) {
+	if hc == nil {
+		return
+	}
+	_, hasConfig := templateFileByPath(hc.Files, harnessConfigYAMLPath)
+	_, hasSidecar := templateFileByPath(hc.Files, config.AgentPluginsSidecarFile)
+	_, hasUsage := templateFileByPath(hc.Files, config.UsageSidecarFile)
+
+	missBase := hc.ID + "@" + hc.ContentHash
+	capsMissKey := "caps:" + missBase
+	usageMissKey := "usage:" + missBase
+
+	needCaps := (hc.Config == nil || hc.Config.Capabilities == nil) && (hasConfig || hasSidecar)
+	if needCaps {
+		if _, missed := s.harnessConfigCapsMisses.Load(capsMissKey); missed {
+			needCaps = false
+		}
+	}
+	needUsage := hasUsage && (hc.Config == nil || hc.Config.Usage == nil)
+	if needUsage {
+		if _, missed := s.harnessConfigCapsMisses.Load(usageMissKey); missed {
+			needUsage = false
+		}
+	}
+	if !needCaps && !needUsage {
+		return
+	}
+	stor := s.GetStorage()
+	if stor == nil || hc.StoragePath == "" {
+		return
+	}
+
+	var entry config.HarnessConfigEntry
+	capsTransientErr := false
+	usageTransientErr := false
+	if needCaps && hasConfig {
+		data, err := s.readHarnessConfigFile(ctx, stor, hc, harnessConfigYAMLPath, maxHarnessConfigFileSize)
+		switch {
+		case err == nil:
+			if parsed, perr := config.ParseHarnessConfigYAML(data); perr == nil {
+				entry = parsed
+			}
+		case errors.Is(err, storage.ErrNotFound), errors.Is(err, errTemplateObjectTooLarge):
+		default:
+			capsTransientErr = true
+		}
+	}
+	if needCaps && hasSidecar {
+		where := hc.Name + "/" + config.AgentPluginsSidecarFile
+		data, err := s.readHarnessConfigFile(ctx, stor, hc, config.AgentPluginsSidecarFile, maxHarnessConfigFileSize)
+		switch {
+		case err == nil:
+			config.ApplyAgentPluginsSidecarBytes(&entry, data, where)
+		case errors.Is(err, errTemplateObjectTooLarge):
+			config.ApplyAgentPluginsSidecarError(&entry, errTemplateObjectTooLarge, where)
+		case errors.Is(err, storage.ErrNotFound):
+		default:
+			capsTransientErr = true
+		}
+	}
+	if needUsage {
+		where := hc.Name + "/" + config.UsageSidecarFile
+		data, err := s.readHarnessConfigFile(ctx, stor, hc, config.UsageSidecarFile, maxHarnessConfigFileSize)
+		switch {
+		case err == nil:
+			config.ApplyUsageSidecarBytes(&entry, data, where)
+		case errors.Is(err, errTemplateObjectTooLarge):
+			config.ApplyUsageSidecarError(&entry, errTemplateObjectTooLarge, where)
+		case errors.Is(err, storage.ErrNotFound):
+		default:
+			usageTransientErr = true
+		}
+	}
+
+	var caps *api.HarnessAdvancedCapabilities
+	if needCaps {
+		caps = entry.DeclaredCapabilities()
+		if caps != nil && caps.Harness == "" {
+			caps.Harness = hc.Harness
+		}
+		if caps == nil && !capsTransientErr && ctx.Err() == nil {
+			s.harnessConfigCapsMisses.Store(capsMissKey, struct{}{})
+		}
+	}
+	var usage *api.HarnessUsageCapabilities
+	if needUsage {
+		usage = entry.UsageSidecar
+		if usage == nil && !usageTransientErr && ctx.Err() == nil {
+			s.harnessConfigCapsMisses.Store(usageMissKey, struct{}{})
+		}
+	}
+	if caps == nil && usage == nil {
+		return
+	}
+	var cfgCopy store.HarnessConfigData
+	if hc.Config != nil {
+		cfgCopy = *hc.Config
+	} else {
+		cfgCopy.Harness = hc.Harness
+	}
+	if caps != nil {
+		cfgCopy.Capabilities = caps
+	}
+	if usage != nil {
+		cfgCopy.Usage = usage
+	}
+	hc.Config = &cfgCopy
 }
 
 // harnessConfigImage is the image the image handlers show and check: the
@@ -635,6 +760,9 @@ func (s *Server) updateHarnessConfig(w http.ResponseWriter, r *http.Request, exi
 		BadRequest(w, "Invalid request body: "+err.Error())
 		return
 	}
+	if refuseNonComponentResourceName(w, req.Name) {
+		return
+	}
 
 	// A PUT replaces only the metadata. Everything else keeps its stored
 	// value: identity, scope and ownership, the files and what is derived
@@ -651,6 +779,16 @@ func (s *Server) updateHarnessConfig(w http.ResponseWriter, r *http.Request, exi
 	if hc.Slug == "" {
 		hc.Slug = api.Slugify(hc.Name)
 	}
+	if refuseReservedHarnessConfigSlug(w, hc.Slug) {
+		return
+	}
+	if refuseReservedHarnessType(w, hc.Harness) {
+		return
+	}
+	if (hc.Slug != existing.Slug || hc.Name != existing.Name) &&
+		s.refuseGlobalHarnessConfigName(ctx, w, hc.Scope, hc.Name, hc.Slug) {
+		return
+	}
 
 	if err := s.store.UpdateHarnessConfig(ctx, &hc); err != nil {
 		writeErrorFromErr(w, err, "")
@@ -663,12 +801,23 @@ func (s *Server) updateHarnessConfig(w http.ResponseWriter, r *http.Request, exi
 func (s *Server) patchHarnessConfig(w http.ResponseWriter, r *http.Request, existing *store.HarnessConfig) {
 	ctx := r.Context()
 
+	prevSlug, prevName := existing.Slug, existing.Name
 	if !applyResourceMetadataPatch(w, r, resourceMetadataFields{
 		Name:        &existing.Name,
 		Slug:        &existing.Slug,
 		DisplayName: &existing.DisplayName,
 		Description: &existing.Description,
 	}) {
+		return
+	}
+	if refuseReservedHarnessConfigSlug(w, existing.Slug) {
+		return
+	}
+	if refuseReservedHarnessType(w, existing.Harness) {
+		return
+	}
+	if (existing.Slug != prevSlug || existing.Name != prevName) &&
+		s.refuseGlobalHarnessConfigName(ctx, w, existing.Scope, existing.Name, existing.Slug) {
 		return
 	}
 
@@ -789,12 +938,13 @@ func (s *Server) handleHarnessConfigUpload(w http.ResponseWriter, r *http.Reques
 	// them and commits (ptone/scion#4219). Local-storage URLs point at the
 	// hub's file endpoint with ?uploadId=, which stages only.
 	uploadID := api.NewUUID()
-	uploadURLs, err := s.generateHarnessConfigUploadURLs(ctx, stor, hc, req.Files, uploadID, requestBaseURL(r))
+	uploadURLs, err := s.generateHarnessConfigUploadURLs(ctx, stor, hc, req.Files, uploadID, s.requestBaseURL(r))
 	if err != nil {
 		if writeInvalidFilePathError(w, err) {
 			return
 		}
-		RuntimeError(w, "Failed to generate upload URLs: "+err.Error())
+		slog.ErrorContext(ctx, "harness-config upload URLs failed", "harness_config_id", hc.ID, "error", upstreamText(err.Error()))
+		RuntimeError(w, "Failed to generate upload URLs")
 		return
 	}
 	if len(uploadURLs) == 0 && len(req.Files) > 0 {
@@ -820,18 +970,20 @@ func isDisallowedSourceURLRune(r rune) bool {
 }
 
 // invalidSourceURLMessage is the validation error for a sourceUrl that fails
-// validRecordedSourceURL (finalize) or validReimportSourceURL (reimport).
+// validRecordedSourceURL (finalize) or validReimportSourceURL (reimport). It
+// names only the forms a hosted Hub imports from (CheckHubImportSource).
 var invalidSourceURLMessage = fmt.Sprintf(
-	"sourceUrl must be a single-line remote URI (http://, https://, or rclone) of at most %d bytes",
+	"sourceUrl must be a single-line https://, gs://bucket/path or :gcs:bucket/path source of at most %d bytes",
 	maxRecordedSourceURLBytes)
 
 // validRecordedSourceURL reports whether s may be recorded as a harness
-// config's source URL: a single-line remote URI (http://, https://, or an
-// rclone URI) of at most maxRecordedSourceURLBytes, with no control or
+// config's source URL: a single-line remote URI (http://, https://, gs://,
+// or an rclone URI) of at most maxRecordedSourceURLBytes, with no control or
 // invisible formatting characters. Finalize and the reimport override share
-// it.
+// it. Whether a hosted Hub may fetch it is decided when it is fetched
+// (checkImportSource): an allowlisted gs:// source is accepted there.
 func validRecordedSourceURL(s string) bool {
-	return len(s) <= maxRecordedSourceURLBytes && config.IsRemoteURI(s) &&
+	return len(s) <= maxRecordedSourceURLBytes && (config.IsRemoteURI(s) || strings.HasPrefix(s, "gs://")) &&
 		!strings.ContainsFunc(s, isDisallowedSourceURLRune)
 }
 
@@ -941,7 +1093,7 @@ func (s *Server) handleHarnessConfigCheckImage(w http.ResponseWriter, r *http.Re
 	}
 
 	registry := s.resolveImageRegistry()
-	resolvedImage := config.RewriteImageRegistry(image, registry)
+	image, resolvedImage := s.hubScopeImageRefs(image, registry)
 	slog.Info("checking image status", "id", hc.ID, "image", image,
 		"resolved", config.RedactImageRegistry(resolvedImage), "registry", config.RedactImageRegistry(registry))
 
@@ -1086,6 +1238,11 @@ func (s *Server) handleHarnessConfigDownload(w http.ResponseWriter, r *http.Requ
 
 	ctx := r.Context()
 
+	if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil && s.agentStanding(ctx, agentIdent.ID()) != nil {
+		NotFound(w, "HarnessConfig")
+		return
+	}
+
 	stor := s.GetStorage()
 	if stor == nil {
 		RuntimeError(w, "Storage not configured")
@@ -1102,7 +1259,8 @@ func (s *Server) handleHarnessConfigDownload(w http.ResponseWriter, r *http.Requ
 	// lands while the client downloads.
 	downloadURLs, manifestURL, expires, err := s.generateHarnessConfigDownloadURLs(ctx, stor, hc)
 	if err != nil {
-		RuntimeError(w, fmt.Sprintf("harness-config %q: %s — run 'scion harness-config validate %s' to diagnose", hc.Name, err, hc.Name))
+		slog.ErrorContext(ctx, "harness-config download URLs failed", "harness_config_id", hc.ID, "error", upstreamText(err.Error()))
+		RuntimeError(w, fmt.Sprintf("harness-config %q: failed to generate download URLs — run 'scion harness-config validate %s' to diagnose", hc.Name, hc.Name))
 		return
 	}
 
@@ -1111,7 +1269,7 @@ func (s *Server) handleHarnessConfigDownload(w http.ResponseWriter, r *http.Requ
 	// A blob row's local URLs carry the file's hash, so the raw read serves
 	// that blob even after a later commit replaced the file.
 	if stor.Provider() == storage.ProviderLocal {
-		downloadURLs = rewriteLocalBlobDownloadURLs(downloadURLs, requestBaseURL(r), "harness-configs", hc.ID, isHarnessConfigBlobLayout(hc))
+		downloadURLs = rewriteLocalBlobDownloadURLs(downloadURLs, s.requestBaseURL(r), "harness-configs", hc.ID, isHarnessConfigBlobLayout(hc))
 	}
 
 	// ContentHash names the version the URLs were signed for, so a broker
@@ -1137,7 +1295,11 @@ func (s *Server) handleHarnessConfigValidate(w http.ResponseWriter, r *http.Requ
 	rs := s.harnessConfigStore(hc.Harness)
 	report, err := rs.ValidateStorage(ctx, rec)
 	if err != nil {
-		RuntimeError(w, fmt.Sprintf("validation failed: %v", err))
+		// The error can carry the storage object path and the wrapped
+		// backend error: log it rendered, answer fixed text
+		// (ptone/scion#7498).
+		slog.ErrorContext(ctx, "harness-config validation failed", "harness_config_id", hc.ID, "error", upstreamText(err.Error()))
+		RuntimeError(w, "validation failed")
 		return
 	}
 
@@ -1161,6 +1323,9 @@ func (s *Server) handleHarnessConfigClone(w http.ResponseWriter, r *http.Request
 
 	if req.Name == "" {
 		ValidationError(w, "name is required", nil)
+		return
+	}
+	if refuseNonComponentResourceName(w, req.Name) {
 		return
 	}
 	if !isValidHarnessConfigScope(req.Scope) {
@@ -1274,11 +1439,20 @@ func (s *Server) handleHarnessConfigClone(w http.ResponseWriter, r *http.Request
 	// for why this must run ahead of the copy below rather than only being
 	// caught by CreateHarnessConfig's own uniqueness check, and why it is
 	// only a fast path rather than a full fix for concurrent requests.
+	if refuseReservedHarnessConfigSlug(w, clone.Slug) {
+		return
+	}
+	if refuseReservedHarnessType(w, clone.Harness) {
+		return
+	}
 	if existing, err := s.store.GetHarnessConfigBySlug(ctx, clone.Slug, clone.Scope, clone.ScopeID); err != nil && !errors.Is(err, store.ErrNotFound) {
 		writeErrorFromErr(w, err, "")
 		return
 	} else if existing != nil {
 		writeError(w, http.StatusConflict, "conflict", "A resource with this slug already exists in the target scope. Choose a different name.", nil)
+		return
+	}
+	if s.refuseGlobalHarnessConfigName(ctx, w, clone.Scope, clone.Name, clone.Slug) {
 		return
 	}
 
@@ -1327,6 +1501,19 @@ func (s *Server) handleHarnessConfigClone(w http.ResponseWriter, r *http.Request
 // ReimportHarnessConfigRequest is the optional request body for the reimport endpoint.
 type ReimportHarnessConfigRequest struct {
 	SourceURL string `json:"sourceUrl,omitempty"`
+}
+
+// reimportHarnessConfigNewStore returns the reimport's newStore: the same
+// config.yaml validation as an import, confined to the directory
+// (loadLocalHarnessConfigDir: a linked config.yaml fails it), then the store
+// that writes the source entry into the row targetID.
+func (s *Server) reimportHarnessConfigNewStore(targetID string) func(dir string) (*ResourceStore, error) {
+	return func(dir string) (*ResourceStore, error) {
+		if _, err := loadLocalHarnessConfigDir(dir); err != nil {
+			return nil, err
+		}
+		return s.targetHarnessConfigStore(targetID), nil
+	}
 }
 
 // handleHarnessConfigReimport re-imports a harness-config from its stored
@@ -1414,19 +1601,16 @@ func (s *Server) handleHarnessConfigReimport(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if s.refuseImportSource(w, sourceURL) {
+		return
+	}
+
 	// The slug filter selects the source entry (ptone/scion#4213); the
 	// target store writes it into the row with hc's ID, whatever the slug
 	// of the entry or the row is by the time it is persisted
 	// (ptone/scion#4219).
 	kind := s.harnessConfigImportKind()
-	targetID := hc.ID
-	kind.newStore = func(dir string) (*ResourceStore, error) {
-		// The same config.yaml validation as an import.
-		if _, err := config.LoadHarnessConfigDir(dir); err != nil {
-			return nil, err
-		}
-		return s.targetHarnessConfigStore(targetID), nil
-	}
+	kind.newStore = s.reimportHarnessConfigNewStore(hc.ID)
 	slug := reimportTargetSlug(hc)
 	run := func(progress importProgressFunc) ([]string, error) {
 		return s.importFromRemoteSelected(ctx, hc.ScopeID, sourceURL, hc.Scope, kind, progress,
@@ -1443,7 +1627,7 @@ func (s *Server) handleHarnessConfigReimport(w http.ResponseWriter, r *http.Requ
 	var failures []ImportFailure
 	imported, err := run(failureCollector(&failures))
 	if err != nil {
-		if writeUnusableProvisionerImportError(w, err) {
+		if writeImportContentRefusal(w, err) {
 			return
 		}
 		writeError(w, http.StatusBadRequest, "reimport_failed", err.Error(), nil)
@@ -1497,7 +1681,7 @@ func (s *Server) handleHarnessConfigImageStatus(w http.ResponseWriter, r *http.R
 	}
 
 	registry := s.resolveImageRegistry()
-	longImage := config.RewriteImageRegistry(image, registry)
+	image, longImage := s.hubScopeImageRefs(image, registry)
 
 	shortImage := image
 	if !imagecheck.IsBareImageName(image) {
@@ -1696,6 +1880,10 @@ func (s *Server) handleHarnessConfigDeleteLocalImage(w http.ResponseWriter, r *h
 			return
 		}
 		if !s.canRunBrokerImageOps(ctx, broker) {
+			if s.brokerPolicyRefuses(broker) {
+				writeBrokerPolicyDenial(w, r, brokerPolicyOpDispatch, broker)
+				return
+			}
 			writeError(w, http.StatusForbidden, "forbidden", "You do not have permission to perform image operations on this broker", nil)
 			return
 		}
@@ -1752,7 +1940,7 @@ func (s *Server) handleHarnessConfigPullImage(w http.ResponseWriter, r *http.Req
 	}
 
 	registry := s.resolveImageRegistry()
-	pullImage := config.RewriteImageRegistry(image, registry)
+	_, pullImage := s.hubScopeImageRefs(image, registry)
 
 	brokerID := r.URL.Query().Get("broker_id")
 	if brokerID != "" {
@@ -1766,6 +1954,10 @@ func (s *Server) handleHarnessConfigPullImage(w http.ResponseWriter, r *http.Req
 			return
 		}
 		if !s.canRunBrokerImageOps(ctx, broker) {
+			if s.brokerPolicyRefuses(broker) {
+				writeBrokerPolicyDenial(w, r, brokerPolicyOpDispatch, broker)
+				return
+			}
 			writeError(w, http.StatusForbidden, "forbidden", "You do not have permission to perform image operations on this broker", nil)
 			return
 		}

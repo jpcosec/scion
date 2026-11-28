@@ -18,11 +18,13 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -46,12 +48,11 @@ import (
 //     that changed one of these fields' (or an Env key's) live value — see
 //     recordExplicitEdits — so "explicit inputs" here means the create
 //     request plus any explicit edit made since, not just what create itself
-//     saw. HarnessConfig and HarnessAuth are dual-purpose exactly like Model,
-//     NOT kept fields — left empty here (rather than copied from the live
-//     config) is what lets deriveAgentConfig's project/template/hub
-//     resolution below fill them fresh from the CURRENT catalog when the
-//     requester never set them, instead of freezing in whatever generation N
-//     happened to resolve;
+//     saw. HarnessConfig is pinned from the live AppliedConfig when
+//     CreateInputs.HarnessConfig is empty (ptone/scion#7918) so a changed
+//     default never implicitly switches an agent's harness; HarnessAuth is
+//     dual-purpose like Model and left empty when unset so deriveAgentConfig
+//     fills it fresh from the current catalog;
 //   - then deriveAgentConfig run on THAT fresh config: harness-config
 //     resolution, applyProjectDefaults, applyHubAgentDefaults, then
 //     populateAgentConfig/resolveDerivedConfig — so every derived slot is
@@ -65,13 +66,18 @@ import (
 // AppliedConfig, or a workspace storage timeout from deriveAgentConfig,
 // which wraps errWorkspaceStorageUnavailable).
 func (s *Server) buildFreshAppliedConfig(ctx context.Context, agent *store.Agent, project *store.Project, imageRegistry string) (*store.AgentAppliedConfig, []string, error) {
-	return s.buildPatchedAppliedConfig(ctx, agent, project, fixedImageRegistry(imageRegistry), nil)
+	return s.buildPatchedAppliedConfig(ctx, agent, project, fixedImageRegistry(imageRegistry), nil, nil)
 }
 
 // imageRegistryResolver returns the registry the hub rewrites an agent's
 // explicit image to for the new generation's profile ("" = no rewrite). It
 // is bound to the broker the new generation runs on (ptone/scion#3916).
 type imageRegistryResolver func(profile string) string
+
+// imageTagResolver returns the image_tag the hub applies to an agent's
+// images for the new generation's profile ("" = none), bound to the broker
+// the new generation runs on (ptone/scion#6625). Nil = none.
+type imageTagResolver func(profile string) string
 
 // fixedImageRegistry is an imageRegistryResolver that ignores the profile.
 func fixedImageRegistry(registry string) imageRegistryResolver {
@@ -86,9 +92,10 @@ func fixedImageRegistry(registry string) imageRegistryResolver {
 // Role and GCPIdentity replace the kept values. A nil patch is exactly
 // buildFreshAppliedConfig. agent.AppliedConfig is never mutated.
 //
-// resolveRegistry is called once the new generation's profile is settled,
-// so the stored image is rewritten for that profile and the target broker.
-func (s *Server) buildPatchedAppliedConfig(ctx context.Context, agent *store.Agent, project *store.Project, resolveRegistry imageRegistryResolver, patch *reincarnatePatch) (*store.AgentAppliedConfig, []string, error) {
+// resolveRegistry and resolveTag (nil = no tag) are called once the new
+// generation's profile is settled, so the stored image is rewritten for
+// that profile and the target broker.
+func (s *Server) buildPatchedAppliedConfig(ctx context.Context, agent *store.Agent, project *store.Project, resolveRegistry imageRegistryResolver, resolveTag imageTagResolver, patch *reincarnatePatch) (*store.AgentAppliedConfig, []string, error) {
 	old := agent.AppliedConfig
 	if old == nil {
 		return nil, nil, fmt.Errorf("agent %s has no applied config", agent.ID)
@@ -98,7 +105,7 @@ func (s *Server) buildPatchedAppliedConfig(ctx context.Context, agent *store.Age
 	// env reconstruction below; ptone/scion#4224).
 	var resolvedTemplate *store.Template
 	if agent.Template != "" {
-		tmpl, err := s.resolveTemplate(ctx, agent.Template, agent.ProjectID)
+		tmpl, err := s.resolveTemplate(ctx, agent.Template, agent.ProjectID, agent.OwnerID)
 		if err != nil {
 			s.agentLifecycleLog.Warn("reincarnate: failed to re-resolve template; continuing without one",
 				"agent_id", agent.ID, "template", agent.Template, "error", err)
@@ -117,11 +124,42 @@ func (s *Server) buildPatchedAppliedConfig(ctx context.Context, agent *store.Age
 	if createInputs == nil {
 		createInputs, warnings = legacyCreateInputsFromAppliedConfig(old)
 	}
+	// Pin the agent's live harness config when the request did not ask for a
+	// switch and CreateInputs did not record one (ptone/scion#7918). Never
+	// mutate old.CreateInputs (aliased into PreviousAppliedConfig).
+	if createInputs.HarnessConfig == "" && (patch == nil || patch.HarnessConfig == nil) && old.HarnessConfig != "" {
+		createInputs = cloneCreateInputs(createInputs)
+		createInputs.HarnessConfig = old.HarnessConfig
+	}
 	if patch != nil {
 		// A copy: createInputs may be the outgoing generation's own record
 		// (old.CreateInputs, also saved as PreviousAppliedConfig).
 		createInputs = cloneCreateInputs(createInputs)
-		recordReincarnatePatchEdits(createInputs, patch)
+		dropped := recordReincarnatePatchEdits(createInputs, patch)
+		if dropped.Image != "" {
+			warnings = append(warnings, fmt.Sprintf("explicit image %s dropped (images are harness-specific); pass --image to pin one", dropped.Image))
+		}
+		if dropped.Model != "" {
+			warnings = append(warnings, fmt.Sprintf("explicit model %s dropped (models are harness-specific); pass --model to set one", dropped.Model))
+		}
+		for _, f := range dropped.Fields {
+			warnings = append(warnings, fmt.Sprintf("explicit %s dropped (it belongs to the previous harness)", f))
+		}
+		if patch.HarnessConfig != nil {
+			if w := s.templateForeignHarnessDirWarning(ctx, agent, resolvedTemplate, patch.HarnessConfig.Harness); w != "" {
+				warnings = append(warnings, w)
+			}
+		}
+	}
+
+	// Sticky fail-closed: keep "installation" if either AppliedConfig or
+	// CreateInputs carries it so reincarnation can never downgrade an
+	// installation-only agent back to user_preferred.
+	githubTokenPref := createInputs.GitHubTokenPreference
+	if old.GitHubTokenPreference == DispatchAgentGitHubTokenInstallation ||
+		createInputs.GitHubTokenPreference == DispatchAgentGitHubTokenInstallation {
+		githubTokenPref = DispatchAgentGitHubTokenInstallation
+		createInputs.GitHubTokenPreference = DispatchAgentGitHubTokenInstallation
 	}
 
 	fresh := &store.AgentAppliedConfig{
@@ -139,6 +177,7 @@ func (s *Server) buildPatchedAppliedConfig(ctx context.Context, agent *store.Age
 		CreatorName:            old.CreatorName,
 		AgentRole:              old.AgentRole,
 		AgentRoleGrandfathered: old.AgentRoleGrandfathered,
+		GitHubTokenPreference:  githubTokenPref,
 		GitClone:               old.GitClone,
 		Workspace:              old.Workspace,
 		WorkspaceStoragePath:   old.WorkspaceStoragePath,
@@ -155,12 +194,11 @@ func (s *Server) buildPatchedAppliedConfig(ctx context.Context, agent *store.Age
 		ExplicitTimezoneLegacy:   old.ExplicitTimezoneLegacy,
 		ExplicitTimezoneUnpinned: old.ExplicitTimezoneUnpinned,
 
-		// Explicit-only: empty here (rather than copied from `old`) is what
-		// lets deriveAgentConfig's pipeline fill these fresh from the CURRENT
-		// project/template/hub configuration when the requester never set
-		// them, instead of freezing in whatever generation N resolved.
-		// HarnessConfig and HarnessAuth are NOT kept fields (design §3.3
-		// Amendment A1) — they are explicit-only, exactly like Model.
+		// Explicit-only (except HarnessConfig, which was pinned from old
+		// above when unset so a changed default cannot implicitly switch
+		// harnesses): empty here lets deriveAgentConfig's pipeline fill
+		// HarnessAuth/Profile/ThinkingLevel fresh from the CURRENT
+		// project/template/hub configuration when the requester never set them.
 		HarnessConfig: createInputs.HarnessConfig,
 		HarnessAuth:   createInputs.HarnessAuth,
 		Profile:       createInputs.Profile,
@@ -173,6 +211,13 @@ func (s *Server) buildPatchedAppliedConfig(ctx context.Context, agent *store.Age
 		// safe to feed back into mergeInjectedSkills as "template-scope"
 		// input (see resolveDerivedConfig's doc comment).
 		CreateInputs: createInputs,
+	}
+
+	// Pin the existing profile for shell execution containers when no explicit
+	// profile was recorded so reincarnate does not re-derive a project active
+	// profile changed by a project admin (ptone/scion#8818).
+	if isShellAgent(agent) && fresh.Profile == "" && old.Profile != "" {
+		fresh.Profile = old.Profile
 	}
 
 	// Kept fields a reincarnate patch replaces. Set before NoAuth is
@@ -340,8 +385,14 @@ func (s *Server) buildPatchedAppliedConfig(ctx context.Context, agent *store.Age
 	// rewrites every image to its registry at send time and the broker echoes
 	// that form back. RewriteImageRegistry is a no-op for an empty registry
 	// and for an already-qualified name. The registry is the one for the
-	// new generation's profile on the broker it runs on.
-	fresh.Image = config.RewriteImageRegistry(fresh.Image, resolveRegistry(fresh.Profile))
+	// new generation's profile on the broker it runs on. The image_tag
+	// for that profile and broker is applied first (RewriteImageRef), as
+	// the dispatcher and the broker apply it (ptone/scion#6625).
+	tag := ""
+	if resolveTag != nil {
+		tag = resolveTag(fresh.Profile)
+	}
+	fresh.Image = config.RewriteImageRef(fresh.Image, resolveRegistry(fresh.Profile), tag)
 
 	// deriveAgentConfig's timezone capture already stripped TZ from the
 	// fresh env copies; strip again so no step after it can leave one.
@@ -409,6 +460,12 @@ type imageRegistryProvider interface {
 	ImageRegistryFor(brokerID, profile string) string
 }
 
+// imageTagProvider is implemented by dispatchers that apply image_tag to
+// the images they send (ptone/scion#6625).
+type imageTagProvider interface {
+	ImageTagFor(brokerID, profile string) string
+}
+
 // agentImageRegistryTarget returns the broker and profile an agent's image
 // registry is resolved for: its runtime broker and its saved profile.
 func agentImageRegistryTarget(agent *store.Agent) (brokerID, profile string) {
@@ -445,6 +502,18 @@ func dispatchImageRegistryForTarget(dispatcher AgentDispatcher, brokerID, profil
 func reincarnateImageRegistry(dispatcher AgentDispatcher, brokerID string) imageRegistryResolver {
 	return func(profile string) string {
 		return dispatchImageRegistryForTarget(dispatcher, brokerID, profile)
+	}
+}
+
+// reincarnateImageTag returns the image_tag resolver for a reincarnation's
+// new generation on brokerID, as reincarnateImageRegistry does for the
+// registry.
+func reincarnateImageTag(dispatcher AgentDispatcher, brokerID string) imageTagResolver {
+	return func(profile string) string {
+		if p, ok := dispatcher.(imageTagProvider); ok {
+			return p.ImageTagFor(brokerID, profile)
+		}
+		return ""
 	}
 }
 
@@ -544,37 +613,164 @@ func legacyCreateInputsFromAppliedConfig(old *store.AgentAppliedConfig) (*store.
 		// NOT trusted as "definitely never wanted no-auth"; fresh.AgentRole
 		// and buildFreshAppliedConfig's own HarnessAuth=="none" check still
 		// apply independently below.
-		NoAuth:        old.NoAuth,
-		HarnessConfig: old.HarnessConfig,
-		HarnessAuth:   old.HarnessAuth,
-		Profile:       old.Profile,
-		ThinkingLevel: old.ThinkingLevel,
-		Branch:        old.Branch,
-		Workspace:     old.Workspace,
+		NoAuth:                old.NoAuth,
+		HarnessConfig:         old.HarnessConfig,
+		HarnessAuth:           old.HarnessAuth,
+		Profile:               old.Profile,
+		ThinkingLevel:         old.ThinkingLevel,
+		Branch:                old.Branch,
+		Workspace:             old.Workspace,
+		GitHubTokenPreference: old.GitHubTokenPreference,
 	}, warnings
+}
+
+// planImageContext describes how the hub resolved the new generation's image
+// for computeReincarnationPlan (ptone/scion#7917).
+type planImageContext struct {
+	Registry   string // resolveRegistry(fresh.Profile): "" when the hub leaves the rewrite to the broker
+	Tag        string // resolveTag(fresh.Profile)
+	SameBroker bool   // in place (true) vs move (false)
+}
+
+// sameImageModuloBrokerRewrite reports whether oldImg and a short-form
+// freshImg name the same image when the broker owns the registry/tag rewrite.
+// It compares only the last path component (name[:tag]), tolerating the
+// broker's image_tag rewrite for scion-* images whose fresh tag is "latest"
+// or absent (mirroring config.retagBasename).
+func sameImageModuloBrokerRewrite(oldImg, freshImg string) bool {
+	if oldImg == "" || freshImg == "" {
+		return false
+	}
+	oldBase := config.ImageBasename(oldImg)
+	freshBase := config.ImageBasename(freshImg)
+	if oldBase == freshBase {
+		return true
+	}
+	if strings.Contains(oldBase, "@") || strings.Contains(freshBase, "@") {
+		return false
+	}
+	oldName, _, _ := strings.Cut(oldBase, ":")
+	freshName, freshTag, freshHasTag := strings.Cut(freshBase, ":")
+	return oldName == freshName &&
+		strings.HasPrefix(freshName, "scion-") &&
+		(!freshHasTag || freshTag == config.ImageTagLatest)
 }
 
 // computeReincarnationPlan diffs the outgoing generation's AppliedConfig
 // against the freshly resolved one, for the ReincarnateAgentResponse (design
 // §3.2). Env key names only are compared, never values.
 //
-// The image is compared in canonical (registry-qualified) form, so a row that
-// still holds the bare form of the same image shows as unchanged. An empty
-// old image is always shown as a change.
-func computeReincarnationPlan(old, fresh *store.AgentAppliedConfig, warnings []string, imageRegistry string) ReincarnationPlan {
+// Image comparison matches the ownership of the registry/tag rewrite
+// (ptone/scion#7917):
+//   - When the hub owns the rewrite (fresh.Image is qualified, or img.Registry
+//     is non-empty), old.Image is normalized with config.RewriteImageRef; if it
+//     equals fresh.Image, Old is set to New so the plan shows unchanged.
+//   - When the broker owns the rewrite (fresh.Image is short-form and
+//     img.Registry is empty), images are compared modulo the broker's rewrite:
+//     an in-place match collapses to Old = New = old.Image, while a move keeps
+//     old -> short fresh because the target broker can resolve a different
+//     registry.
+func computeReincarnationPlan(old, fresh *store.AgentAppliedConfig, warnings []string, img planImageContext) ReincarnationPlan {
 	plan := ReincarnationPlan{
-		Template:   FieldChange{Old: old.TemplateHash, New: fresh.TemplateHash},
-		Image:      FieldChange{Old: old.Image, New: fresh.Image},
-		HarnessCfg: FieldChange{Old: old.HarnessConfigHash, New: fresh.HarnessConfigHash},
-		Model:      FieldChange{Old: old.Model, New: fresh.Model},
-		EnvKeys:    diffEnvKeys(old.Env, fresh.Env),
-		Branch:     fresh.Branch,
-		Warnings:   warnings,
+		Template:    FieldChange{Old: old.TemplateHash, New: fresh.TemplateHash},
+		Image:       FieldChange{Old: old.Image, New: fresh.Image},
+		HarnessCfg:  FieldChange{Old: old.HarnessConfigHash, New: fresh.HarnessConfigHash},
+		HarnessName: fresh.HarnessConfig,
+		Model:       FieldChange{Old: old.Model, New: fresh.Model},
+		EnvKeys:     diffEnvKeys(old.Env, fresh.Env),
+		Branch:      fresh.Branch,
+		Warnings:    warnings,
 	}
-	if old.Image != "" && config.RewriteImageRegistry(old.Image, imageRegistry) == fresh.Image {
-		plan.Image.Old = fresh.Image
+	if !config.IsShortFormImage(fresh.Image) || img.Registry != "" {
+		if old.Image != "" && config.RewriteImageRef(old.Image, img.Registry, img.Tag) == fresh.Image {
+			plan.Image.Old = fresh.Image
+		}
+		return plan
 	}
+	if old.Image != "" && sameImageModuloBrokerRewrite(old.Image, fresh.Image) {
+		if img.SameBroker {
+			plan.Image.Old = old.Image
+			plan.Image.New = old.Image
+			plan.Image.Reason = "registry resolved by broker"
+		} else {
+			plan.Image.Reason = "same image; registry resolved by target broker"
+		}
+		return plan
+	}
+	plan.Image.Reason = "registry resolved by broker"
 	return plan
+}
+
+// addPlanReasons populates FieldChange.Reason on plan entries so clients can
+// explain why each changed field differs (ptone/scion#7918). Unchanged fields
+// leave Reason empty, except for broker-resolved image notes already set by
+// computeReincarnationPlan.
+func (s *Server) addPlanReasons(ctx context.Context, plan *ReincarnationPlan, old, fresh *store.AgentAppliedConfig, req ReincarnateAgentRequest, runAs *store.Agent) {
+	if plan == nil || old == nil || fresh == nil {
+		return
+	}
+	setRequested := func(c *FieldChange) {
+		if c != nil && c.Old != c.New {
+			c.Reason = "requested"
+		}
+	}
+	if req.Role != "" {
+		setRequested(plan.Role)
+	}
+	if req.ServiceAccount != "" {
+		setRequested(plan.ServiceAccount)
+	}
+	if req.ThinkingLevel != nil {
+		setRequested(plan.ThinkingLevel)
+	}
+	if req.HarnessAuth != "" {
+		setRequested(plan.HarnessAuth)
+	}
+	if req.HarnessConfig != "" {
+		setRequested(plan.Harness)
+	}
+
+	if plan.Template.Old != plan.Template.New {
+		plan.Template.Reason = "template content updated"
+	}
+
+	if plan.HarnessCfg.Old != plan.HarnessCfg.New {
+		if req.HarnessConfig != "" && old.HarnessConfig != fresh.HarnessConfig {
+			plan.HarnessCfg.Reason = "requested"
+		} else if fresh.HarnessConfig != "" {
+			plan.HarnessCfg.Reason = fmt.Sprintf("harness config %q content updated", fresh.HarnessConfig)
+		} else {
+			plan.HarnessCfg.Reason = "harness config content updated"
+		}
+	}
+
+	if plan.Model.Old != plan.Model.New {
+		if req.Model != "" {
+			plan.Model.Reason = "requested"
+		} else {
+			explicitModel := ""
+			if fresh.CreateInputs != nil && fresh.CreateInputs.InlineConfig != nil {
+				explicitModel = fresh.CreateInputs.InlineConfig.Model
+			}
+			if explicitModel == "" {
+				plan.Model.Reason = "not set at create; re-resolved from current project/template/hub default"
+			} else if s.resolveModelAliasForAgent(ctx, runAs, explicitModel) != explicitModel {
+				if fresh.HarnessConfig != "" {
+					plan.Model.Reason = fmt.Sprintf("alias %q re-resolved by harness config %q", explicitModel, fresh.HarnessConfig)
+				} else {
+					plan.Model.Reason = fmt.Sprintf("alias %q re-resolved", explicitModel)
+				}
+			}
+		}
+	}
+
+	if plan.Image.Old != plan.Image.New {
+		if req.Image != "" {
+			plan.Image.Reason = "requested"
+		} else if plan.Image.Reason == "" && explicitDispatchImage(fresh) == "" {
+			plan.Image.Reason = "harness config default image changed"
+		}
+	}
 }
 
 // diffEnvKeys compares two env maps by key name only (never values, per
@@ -597,4 +793,126 @@ func diffEnvKeys(oldEnv, newEnv map[string]string) KeyDiff {
 	sort.Strings(diff.Removed)
 	sort.Strings(diff.Changed)
 	return diff
+}
+
+// templateForeignHarnessDirWarning is a best-effort plan warning for a
+// harness switch (ptone/scion#7757 §3.3.3): the agent's template ships files
+// in its home under the config dir of the harness the agent leaves, which
+// the new harness does not use. It never blocks, and returns "" when the
+// template manifest is unknown or nothing matches.
+func (s *Server) templateForeignHarnessDirWarning(ctx context.Context, agent *store.Agent, tmpl *store.Template, targetHarness string) string {
+	if tmpl == nil || len(tmpl.Files) == 0 {
+		return ""
+	}
+	oldHarness := s.resolveAgentHarnessType(ctx, agent)
+	if oldHarness == "" || oldHarness == targetHarness {
+		return ""
+	}
+	oldDir := harness.New(oldHarness).DefaultConfigDir()
+	if oldDir == "" || oldDir == ".scion" || oldDir == harness.New(targetHarness).DefaultConfigDir() {
+		return ""
+	}
+	prefix := "home/" + strings.Trim(oldDir, "/") + "/"
+	for _, f := range tmpl.Files {
+		if strings.HasPrefix(f.Path, prefix) {
+			return fmt.Sprintf("template %s ships files under %s, the config dir of harness %s; the new harness %s does not use them",
+				tmpl.Slug, oldDir, oldHarness, targetHarness)
+		}
+	}
+	return ""
+}
+
+// resetHomeRuntimeRefusal returns the 412 message for a harness switch on
+// runtime rt, which resets the agent's home, when the broker cannot reset a
+// home there (supported is its ReprovisionResetHomeRuntimes), or "" when it
+// can (ptone/scion#7757). An empty runtime is refused.
+func resetHomeRuntimeRefusal(rt string, supported []string) string {
+	switch {
+	case rt == "":
+		return "cannot determine the agent's runtime, so its home cannot be reset; --harness is refused"
+	case rt == "cloudrun-sandbox" || rt == "substrate":
+		return fmt.Sprintf("--harness (a home reset) is not supported on runtime %s", rt)
+	case !slices.Contains(supported, rt):
+		return fmt.Sprintf("runtime broker cannot reset an agent home on runtime %s; upgrade the broker", rt)
+	}
+	return ""
+}
+
+// reincarnateHomeResetWarning is the plan's first warning on a harness
+// switch: the agent's home is lost (ptone/scion#7757; warning only, no
+// acknowledgment).
+func reincarnateHomeResetWarning(newHarnessConfig string, unchanged bool) string {
+	head := "HOME RESET: the agent's home directory will be deleted and rebuilt for harness config " + newHarnessConfig + "."
+	if unchanged {
+		head = "HOME RESET: harness config " + newHarnessConfig + " is unchanged; the agent's home directory will still be deleted and rebuilt."
+	}
+	return head + " Lost: the harness session and transcripts, harness memory edits, skills/tools/caches the agent " +
+		"installed in $HOME, shell history and dotfile edits. There is no rollback. " +
+		"Kept: the workspace and branch, hub conversations and history, and the handoff, which is the " +
+		"only continuity into the new generation."
+}
+
+// addHarnessSwitchToPlan adds a harness switch to plan: the harness-config
+// name change, the harness auth change (always shown on a switch),
+// HomeReset, and the home-reset warning ahead of every other warning.
+// A nil or non-switching patch leaves plan unchanged.
+func addHarnessSwitchToPlan(plan *ReincarnationPlan, old, fresh *store.AgentAppliedConfig, patch *reincarnatePatch) {
+	if patch == nil || patch.HarnessConfig == nil {
+		return
+	}
+	oldName := ""
+	if old != nil {
+		oldName = old.HarnessConfig
+	}
+	plan.Harness = &FieldChange{Old: oldName, New: fresh.HarnessConfig}
+	oldAuth := ""
+	if old != nil {
+		oldAuth = old.HarnessAuth
+	}
+	plan.HarnessAuth = &FieldChange{Old: oldAuth, New: fresh.HarnessAuth}
+	plan.HomeReset = true
+	if fresh.NoAuth && fresh.CreateInputs != nil && fresh.CreateInputs.NoAuth {
+		plan.Warnings = append(plan.Warnings, reincarnateSwitchNoAuthKeptWarning)
+	}
+	plan.Warnings = append([]string{reincarnateHomeResetWarning(fresh.HarnessConfig, oldName == fresh.HarnessConfig)}, plan.Warnings...)
+}
+
+// reincarnateSwitchNoAuthKeptWarning is the plan warning for a harness
+// switch of an agent whose create-time no-credentials request is kept.
+const reincarnateSwitchNoAuthKeptWarning = "the agent keeps running with no injected credentials on the new harness: it was created with --no-auth or role none, and reincarnate keeps that setting"
+
+// implicitHarnessSwitch reports a harness-config change the request did not
+// ask for: no explicit --harness patch was requested, the agent's live
+// harness config is non-empty, and the freshly resolved config would run a
+// different harness config (ptone/scion#7918).
+func implicitHarnessSwitch(old, fresh *store.AgentAppliedConfig, patch *reincarnatePatch) (from, to string, ok bool) {
+	if old == nil || fresh == nil {
+		return "", "", false
+	}
+	if patch != nil && patch.HarnessConfig != nil {
+		return "", "", false
+	}
+	if old.HarnessConfig == "" || fresh.HarnessConfig == old.HarnessConfig {
+		return "", "", false
+	}
+	return old.HarnessConfig, fresh.HarnessConfig, true
+}
+
+// implicitHarnessSwitchMessage builds the 412 error message for an unrequested
+// harness-config change, including any recorded-harness drop warning and the
+// experiment-gated --harness instruction.
+func implicitHarnessSwitchMessage(from, to string, dropWarnings []string) string {
+	detail := ""
+	for _, w := range dropWarnings {
+		if strings.Contains(w, "harness config") {
+			detail = fmt.Sprintf(" (the recorded harness config is no longer usable: %s)", w)
+			break
+		}
+	}
+	target := to
+	if target == "" {
+		target = "<name>"
+	}
+	return fmt.Sprintf("reincarnate would change harness config from %q to %q%s. Pass --harness %s to switch (resets the agent's home; --harness requires the %s experiment), or restore harness config %q.",
+		from, to, detail, target, experiments.ReincarnateHarnessSwitch, from)
 }

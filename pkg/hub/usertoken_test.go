@@ -15,8 +15,11 @@
 package hub
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	"github.com/go-jose/go-jose/v4/jwt"
 )
 
 func TestUserTokenService_GenerateAndValidate(t *testing.T) {
@@ -116,22 +119,32 @@ func TestUserTokenService_CLITokenDuration(t *testing.T) {
 	}
 }
 
-func TestUserTokenService_RefreshTokens(t *testing.T) {
+// Fails if the web BFF refresh stops rotating a valid refresh token into a
+// new pair, or if the new pair stops carrying the presented refresh token's
+// session generation (for example if it is minted with 0 or a fresh value).
+func TestWebServer_RefreshHubTokens(t *testing.T) {
 	svc, err := NewUserTokenService(UserTokenConfig{})
 	if err != nil {
 		t.Fatalf("failed to create service: %v", err)
 	}
+	ws := newTestWebServer(t, WebServerConfig{})
+	ws.SetUserTokenService(svc)
 
 	// Generate initial tokens
-	_, refreshToken, _, err := svc.GenerateTokenPair(
-		"user-123", "test@example.com", "Test User", "admin", ClientTypeWeb,
-	)
+	_, refreshToken, _, err := svc.MintTokenPair(UserTokenSubject{
+		UserID:            "user-123",
+		Email:             "test@example.com",
+		DisplayName:       "Test User",
+		Role:              "admin",
+		SessionGeneration: 3,
+		ClientType:        ClientTypeWeb,
+	})
 	if err != nil {
 		t.Fatalf("failed to generate tokens: %v", err)
 	}
 
 	// Refresh the tokens
-	newAccessToken, newRefreshToken, expiresIn, err := svc.RefreshTokens(refreshToken)
+	newAccessToken, newRefreshToken, expiresIn, err := ws.refreshHubTokens(context.Background(), refreshToken)
 	if err != nil {
 		t.Fatalf("failed to refresh tokens: %v", err)
 	}
@@ -157,6 +170,16 @@ func TestUserTokenService_RefreshTokens(t *testing.T) {
 	}
 	if claims.Role != "admin" {
 		t.Errorf("expected role 'admin', got %q", claims.Role)
+	}
+	if claims.SessionGeneration != 3 {
+		t.Errorf("expected session generation 3 on the new access token, got %d", claims.SessionGeneration)
+	}
+	refreshClaims, err := svc.ValidateRefreshToken(newRefreshToken)
+	if err != nil {
+		t.Fatalf("failed to validate new refresh token: %v", err)
+	}
+	if refreshClaims.SessionGeneration != 3 {
+		t.Errorf("expected session generation 3 on the new refresh token, got %d", refreshClaims.SessionGeneration)
 	}
 }
 
@@ -210,11 +233,15 @@ func TestUserTokenService_InvalidSignature(t *testing.T) {
 	}
 }
 
-func TestUserTokenService_RefreshWithAccessToken(t *testing.T) {
+// Fails if the web BFF refresh accepts an access token in place of a
+// refresh token.
+func TestWebServer_RefreshHubTokens_RejectsAccessToken(t *testing.T) {
 	svc, err := NewUserTokenService(UserTokenConfig{})
 	if err != nil {
 		t.Fatalf("failed to create service: %v", err)
 	}
+	ws := newTestWebServer(t, WebServerConfig{})
+	ws.SetUserTokenService(svc)
 
 	// Generate tokens
 	accessToken, _, _, err := svc.GenerateTokenPair(
@@ -225,8 +252,49 @@ func TestUserTokenService_RefreshWithAccessToken(t *testing.T) {
 	}
 
 	// Try to use access token as refresh token - should fail
-	_, _, _, err = svc.RefreshTokens(accessToken)
+	_, _, _, err = ws.refreshHubTokens(context.Background(), accessToken)
 	if err == nil {
 		t.Error("expected error when using access token as refresh token, got nil")
+	}
+}
+
+func TestUserTokenService_MissingExpRejected(t *testing.T) {
+	svc, err := NewUserTokenService(UserTokenConfig{})
+	if err != nil {
+		t.Fatalf("failed to create service: %v", err)
+	}
+
+	now := time.Now()
+	for _, tokenType := range []UserTokenType{TokenTypeAccess, TokenTypeCLI, TokenTypeRefresh} {
+		t.Run(string(tokenType), func(t *testing.T) {
+			claims := UserTokenClaims{
+				Claims: jwt.Claims{
+					Issuer:    UserTokenIssuer,
+					Subject:   "user-123",
+					Audience:  jwt.Audience{UserTokenAudience},
+					IssuedAt:  jwt.NewNumericDate(now),
+					NotBefore: jwt.NewNumericDate(now),
+					ID:        generateUserTokenID(),
+				},
+				UserID:     "user-123",
+				Email:      "test@example.com",
+				Role:       "member",
+				TokenType:  tokenType,
+				ClientType: ClientTypeWeb,
+			}
+			tok, err := svc.signClaims(claims, now)
+			if err != nil {
+				t.Fatalf("failed to sign token: %v", err)
+			}
+
+			if _, err := svc.ValidateUserToken(tok); err == nil {
+				t.Errorf("expected ValidateUserToken to reject %q token without exp", tokenType)
+			}
+			if tokenType == TokenTypeRefresh {
+				if _, err := svc.ValidateRefreshToken(tok); err == nil {
+					t.Errorf("expected ValidateRefreshToken to reject refresh token without exp")
+				}
+			}
+		})
 	}
 }

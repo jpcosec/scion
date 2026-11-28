@@ -183,11 +183,11 @@ func TestRequireHubClient_ProjectFlagPrecedence(t *testing.T) {
 			tmpHome := t.TempDir()
 			globalDir := filepath.Join(tmpHome, ".scion")
 			require.NoError(t, os.MkdirAll(globalDir, 0755))
-			settings := "project_id: " + globalLocalID + "\nhub:\n  enabled: true\n  endpoint: http://hub.invalid\n"
+			settings := "project_id: " + globalLocalID + "\nhub:\n  enabled: true\n  endpoint: https://hub.invalid\n"
 			require.NoError(t, os.WriteFile(filepath.Join(globalDir, "settings.yaml"), []byte(settings), 0644))
 
 			t.Setenv("HOME", tmpHome)
-			setOrUnsetTestEnv(t, "SCION_HUB_ENDPOINT", "http://hub.invalid")
+			setOrUnsetTestEnv(t, "SCION_HUB_ENDPOINT", "https://hub.invalid")
 			setOrUnsetTestEnv(t, "SCION_HUB_URL", "")
 			setOrUnsetTestEnv(t, "SCION_HUB_PROJECT_ID", "")
 			setOrUnsetTestEnv(t, "SCION_PROJECT_ID", envProjectID)
@@ -282,13 +282,13 @@ func TestTemplateSyncHubContext(t *testing.T) {
 		globalLocalID = "global-local-id"
 		linkedID      = "linked-project-id"
 	)
-	setupFlagPrecedenceHome(t, "http://hub.invalid", globalLocalID, envProjectID)
+	setupFlagPrecedenceHome(t, "https://hub.invalid", globalLocalID, envProjectID)
 	setProjectFlagForTest(t, "global")
 
 	globalDir, err := config.GetResolvedProjectDir("global")
 	require.NoError(t, err)
 
-	hubCtx, err := templateSyncHubContext(globalDir, "http://hub.invalid", linkedID, true)
+	hubCtx, err := templateSyncHubContext(globalDir, "https://hub.invalid", linkedID, true)
 	require.NoError(t, err)
 	require.NotNil(t, hubCtx.Client)
 	assert.Equal(t, linkedID, hubCtx.ProjectID)
@@ -306,16 +306,16 @@ func TestTemplateSyncHubContext(t *testing.T) {
 // template sync targets a regular project directory.
 func TestTemplateSyncHubContext_NonGlobalProject(t *testing.T) {
 	const linkedID = "linked-project-id"
-	setupFlagPrecedenceHome(t, "http://hub.invalid", "", "")
+	setupFlagPrecedenceHome(t, "https://hub.invalid", "", "")
 
 	projectDir := filepath.Join(t.TempDir(), "proj", ".scion")
 	require.NoError(t, os.MkdirAll(projectDir, 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(projectDir, "settings.yaml"),
-		[]byte("hub:\n  enabled: true\n  endpoint: http://hub.invalid\n"), 0644))
+		[]byte("hub:\n  enabled: true\n  endpoint: https://hub.invalid\n"), 0644))
 	resolvedDir, err := filepath.EvalSymlinks(projectDir)
 	require.NoError(t, err)
 
-	hubCtx, err := templateSyncHubContext(resolvedDir, "http://hub.invalid", linkedID, false)
+	hubCtx, err := templateSyncHubContext(resolvedDir, "https://hub.invalid", linkedID, false)
 	require.NoError(t, err)
 	assert.False(t, hubCtx.IsGlobal, "a regular project path must not be reported as global")
 	assert.Equal(t, linkedID, hubCtx.ProjectID)
@@ -327,7 +327,7 @@ func TestTemplateSyncHubContext_NonGlobalProject(t *testing.T) {
 // than re-resolving the path, which follows the symlink and reports false.
 func TestTemplateSyncHubContext_SymlinkedGlobalDir(t *testing.T) {
 	const linkedID = "linked-project-id"
-	setupFlagPrecedenceHome(t, "http://hub.invalid", "global-local-id", "")
+	setupFlagPrecedenceHome(t, "https://hub.invalid", "global-local-id", "")
 	home := os.Getenv("HOME")
 	realDir := filepath.Join(t.TempDir(), "real-scion")
 	require.NoError(t, os.Rename(filepath.Join(home, ".scion"), realDir))
@@ -337,7 +337,7 @@ func TestTemplateSyncHubContext_SymlinkedGlobalDir(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, isGlobal, "hub link resolves the global dir as global")
 
-	hubCtx, err := templateSyncHubContext(resolvedPath, "http://hub.invalid", linkedID, isGlobal)
+	hubCtx, err := templateSyncHubContext(resolvedPath, "https://hub.invalid", linkedID, isGlobal)
 	require.NoError(t, err)
 	assert.True(t, hubCtx.IsGlobal, "template sync keeps the caller's isGlobal")
 	assert.Equal(t, resolvedPath, hubCtx.ProjectPath)
@@ -443,6 +443,132 @@ func TestLoadHubClient_ProjectFlagPrecedence(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			assert.Equal(t, []string{"/api/v1/projects/" + tc.wantID + "/messaging-policy"}, policyPaths)
+		})
+	}
+}
+
+// TestContainerProjectIDPrecedence_WorkspaceFiles covers ptone/scion#8302 across
+// cmd callers (requireHubClient + resolveProjectID for notifications/conversations,
+// and requireHub + GetProjectID for message/start/schedule): when a checked-out
+// workspace contains a stale .scion/project-id or .scion/settings.yaml
+// hub.project_id, implicit Hub CLI commands inside an agent container resolve
+// SCION_PROJECT_ID instead of the workspace file, while explicit --project and
+// --global flags still override SCION_PROJECT_ID.
+func TestContainerProjectIDPrecedence_WorkspaceFiles(t *testing.T) {
+	const (
+		envProjectID   = "container-project-id"
+		staleFileID    = "stale-workspace-project-id"
+		staleHubFileID = "stale-workspace-hub-project-id"
+		globalLocalID  = "global-local-project-id"
+		explicitSlugID = "explicit-hub-project-id"
+	)
+
+	fixtures := []struct {
+		name            string
+		projectYAML     string
+		fileID          string
+		wantDirExplicit string
+	}{
+		{
+			name:            "workspace .scion/project-id only",
+			fileID:          staleFileID,
+			wantDirExplicit: staleFileID,
+		},
+		{
+			name:            "workspace v1 hub.project_id",
+			projectYAML:     "schema_version: \"1\"\nhub:\n  project_id: " + staleHubFileID + "\n",
+			wantDirExplicit: staleHubFileID,
+		},
+		{
+			name:            "workspace .scion/project-id and v1 hub.project_id",
+			projectYAML:     "schema_version: \"1\"\nhub:\n  project_id: " + staleHubFileID + "\n",
+			fileID:          staleFileID,
+			wantDirExplicit: staleHubFileID,
+		},
+	}
+
+	for _, fx := range fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/healthz":
+					_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+				case "/api/v1/projects":
+					var projects []hubclient.Project
+					if r.URL.Query().Get("slug") == "other-project" {
+						projects = append(projects, hubclient.Project{ID: explicitSlugID, Name: "Other", Slug: "other-project"})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{"projects": projects, "totalCount": len(projects)})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			setupFlagPrecedenceHome(t, server.URL, globalLocalID, envProjectID)
+			setOrUnsetTestEnv(t, "SCION_AGENT_ID", "agent-uuid-1")
+			setOrUnsetTestEnv(t, "SCION_HOST_UID", "1000")
+			setOrUnsetTestEnv(t, "SCION_CLI_MODE", "agent")
+
+			workspaceDir := filepath.Join(t.TempDir(), "checked-out-repo")
+			dotScion := filepath.Join(workspaceDir, ".scion")
+			require.NoError(t, os.MkdirAll(dotScion, 0o755))
+			if fx.projectYAML != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dotScion, "settings.yaml"), []byte(fx.projectYAML), 0o644))
+			}
+			if fx.fileID != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dotScion, "project-id"), []byte(fx.fileID+"\n"), 0o644))
+			}
+			t.Chdir(workspaceDir)
+
+			// 1. Implicit project (no --project / --global): SCION_PROJECT_ID wins on both CLI paths.
+			setProjectFlagForTest(t, "")
+			settings, _, err := requireHubClient()
+			require.NoError(t, err)
+			gotClientID, err := resolveProjectID(settings, "")
+			require.NoError(t, err)
+			assert.Equal(t, envProjectID, gotClientID, "requireHubClient/resolveProjectID must resolve SCION_PROJECT_ID")
+
+			hubCtx, err := requireHub("")
+			require.NoError(t, err)
+			gotHubID, err := GetProjectID(hubCtx)
+			require.NoError(t, err)
+			assert.Equal(t, envProjectID, gotHubID, "requireHub/GetProjectID must resolve SCION_PROJECT_ID")
+
+			_, gotSAID, err := resolveLinkedProjectForSA()
+			require.NoError(t, err)
+			assert.Equal(t, envProjectID, gotSAID, "resolveLinkedProjectForSA must resolve SCION_PROJECT_ID")
+
+			// 2. Explicit --project <workspaceDir>: workspace files win over SCION_PROJECT_ID.
+			setProjectFlagForTest(t, workspaceDir)
+			dirSettings, _, err := requireHubClient()
+			require.NoError(t, err)
+			gotDirClientID, err := resolveProjectID(dirSettings, "")
+			require.NoError(t, err)
+			assert.Equal(t, fx.wantDirExplicit, gotDirClientID)
+
+			dirHubCtx, err := requireHub(workspaceDir)
+			require.NoError(t, err)
+			gotDirHubID, err := GetProjectID(dirHubCtx)
+			require.NoError(t, err)
+			assert.Equal(t, fx.wantDirExplicit, gotDirHubID)
+
+			// 3. Explicit --global: global project wins over SCION_PROJECT_ID.
+			setProjectFlagForTest(t, "global")
+			globalSettings, _, err := requireHubClient()
+			require.NoError(t, err)
+			gotGlobalClientID, err := resolveProjectID(globalSettings, "")
+			require.NoError(t, err)
+			assert.Equal(t, globalLocalID, gotGlobalClientID)
+
+			// 4. Explicit --project <hub-slug>: hub reference wins over SCION_PROJECT_ID.
+			setProjectFlagForTest(t, "other-project")
+			slugHubCtx, err := requireHub("other-project")
+			require.NoError(t, err)
+			gotSlugID, err := GetProjectID(slugHubCtx)
+			require.NoError(t, err)
+			assert.Equal(t, explicitSlugID, gotSlugID)
 		})
 	}
 }

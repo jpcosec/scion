@@ -26,6 +26,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -58,12 +59,22 @@ type SetEnvVarResponse struct {
 // success, or writes an HTTP error and returns false on failure.
 //
 // For user scope: extracts the authenticated user's ID as scopeID (ignoring
-// any client-supplied value). No CheckAccess call needed — identity enforcement
-// is the access control.
+// any client-supplied value). The caller must use an interactive session or
+// dev credential; a user access token is refused (session-only,
+// CREDENTIAL_MANAGEMENT). A federated caller may read (never write) its own
+// user-level material, as before (federatedOwnUserRead).
+//
+// For hub scope: agents may read. A user must be an unscoped local platform
+// admin on an interactive session or dev credential; a user access token is
+// refused whatever its boundary or scopes (session-only,
+// CREDENTIAL_MANAGEMENT).
 //
 // For project scope: verifies the project exists, then checks authorization. Users
 // must pass CheckAccess (with owner bypass). Agents get read-only access to
-// their own project only.
+// their own project only; project-scoped secret metadata endpoints additionally
+// require ScopeProjectSecretRead (checkAgentProjectSecretReadScope), and
+// project-scoped env read endpoints omit environment-secret metadata unless the
+// agent holds ScopeProjectSecretRead (agentLacksProjectSecretReadScope).
 //
 // For broker scope: verifies the broker exists. Brokers get self-access via
 // BrokerIdentity. Users must pass CheckAccess.
@@ -81,7 +92,21 @@ func (s *Server) resolveEnvSecretAccess(w http.ResponseWriter, r *http.Request, 
 			Unauthorized(w)
 			return "", false
 		}
+		// A federated caller is never a profile writer: its writes are
+		// refused here, before the credential check, with the profile
+		// write refusal.
 		if isWrite && !requireProfileWriter(w, r) {
+			return "", false
+		}
+		// User-level variables and secrets need an interactive session or
+		// dev credential; every user access token is refused. The one
+		// exception is a federated caller's READ of its own user-level
+		// material, kept deliberately as it was before session-only: it is
+		// read-only (writes were refused above), limited to the caller's own
+		// ID (returned below, never a client-supplied one), and gives no hub
+		// scope (the hub branch requires an unscoped local admin).
+		if !sessionCredentialAllowed(ctx) && !federatedOwnUserRead(ctx, isWrite) {
+			writeEnvSecretSessionRequired(w)
 			return "", false
 		}
 		return userIdent.ID(), true
@@ -181,7 +206,14 @@ func (s *Server) resolveEnvSecretAccess(w http.ResponseWriter, r *http.Request, 
 			Forbidden(w)
 			return "", false
 		}
-		if userIdent.Role() != store.UserRoleAdmin {
+		// Hub-level variables and secrets need an unscoped admin on an
+		// interactive session or dev credential; every user access token is
+		// refused, whatever its boundary or scopes.
+		if !sessionCredentialAllowed(ctx) {
+			writeEnvSecretSessionRequired(w)
+			return "", false
+		}
+		if !IsUnscopedLocalPlatformAdmin(userIdent) {
 			Forbidden(w)
 			return "", false
 		}
@@ -197,6 +229,93 @@ func (s *Server) resolveEnvSecretAccess(w http.ResponseWriter, r *http.Request, 
 		BadRequest(w, "invalid scope: "+scope)
 		return "", false
 	}
+}
+
+// resolveEnvSecretAccessWithAgent resolves scope access for secret endpoints
+// (which support store.ScopeAgent when hub.agent_secrets is enabled) and
+// returns the loaded *store.Agent when scope == store.ScopeAgent so setSecret
+// can attach ProjectID without re-fetching. Plain env-var endpoints call
+// resolveEnvSecretAccess directly and never admit ScopeAgent.
+func (s *Server) resolveEnvSecretAccessWithAgent(w http.ResponseWriter, r *http.Request, scope, clientScopeID string, isWrite bool) (string, *store.Agent, bool) {
+	if scope == store.ScopeAgent {
+		return s.resolveAgentSecretAccess(w, r, scope, clientScopeID, isWrite)
+	}
+	scopeID, ok := s.resolveEnvSecretAccess(w, r, scope, clientScopeID, isWrite)
+	return scopeID, nil, ok
+}
+
+func (s *Server) resolveAgentSecretAccess(w http.ResponseWriter, r *http.Request, scope, clientScopeID string, isWrite bool) (string, *store.Agent, bool) {
+	ctx := r.Context()
+	// Agent scope is secrets-only (callers are secret handlers via
+	// resolveEnvSecretAccessWithAgent) and gated on hub.agent_secrets.
+	if !s.experimentEnabled(experiments.AgentSecrets) {
+		BadRequest(w, "invalid scope: "+scope)
+		return "", nil, false
+	}
+	if clientScopeID == "" {
+		BadRequest(w, "scopeId is required for agent scope")
+		return "", nil, false
+	}
+	agent, err := s.store.GetAgent(ctx, clientScopeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			NotFound(w, "Agent")
+		} else {
+			writeErrorFromErr(w, err, "")
+		}
+		return "", nil, false
+	}
+	identity := GetIdentityFromContext(ctx)
+	if identity == nil {
+		Unauthorized(w)
+		return "", nil, false
+	}
+	userIdent, ok := identity.(UserIdentity)
+	if !ok {
+		// Agents access their own secrets via /api/v1/agents/{id}/secrets.
+		Forbidden(w)
+		return "", nil, false
+	}
+	action := ActionRead
+	if isWrite {
+		action = ActionUpdate
+	}
+	decision := s.authzService.CheckAccess(ctx, userIdent, Resource{
+		Type:       "agent",
+		ID:         agent.ID,
+		OwnerID:    agent.OwnerID,
+		ParentType: "project",
+		ParentID:   agent.ProjectID,
+	}, action)
+	if !decision.Allowed {
+		Forbidden(w)
+		return "", nil, false
+	}
+	if isWrite && !agent.DeletedAt.IsZero() {
+		NotFound(w, "Agent")
+		return "", nil, false
+	}
+	return agent.ID, agent, true
+}
+
+// envSecretSessionRequiredMessage is the refusal message for a user access
+// token on user- or hub-level env and secret operations.
+const envSecretSessionRequiredMessage = "user- and hub-level environment variables and secrets require an interactive login (run 'scion hub auth login'); access tokens are not accepted"
+
+// federatedOwnUserRead reports whether the request is a federated caller's
+// read of its own user-level env or secret material: a read (not a write),
+// on a federation credential, by a federated identity. It admits nothing
+// else; in particular a user access token never matches.
+func federatedOwnUserRead(ctx context.Context, isWrite bool) bool {
+	return !isWrite &&
+		GetCredentialContextFromContext(ctx).Kind == CredentialKindFederation &&
+		isFederatedCaller(ctx)
+}
+
+// writeEnvSecretSessionRequired writes the session-only refusal for user-
+// and hub-level env and secret operations.
+func writeEnvSecretSessionRequired(w http.ResponseWriter) {
+	writeSessionOnlyDenial(w, ErrCodeForbidden, envSecretSessionRequiredMessage, authzop.ReasonCredentialManagement)
 }
 
 // authorizeHubEnvVarList decides read-only access to the hub-level
@@ -220,6 +339,13 @@ func (s *Server) authorizeHubEnvVarList(w http.ResponseWriter, r *http.Request, 
 	ctx := r.Context()
 	identity := GetIdentityFromContext(ctx)
 	userIdent, isUser := identity.(UserIdentity)
+	// The hub-level list is session-only like the other hub-level env and
+	// secret operations: a user access token is refused here, before any
+	// role or permission check.
+	if isUser && !isNilIdentity(userIdent) && !sessionCredentialAllowed(ctx) {
+		writeEnvSecretSessionRequired(w)
+		return true, false, false
+	}
 	if !isUser || isNilIdentity(userIdent) || userIdent.Role() == store.UserRoleAdmin {
 		// Test identities with admin roles do not read hub environment
 		// variables (test-admin policy).
@@ -298,6 +424,11 @@ func (s *Server) listEnvVars(w http.ResponseWriter, r *http.Request) {
 		scopeID = resolved
 	}
 
+	installationOnly, ok := s.callerAgentUsesInstallationGitHubToken(w, ctx)
+	if !ok {
+		return
+	}
+
 	filter := store.EnvVarFilter{
 		Scope:   scope,
 		ScopeID: scopeID,
@@ -311,10 +442,17 @@ func (s *Server) listEnvVars(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if includeSecretMeta {
-		envVars = s.mergeEnvironmentSecrets(ctx, envVars, filter,
-			"failed to list environment secrets for env var merge")
+		var ok bool
+		envVars, ok = s.applyEnvironmentSecretsToEnvVarList(w, ctx, envVars, filter,
+			"failed to list environment secrets for env var merge", installationOnly)
+		if !ok {
+			return
+		}
 	} else {
 		envVars = withoutSecretEnvVars(envVars)
+	}
+	if installationOnly {
+		envVars = withoutInstallationBlockedEnvVars(envVars)
 	}
 
 	// Mask sensitive values
@@ -360,17 +498,42 @@ func (s *Server) getEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 		scope = store.ScopeUser
 	}
 
+	if query.Has("includePending") {
+		BadRequest(w, "includePending is only valid on the secret list (GET /api/v1/secrets)")
+		return
+	}
+
 	scopeID, ok := s.resolveEnvSecretAccess(w, r, scope, query.Get("scopeId"), false)
 	if !ok {
 		return
 	}
 
+	s.serveEnvVarByKey(w, ctx, key, scope, scopeID)
+}
+
+func (s *Server) serveEnvVarByKey(w http.ResponseWriter, ctx context.Context, key, scope, scopeID string) {
+	installationOnly, ok := s.callerAgentUsesInstallationGitHubToken(w, ctx)
+	if !ok {
+		return
+	}
+	if installationOnly && isBlockedInstallationGitHubEnvKey(key) {
+		writeErrorFromErr(w, store.ErrNotFound, "")
+		return
+	}
+
+	hideProjectSecretMeta := agentLacksProjectSecretReadScope(ctx, scope)
+
 	envVar, err := s.store.GetEnvVar(ctx, key, scope, scopeID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) && s.secretBackend != nil {
-			// Fallback: check if this key exists as an environment secret
+		if !hideProjectSecretMeta && errors.Is(err, store.ErrNotFound) && s.secretBackend != nil && !isSystemOneReservedSecretKey(key) {
+			// Fallback: check if this key exists as an environment secret.
+			// Defence in depth: agentHiddenHubSecret and installation-only
+			// blocked targets are checked regardless of which route reached
+			// this helper.
 			meta, metaErr := s.secretBackend.GetMeta(ctx, key, scope, scopeID)
-			if metaErr == nil && meta.SecretType == "environment" {
+			if metaErr == nil && meta.SecretType == store.SecretTypeEnvironment &&
+				!agentHiddenHubSecret(ctx, scope, *meta) &&
+				(!installationOnly || !isBlockedInstallationGitHubEnvKey(meta.Target)) {
 				ev := secretMetaToEnvVar(*meta)
 				writeJSON(w, http.StatusOK, &ev)
 				return
@@ -378,6 +541,25 @@ func (s *Server) getEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 		}
 		writeErrorFromErr(w, err, "")
 		return
+	}
+
+	if hideProjectSecretMeta {
+		if envVar.Secret {
+			writeErrorFromErr(w, store.ErrNotFound, "")
+			return
+		}
+		if s.secretBackend != nil && !isSystemOneReservedSecretKey(key) {
+			meta, metaErr := s.secretBackend.GetMeta(ctx, key, scope, scopeID)
+			if metaErr != nil && !errors.Is(metaErr, store.ErrNotFound) {
+				s.envSecretLog.Warn("failed to check environment secret shadow for env var read", "key", key, "error", metaErr)
+				writeErrorFromErr(w, metaErr, "")
+				return
+			}
+			if metaErr == nil && meta.SecretType == store.SecretTypeEnvironment {
+				writeErrorFromErr(w, store.ErrNotFound, "")
+				return
+			}
+		}
 	}
 
 	// Mask sensitive values
@@ -416,6 +598,9 @@ func (s *Server) setEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 
 	scopeID, ok := s.resolveEnvSecretAccess(w, r, scope, req.ScopeID, true)
 	if !ok {
+		return
+	}
+	if rejectSystemOneReservedSecretWrite(w, key) {
 		return
 	}
 
@@ -459,6 +644,12 @@ func (s *Server) setEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 			})
 			return
 		}
+		if s.refuseInternalSecretMutation(w, ctx, key, scope, scopeID) {
+			return
+		}
+		if rejectWebhookEndpointReservedSecretWrite(w, key) {
+			return
+		}
 
 		input := &secret.SetSecretInput{
 			Name:          key,
@@ -497,6 +688,9 @@ func (s *Server) setEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 	}
 
 	// Plain env var write
+	if rejectWebhookEndpointReservedSecretWrite(w, key) {
+		return
+	}
 	injectionMode := req.InjectionMode
 	if injectionMode == "" {
 		injectionMode = store.InjectionModeAsNeeded
@@ -522,9 +716,12 @@ func (s *Server) setEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 		return
 	}
 
-	// Clean up any existing secret with same key (demotion from secret to plain)
+	// Clean up any existing secret with same key (demotion from secret to plain),
+	// except internal secrets which are never managed through env/secrets APIs.
 	if s.secretBackend != nil {
-		_ = s.secretBackend.Delete(ctx, key, scope, scopeID)
+		if isInternal, err := s.isStoredSecretInternal(ctx, key, scope, scopeID); err == nil && !isInternal {
+			_ = s.secretBackend.Delete(ctx, key, scope, scopeID)
+		}
 	}
 
 	// Mask sensitive values in response
@@ -551,22 +748,30 @@ func (s *Server) deleteEnvVar(w http.ResponseWriter, r *http.Request, key string
 	if !ok {
 		return
 	}
+	if isSystemOneReservedSecretKey(key) {
+		writeErrorFromErr(w, store.ErrNotFound, "")
+		return
+	}
 
 	if err := s.store.DeleteEnvVar(ctx, key, scope, scopeID); err != nil {
 		if errors.Is(err, store.ErrNotFound) && s.secretBackend != nil {
-			// Fallback: try deleting from the secret backend
-			if secErr := s.secretBackend.Delete(ctx, key, scope, scopeID); secErr == nil {
-				w.WriteHeader(http.StatusNoContent)
-				return
+			if isInternal, intErr := s.isStoredSecretInternal(ctx, key, scope, scopeID); intErr == nil && !isInternal {
+				// Fallback: try deleting from the secret backend
+				if secErr := s.secretBackend.Delete(ctx, key, scope, scopeID); secErr == nil {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
 			}
 		}
 		writeErrorFromErr(w, err, "")
 		return
 	}
 
-	// Also clean up any secret with the same key
+	// Also clean up any non-internal secret with the same key
 	if s.secretBackend != nil {
-		_ = s.secretBackend.Delete(ctx, key, scope, scopeID)
+		if isInternal, err := s.isStoredSecretInternal(ctx, key, scope, scopeID); err == nil && !isInternal {
+			_ = s.secretBackend.Delete(ctx, key, scope, scopeID)
+		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -576,6 +781,10 @@ type ListSecretsResponse struct {
 	Secrets []store.Secret `json:"secrets"`
 	Scope   string         `json:"scope"`
 	ScopeID string         `json:"scopeId"`
+	// Items is the merged view of approved and pending user secrets,
+	// present only for scope=user&includePending=true
+	// (listSecretsWithPending).
+	Items []SecretListItem `json:"items,omitempty"`
 }
 
 type SetSecretRequest struct {
@@ -585,7 +794,7 @@ type SetSecretRequest struct {
 	ScopeID       string `json:"scopeId,omitempty"`
 	Description   string `json:"description,omitempty"`
 	InjectionMode string `json:"injectionMode,omitempty"` // "always" or "as_needed" (default: as_needed)
-	Type          string `json:"type,omitempty"`          // environment (default), variable, file
+	Type          string `json:"type,omitempty"`          // environment (default), file, on_demand
 	Target        string `json:"target,omitempty"`        // Projection target (defaults to key)
 	AllowProgeny  bool   `json:"allowProgeny,omitempty"`  // Allow creator's progeny agents to access (user scope only)
 }
@@ -607,16 +816,22 @@ type PatchSecretRequest struct {
 
 // metaToStoreSecret converts a secret.SecretMeta to a store.Secret for API response compatibility.
 func metaToStoreSecret(m secret.SecretMeta) store.Secret {
+	target := m.Target
+	injectionMode := m.InjectionMode
+	if m.SecretType == store.SecretTypeOnDemand {
+		target = ""
+		injectionMode = ""
+	}
 	return store.Secret{
 		ID:            m.ID,
 		Key:           m.Name,
 		SecretRef:     m.SecretRef,
 		SecretType:    m.SecretType,
-		Target:        m.Target,
+		Target:        target,
 		Scope:         m.Scope,
 		ScopeID:       m.ScopeID,
 		Description:   m.Description,
-		InjectionMode: m.InjectionMode,
+		InjectionMode: injectionMode,
 		AllowProgeny:  m.AllowProgeny,
 		Version:       m.Version,
 		Created:       m.Created,
@@ -645,7 +860,7 @@ func secretMetaToEnvVar(m secret.SecretMeta) store.EnvVar {
 	}
 }
 
-func (s *Server) mergeEnvironmentSecrets(ctx context.Context, envVars []store.EnvVar, filter store.EnvVarFilter, warning string) []store.EnvVar {
+func (s *Server) mergeEnvironmentSecrets(ctx context.Context, envVars []store.EnvVar, filter store.EnvVarFilter, warning string, installationOnly bool) []store.EnvVar {
 	if s.secretBackend == nil {
 		return envVars
 	}
@@ -660,11 +875,153 @@ func (s *Server) mergeEnvironmentSecrets(ctx context.Context, envVars []store.En
 		s.envSecretLog.Warn(warning, "error", err)
 		return envVars
 	}
+	metas = withoutSystemOneReservedSecrets(withoutAgentHiddenHubSecrets(ctx, filter.Scope, metas))
+	if installationOnly {
+		metas = withoutInstallationBlockedSecrets(metas)
+	}
 	return mergeEnvironmentSecretMetadata(envVars, metas)
 }
 
-func mergeEnvironmentSecretMetadata(envVars []store.EnvVar, metas []secret.SecretMeta) []store.EnvVar {
-	if len(metas) == 0 {
+// rejectSystemOneReservedSecretWrite rejects writes to the reserved
+// "systemone.instance." secret namespace through generic secret and env
+// endpoints so provider credentials are managed exclusively through the System
+// One instance admin endpoints.
+func rejectSystemOneReservedSecretWrite(w http.ResponseWriter, key string) bool {
+	if !isSystemOneReservedSecretKey(key) {
+		return false
+	}
+	ValidationError(w, "secret key prefix \"systemone.instance.\" is reserved for System One provider credentials", map[string]interface{}{
+		"field": "key",
+		"value": key,
+	})
+	return true
+}
+
+// agentHiddenHubSecret reports whether a hub-scope secret is hidden from the
+// caller: the caller is an agent and the secret is not one agents may see
+// (secret.HubSecretAgentVisible). Names, values and metadata of a hidden
+// secret are never returned to an agent. Other scopes and non-agent callers
+// are unaffected.
+func agentHiddenHubSecret(ctx context.Context, scope string, m secret.SecretMeta) bool {
+	if scope != store.ScopeHub {
+		return false
+	}
+	if _, isAgent := GetIdentityFromContext(ctx).(AgentIdentity); !isAgent {
+		return false
+	}
+	m.Scope = store.ScopeHub
+	return !secret.HubSecretAgentVisible(m)
+}
+
+// withoutInternalSecrets drops rows whose SecretType is SecretTypeInternal.
+// Internal secrets (such as conduit grant signing keys and webhook endpoint
+// HMAC secrets) are never visible through user- or agent-facing secrets APIs
+// at any scope.
+func withoutInternalSecrets(metas []secret.SecretMeta) []secret.SecretMeta {
+	out := make([]secret.SecretMeta, 0, len(metas))
+	for _, m := range metas {
+		if m.SecretType == store.SecretTypeInternal {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// isStoredSecretInternal reports whether an existing secret at (key, scope,
+// scopeID) has SecretType == store.SecretTypeInternal. Both the Hub store and
+// the configured secret backend are consulted so hub-resident internal secrets
+// are guarded regardless of backend mode.
+func (s *Server) isStoredSecretInternal(ctx context.Context, key, scope, scopeID string) (bool, error) {
+	if s.store != nil {
+		sec, err := s.store.GetSecret(ctx, key, scope, scopeID)
+		switch {
+		case err == nil:
+			if sec.SecretType == store.SecretTypeInternal {
+				return true, nil
+			}
+		case errors.Is(err, store.ErrNotFound):
+		default:
+			return false, err
+		}
+	}
+	if s.secretBackend != nil {
+		meta, err := s.secretBackend.GetMeta(ctx, key, scope, scopeID)
+		switch {
+		case err == nil:
+			if meta != nil && meta.SecretType == store.SecretTypeInternal {
+				return true, nil
+			}
+		case errors.Is(err, store.ErrNotFound):
+		default:
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// refuseInternalSecretMutation writes a 409 internal_secret error and returns
+// true when an existing secret at (key, scope, scopeID) has SecretTypeInternal.
+func (s *Server) refuseInternalSecretMutation(w http.ResponseWriter, ctx context.Context, key, scope, scopeID string) bool {
+	isInternal, err := s.isStoredSecretInternal(ctx, key, scope, scopeID)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return true
+	}
+	if isInternal {
+		writeError(w, http.StatusConflict, ErrCodeInternalSecret,
+			"internal secrets cannot be modified or deleted through the secrets API", nil)
+		return true
+	}
+	return false
+}
+
+// withoutAgentHiddenHubSecrets drops the secrets agentHiddenHubSecret hides.
+func withoutAgentHiddenHubSecrets(ctx context.Context, scope string, metas []secret.SecretMeta) []secret.SecretMeta {
+	out := make([]secret.SecretMeta, 0, len(metas))
+	for _, m := range metas {
+		if agentHiddenHubSecret(ctx, scope, m) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// applyEnvironmentSecretsToEnvVarList merges environment-type secret metadata
+// into envVars for callers authorized to read secret metadata, or strips
+// secret-flagged and secret-shadowed rows when an agent caller lacks
+// ScopeProjectSecretRead (ptone/scion#8211). Returns false after writing an
+// error response if shadow-check lookup fails closed.
+func (s *Server) applyEnvironmentSecretsToEnvVarList(w http.ResponseWriter, ctx context.Context, envVars []store.EnvVar, filter store.EnvVarFilter, warning string, installationOnly bool) ([]store.EnvVar, bool) {
+	if !agentLacksProjectSecretReadScope(ctx, filter.Scope) {
+		return s.mergeEnvironmentSecrets(ctx, envVars, filter, warning, installationOnly), true
+	}
+
+	envVars = withoutSecretEnvVars(envVars)
+	if len(envVars) == 0 || s.secretBackend == nil {
+		return envVars, true
+	}
+
+	metas, err := s.secretBackend.List(ctx, secret.Filter{
+		Scope:   filter.Scope,
+		ScopeID: filter.ScopeID,
+		Type:    store.SecretTypeEnvironment,
+		Name:    filter.Key,
+	})
+	if err != nil {
+		s.envSecretLog.Warn(warning, "error", err)
+		writeErrorFromErr(w, err, "")
+		return nil, false
+	}
+	return suppressShadowedEnvVars(envVars, withoutSystemOneReservedSecrets(metas)), true
+}
+
+// suppressShadowedEnvVars drops env vars whose key matches an environment-type
+// secret without appending secret metadata, so callers without
+// ScopeProjectSecretRead see neither secret metadata nor shadowed plain values.
+func suppressShadowedEnvVars(envVars []store.EnvVar, metas []secret.SecretMeta) []store.EnvVar {
+	if len(envVars) == 0 || len(metas) == 0 {
 		return envVars
 	}
 
@@ -673,13 +1030,24 @@ func mergeEnvironmentSecretMetadata(envVars []store.EnvVar, metas []secret.Secre
 		secretKeys[meta.Name] = struct{}{}
 	}
 
-	merged := make([]store.EnvVar, 0, len(envVars)+len(metas))
+	filtered := make([]store.EnvVar, 0, len(envVars))
 	for _, envVar := range envVars {
 		if _, shadowed := secretKeys[envVar.Key]; shadowed {
 			continue
 		}
-		merged = append(merged, envVar)
+		filtered = append(filtered, envVar)
 	}
+	return filtered
+}
+
+func mergeEnvironmentSecretMetadata(envVars []store.EnvVar, metas []secret.SecretMeta) []store.EnvVar {
+	if len(metas) == 0 {
+		return envVars
+	}
+
+	filtered := suppressShadowedEnvVars(envVars, metas)
+	merged := make([]store.EnvVar, 0, len(filtered)+len(metas))
+	merged = append(merged, filtered...)
 	for _, meta := range metas {
 		merged = append(merged, secretMetaToEnvVar(meta))
 	}
@@ -695,6 +1063,30 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// agentLacksProjectSecretReadScope reports whether the caller is an agent
+// reading project-scoped material without ScopeProjectSecretRead
+// (ptone/scion#8211). Non-project scopes (e.g. scope=hub) and user callers
+// return false.
+func agentLacksProjectSecretReadScope(ctx context.Context, scope string) bool {
+	if scope != store.ScopeProject {
+		return false
+	}
+	agentIdent := GetAgentIdentityFromContext(ctx)
+	return agentIdent != nil && !agentIdent.HasScope(ScopeProjectSecretRead)
+}
+
+// checkAgentProjectSecretReadScope verifies that agent callers reading
+// project-scoped secret metadata hold ScopeProjectSecretRead (ptone/scion#1331).
+// Non-project scopes (e.g. scope=hub) and user callers are unaffected.
+func checkAgentProjectSecretReadScope(w http.ResponseWriter, r *http.Request, scope string) bool {
+	if agentLacksProjectSecretReadScope(r.Context(), scope) {
+		writeError(w, http.StatusForbidden, ErrCodeForbidden,
+			"Missing required scope: "+string(ScopeProjectSecretRead), nil)
+		return false
+	}
+	return true
+}
+
 func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	query := r.URL.Query()
@@ -704,7 +1096,18 @@ func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
 		scope = store.ScopeUser
 	}
 
-	scopeID, ok := s.resolveEnvSecretAccess(w, r, scope, query.Get("scopeId"), false)
+	if s.serveSecretListWithPending(w, r, scope) {
+		return
+	}
+
+	scopeID, _, ok := s.resolveEnvSecretAccessWithAgent(w, r, scope, query.Get("scopeId"), false)
+	if !ok {
+		return
+	}
+	if !checkAgentProjectSecretReadScope(w, r, scope) {
+		return
+	}
+	installationOnly, ok := s.callerAgentUsesInstallationGitHubToken(w, ctx)
 	if !ok {
 		return
 	}
@@ -718,6 +1121,10 @@ func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErrorFromErr(w, err, "")
 		return
+	}
+	metas = withoutInternalSecrets(withoutSystemOneReservedSecrets(withoutAgentHiddenHubSecrets(ctx, scope, metas)))
+	if installationOnly {
+		metas = withoutInstallationBlockedSecrets(metas)
 	}
 	// Convert to store.Secret for response compatibility
 	secrets := make([]store.Secret, len(metas))
@@ -762,12 +1169,32 @@ func (s *Server) getSecret(w http.ResponseWriter, r *http.Request, key string) {
 		scope = store.ScopeUser
 	}
 
-	scopeID, ok := s.resolveEnvSecretAccess(w, r, scope, query.Get("scopeId"), false)
+	if query.Has("includePending") {
+		BadRequest(w, "includePending is only valid on the secret list (GET /api/v1/secrets)")
+		return
+	}
+
+	scopeID, _, ok := s.resolveEnvSecretAccessWithAgent(w, r, scope, query.Get("scopeId"), false)
 	if !ok {
+		return
+	}
+	if !checkAgentProjectSecretReadScope(w, r, scope) {
+		return
+	}
+	installationOnly, ok := s.callerAgentUsesInstallationGitHubToken(w, ctx)
+	if !ok {
+		return
+	}
+	if isSystemOneReservedSecretKey(key) || (installationOnly && isBlockedInstallationGitHubEnvKey(key)) {
+		writeErrorFromErr(w, store.ErrNotFound, "")
 		return
 	}
 
 	meta, err := s.secretBackend.GetMeta(ctx, key, scope, scopeID)
+	if err == nil && (meta.SecretType == store.SecretTypeInternal || agentHiddenHubSecret(ctx, scope, *meta) || (installationOnly && isBlockedInstallationGitHubSecret(meta.SecretType, meta.Name, meta.Target))) {
+		// The same response as a key that does not exist.
+		err = store.ErrNotFound
+	}
 	if err != nil {
 		writeErrorFromErr(w, err, "")
 		return
@@ -794,6 +1221,69 @@ func validateEnvSecretTarget(w http.ResponseWriter, secretType, target string) b
 		"value": target,
 	})
 	return false
+}
+
+const retiredVariableSecretTypeMessage = "type \"variable\" was removed; use \"on_demand\" instead"
+
+// validateSecretTypeInput validates a non-empty secret type supplied to a
+// secret-writing endpoint. It returns ("", true) when valid, or a validation
+// error message and false when rejected.
+func validateSecretTypeInput(secretType string) (string, bool) {
+	switch secretType {
+	case store.SecretTypeEnvironment, store.SecretTypeFile, store.SecretTypeOnDemand:
+		return "", true
+	case "variable":
+		return retiredVariableSecretTypeMessage, false
+	default:
+		return "type must be one of: environment, file, on_demand", false
+	}
+}
+
+type onDemandFieldError struct {
+	field   string
+	message string
+	details map[string]interface{}
+}
+
+// validateOnDemandFields enforces §3.7 field rules for on_demand secrets across
+// all secret-writing endpoints:
+//   - scope must be project or agent;
+//   - target must be empty or equal to key;
+//   - injectionMode must be empty or "as_needed" (never "always");
+//   - allowProgeny must be false.
+//
+// On success it returns the normalized target (key) and injectionMode
+// ("as_needed").
+func validateOnDemandFields(scope, key, target, injectionMode string, allowProgeny bool) (string, string, *onDemandFieldError) {
+	if scope != store.ScopeProject && scope != store.ScopeAgent {
+		return "", "", &onDemandFieldError{
+			field:   "scope",
+			message: "on_demand secrets are only supported at project and agent scope",
+			details: map[string]interface{}{"field": "scope", "scope": scope},
+		}
+	}
+	if target != "" && target != key {
+		return "", "", &onDemandFieldError{
+			field:   "target",
+			message: "target is not supported for on_demand secrets",
+			details: map[string]interface{}{"field": "target", "value": target},
+		}
+	}
+	if injectionMode != "" && injectionMode != store.InjectionModeAsNeeded {
+		return "", "", &onDemandFieldError{
+			field:   "injectionMode",
+			message: "injectionMode \"always\" is not supported for on_demand secrets",
+			details: map[string]interface{}{"field": "injectionMode", "value": injectionMode},
+		}
+	}
+	if allowProgeny {
+		return "", "", &onDemandFieldError{
+			field:   "allowProgeny",
+			message: "allowProgeny is only supported on user-scoped secrets",
+			details: map[string]interface{}{"field": "allowProgeny", "scope": scope},
+		}
+	}
+	return key, store.InjectionModeAsNeeded, nil
 }
 
 func (s *Server) setSecret(w http.ResponseWriter, r *http.Request, key string) {
@@ -840,21 +1330,33 @@ func (s *Server) setSecret(w http.ResponseWriter, r *http.Request, key string) {
 	if secretType == "" {
 		secretType = store.SecretTypeEnvironment
 	}
-	switch secretType {
-	case store.SecretTypeEnvironment, store.SecretTypeVariable, store.SecretTypeFile:
-		// valid
-	default:
-		ValidationError(w, "type must be one of: environment, variable, file", map[string]interface{}{
+	if msg, ok := validateSecretTypeInput(secretType); !ok {
+		ValidationError(w, msg, map[string]interface{}{
 			"field": "type",
 			"value": secretType,
 		})
 		return
 	}
 
+	scope := req.Scope
+	if scope == "" {
+		scope = store.ScopeUser
+	}
+
 	// Default target to key
 	target := req.Target
 	if target == "" {
 		target = key
+	}
+
+	injectionMode := req.InjectionMode
+	if secretType == store.SecretTypeOnDemand {
+		var fErr *onDemandFieldError
+		target, injectionMode, fErr = validateOnDemandFields(scope, key, req.Target, req.InjectionMode, req.AllowProgeny)
+		if fErr != nil {
+			ValidationError(w, fErr.message, fErr.details)
+			return
+		}
 	}
 
 	if !validateEnvSecretTarget(w, secretType, target) {
@@ -880,13 +1382,17 @@ func (s *Server) setSecret(w http.ResponseWriter, r *http.Request, key string) {
 		}
 	}
 
-	scope := req.Scope
-	if scope == "" {
-		scope = store.ScopeUser
-	}
-
-	scopeID, ok := s.resolveEnvSecretAccess(w, r, scope, req.ScopeID, true)
+	scopeID, resolvedAgent, ok := s.resolveEnvSecretAccessWithAgent(w, r, scope, req.ScopeID, true)
 	if !ok {
+		return
+	}
+	if rejectSystemOneReservedSecretWrite(w, key) {
+		return
+	}
+	if s.refuseInternalSecretMutation(w, ctx, key, scope, scopeID) {
+		return
+	}
+	if rejectWebhookEndpointReservedSecretWrite(w, key) {
 		return
 	}
 
@@ -910,7 +1416,7 @@ func (s *Server) setSecret(w http.ResponseWriter, r *http.Request, key string) {
 		Scope:         scope,
 		ScopeID:       scopeID,
 		Description:   req.Description,
-		InjectionMode: req.InjectionMode,
+		InjectionMode: injectionMode,
 		AllowProgeny:  req.AllowProgeny,
 	}
 
@@ -922,10 +1428,21 @@ func (s *Server) setSecret(w http.ResponseWriter, r *http.Request, key string) {
 			input.UserEmail = userIdent.Email()
 		}
 	}
+	if scope == store.ScopeAgent && resolvedAgent != nil {
+		input.ProjectID = resolvedAgent.ProjectID
+	}
 
 	created, meta, err := s.secretBackend.Set(ctx, input)
 	if err != nil {
 		writeErrorFromErr(w, err, "")
+		return
+	}
+
+	// Close the write vs hard-delete (or soft-delete) race: if the agent was
+	// deleted while backend.Set was in flight, compensate by removing the
+	// just-written secret and answering 404.
+	if scope == store.ScopeAgent && s.compensateIfAgentDeleted(ctx, scopeID, []string{key}) {
+		NotFound(w, "Agent")
 		return
 	}
 
@@ -940,6 +1457,9 @@ func (s *Server) setSecret(w http.ResponseWriter, r *http.Request, key string) {
 // handlers. It decodes and validates the PatchSecretRequest, applies the
 // metadata update, and writes the response.
 func (s *Server) patchSecretValidateAndUpdate(w http.ResponseWriter, r *http.Request, key, scope, scopeID string) {
+	if rejectSystemOneReservedSecretWrite(w, key) {
+		return
+	}
 	ctx := r.Context()
 
 	r.Body = http.MaxBytesReader(w, r.Body, 128*1024)
@@ -952,11 +1472,8 @@ func (s *Server) patchSecretValidateAndUpdate(w http.ResponseWriter, r *http.Req
 
 	// Validate type if provided
 	if req.Type != "" {
-		switch req.Type {
-		case store.SecretTypeEnvironment, store.SecretTypeVariable, store.SecretTypeFile:
-			// valid
-		default:
-			ValidationError(w, "type must be one of: environment, variable, file", map[string]interface{}{
+		if msg, ok := validateSecretTypeInput(req.Type); !ok {
+			ValidationError(w, msg, map[string]interface{}{
 				"field": "type",
 				"value": req.Type,
 			})
@@ -979,16 +1496,44 @@ func (s *Server) patchSecretValidateAndUpdate(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	// Determine the effective secret type for target validation
+	if s.refuseInternalSecretMutation(w, ctx, key, scope, scopeID) {
+		return
+	}
+	if rejectWebhookEndpointReservedSecretWrite(w, key) {
+		return
+	}
+
+	// Determine the effective secret type for target and on_demand validation.
+	// Also fetch existing metadata when changing type at a disallowed scope so
+	// a PATCH cannot change out of on_demand at a disallowed scope (§3.4).
 	effectiveType := req.Type
-	if effectiveType == "" && req.Target != "" {
-		// Fetch stored type to validate target against it
+	var existingMeta *secret.SecretMeta
+	if (effectiveType == "" && (req.Target != "" || req.InjectionMode != "")) ||
+		(req.Type != "" && scope != store.ScopeProject && scope != store.ScopeAgent) {
+		// Fetch stored type to validate target/injectionMode/type-change against it
 		existing, err := s.secretBackend.GetMeta(ctx, key, scope, scopeID)
 		if err != nil {
 			writeErrorFromErr(w, err, "")
 			return
 		}
-		effectiveType = existing.SecretType
+		existingMeta = existing
+		if effectiveType == "" {
+			effectiveType = existing.SecretType
+		}
+		if existing.SecretType == store.SecretTypeOnDemand && scope != store.ScopeProject && scope != store.ScopeAgent {
+			ValidationError(w, "on_demand secrets are only supported at project and agent scope", map[string]interface{}{
+				"field": "scope",
+				"scope": scope,
+			})
+			return
+		}
+	}
+
+	if effectiveType == store.SecretTypeOnDemand {
+		if _, _, fErr := validateOnDemandFields(scope, key, req.Target, req.InjectionMode, req.AllowProgeny != nil && *req.AllowProgeny); fErr != nil {
+			ValidationError(w, fErr.message, fErr.details)
+			return
+		}
 	}
 
 	// Resolve the effective target (including the stored target when only
@@ -996,12 +1541,15 @@ func (s *Server) patchSecretValidateAndUpdate(w http.ResponseWriter, r *http.Req
 	// below see the target the update will actually store.
 	effectiveTarget := req.Target
 	if (effectiveType == store.SecretTypeFile || effectiveType == store.SecretTypeEnvironment) && effectiveTarget == "" {
-		existing, err := s.secretBackend.GetMeta(ctx, key, scope, scopeID)
-		if err != nil {
-			writeErrorFromErr(w, err, "")
-			return
+		if existingMeta == nil {
+			existing, err := s.secretBackend.GetMeta(ctx, key, scope, scopeID)
+			if err != nil {
+				writeErrorFromErr(w, err, "")
+				return
+			}
+			existingMeta = existing
 		}
-		effectiveTarget = existing.Target
+		effectiveTarget = existingMeta.Target
 	}
 	if effectiveTarget != "" && effectiveType == store.SecretTypeFile {
 		if strings.Contains(effectiveTarget, "..") {
@@ -1032,14 +1580,21 @@ func (s *Server) patchSecretValidateAndUpdate(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	patchInjectionMode := req.InjectionMode
+	patchTarget := req.Target
+	if req.Type == store.SecretTypeOnDemand {
+		patchInjectionMode = store.InjectionModeAsNeeded
+		patchTarget = key
+	}
+
 	input := &secret.UpdateMetaInput{
 		Name:          key,
 		Scope:         scope,
 		ScopeID:       scopeID,
 		Description:   req.Description,
-		InjectionMode: req.InjectionMode,
+		InjectionMode: patchInjectionMode,
 		SecretType:    req.Type,
-		Target:        req.Target,
+		Target:        patchTarget,
 		AllowProgeny:  req.AllowProgeny,
 	}
 
@@ -1063,7 +1618,7 @@ func (s *Server) patchSecret(w http.ResponseWriter, r *http.Request, key string)
 		scope = store.ScopeUser
 	}
 
-	scopeID, ok := s.resolveEnvSecretAccess(w, r, scope, r.URL.Query().Get("scopeId"), true)
+	scopeID, _, ok := s.resolveEnvSecretAccessWithAgent(w, r, scope, r.URL.Query().Get("scopeId"), true)
 	if !ok {
 		return
 	}
@@ -1080,8 +1635,15 @@ func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request, key string
 		scope = store.ScopeUser
 	}
 
-	scopeID, ok := s.resolveEnvSecretAccess(w, r, scope, query.Get("scopeId"), true)
+	scopeID, _, ok := s.resolveEnvSecretAccessWithAgent(w, r, scope, query.Get("scopeId"), true)
 	if !ok {
+		return
+	}
+	if isSystemOneReservedSecretKey(key) {
+		writeErrorFromErr(w, store.ErrNotFound, "")
+		return
+	}
+	if s.refuseInternalSecretMutation(w, ctx, key, scope, scopeID) {
 		return
 	}
 
@@ -1097,14 +1659,31 @@ func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request, key string
 type AgentSetSecretRequest struct {
 	Value    string `json:"value"`              // Secret value (base64-encoded by default; use Encoding:"raw" for literal text)
 	Encoding string `json:"encoding,omitempty"` // "base64" (default) or "raw" (value is literal text, no decoding)
-	Type     string `json:"type,omitempty"`     // environment (default), variable, file
+	Type     string `json:"type,omitempty"`     // environment (default), file, on_demand
 	Target   string `json:"target,omitempty"`   // Injection target path
 	Force    bool   `json:"force,omitempty"`    // Overwrite existing secret
-	Scope    string `json:"scope,omitempty"`    // "project" (default) or "user"
+	Scope    string `json:"scope,omitempty"`    // "project" (default), "user", or "agent"
 	// AllowProgeny opts the secret in to progeny inheritance (user scope only).
 	// A pointer so an unset field is distinguishable from an explicit false;
 	// unset resolves to false (opt-in, per design doc §5.1).
 	AllowProgeny *bool `json:"allowProgeny,omitempty"`
+}
+
+// LogValue redacts the secret value so AgentSetSecretRequest can never leak
+// secret material into structured logs.
+func (r AgentSetSecretRequest) LogValue() slog.Value {
+	attrs := []slog.Attr{
+		slog.String("value", "[REDACTED]"),
+		slog.String("encoding", r.Encoding),
+		slog.String("type", r.Type),
+		slog.String("target", r.Target),
+		slog.Bool("force", r.Force),
+		slog.String("scope", r.Scope),
+	}
+	if r.AllowProgeny != nil {
+		attrs = append(attrs, slog.Bool("allow_progeny", *r.AllowProgeny))
+	}
+	return slog.GroupValue(attrs...)
 }
 
 // AgentSetSecretResponse is returned on successful agent secret creation.
@@ -1117,9 +1696,10 @@ type AgentSetSecretResponse struct {
 // AgentGetSecretResponse is returned when an agent retrieves a single secret.
 type AgentGetSecretResponse struct {
 	Key    string `json:"key"`
-	Value  string `json:"value"`  // base64-encoded secret value
-	Type   string `json:"type"`   // environment, variable, file
-	Target string `json:"target"` // injection target
+	Value  string `json:"value"` // base64-encoded secret value
+	Type   string `json:"type"`  // environment, variable, file
+	Target string `json:"target"`
+	Scope  string `json:"scope,omitempty"` // agent, project, user
 }
 
 // AgentListSecretsResponse is returned when an agent lists available secrets.
@@ -1132,16 +1712,17 @@ type AgentSecretMeta struct {
 	Key    string `json:"key"`
 	Type   string `json:"type"`   // environment, variable, file
 	Target string `json:"target"` // injection target
+	Scope  string `json:"scope,omitempty"`
 }
 
 // handleAgentSecrets handles agent secret operations:
 //
-//	GET  /api/v1/agents/{agentID}/secrets          — list secret metadata
-//	GET  /api/v1/agents/{agentID}/secrets/{key}    — retrieve a single secret value
-//	PUT  /api/v1/agents/{agentID}/secrets/{key}    — create/update a secret
+//	GET    /api/v1/agents/{agentID}/secrets          — list secret metadata
+//	GET    /api/v1/agents/{agentID}/secrets/{key}    — retrieve a single secret value
+//	PUT    /api/v1/agents/{agentID}/secrets/{key}    — create/update a secret
+//	DELETE /api/v1/agents/{agentID}/secrets/{key}    — delete an agent-scoped secret
 //
-// Only agents may call this endpoint. Secrets are always scoped to the
-// agent's project (derived from the JWT).
+// Only agents may call this endpoint.
 func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agentID, subPath string) {
 	key := strings.TrimPrefix(subPath, "/")
 
@@ -1166,8 +1747,15 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 			return
 		}
 		// Fall through to existing PUT logic below.
+	case http.MethodDelete:
+		s.agentDeleteSecret(w, r, agentID, key)
+		return
 	default:
-		MethodNotAllowed(w, http.MethodGet, http.MethodPut)
+		if s.experimentEnabled(experiments.AgentSecrets) {
+			MethodNotAllowed(w, http.MethodGet, http.MethodPut, http.MethodDelete)
+		} else {
+			MethodNotAllowed(w, http.MethodGet, http.MethodPut)
+		}
 		return
 	}
 
@@ -1177,6 +1765,9 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 			"field": "key",
 			"value": key,
 		})
+		return
+	}
+	if rejectSystemOneReservedSecretWrite(w, key) {
 		return
 	}
 
@@ -1216,6 +1807,7 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 	}
 
 	// Determine scope and scopeID.
+	agentSecretsOn := s.experimentEnabled(experiments.AgentSecrets)
 	scope := req.Scope
 	if scope == "" {
 		scope = store.ScopeProject
@@ -1235,11 +1827,23 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 			writeError(w, http.StatusForbidden, ErrCodeForbidden, "agent token lacks user context required for user-scoped secrets", nil)
 			return
 		}
+	case store.ScopeAgent:
+		if !agentSecretsOn {
+			BadRequest(w, "invalid scope: "+scope)
+			return
+		}
+		scopeID = agentID
 	default:
-		ValidationError(w, "scope must be \"project\" or \"user\"", map[string]interface{}{
+		allowed := []string{"project", "user"}
+		msg := "scope must be \"project\" or \"user\""
+		if agentSecretsOn {
+			allowed = []string{"agent", "project", "user"}
+			msg = "scope must be \"agent\", \"project\", or \"user\""
+		}
+		ValidationError(w, msg, map[string]interface{}{
 			"field":   "scope",
 			"value":   scope,
-			"allowed": []string{"project", "user"},
+			"allowed": allowed,
 		})
 		return
 	}
@@ -1301,11 +1905,8 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 	if secretType == "" {
 		secretType = store.SecretTypeEnvironment
 	}
-	switch secretType {
-	case store.SecretTypeEnvironment, store.SecretTypeVariable, store.SecretTypeFile:
-		// valid
-	default:
-		ValidationError(w, "type must be one of: environment, variable, file", map[string]interface{}{
+	if msg, ok := validateSecretTypeInput(secretType); !ok {
+		ValidationError(w, msg, map[string]interface{}{
 			"field": "type",
 			"value": secretType,
 		})
@@ -1318,25 +1919,65 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 		target = key
 	}
 
-	if !validateEnvSecretTarget(w, secretType, target) {
-		return
+	injectionMode := ""
+	if secretType == store.SecretTypeOnDemand {
+		var fErr *onDemandFieldError
+		target, injectionMode, fErr = validateOnDemandFields(scope, key, req.Target, "", req.AllowProgeny != nil && *req.AllowProgeny)
+		if fErr != nil {
+			ValidationError(w, fErr.message, fErr.details)
+			return
+		}
 	}
 
-	// Validate file-specific constraints.
-	if secretType == store.SecretTypeFile {
-		if strings.Contains(target, "..") {
-			BadRequest(w, "target path must not contain '..'")
+	if scope == store.ScopeAgent {
+		// Shared agent-scope secret write constraints (reserved env targets,
+		// ~/ file-target rule with no '..', System One & webhook reserved
+		// keys, and internal secret mutation refusal).
+		if !s.validateAgentSecretWriteConstraints(w, ctx, agentID, key, secretType, target) {
 			return
 		}
-		if !strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "~/") {
-			ValidationError(w, "file secret target must be an absolute path (or start with ~/)", map[string]interface{}{
-				"field": "target",
-				"value": target,
-			})
-			return
-		}
-		if len(decoded) > 64*1024 {
+		if secretType == store.SecretTypeFile && len(decoded) > 64*1024 {
 			BadRequest(w, "secret value exceeds 64KB limit")
+			return
+		}
+	} else {
+		if !validateEnvSecretTarget(w, secretType, target) {
+			return
+		}
+
+		// Validate file-specific constraints for project/user scopes.
+		if secretType == store.SecretTypeFile {
+			if strings.Contains(target, "..") {
+				BadRequest(w, "target path must not contain '..'")
+				return
+			}
+			if !strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "~/") {
+				ValidationError(w, "file secret target must be an absolute path (or start with ~/)", map[string]interface{}{
+					"field": "target",
+					"value": target,
+				})
+				return
+			}
+			if len(decoded) > 64*1024 {
+				BadRequest(w, "secret value exceeds 64KB limit")
+				return
+			}
+		}
+
+		// A user-scope write by an agent waits for the owning user's approval:
+		// it is recorded as a pending secret and never written to the secrets
+		// table here, so force does not apply. An approved secret of the same
+		// name stays in effect until the owner approves the replacement.
+		if scope == store.ScopeUser {
+			allowProgeny := req.AllowProgeny != nil && *req.AllowProgeny
+			s.agentWritePendingUserSecret(w, r, agentID, projectID, scopeID, key, decoded, secretType, target, allowProgeny)
+			return
+		}
+
+		if s.refuseInternalSecretMutation(w, ctx, key, scope, scopeID) {
+			return
+		}
+		if rejectWebhookEndpointReservedSecretWrite(w, key) {
 			return
 		}
 	}
@@ -1364,40 +2005,48 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 		allowProgeny = *req.AllowProgeny
 	}
 
-	// Attribution. A user-scoped secret belongs to the user whose scope it
-	// lives in, even when an agent is what wrote it — which is the normal case
-	// for harness credential capture.
-	//
-	// Two things go wrong if the writing agent is recorded instead. Progeny
-	// lookup matches created_by against the agent's ancestry chain
-	// (ListProgenySecrets -> CreatedByIn), and ancestry entries are bare UUIDs,
-	// so an "agent:<uuid>" value can never match and a captured credential can
-	// never be inherited. Even unprefixed it would only reach descendants of
-	// the one agent that captured it, rather than the owning user's agents.
-	//
-	// The agent is still recorded as the updater, so provenance is not lost.
+	// Attribution: only project- and agent-scope writes reach this point. A
+	// user-scope write is attributed when its owner approves it (approvePendingSecret).
 	createdBy := fmt.Sprintf("agent:%s", agentID)
-	if scope == store.ScopeUser && scopeID != "" {
-		createdBy = scopeID
-	}
 
 	input := &secret.SetSecretInput{
-		Name:         key,
-		Value:        string(decoded),
-		SecretType:   secretType,
-		Target:       target,
-		Scope:        scope,
-		ScopeID:      scopeID,
-		AllowProgeny: allowProgeny,
-		CreatedBy:    createdBy,
-		UpdatedBy:    fmt.Sprintf("agent:%s", agentID),
+		Name:          key,
+		Value:         string(decoded),
+		SecretType:    secretType,
+		Target:        target,
+		Scope:         scope,
+		ScopeID:       scopeID,
+		InjectionMode: injectionMode,
+		AllowProgeny:  allowProgeny,
+		CreatedBy:     createdBy,
+		UpdatedBy:     fmt.Sprintf("agent:%s", agentID),
+	}
+	if scope == store.ScopeAgent {
+		input.ProjectID = projectID
 	}
 
-	created, _, err := s.secretBackend.Set(ctx, input)
+	created, meta, err := s.secretBackend.Set(ctx, input)
 	if err != nil {
+		s.logAgentSecretWrite(ctx, "set", agentID, projectID, scope, scopeID, key, 0, false, false, "backend_error")
 		writeErrorFromErr(w, err, "")
 		return
 	}
+
+	version := 0
+	if meta != nil {
+		version = meta.Version
+	}
+
+	// Close the write vs hard-delete (or soft-delete) race: if the agent was
+	// deleted while backend.Set was in flight, compensate by removing the
+	// just-written secret and answering 404.
+	if scope == store.ScopeAgent && s.compensateIfAgentDeleted(ctx, agentID, []string{key}) {
+		s.logAgentSecretWrite(ctx, "set", agentID, projectID, scope, scopeID, key, version, created, false, "agent_deleted")
+		NotFound(w, "Agent")
+		return
+	}
+
+	s.logAgentSecretWrite(ctx, "set", agentID, projectID, scope, scopeID, key, version, created, true, "")
 
 	if created {
 		writeJSON(w, http.StatusCreated, AgentSetSecretResponse{
@@ -1408,6 +2057,88 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 	} else {
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// agentDeleteSecret handles DELETE /api/v1/agents/{agentID}/secrets/{key}.
+// Only agent-scoped secrets may be deleted by the owning agent, and only when
+// the hub.agent_secrets experiment is enabled.
+func (s *Server) agentDeleteSecret(w http.ResponseWriter, r *http.Request, agentID, key string) {
+	ctx := r.Context()
+	agentSecretsOn := s.experimentEnabled(experiments.AgentSecrets)
+	scope := r.URL.Query().Get("scope")
+
+	// When hub.agent_secrets is off, preserve pre-experiment behavior: DELETE
+	// without scope=agent returns 405 Method Not Allowed. An explicit
+	// scope=agent request is refused with 400 "invalid scope: agent" after auth.
+	if !agentSecretsOn && scope != store.ScopeAgent {
+		MethodNotAllowed(w, http.MethodGet, http.MethodPut)
+		return
+	}
+
+	if key == "" {
+		BadRequest(w, "Secret key is required in the URL path")
+		return
+	}
+	if strings.ContainsAny(key, "= \t\n") {
+		ValidationError(w, "secret key cannot contain spaces, tabs, newlines, or '='", map[string]interface{}{
+			"field": "key",
+			"value": key,
+		})
+		return
+	}
+	if rejectSystemOneReservedSecretWrite(w, key) {
+		return
+	}
+
+	projectID, ok := s.validateAgentSecretAccess(w, r, agentID)
+	if !ok {
+		return
+	}
+	if s.agentStandingForbidden(ctx, w, agentID) {
+		return
+	}
+
+	if !agentSecretsOn {
+		BadRequest(w, "invalid scope: "+scope)
+		return
+	}
+	if scope != store.ScopeAgent {
+		ValidationError(w, "scope must be \"agent\" for agent secret deletion", map[string]interface{}{
+			"field":   "scope",
+			"value":   scope,
+			"allowed": []string{store.ScopeAgent},
+		})
+		return
+	}
+
+	if s.refuseInternalSecretMutation(w, ctx, key, store.ScopeAgent, agentID) {
+		return
+	}
+
+	meta, err := s.secretBackend.GetMeta(ctx, key, store.ScopeAgent, agentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.logAgentSecretWrite(ctx, "delete", agentID, projectID, store.ScopeAgent, agentID, key, 0, false, false, "not_found")
+		} else {
+			s.logAgentSecretWrite(ctx, "delete", agentID, projectID, store.ScopeAgent, agentID, key, 0, false, false, "backend_error")
+		}
+		writeErrorFromErr(w, err, "")
+		return
+	}
+
+	version := 0
+	if meta != nil {
+		version = meta.Version
+	}
+
+	if err := s.secretBackend.Delete(ctx, key, store.ScopeAgent, agentID); err != nil {
+		s.logAgentSecretWrite(ctx, "delete", agentID, projectID, store.ScopeAgent, agentID, key, version, false, false, "backend_error")
+		writeErrorFromErr(w, err, "")
+		return
+	}
+
+	s.logAgentSecretWrite(ctx, "delete", agentID, projectID, store.ScopeAgent, agentID, key, version, false, true, "")
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // validateAgentSecretAccess checks that the request is from an authenticated agent
@@ -1461,8 +2192,17 @@ func (s *Server) agentGetSecret(w http.ResponseWriter, r *http.Request, agentID,
 
 	ident := GetAgentIdentityFromContext(ctx)
 	correlationID := newMaterialCorrelationID()
+	agentSecretsOn := s.experimentEnabled(experiments.AgentSecrets)
 
-	facts, reason, status := s.materialRuntimePrecheck(ctx, ident)
+	rawScope := r.URL.Query().Get("scope")
+	// Agent-scope reads (or default agent-then-project when experiment is on)
+	// do not require project:secret:read at the precheck stage.
+	requireProjectReadScope := !agentSecretsOn || rawScope == store.ScopeProject || rawScope == store.ScopeUser
+	// A viewer-only root is admitted only for explicit user-scope allowProgeny
+	// reads (ptone/scion#8875); project, agent, and default (project or
+	// agent-then-project) reads stay refused at check 5.
+	allowViewerRoot := rawScope == store.ScopeUser
+	facts, reason, status := s.materialRuntimePrecheckAllowViewer(ctx, ident, requireProjectReadScope, allowViewerRoot)
 	if status != 0 {
 		s.logMaterialSelection(ctx, s.buildMaterialSelectionEvent(ctx, "get", correlationID, nil, reason, nil))
 		if status == http.StatusInternalServerError {
@@ -1473,27 +2213,64 @@ func (s *Server) agentGetSecret(w http.ResponseWriter, r *http.Request, agentID,
 		return
 	}
 
-	// Determine scope (check 6: unchanged).
-	scope := r.URL.Query().Get("scope")
+	// Determine scope (check 6).
+	scope := rawScope
+	defaultAgentThenProject := false
 	if scope == "" {
-		scope = store.ScopeProject
+		if agentSecretsOn {
+			defaultAgentThenProject = true
+		} else {
+			scope = store.ScopeProject
+		}
 	}
-	switch scope {
-	case store.ScopeProject, store.ScopeUser:
-	default:
-		// An invalid scope parameter still emits the request's
-		// MaterialSelectionEvent rather than exiting silently.
-		s.logMaterialSelection(ctx, s.buildMaterialSelectionEvent(ctx, "get", correlationID, facts, ReasonInvalidScope, nil))
-		ValidationError(w, "scope must be \"project\" or \"user\"", map[string]interface{}{
-			"field":   "scope",
-			"value":   scope,
-			"allowed": []string{"project", "user"},
-		})
-		return
+	if !defaultAgentThenProject {
+		valid := false
+		switch scope {
+		case store.ScopeProject, store.ScopeUser:
+			valid = true
+		case store.ScopeAgent:
+			valid = agentSecretsOn
+		}
+		if !valid {
+			// An invalid scope parameter still emits the request's
+			// MaterialSelectionEvent rather than exiting silently.
+			s.logMaterialSelection(ctx, s.buildMaterialSelectionEvent(ctx, "get", correlationID, facts, ReasonInvalidScope, nil))
+			if scope == store.ScopeAgent && !agentSecretsOn {
+				BadRequest(w, "invalid scope: "+scope)
+				return
+			}
+			allowed := []string{"project", "user"}
+			msg := "scope must be \"project\" or \"user\""
+			if agentSecretsOn {
+				allowed = []string{"agent", "project", "user"}
+				msg = "scope must be \"agent\", \"project\", or \"user\""
+			}
+			ValidationError(w, msg, map[string]interface{}{
+				"field":   "scope",
+				"value":   scope,
+				"allowed": allowed,
+			})
+			return
+		}
 	}
 
-	var decisionCache projectDecisionCache
-	item, sv, permission, detail := s.selectRuntimeMaterial(ctx, ident, facts, scope, key, &decisionCache)
+	var (
+		decisionCache projectDecisionCache
+		item          ItemResult
+		sv            *secret.SecretWithValue
+		permission    string
+		detail        string
+	)
+	if defaultAgentThenProject {
+		agentItem, agentSV, agentPerm, agentDetail := s.selectRuntimeMaterial(ctx, ident, facts, store.ScopeAgent, key, &decisionCache)
+		if agentItem.Selected || agentItem.Allowed || agentItem.Reason == ReasonBackendError {
+			item, sv, permission, detail = agentItem, agentSV, agentPerm, agentDetail
+		} else {
+			item, sv, permission, detail = s.selectRuntimeMaterial(ctx, ident, facts, store.ScopeProject, key, &decisionCache)
+		}
+	} else {
+		item, sv, permission, detail = s.selectRuntimeMaterial(ctx, ident, facts, scope, key, &decisionCache)
+	}
 
 	emit := func() {
 		items := []MaterialSelectionEventItem{materialSelectionItem(item, permission, detail)}
@@ -1502,13 +2279,18 @@ func (s *Server) agentGetSecret(w http.ResponseWriter, r *http.Request, agentID,
 
 	switch {
 	case item.Selected:
-		s.logAgentSecretReadCompat(ctx, agentID, facts.ProjectID, item.Scope, item.ScopeID, key, true, "", true, correlationID)
+		s.logAgentSecretReadCompatVersion(ctx, agentID, facts.ProjectID, item.Scope, item.ScopeID, key, sv.Version, true, "", true, correlationID)
 		emit()
+		target := sv.Target
+		if sv.SecretType == store.SecretTypeOnDemand {
+			target = ""
+		}
 		writeJSON(w, http.StatusOK, AgentGetSecretResponse{
 			Key:    sv.Name,
 			Value:  base64.StdEncoding.EncodeToString([]byte(sv.Value)),
 			Type:   sv.SecretType,
-			Target: sv.Target,
+			Target: target,
+			Scope:  sv.Scope,
 		})
 	case !item.Allowed && item.Reason != ReasonBackendError:
 		// Check 7 or 8 denied the item for a reason other than an
@@ -1544,8 +2326,16 @@ func (s *Server) agentListSecrets(w http.ResponseWriter, r *http.Request, agentI
 
 	ident := GetAgentIdentityFromContext(ctx)
 	correlationID := newMaterialCorrelationID()
+	agentSecretsOn := s.experimentEnabled(experiments.AgentSecrets)
 
-	facts, reason, status := s.materialRuntimePrecheck(ctx, ident)
+	scope := r.URL.Query().Get("scope")
+	requireProjectReadScope := !agentSecretsOn || scope == store.ScopeProject || scope == store.ScopeUser
+	// A viewer-only root is admitted only when the request includes user scope
+	// (scope=user, multi-scope empty, or scope=all when agent secrets are
+	// enabled) and the token holds project:secret:read; scope=project,
+	// scope=agent, and unknown scopes stay refused at check 5 (ptone/scion#8875).
+	allowViewerRoot := (scope == "" || (agentSecretsOn && scope == "all") || scope == store.ScopeUser) && ident != nil && ident.HasScope(ScopeProjectSecretRead)
+	facts, reason, status := s.materialRuntimePrecheckAllowViewer(ctx, ident, requireProjectReadScope, allowViewerRoot)
 	if status != 0 {
 		s.logMaterialSelection(ctx, s.buildMaterialSelectionEvent(ctx, "list", correlationID, nil, reason, nil))
 		if status == http.StatusInternalServerError {
@@ -1568,47 +2358,58 @@ func (s *Server) agentListSecrets(w http.ResponseWriter, r *http.Request, agentI
 		s.logMaterialSelection(ctx, s.buildMaterialSelectionEvent(ctx, "list", correlationID, facts, "", []MaterialSelectionEventItem{item}))
 	}
 
-	scope := r.URL.Query().Get("scope")
+	validScope := false
 	switch scope {
 	case "", store.ScopeProject, store.ScopeUser:
-	default:
+		validScope = true
+	case store.ScopeAgent, "all":
+		validScope = agentSecretsOn
+	}
+	if !validScope {
 		// An invalid scope parameter still emits the request's
 		// MaterialSelectionEvent rather than exiting silently.
 		s.logMaterialSelection(ctx, s.buildMaterialSelectionEvent(ctx, "list", correlationID, facts, ReasonInvalidScope, nil))
-		ValidationError(w, "scope must be \"project\" or \"user\"", map[string]interface{}{
+		if scope == store.ScopeAgent && !agentSecretsOn {
+			BadRequest(w, "invalid scope: "+scope)
+			return
+		}
+		allowed := []string{"project", "user"}
+		msg := "scope must be \"project\" or \"user\""
+		if agentSecretsOn {
+			allowed = []string{"agent", "project", "user", "all"}
+			msg = "scope must be \"agent\", \"project\", \"user\", or \"all\""
+		}
+		ValidationError(w, msg, map[string]interface{}{
 			"field":   "scope",
 			"value":   scope,
-			"allowed": []string{"project", "user"},
+			"allowed": allowed,
 		})
 		return
 	}
 
-	includeProject := scope == "" || scope == store.ScopeProject
-	includeUser := scope == "" || scope == store.ScopeUser
+	includeAgent := agentSecretsOn && (scope == "" || scope == "all" || scope == store.ScopeAgent)
+	includeProject := scope == "" || scope == "all" || scope == store.ScopeProject
+	includeUser := scope == "" || scope == "all" || scope == store.ScopeUser
 
 	secrets := make([]AgentSecretMeta, 0)
 	items := make([]MaterialSelectionEventItem, 0)
 
-	if includeProject {
-		var cache projectDecisionCache
-		decision, decErr := s.projectReadDecision(ctx, ident, facts, &cache)
-		if decErr != nil {
-			// A decision error still emits the request's
-			// MaterialSelectionEvent, with a request-level item recording
-			// the failure, rather than exiting silently.
-			emitListExitItem(store.ScopeProject, facts.ProjectID, GrantProjectSecretRead, "project.secret_read")
-			writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, "failed to list secrets", nil)
-			return
-		}
-		// Decision first, then metadata: a denial leaves the project part
-		// of the list empty and makes no GetMeta/List call.
-		if decision.Allowed {
+	if includeAgent {
+		if facts.RootViewerOnly {
+			// A viewer-only root is admitted solely for user-scope progeny
+			// secrets (ptone/scion#8875); agent-scope secrets stay refused
+			// without reading backend metadata.
+			items = append(items, materialSelectionItem(ItemResult{
+				Candidate: Candidate{Kind: MaterialKindSecret, Scope: store.ScopeAgent, ScopeID: facts.Agent.ID, Grant: GrantAgentSelfRead},
+				Reason:    ReasonMembershipRequired,
+			}, "", ""))
+		} else {
 			metas, err := s.secretBackend.List(ctx, secret.Filter{
-				Scope:   store.ScopeProject,
-				ScopeID: facts.ProjectID,
+				Scope:   store.ScopeAgent,
+				ScopeID: facts.Agent.ID,
 			})
 			if err != nil {
-				emitListExitItem(store.ScopeProject, facts.ProjectID, GrantProjectSecretRead, "project.secret_read")
+				emitListExitItem(store.ScopeAgent, facts.Agent.ID, GrantAgentSelfRead, "")
 				writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, "failed to list secrets", nil)
 				return
 			}
@@ -1616,31 +2417,101 @@ func (s *Server) agentListSecrets(w http.ResponseWriter, r *http.Request, agentI
 				if m.SecretType == store.SecretTypeInternal {
 					continue
 				}
-				secrets = append(secrets, AgentSecretMeta{Key: m.Name, Type: m.SecretType, Target: m.Target})
+				if usesInstallationGitHubToken(facts.Agent) &&
+					isBlockedInstallationGitHubSecret(m.SecretType, m.Name, m.Target) {
+					continue
+				}
+				target := m.Target
+				if m.SecretType == store.SecretTypeOnDemand {
+					target = ""
+				}
+				secrets = append(secrets, AgentSecretMeta{Key: m.Name, Type: m.SecretType, Target: target, Scope: store.ScopeAgent})
 				items = append(items, materialSelectionItem(ItemResult{
-					Candidate: Candidate{Kind: MaterialKindSecret, Key: m.Name, Scope: store.ScopeProject, ScopeID: facts.ProjectID, Grant: GrantProjectSecretRead, Meta: m},
+					Candidate: Candidate{Kind: MaterialKindSecret, Key: m.Name, Scope: store.ScopeAgent, ScopeID: facts.Agent.ID, Grant: GrantAgentSelfRead, Meta: m},
 					Allowed:   true,
 					Reason:    ReasonAllowed,
-				}, "project.secret_read", ""))
+				}, "", ""))
 			}
-		} else {
-			// The project part of the list is empty, but the denial and its
-			// Detail are still recorded as a request-level item, rather than
-			// leaving no trace of the project scope having been evaluated.
+		}
+	}
+
+	if includeProject {
+		if !ident.HasScope(ScopeProjectSecretRead) {
 			items = append(items, materialSelectionItem(ItemResult{
 				Candidate: Candidate{Kind: MaterialKindSecret, Scope: store.ScopeProject, ScopeID: facts.ProjectID, Grant: GrantProjectSecretRead},
-				Reason:    ReasonDeniedByPolicy,
-			}, "project.secret_read", decision.Reason))
+				Reason:    ReasonCapabilityRequired,
+			}, "project.secret_read", ""))
+		} else if facts.RootViewerOnly {
+			// A viewer-only root is admitted solely for user-scope progeny
+			// secrets (ptone/scion#8875); project-scope secrets stay refused
+			// without reading backend metadata.
+			items = append(items, materialSelectionItem(ItemResult{
+				Candidate: Candidate{Kind: MaterialKindSecret, Scope: store.ScopeProject, ScopeID: facts.ProjectID, Grant: GrantProjectSecretRead},
+				Reason:    ReasonMembershipRequired,
+			}, "project.secret_read", ""))
+		} else {
+			var cache projectDecisionCache
+			decision, decErr := s.projectReadDecision(ctx, ident, facts, &cache)
+			if decErr != nil {
+				// A decision error still emits the request's
+				// MaterialSelectionEvent, with a request-level item recording
+				// the failure, rather than exiting silently.
+				emitListExitItem(store.ScopeProject, facts.ProjectID, GrantProjectSecretRead, "project.secret_read")
+				writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, "failed to list secrets", nil)
+				return
+			}
+			// Decision first, then metadata: a denial leaves the project part
+			// of the list empty and makes no GetMeta/List call.
+			if decision.Allowed {
+				metas, err := s.secretBackend.List(ctx, secret.Filter{
+					Scope:   store.ScopeProject,
+					ScopeID: facts.ProjectID,
+				})
+				if err != nil {
+					emitListExitItem(store.ScopeProject, facts.ProjectID, GrantProjectSecretRead, "project.secret_read")
+					writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, "failed to list secrets", nil)
+					return
+				}
+				for _, m := range metas {
+					if m.SecretType == store.SecretTypeInternal {
+						continue
+					}
+					if usesInstallationGitHubToken(facts.Agent) &&
+						isBlockedInstallationGitHubSecret(m.SecretType, m.Name, m.Target) {
+						continue
+					}
+					target := m.Target
+					if m.SecretType == store.SecretTypeOnDemand {
+						target = ""
+					}
+					secrets = append(secrets, AgentSecretMeta{Key: m.Name, Type: m.SecretType, Target: target, Scope: store.ScopeProject})
+					items = append(items, materialSelectionItem(ItemResult{
+						Candidate: Candidate{Kind: MaterialKindSecret, Key: m.Name, Scope: store.ScopeProject, ScopeID: facts.ProjectID, Grant: GrantProjectSecretRead, Meta: m},
+						Allowed:   true,
+						Reason:    ReasonAllowed,
+					}, "project.secret_read", ""))
+				}
+			} else {
+				// The project part of the list is empty, but the denial and its
+				// Detail are still recorded as a request-level item, rather than
+				// leaving no trace of the project scope having been evaluated.
+				items = append(items, materialSelectionItem(ItemResult{
+					Candidate: Candidate{Kind: MaterialKindSecret, Scope: store.ScopeProject, ScopeID: facts.ProjectID, Grant: GrantProjectSecretRead},
+					Reason:    ReasonDeniedByPolicy,
+				}, "project.secret_read", decision.Reason))
+			}
 		}
 	}
 
 	if includeUser {
-		var userOK bool
-		secrets, items, userOK = s.agentListUserSecrets(ctx, agentID, ident, facts, secrets, items)
-		if !userOK {
-			emitListExitItem(store.ScopeUser, facts.Root.ID, GrantProgeny, "")
-			writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, "failed to list secrets", nil)
-			return
+		if ident.HasScope(ScopeProjectSecretRead) {
+			var userOK bool
+			secrets, items, userOK = s.agentListUserSecrets(ctx, agentID, ident, facts, secrets, items)
+			if !userOK {
+				emitListExitItem(store.ScopeUser, facts.Root.ID, GrantProgeny, "")
+				writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, "failed to list secrets", nil)
+				return
+			}
 		}
 	}
 
@@ -1701,6 +2572,10 @@ func (s *Server) handleProjectEnvVars(w http.ResponseWriter, r *http.Request, pr
 
 	switch r.Method {
 	case http.MethodGet:
+		installationOnly, ok := s.callerAgentUsesInstallationGitHubToken(w, ctx)
+		if !ok {
+			return
+		}
 		filter := store.EnvVarFilter{
 			Scope:   store.ScopeProject,
 			ScopeID: projectID,
@@ -1710,8 +2585,14 @@ func (s *Server) handleProjectEnvVars(w http.ResponseWriter, r *http.Request, pr
 			writeErrorFromErr(w, err, "")
 			return
 		}
-		envVars = s.mergeEnvironmentSecrets(ctx, envVars, filter,
-			"failed to list environment secrets for project env var merge")
+		envVars, ok = s.applyEnvironmentSecretsToEnvVarList(w, ctx, envVars, filter,
+			"failed to list environment secrets for project env var merge", installationOnly)
+		if !ok {
+			return
+		}
+		if installationOnly {
+			envVars = withoutInstallationBlockedEnvVars(envVars)
+		}
 		// Mask sensitive values
 		for i := range envVars {
 			if envVars[i].Sensitive {
@@ -1735,23 +2616,7 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 
 	switch r.Method {
 	case http.MethodGet:
-		envVar, err := s.store.GetEnvVar(ctx, key, scope, scopeID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) && s.secretBackend != nil {
-				meta, metaErr := s.secretBackend.GetMeta(ctx, key, scope, scopeID)
-				if metaErr == nil && meta.SecretType == "environment" {
-					ev := secretMetaToEnvVar(*meta)
-					writeJSON(w, http.StatusOK, &ev)
-					return
-				}
-			}
-			writeErrorFromErr(w, err, "")
-			return
-		}
-		if envVar.Sensitive {
-			envVar.Value = "********"
-		}
-		writeJSON(w, http.StatusOK, envVar)
+		s.serveEnvVarByKey(w, ctx, key, scope, scopeID)
 
 	case http.MethodPut:
 		var req SetEnvVarRequest
@@ -1768,6 +2633,9 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 		if !validateEnvSecretTarget(w, store.SecretTypeEnvironment, key) {
 			return
 		}
+		if rejectSystemOneReservedSecretWrite(w, key) {
+			return
+		}
 
 		var createdBy string
 		if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
@@ -1779,6 +2647,12 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 				writeJSON(w, http.StatusNotImplemented, map[string]string{
 					"error": "secret storage requires a configured secrets backend",
 				})
+				return
+			}
+			if s.refuseInternalSecretMutation(w, ctx, key, scope, scopeID) {
+				return
+			}
+			if rejectWebhookEndpointReservedSecretWrite(w, key) {
 				return
 			}
 			input := &secret.SetSecretInput{
@@ -1810,6 +2684,9 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 			return
 		}
 
+		if rejectWebhookEndpointReservedSecretWrite(w, key) {
+			return
+		}
 		injectionMode := req.InjectionMode
 		if injectionMode == "" {
 			injectionMode = store.InjectionModeAsNeeded
@@ -1832,7 +2709,9 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if s.secretBackend != nil {
-			_ = s.secretBackend.Delete(ctx, key, scope, scopeID)
+			if isInternal, err := s.isStoredSecretInternal(ctx, key, scope, scopeID); err == nil && !isInternal {
+				_ = s.secretBackend.Delete(ctx, key, scope, scopeID)
+			}
 		}
 		if envVar.Sensitive {
 			envVar.Value = "********"
@@ -1840,18 +2719,26 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusOK, SetEnvVarResponse{EnvVar: envVar, Created: created})
 
 	case http.MethodDelete:
+		if isSystemOneReservedSecretKey(key) {
+			writeErrorFromErr(w, store.ErrNotFound, "")
+			return
+		}
 		if err := s.store.DeleteEnvVar(ctx, key, scope, scopeID); err != nil {
 			if errors.Is(err, store.ErrNotFound) && s.secretBackend != nil {
-				if secErr := s.secretBackend.Delete(ctx, key, scope, scopeID); secErr == nil {
-					w.WriteHeader(http.StatusNoContent)
-					return
+				if isInternal, intErr := s.isStoredSecretInternal(ctx, key, scope, scopeID); intErr == nil && !isInternal {
+					if secErr := s.secretBackend.Delete(ctx, key, scope, scopeID); secErr == nil {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
 				}
 			}
 			writeErrorFromErr(w, err, "")
 			return
 		}
 		if s.secretBackend != nil {
-			_ = s.secretBackend.Delete(ctx, key, scope, scopeID)
+			if isInternal, err := s.isStoredSecretInternal(ctx, key, scope, scopeID); err == nil && !isInternal {
+				_ = s.secretBackend.Delete(ctx, key, scope, scopeID)
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 
@@ -1947,6 +2834,9 @@ func (s *Server) handleProjectSecrets(w http.ResponseWriter, r *http.Request, pr
 		if s.agentStandingForbidden(ctx, w, agentIdent.ID()) {
 			return
 		}
+		if !checkAgentProjectSecretReadScope(w, r, store.ScopeProject) {
+			return
+		}
 		// Agents only get read access
 	} else if userIdent, ok := identity.(UserIdentity); ok {
 		decision := s.authzService.CheckAccess(ctx, userIdent, Resource{
@@ -1965,6 +2855,10 @@ func (s *Server) handleProjectSecrets(w http.ResponseWriter, r *http.Request, pr
 
 	switch r.Method {
 	case http.MethodGet:
+		installationOnly, ok := s.callerAgentUsesInstallationGitHubToken(w, ctx)
+		if !ok {
+			return
+		}
 		metas, err := s.secretBackend.List(ctx, secret.Filter{
 			Scope:   store.ScopeProject,
 			ScopeID: projectID,
@@ -1972,6 +2866,10 @@ func (s *Server) handleProjectSecrets(w http.ResponseWriter, r *http.Request, pr
 		if err != nil {
 			writeErrorFromErr(w, err, "")
 			return
+		}
+		metas = withoutInternalSecrets(withoutSystemOneReservedSecrets(metas))
+		if installationOnly {
+			metas = withoutInstallationBlockedSecrets(metas)
 		}
 		secrets := make([]store.Secret, len(metas))
 		for i, m := range metas {
@@ -1994,7 +2892,18 @@ func (s *Server) handleScopedSecretByKey(w http.ResponseWriter, r *http.Request,
 
 	switch r.Method {
 	case http.MethodGet:
+		installationOnly, ok := s.callerAgentUsesInstallationGitHubToken(w, ctx)
+		if !ok {
+			return
+		}
+		if isSystemOneReservedSecretKey(key) || (installationOnly && isBlockedInstallationGitHubEnvKey(key)) {
+			writeErrorFromErr(w, store.ErrNotFound, "")
+			return
+		}
 		meta, err := s.secretBackend.GetMeta(ctx, key, scope, scopeID)
+		if err == nil && (meta.SecretType == store.SecretTypeInternal || (installationOnly && isBlockedInstallationGitHubSecret(meta.SecretType, meta.Name, meta.Target))) {
+			err = store.ErrNotFound
+		}
 		if err != nil {
 			writeErrorFromErr(w, err, "")
 			return
@@ -2002,6 +2911,9 @@ func (s *Server) handleScopedSecretByKey(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusOK, metaToStoreSecret(*meta))
 
 	case http.MethodPut:
+		if rejectSystemOneReservedSecretWrite(w, key) {
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, 128*1024)
 		var req SetSecretRequest
 		if err := readJSON(r, &req); err != nil {
@@ -2037,15 +2949,37 @@ func (s *Server) handleScopedSecretByKey(w http.ResponseWriter, r *http.Request,
 		if secretType == "" {
 			secretType = store.SecretTypeEnvironment
 		}
-		switch secretType {
-		case store.SecretTypeEnvironment, store.SecretTypeVariable, store.SecretTypeFile:
-		default:
-			ValidationError(w, "type must be one of: environment, variable, file", map[string]interface{}{"field": "type", "value": secretType})
+		if msg, ok := validateSecretTypeInput(secretType); !ok {
+			ValidationError(w, msg, map[string]interface{}{"field": "type", "value": secretType})
+			return
+		}
+		if req.InjectionMode != "" && req.InjectionMode != store.InjectionModeAlways && req.InjectionMode != store.InjectionModeAsNeeded {
+			ValidationError(w, "injectionMode must be \"always\" or \"as_needed\"", map[string]interface{}{
+				"field":   "injectionMode",
+				"value":   req.InjectionMode,
+				"allowed": []string{"always", "as_needed"},
+			})
 			return
 		}
 		target := req.Target
 		if target == "" {
 			target = key
+		}
+		injectionMode := req.InjectionMode
+		if secretType == store.SecretTypeOnDemand {
+			var fErr *onDemandFieldError
+			target, injectionMode, fErr = validateOnDemandFields(scope, key, req.Target, req.InjectionMode, req.AllowProgeny)
+			if fErr != nil {
+				ValidationError(w, fErr.message, fErr.details)
+				return
+			}
+		}
+		if req.AllowProgeny && scope != store.ScopeUser {
+			ValidationError(w, "allowProgeny is only supported on user-scoped secrets", map[string]interface{}{
+				"field": "allowProgeny",
+				"scope": scope,
+			})
+			return
 		}
 		if !validateEnvSecretTarget(w, secretType, target) {
 			return
@@ -2064,6 +2998,12 @@ func (s *Server) handleScopedSecretByKey(w http.ResponseWriter, r *http.Request,
 				return
 			}
 		}
+		if s.refuseInternalSecretMutation(w, ctx, key, scope, scopeID) {
+			return
+		}
+		if rejectWebhookEndpointReservedSecretWrite(w, key) {
+			return
+		}
 		input := &secret.SetSecretInput{
 			Name:          key,
 			Value:         string(decoded),
@@ -2072,7 +3012,7 @@ func (s *Server) handleScopedSecretByKey(w http.ResponseWriter, r *http.Request,
 			Scope:         scope,
 			ScopeID:       scopeID,
 			Description:   req.Description,
-			InjectionMode: req.InjectionMode,
+			InjectionMode: injectionMode,
 		}
 		if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
 			input.CreatedBy = userIdent.ID()
@@ -2090,6 +3030,13 @@ func (s *Server) handleScopedSecretByKey(w http.ResponseWriter, r *http.Request,
 		s.patchSecretValidateAndUpdate(w, r, key, scope, scopeID)
 
 	case http.MethodDelete:
+		if isSystemOneReservedSecretKey(key) {
+			writeErrorFromErr(w, store.ErrNotFound, "")
+			return
+		}
+		if s.refuseInternalSecretMutation(w, ctx, key, scope, scopeID) {
+			return
+		}
 		if err := s.secretBackend.Delete(ctx, key, scope, scopeID); err != nil {
 			writeErrorFromErr(w, err, "")
 			return
@@ -2132,6 +3079,9 @@ func (s *Server) handleProjectSecretByKey(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if s.agentStandingForbidden(ctx, w, agentIdent.ID()) {
+			return
+		}
+		if !checkAgentProjectSecretReadScope(w, r, store.ScopeProject) {
 			return
 		}
 	} else if userIdent, ok := identity.(UserIdentity); ok {
@@ -2354,6 +3304,13 @@ type projectProviderView struct {
 	// against it). Omitted whenever resolution didn't run or failed — the
 	// same conditions that leave AgentLimit and AgentCount unset.
 	AgentLimitSource string `json:"agentLimitSource,omitempty"`
+	// AdminManaged is the broker's stored admin_managed approval flag
+	// (ptone/scion#7829 §4.2).
+	AdminManaged bool `json:"adminManaged,omitempty"`
+	// PolicyEligible reports whether this provider broker is eligible under
+	// broker_policy.admin_managed_only (isAdminManagedBroker when the policy
+	// is on, or true when the policy is off; ptone/scion#7829 §4.2).
+	PolicyEligible bool `json:"policyEligible"`
 }
 
 // listProjectProviders returns all providers for a project.
@@ -2376,6 +3333,12 @@ func (s *Server) listProjectProviders(w http.ResponseWriter, r *http.Request, pr
 	for i, p := range providers {
 		views[i] = projectProviderView{ProjectProvider: p}
 		views[i].AgentLimit, views[i].AgentCount, views[i].AgentLimitSource = s.resolveBrokerCapacity(ctx, p.BrokerID, limitDef)
+		if b, err := s.store.GetRuntimeBroker(ctx, p.BrokerID); err == nil && b != nil {
+			views[i].AdminManaged = b.AdminManaged
+			views[i].PolicyEligible = s.brokerPolicyEligible(b)
+		} else {
+			views[i].PolicyEligible = !s.adminManagedBrokersOnly()
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -2557,7 +3520,7 @@ func (s *Server) addProjectProvider(w http.ResponseWriter, r *http.Request, proj
 	}
 
 	// Log the link event
-	LogLinkEvent(ctx, s.auditLogger, broker.ID, broker.Name, projectID, linkedBy, getClientIP(r), brokerAuditCredentialDetails(ctx))
+	LogLinkEvent(ctx, s.auditLogger, broker.ID, broker.Name, projectID, linkedBy, s.clientIP(r), brokerAuditCredentialDetails(ctx))
 
 	writeJSON(w, http.StatusCreated, AddProviderResponse{
 		Provider: provider,
@@ -2590,8 +3553,11 @@ func (s *Server) authorizeProviderUnlink(w http.ResponseWriter, r *http.Request,
 	if decision.Allowed {
 		return true
 	}
+	// Unlinking a provider is always allowed under broker_policy.admin_managed_only,
+	// so check broker.update directly here (identity and credential kind were
+	// already verified above) rather than going through brokerProvideDecision.
 	if broker, err := s.store.GetRuntimeBroker(ctx, brokerID); err == nil && broker != nil {
-		if allowed, _, _ := s.brokerProvideDecision(ctx, identity, broker); allowed {
+		if s.authzService.CheckAccess(ctx, identity, brokerResource(broker), ActionUpdate).Allowed {
 			return true
 		}
 	}
@@ -2616,7 +3582,7 @@ func (s *Server) removeProjectProvider(w http.ResponseWriter, r *http.Request, p
 	}
 
 	// Log the unlink event
-	LogUnlinkEvent(ctx, s.auditLogger, brokerID, projectID, actorID, getClientIP(r), brokerAuditCredentialDetails(ctx))
+	LogUnlinkEvent(ctx, s.auditLogger, brokerID, projectID, actorID, s.clientIP(r), brokerAuditCredentialDetails(ctx))
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -2703,6 +3669,10 @@ func (s *Server) handleBrokerEnvVars(w http.ResponseWriter, r *http.Request, bro
 
 	switch r.Method {
 	case http.MethodGet:
+		installationOnly, ok := s.callerAgentUsesInstallationGitHubToken(w, ctx)
+		if !ok {
+			return
+		}
 		filter := store.EnvVarFilter{
 			Scope:   store.ScopeRuntimeBroker,
 			ScopeID: brokerID,
@@ -2713,7 +3683,10 @@ func (s *Server) handleBrokerEnvVars(w http.ResponseWriter, r *http.Request, bro
 			return
 		}
 		envVars = s.mergeEnvironmentSecrets(ctx, envVars, filter,
-			"failed to list environment secrets for broker env var merge")
+			"failed to list environment secrets for broker env var merge", installationOnly)
+		if installationOnly {
+			envVars = withoutInstallationBlockedEnvVars(envVars)
+		}
 		for i := range envVars {
 			if envVars[i].Sensitive {
 				envVars[i].Value = "********"
@@ -2767,6 +3740,10 @@ func (s *Server) handleBrokerSecrets(w http.ResponseWriter, r *http.Request, bro
 
 	switch r.Method {
 	case http.MethodGet:
+		installationOnly, ok := s.callerAgentUsesInstallationGitHubToken(w, ctx)
+		if !ok {
+			return
+		}
 		metas, err := s.secretBackend.List(ctx, secret.Filter{
 			Scope:   store.ScopeRuntimeBroker,
 			ScopeID: brokerID,
@@ -2774,6 +3751,10 @@ func (s *Server) handleBrokerSecrets(w http.ResponseWriter, r *http.Request, bro
 		if err != nil {
 			writeErrorFromErr(w, err, "")
 			return
+		}
+		metas = withoutInternalSecrets(withoutSystemOneReservedSecrets(metas))
+		if installationOnly {
+			metas = withoutInstallationBlockedSecrets(metas)
 		}
 		secrets := make([]store.Secret, len(metas))
 		for i, m := range metas {

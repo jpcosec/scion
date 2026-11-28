@@ -291,6 +291,21 @@ From the Hub web UI, click **New Project**. Provide a name and a git remote URL
 Create an agent via the web UI or the API. The web UI is the simplest path — click
 a project, then **New Agent**, pick a harness (e.g. Claude), and start it.
 
+:::tip[Start quickly with the agent-team templates]
+To begin with a ready-made set of roles (`coordinator`, `developer`, `architect`, `code-reviewer`,
+and more) from [scion-frontiers/agent-team](https://github.com/scion-frontiers/agent-team):
+
+1. In your project, open **Settings → Templates**, choose **Import from URL**, paste
+   `https://github.com/scion-frontiers/agent-team/tree/main/templates`, click **Import Templates**,
+   and confirm with **Import Selected**.
+2. Click **New Agent**, pick the `coordinator` template and a harness, and ask it to help build out
+   the project (for example, *"Help me set up this project: review the repository, suggest a team
+   of roles and a workflow, and help me get started."*).
+
+For the equivalent CLI commands, see
+[Connecting to a Hub — Start with an Agent Team](/scion/hosted/user/hosted-user/#start-with-an-agent-team).
+:::
+
 :::note[IAP authentication for API and scripted access]
 If you access the Hub API programmatically (scripts, CI, or `curl`), authenticate
 through IAP with an access token or an OIDC identity token. For identity tokens,
@@ -494,7 +509,7 @@ Shared directories within the Cloud Run Sandbox are mounted at standard paths ma
 * **Workspace & Read-Only Support**: The sandbox runtime fully supports mounting shared volumes within the workspace directory tree (using `in_workspace: true` to mount at `/workspace/.scion-volumes/<name>`) and enforces read-only locks when specified.
 
 ### Asynchronous agent create
-The sandbox runtime supports [asynchronous agent create](/scion/reference/server-config/#asynchronous-agent-create). Asynchronous create is the `hub.async_agent_launch` [experiment](/scion/reference/experiments/), off by default. An admin turns it on or off in **Admin → Server Config → Experiments** (no restart needed); with it on, eligible creates that opt in (such as `scion start`) are asynchronous. If you enable it:
+The sandbox runtime supports [asynchronous agent create](/scion/reference/server-config/#asynchronous-agent-create). Asynchronous create is the `hub.async_agent_launch` [experiment](/scion/reference/experiments/), on by default. An admin can turn it off, or back on, in **Admin → Server Config → Experiments** (no restart needed); with it on, eligible creates that opt in (such as `scion start`) are asynchronous. While it is on:
 
 * **Launch timeout**: set `server.hub.launch_timeout` to at least `"60s"`.
 * **CPU allocation (not verified)**: an asynchronous launch keeps running on the Instance after the create response. This assumes the Cloud Run Instance keeps CPU allocated for that background work, which has not been verified on a live Instance. If launches stall after the create response and end with `broker_lost` or `launch_timeout`, turn the experiment off to return to the synchronous create. Creates sent after that are synchronous; launches already accepted are not cancelled.

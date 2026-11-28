@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/rebuildpreflight"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -67,9 +68,22 @@ func auditRecordWithMsg(t *testing.T, buf *bytes.Buffer, msg string) map[string]
 
 // mockAuditLogger captures audit events for testing.
 type mockAuditLogger struct {
-	brokerEvents []*BrokerAuthEvent
-	gcpEvents    []*GCPTokenEvent
-	saEvents     []*store.SAAssignmentEvent
+	brokerEvents                []*BrokerAuthEvent
+	gcpEvents                   []*GCPTokenEvent
+	saEvents                    []*store.SAAssignmentEvent
+	maintenanceOverrideEvents   []*rebuildpreflight.MaintenanceOverrideEvent
+	maintenanceOverrideErr      error
+	maintenanceAutoUpdateEvents []*MaintenanceAutoUpdateEvent
+}
+
+func (m *mockAuditLogger) LogMaintenanceAutoUpdateEvent(_ context.Context, event *MaintenanceAutoUpdateEvent) error {
+	m.maintenanceAutoUpdateEvents = append(m.maintenanceAutoUpdateEvents, event)
+	return nil
+}
+
+func (m *mockAuditLogger) LogMaintenanceOverrideEvent(_ context.Context, event *rebuildpreflight.MaintenanceOverrideEvent) error {
+	m.maintenanceOverrideEvents = append(m.maintenanceOverrideEvents, event)
+	return m.maintenanceOverrideErr
 }
 
 func (m *mockAuditLogger) RecordSAAssignment(_ context.Context, event *store.SAAssignmentEvent) error {
@@ -103,6 +117,18 @@ func (m *mockAuditLogger) LogAgentSecretReadEvent(_ context.Context, _ *AgentSec
 	return nil
 }
 
+func (m *mockAuditLogger) LogAgentSecretWriteEvent(_ context.Context, _ *AgentSecretWriteEvent) error {
+	return nil
+}
+
 func (m *mockAuditLogger) LogGCSLinkFetchEvent(_ context.Context, _ *GCSLinkFetchEvent) error {
+	return nil
+}
+
+func (m *mockAuditLogger) LogPendingSecretEvent(context.Context, *PendingSecretEvent) error {
+	return nil
+}
+
+func (m *mockAuditLogger) LogMessageActionEvent(context.Context, *MessageActionEvent) error {
 	return nil
 }

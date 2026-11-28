@@ -44,11 +44,10 @@ func (s *Server) listAgentsSorted(w http.ResponseWriter, r *http.Request, filter
 		}
 	}
 
-	// statsFilter is the request filter with Phase cleared: the fit probe
-	// and the stats population are both decided on the unphased candidate
-	// set.
-	statsFilter := filter
-	statsFilter.Phase = ""
+	// statsFilter is the request filter with Phase and any `phase:` terms in
+	// Query cleared: the fit probe and the stats population are both decided
+	// on the phase-independent candidate set.
+	statsFilter := unphasedAgentFilter(filter)
 
 	var (
 		items       []store.Agent
@@ -131,7 +130,7 @@ func (s *Server) listAgentsSorted(w http.ResponseWriter, r *http.Request, filter
 		c := complete
 		resp.Complete = &c
 	}
-	s.writeAgentList(ctx, w, p.view, resp)
+	s.writeAgentList(ctx, w, p.view, parseAgentListIncludes(r.URL.Query()), resp)
 }
 
 // buildGlobalAgentPage turns the authorized store rows of a global agents
@@ -151,7 +150,7 @@ func (s *Server) buildGlobalAgentPage(ctx context.Context, identity Identity, it
 	}
 	for i, cap := range s.authzService.ComputeCapabilitiesBatch(ctx, identity, resources, "agent") {
 		item := items[i]
-		item.AppliedConfig, item.PendingConfig = redactAgentConfigsForResponse(item.AppliedConfig, item.PendingConfig, s.envViewAllowed(ctx, identity, &item, cap))
+		item.AppliedConfig, item.PendingConfig = s.redactAgentConfigsForResponse(item.AppliedConfig, item.PendingConfig, s.envViewAllowed(ctx, identity, &item, cap))
 		agents = append(agents, AgentWithCapabilities{Agent: item, Cap: cap})
 	}
 	capsDone()

@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
 import { setPreferredTimeZone } from '../../utils/time.js';
 import { getPublicSettings, invalidatePublicSettings } from '../../client/server-feature-flags.js';
+import {
+  ADMIN_MANAGED_BROKERS_FLAG,
+  CUSTOM_DEFAULT_USER_ROLE_FLAG,
+  resetServerFlagStateForTests,
+  setFeatureFlag,
+} from '../../utils/feature-flags.js';
 import { requestUrl } from '../../client/__fixtures__/request-url.js';
 import type { ScionPageAdminServerConfig } from './admin-server-config.js';
 import {
@@ -11,6 +17,12 @@ import {
   valueAtPath,
   type PayloadScope,
 } from './__fixtures__/settings-registry.js';
+import { showConfirm } from '../shared/confirm-dialog.js';
+
+// A runtime type switch that clears fields asks first; the tests accept.
+vi.mock('../shared/confirm-dialog.js', () => ({
+  showConfirm: vi.fn(() => Promise.resolve(true)),
+}));
 
 // ── Shared mock data builders ──
 
@@ -115,6 +127,9 @@ const SCHEMA_RESPONSE = {
     agent_secrets: {
       koanf_paths: ['agent_secrets.user_scope_only'],
     },
+    broker_policy: {
+      koanf_paths: ['broker_policy.admin_managed_only'],
+    },
     gcp_iam: {
       koanf_paths: ['server.hub.gcp_iam_check_mode', 'server.hub.gcp_iam_deny_unknown_policy'],
     },
@@ -130,7 +145,8 @@ function createFetchHandler(
       body: unknown;
     };
     messagingResponse?: Record<string, unknown>;
-    checkUpdatesResponse?: Record<string, unknown>;
+    /** update-status body; null answers 403, undefined uses a default. */
+    updateStatusResponse?: Record<string, unknown> | null;
     onOperationRun?: (path: string, body: unknown) => void;
   }
 ) {
@@ -198,12 +214,20 @@ function createFetchHandler(
       );
     }
 
-    if (path.includes('/api/v1/admin/maintenance/check-updates')) {
+    if (path.includes('/api/v1/admin/maintenance/update-status')) {
+      if (opts?.updateStatusResponse === null) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: 'forbidden', message: 'forbidden' } }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      }
       return Promise.resolve(
-        new Response(
-          JSON.stringify(opts?.checkUpdatesResponse ?? { tier: 'source', update_available: false }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        )
+        new Response(JSON.stringify(opts?.updateStatusResponse ?? makeUpdateStatus()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
       );
     }
 
@@ -244,6 +268,20 @@ function createFetchHandler(
   };
 }
 
+/** A minimal GET /api/v1/admin/maintenance/update-status body. */
+function makeUpdateStatus(version = 'nightly-20261101', channel = 'nightly') {
+  return {
+    current: { version, channel, commit: 'abc123', isGitBuild: false },
+    mode: { effective: 'release', repoConfigured: false },
+    channel: { effective: channel, configured: channel, source: 'config' },
+    pin: 'latest',
+    installer: { strategy: 'symlink', supported: true },
+    updatePolicy: 'notify',
+    pendingUpdate: null,
+    lastUpdate: null,
+  };
+}
+
 // Import the component module once so the custom element is only registered once.
 
 async function createComponent(
@@ -258,6 +296,28 @@ async function createComponent(
   await new Promise((resolve) => setTimeout(resolve, 200));
   await el.updateComplete;
   return el;
+}
+
+/**
+ * Changes one agent default so a DB-tier save has a dirty section to send:
+ * the page sends only the sections changed since load (ptone/scion#3922),
+ * so an untouched form sends no PUT. Tests about the save response use this
+ * to get a PUT; tests about which keys are sent assert on the other
+ * sections.
+ */
+async function markDirty(el: HTMLElement): Promise<void> {
+  (el as any).defaultMaxTurns = ((el as any).defaultMaxTurns || 0) + 7;
+  await (el as any).updateComplete;
+}
+
+/**
+ * Sends the full Layer-1 payload the form builds, as before section-level
+ * saves: clears the load baseline, so a DB-tier save does not filter to the
+ * changed sections. For tests of the payload builders and of the save
+ * response; the section filter has its own tests.
+ */
+function withoutSectionFilter(el: HTMLElement): void {
+  (el as any).layer1Baseline = null;
 }
 
 function shadowText(el: HTMLElement): string {
@@ -293,7 +353,8 @@ describe('scion-page-admin-server-config', () => {
   it('renders without errors', async () => {
     element = await createComponent(createFetchHandler(makeBaseConfig()));
     expect(element.shadowRoot).toBeTruthy();
-    expect(shadowText(element)).toContain('0.1.0-test');
+    // The version line shows update-status's version (default mock).
+    expect(shadowText(element)).toContain('nightly-20261101');
   });
 
   it('calls the config API on connect', async () => {
@@ -440,6 +501,8 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      withoutSectionFilter(element);
+
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
       expect(saveBtn).not.toBeNull();
@@ -478,6 +541,8 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
+
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
       (saveBtn as HTMLElement).click();
@@ -514,6 +579,7 @@ describe('scion-page-admin-server-config', () => {
       const before = settingsCalls();
 
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
+      withoutSectionFilter(element);
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
       (saveBtn as HTMLElement).click();
       await new Promise((resolve) => setTimeout(resolve, 300));
@@ -637,6 +703,8 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
+
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
       (saveBtn as HTMLElement).click();
@@ -697,6 +765,7 @@ describe('scion-page-admin-server-config', () => {
       );
       mutate(element as any);
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
+      withoutSectionFilter(element);
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
       (saveBtn as HTMLElement).click();
       await new Promise((resolve) => setTimeout(resolve, 300));
@@ -765,6 +834,31 @@ describe('scion-page-admin-server-config', () => {
       expect(server.storage).toEqual({ bucket: 'my-bucket' });
       expect(server).not.toHaveProperty('broker');
       expect(payload).not.toHaveProperty('active_profile');
+    });
+
+    it('loads and saves the idle auto-suspend settings next to auto_suspend_stalled (ptone/scion#7826)', async () => {
+      const config = makeBaseConfig();
+      const hub = (config.server as Record<string, Record<string, unknown>>).hub;
+      hub.auto_suspend_idle = true;
+      hub.idle_suspend_after = '20m';
+      const payload = await capturePut(config, (el) => {
+        expect(el.hubAutoSuspendIdle).toBe(true);
+        expect(el.hubIdleSuspendAfter).toBe('20m');
+        el.hubIdleSuspendAfter = '45m';
+      });
+      const savedHub = (payload.server as Record<string, Record<string, unknown>>).hub;
+      expect(savedHub.auto_suspend_idle).toBe(true);
+      expect(savedHub.idle_suspend_after).toBe('45m');
+
+      const text = (id: string): string =>
+        (element.shadowRoot?.querySelector(`[data-testid="${id}"]`)?.textContent ?? '').replace(
+          /\s+/g,
+          ' '
+        );
+      expect(text('idle-suspend-after-hint')).toContain('Minimum 5m');
+      expect(text('auto-suspend-idle-hint')).toContain('lifecycle.idle_suspend');
+      expect(text('auto-suspend-idle-hint')).not.toContain('Not yet safe for production');
+      expect(text('auto-suspend-idle-hint')).toContain('completed or abandoned');
     });
 
     it('auto_provide shows as on when GET omits it', async () => {
@@ -1116,6 +1210,7 @@ describe('scion-page-admin-server-config', () => {
       el.autoExposePortsEnabled = false;
       el.enforceBrokerQuotas = false;
       el.agentSecretsUserScopeOnly = false;
+      withoutSectionFilter(element);
       const saveBtn = queryAll(element, 'sl-button[variant="primary"]').find(
         (b) => b.textContent?.trim() === 'Save & Reload'
       );
@@ -1173,6 +1268,7 @@ describe('scion-page-admin-server-config', () => {
           })
         );
         expect(shadowText(element)).toContain('ptone/scion#3067');
+        await markDirty(element);
         const buttons = queryAll(element, 'sl-button[variant="primary"]');
         (buttons.find((b) => b.textContent?.trim() === 'Save & Reload') as HTMLElement).click();
         await new Promise((resolve) => setTimeout(resolve, 300));
@@ -1195,6 +1291,7 @@ describe('scion-page-admin-server-config', () => {
             }),
           })
         );
+        await markDirty(element);
         const buttons = queryAll(element, 'sl-button[variant="primary"]');
         (buttons.find((b) => b.textContent?.trim() === 'Save & Reload') as HTMLElement).click();
         await new Promise((resolve) => setTimeout(resolve, 300));
@@ -1484,6 +1581,8 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
+
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
       (saveBtn as HTMLElement).click();
@@ -1495,6 +1594,82 @@ describe('scion-page-admin-server-config', () => {
       const errText = errorsEl!.textContent ?? '';
       expect(errText).toContain('invalid email format');
       expect(errText).toContain('admin_emails');
+    });
+
+    it('422 validation_error entries render inline errors (ptone/scion#4450)', async () => {
+      const config = makeBaseConfig({ settings_tier: 'db' });
+
+      element = await createComponent(
+        createFetchHandler(config, {
+          putHandler: () => ({
+            status: 422,
+            body: {
+              error: {
+                code: 'validation_error',
+                message: 'server.hub.admin_emails: invalid email format',
+                details: {
+                  field: 'server.hub.admin_emails',
+                  errors: [
+                    {
+                      section: 'access',
+                      field: 'server.hub.admin_emails',
+                      path: '/admin_emails',
+                      message: 'invalid email format',
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+        })
+      );
+
+      await markDirty(element);
+
+      const buttons = queryAll(element, 'sl-button[variant="primary"]');
+      const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
+      (saveBtn as HTMLElement).click();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await (element as any).updateComplete;
+
+      const errorsEl = query(element, '.validation-errors');
+      expect(errorsEl).not.toBeNull();
+      const errText = errorsEl!.textContent ?? '';
+      expect(errText).toContain('invalid email format');
+      expect(errText).toContain('admin_emails');
+    });
+
+    it('a nested 409 revision_conflict renders the conflict banner', async () => {
+      const config = makeBaseConfig({ settings_tier: 'db' });
+
+      element = await createComponent(
+        createFetchHandler(config, {
+          putHandler: () => ({
+            status: 409,
+            body: {
+              error: {
+                code: 'revision_conflict',
+                message: 'One or more sections have been modified since the expected revision.',
+                details: {
+                  conflicted: [{ section: 'access', expected_revision: 3, current_revision: 5 }],
+                },
+              },
+            },
+          }),
+        })
+      );
+
+      await markDirty(element);
+
+      const buttons = queryAll(element, 'sl-button[variant="primary"]');
+      const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
+      (saveBtn as HTMLElement).click();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await (element as any).updateComplete;
+
+      const bannerEl = query(element, '.conflict-banner');
+      expect(bannerEl).not.toBeNull();
+      expect(bannerEl!.textContent ?? '').toContain('access');
     });
 
     it('409 revision_conflict renders conflict banner with Reload button', async () => {
@@ -1512,6 +1687,8 @@ describe('scion-page-admin-server-config', () => {
           }),
         })
       );
+
+      await markDirty(element);
 
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
@@ -1550,6 +1727,8 @@ describe('scion-page-admin-server-config', () => {
           }),
         })
       );
+
+      await markDirty(element);
 
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
@@ -1592,6 +1771,8 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
+
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
       (saveBtn as HTMLElement).click();
@@ -1617,6 +1798,8 @@ describe('scion-page-admin-server-config', () => {
           }),
         })
       );
+
+      await markDirty(element);
 
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
@@ -1653,6 +1836,8 @@ describe('scion-page-admin-server-config', () => {
           }),
         })
       );
+
+      await markDirty(element);
 
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
@@ -1692,6 +1877,8 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
+
       const buttons = queryAll(element, 'sl-button[variant="primary"]');
       const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
       (saveBtn as HTMLElement).click();
@@ -1720,6 +1907,7 @@ describe('scion-page-admin-server-config', () => {
           })
         );
 
+        await markDirty(element);
         const buttons = queryAll(element, 'sl-button[variant="primary"]');
         const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
         (saveBtn as HTMLElement).click();
@@ -2425,6 +2613,166 @@ describe('scion-page-admin-server-config', () => {
     });
   });
 
+  // ── Custom Default User Role (hub.custom_default_user_role) ──
+
+  describe('Custom Default User Role', () => {
+    afterEach(() => {
+      delete window.__SCION_FEATURES__;
+      resetServerFlagStateForTests();
+    });
+
+    function defaultRoleOptions(el: HTMLElement): Element[] {
+      const select = query(el, 'sl-select.default-user-role-select');
+      return select ? Array.from(select.querySelectorAll('sl-option')) : [];
+    }
+
+    it('shows only Member and Viewer when experiment is off even if eligible roles are present', async () => {
+      setFeatureFlag(CUSTOM_DEFAULT_USER_ROLE_FLAG, false);
+      const config = makeBaseConfig({
+        eligible_default_roles: [
+          { id: 'r-1', name: 'contractor', description: 'Limited system access' },
+        ],
+      });
+      element = await createComponent(createFetchHandler(config));
+
+      const values = defaultRoleOptions(element).map((o) => o.getAttribute('value'));
+      expect(values).toEqual(['member', 'viewer']);
+      expect(query(element, '.default-user-role-help')?.textContent).not.toContain(
+        'Custom system roles:'
+      );
+      expect(query(element, 'sl-alert.default-user-role-warning')).toBeNull();
+    });
+
+    it('populates eligible custom roles and updates help text when experiment is on', async () => {
+      setFeatureFlag(CUSTOM_DEFAULT_USER_ROLE_FLAG, true);
+      const config = makeBaseConfig({
+        settings_tier: 'db',
+        eligible_default_roles: [
+          { id: 'r-1', name: 'contractor', description: 'Limited system access' },
+          { id: 'r-2', name: 'auditor' },
+        ],
+      });
+      let capturedPayload: Record<string, unknown> | null = null;
+      element = await createComponent(
+        createFetchHandler(config, {
+          putHandler: (body) => {
+            capturedPayload = body;
+            return { status: 200, body: { reload: { applied: ['access'] } } };
+          },
+        })
+      );
+
+      const options = defaultRoleOptions(element);
+      expect(options.map((o) => o.getAttribute('value'))).toEqual([
+        'member',
+        'viewer',
+        'contractor',
+        'auditor',
+      ]);
+      expect(options[2].textContent?.replace(/\s+/g, ' ').trim()).toBe(
+        'contractor — Limited system access'
+      );
+      expect(options[3].textContent?.replace(/\s+/g, ' ').trim()).toBe('auditor');
+
+      const help = query(element, '.default-user-role-help')?.textContent ?? '';
+      expect(help).toContain('Custom system roles:');
+      expect(help).toContain('replaces the');
+      expect(help).toContain('hub-member');
+
+      // Selecting a custom role sends it in the PUT payload without read-only view fields.
+      const select = query(element, 'sl-select.default-user-role-select') as HTMLElement & {
+        value: string;
+      };
+      select.value = 'contractor';
+      select.dispatchEvent(new Event('sl-change'));
+      await (element as any).updateComplete;
+
+      const buttons = queryAll(element, 'sl-button[variant="primary"]');
+      const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
+      (saveBtn as HTMLElement).click();
+      await vi.waitFor(() => {
+        expect(capturedPayload).not.toBeNull();
+      });
+
+      const server = capturedPayload!.server as Record<string, unknown> | undefined;
+      const auth = server?.auth as Record<string, unknown> | undefined;
+      expect(auth?.default_user_role).toBe('contractor');
+      expect(capturedPayload!.eligible_default_roles).toBeUndefined();
+      expect(capturedPayload!.default_user_role_warning).toBeUndefined();
+    });
+
+    it('renders warning alert and disabled unavailable option when configured role is missing', async () => {
+      setFeatureFlag(CUSTOM_DEFAULT_USER_ROLE_FLAG, true);
+      const base = makeBaseConfig();
+      const config = {
+        ...base,
+        server: {
+          ...base.server,
+          auth: {
+            ...base.server.auth,
+            default_user_role: 'deleted-role',
+          },
+        },
+        eligible_default_roles: [{ id: 'r-1', name: 'contractor' }],
+        default_user_role_warning: {
+          code: 'role_not_found',
+          configured_role: 'deleted-role',
+          effective_role: 'member',
+          message:
+            'Configured default_user_role "deleted-role" was not found as a system-scope role; falling back to "member".',
+        },
+      };
+      element = await createComponent(createFetchHandler(config));
+
+      const alert = query(element, 'sl-alert.default-user-role-warning');
+      expect(alert).not.toBeNull();
+      expect(alert!.getAttribute('variant')).toBe('warning');
+      expect(alert!.textContent).toContain('Fallback active:');
+      expect(alert!.textContent).toContain('deleted-role');
+
+      const options = defaultRoleOptions(element);
+      const unavailable = options.find((o) => o.getAttribute('value') === 'deleted-role');
+      expect(unavailable).toBeDefined();
+      expect(unavailable!.hasAttribute('disabled')).toBe(true);
+      expect(unavailable!.textContent?.trim()).toContain('deleted-role (unavailable)');
+    });
+
+    it('renders fallback warning even when experiment is off if a custom role is stored', async () => {
+      setFeatureFlag(CUSTOM_DEFAULT_USER_ROLE_FLAG, false);
+      const base = makeBaseConfig();
+      const config = {
+        ...base,
+        server: {
+          ...base.server,
+          auth: {
+            ...base.server.auth,
+            default_user_role: 'contractor',
+          },
+        },
+        default_user_role_warning: {
+          code: 'experiment_disabled',
+          configured_role: 'contractor',
+          effective_role: 'member',
+          message:
+            'Configured default_user_role "contractor" requires experiment hub.custom_default_user_role; falling back to "member".',
+        },
+      };
+      element = await createComponent(createFetchHandler(config));
+
+      const alert = query(element, 'sl-alert.default-user-role-warning');
+      expect(alert).not.toBeNull();
+      expect(alert!.textContent).toContain('hub.custom_default_user_role');
+
+      const options = defaultRoleOptions(element);
+      expect(options.map((o) => o.getAttribute('value'))).toEqual([
+        'member',
+        'viewer',
+        'contractor',
+      ]);
+      expect(options[2].hasAttribute('disabled')).toBe(true);
+    });
+  });
+
   // ── Agent Secrets card (design ptone/scion#2291 §8, §10 test 10) ──
 
   describe('Agent Secrets card', () => {
@@ -2487,6 +2835,7 @@ describe('scion-page-admin-server-config', () => {
         const clickSave = async () => {
           capturedPayload = null;
           const buttons = queryAll(element!, 'sl-button[variant="primary"]');
+          withoutSectionFilter(element!);
           const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
           (saveBtn as HTMLElement).click();
           await new Promise((resolve) => setTimeout(resolve, 300));
@@ -2517,6 +2866,101 @@ describe('scion-page-admin-server-config', () => {
 
       // The switch itself must not render while the field is env-pinned.
       expect(agentSecretsSwitch(element)).toBeUndefined();
+    });
+  });
+
+  // ── Runtime Broker Policy (hub.admin_managed_brokers, ptone/scion#7829) ──
+
+  describe('Runtime Broker Policy (broker_policy.admin_managed_only)', () => {
+    function brokerPolicySwitch(el: HTMLElement): Element | undefined {
+      const switches = queryAll(el, 'sl-switch');
+      return switches.find((s) =>
+        s.textContent?.includes('Require admin-managed Runtime Brokers only')
+      );
+    }
+
+    afterEach(() => {
+      resetServerFlagStateForTests();
+    });
+
+    it('hides section when experiment is off and setting is absent or false', async () => {
+      setFeatureFlag(ADMIN_MANAGED_BROKERS_FLAG, false);
+      element = await createComponent(createFetchHandler(makeBaseConfig()));
+
+      expect(brokerPolicySwitch(element)).toBeUndefined();
+      expect(query(element, '[data-broker-policy-mismatch]')).toBeNull();
+    });
+
+    it('shows mismatch banner when experiment is off and stored value is true', async () => {
+      setFeatureFlag(ADMIN_MANAGED_BROKERS_FLAG, false);
+      const config = makeBaseConfig({ broker_policy: { admin_managed_only: true } });
+      element = await createComponent(createFetchHandler(config));
+
+      expect(brokerPolicySwitch(element)).toBeUndefined();
+      const banner = query(element, '[data-broker-policy-mismatch]');
+      expect(banner).not.toBeNull();
+      expect(banner!.textContent).toContain('broker_policy.admin_managed_only');
+      expect(banner!.textContent).toContain(ADMIN_MANAGED_BROKERS_FLAG);
+    });
+
+    it('renders switch when experiment is on and sends diff-only payload (file and db)', async () => {
+      setFeatureFlag(ADMIN_MANAGED_BROKERS_FLAG, true);
+      for (const settingsTier of ['file', 'db'] as const) {
+        let capturedPayload: Record<string, unknown> | null = null;
+        const config = makeBaseConfig({
+          settings_tier: settingsTier,
+          broker_policy: { admin_managed_only: true },
+        });
+        element = await createComponent(
+          createFetchHandler(config, {
+            putHandler: (body) => {
+              capturedPayload = body;
+              return { status: 200, body: { reload: { applied: [] } } };
+            },
+          })
+        );
+
+        const sw = brokerPolicySwitch(element);
+        expect(sw).not.toBeUndefined();
+        expect(sw!.hasAttribute('checked')).toBe(true);
+
+        const clickSave = async () => {
+          capturedPayload = null;
+          const buttons = queryAll(element!, 'sl-button[variant="primary"]');
+          withoutSectionFilter(element!);
+          const saveBtn = buttons.find((b) => b.textContent?.trim() === 'Save & Reload');
+          (saveBtn as HTMLElement).click();
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          expect(capturedPayload).not.toBeNull();
+        };
+
+        // Untouched: omitted from diff payload.
+        await clickSave();
+        expect(capturedPayload!).not.toHaveProperty('broker_policy');
+
+        // Changed: included in diff payload.
+        (element as any).brokerPolicyAdminManagedOnly = false;
+        await clickSave();
+        expect(capturedPayload!.broker_policy).toEqual({ admin_managed_only: false });
+
+        element.remove();
+        element = null;
+      }
+    });
+
+    it('env-overridden broker_policy.admin_managed_only renders read-only with env badge', async () => {
+      setFeatureFlag(ADMIN_MANAGED_BROKERS_FLAG, true);
+      const config = makeBaseConfig({
+        settings_tier: 'file',
+        broker_policy: { admin_managed_only: true },
+        env_overrides: ['broker_policy.admin_managed_only'],
+      });
+      element = await createComponent(createFetchHandler(config));
+
+      const badges = queryAll(element, '.read-only-badge');
+      const badgeTexts = badges.map((b) => b.textContent ?? '');
+      expect(badgeTexts.some((t) => t.includes('environment variable'))).toBe(true);
+      expect(brokerPolicySwitch(element)).toBeUndefined();
     });
   });
 
@@ -2769,6 +3213,7 @@ describe('scion-page-admin-server-config', () => {
               k8s: { type: 'kubernetes' },
               docker: { type: 'docker', safe_to_evict: false },
               remote: {},
+              plain: {},
             },
             profiles: {
               gke: { runtime: 'k8s' },
@@ -2779,7 +3224,20 @@ describe('scion-page-admin-server-config', () => {
         )
       );
       await (element as any).updateComplete;
-      // the docker runtime card and the profile that uses it
+      const card = (name: string) =>
+        queryAll(element!, '.runtime-card').find(
+          (c) => c.querySelector('strong')?.textContent?.trim() === name
+        ) as HTMLElement;
+      // The untyped runtime with a non-Kubernetes name shows the select,
+      // labelled ignored; so does the profile that uses the docker runtime.
+      expect(card('plain').querySelector('.safe-to-evict-ignored')).not.toBeNull();
+      expect(card('local').querySelector('.safe-to-evict-ignored')).not.toBeNull();
+      // The docker runtime card leaves out the Kubernetes-only fields
+      // (ptone/scion#2649); the Kubernetes runtimes show no ignored label.
+      expect(card('docker').querySelector('sl-select.safe-to-evict')).toBeNull();
+      for (const name of ['k8s', 'remote', 'docker']) {
+        expect(card(name).querySelector('.safe-to-evict-ignored')).toBeNull();
+      }
       expect(queryAll(element, '.safe-to-evict-ignored').length).toBe(2);
     });
 
@@ -2811,190 +3269,91 @@ describe('scion-page-admin-server-config', () => {
     });
   });
 
-  // ── Tier-based maintenance dispatch (fork issue: rebuild-server always used) ──
+  // ── Read-only version line (hub-update-channels Phase 6) ──
+  // The server-config page used to dispatch update-binary / rebuild-server
+  // itself, guessing the tier from check-updates. Updates are managed on the
+  // Maintenance page only; this page shows the version and links there.
 
-  describe('Tier-based maintenance dispatch', () => {
-    it('defaults to source tier and dispatches rebuild-server/run', async () => {
-      let ranPath: string | null = null;
-      let ranBody: unknown = null;
+  describe('Read-only version line and Manage updates link', () => {
+    it('shows the update-status version and effective channel', async () => {
       element = await createComponent(
         createFetchHandler(makeBaseConfig(), {
-          checkUpdatesResponse: { tier: 'source', update_available: true, commits_behind: 2 },
-          onOperationRun: (path, body) => {
-            ranPath = path;
-            ranBody = body;
-          },
+          updateStatusResponse: makeUpdateStatus('v0.3.0-preview.4', 'preview'),
         })
       );
 
-      await (element as any).checkForUpdates();
-      await (element as any).updateComplete;
-      expect((element as any).deploymentTier).toBe('source');
-
-      await (element as any).triggerUpdate();
-      await (element as any).updateComplete;
-
-      expect(ranPath).not.toBeNull();
-      expect(ranPath).toContain('/operations/rebuild-server/run');
-      expect(ranBody).toEqual({ params: {} });
+      const line = query(element, '.version-line');
+      expect(line?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+        'Scion version: v0.3.0-preview.4 (preview)'
+      );
+      expect(vi.mocked(fetch)).toHaveBeenCalledWith(
+        expect.stringContaining('/api/v1/admin/maintenance/update-status'),
+        expect.any(Object)
+      );
     });
 
-    it('sets deploymentTier to binary and dispatches update-binary/run', async () => {
-      let ranPath: string | null = null;
-      let ranBody: unknown = null;
+    it('links to the Maintenance page', async () => {
+      element = await createComponent(createFetchHandler(makeBaseConfig()));
+
+      const link = query(element, 'a.manage-updates-link');
+      expect(link?.getAttribute('href')).toBe('/admin/maintenance');
+      expect(link?.textContent).toContain('Manage updates');
+    });
+
+    it('falls back to the server-config version without a channel when update-status fails', async () => {
       element = await createComponent(
-        createFetchHandler(makeBaseConfig(), {
-          checkUpdatesResponse: {
-            tier: 'binary',
-            update_available: true,
-            current_version: '1.0.0',
-            latest_version: '1.1.0',
-            channel: 'stable',
-          },
-          onOperationRun: (path, body) => {
-            ranPath = path;
-            ranBody = body;
-          },
-        })
+        createFetchHandler(makeBaseConfig(), { updateStatusResponse: null })
       );
 
-      await (element as any).checkForUpdates();
-      await (element as any).updateComplete;
-      expect((element as any).deploymentTier).toBe('binary');
-
-      await (element as any).triggerUpdate();
-      await (element as any).updateComplete;
-
-      expect(ranPath).not.toBeNull();
-      expect(ranPath).toContain('/operations/update-binary/run');
-      // Exactly the checked tag and pin; no asset URLs or current version.
-      expect(ranBody).toEqual({ params: { target_version: '1.1.0', pin: 'latest' } });
+      const line = query(element, '.version-line');
+      expect(line?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Scion version: 0.1.0-test');
+      expect(query(element, 'a.manage-updates-link')).not.toBeNull();
     });
 
-    it('does not post update-binary when the check gave no tag or channel', async () => {
+    // A 200 with a partial body is not trusted (fallback, no channel); an
+    // empty effective channel renders the version without "()".
+    it.each([
+      [
+        'no channel object',
+        { ...makeUpdateStatus('v0.3.0-preview.4', 'preview'), channel: undefined },
+        'Scion version: 0.1.0-test',
+      ],
+      ['an empty effective channel', makeUpdateStatus('v0.3.0', ''), 'Scion version: v0.3.0'],
+    ])('renders the line for a 200 with %s', async (_name, body, expected) => {
+      element = await createComponent(
+        createFetchHandler(makeBaseConfig(), { updateStatusResponse: body })
+      );
+
+      const line = query(element, '.version-line');
+      expect(line?.textContent?.replace(/\s+/g, ' ').trim()).toBe(expected);
+      expect(line?.textContent).not.toContain('(');
+    });
+
+    it('has no update controls and never checks for updates or runs an operation', async () => {
       let ran = false;
       element = await createComponent(
         createFetchHandler(makeBaseConfig(), {
-          checkUpdatesResponse: { tier: 'binary', update_available: true },
           onOperationRun: () => {
             ran = true;
           },
         })
       );
 
-      await (element as any).checkForUpdates();
-      await (element as any).triggerUpdate();
-
+      const text = shadowText(element);
+      expect(text).not.toContain('Check for Updates');
+      expect(text).not.toContain('Update Now');
+      expect(text).not.toContain('Update & Restart');
+      expect(query(element, '.update-banner')).toBeNull();
+      const urls = vi
+        .mocked(fetch)
+        .mock.calls.map(([input]) =>
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        );
+      expect(urls.some((u) => u.includes('/maintenance/check-updates'))).toBe(false);
+      expect(urls.some((u) => u.includes('/maintenance/operations/'))).toBe(false);
       expect(ran).toBe(false);
-      expect((element as any).updateCheckError).toContain('Run Check for Updates first');
-      expect((element as any).updateRunning).toBe(false);
-    });
-
-    it('posts latest:<channel> for update-binary when the check has no tag', async () => {
-      let ranBody: unknown = null;
-      element = await createComponent(
-        createFetchHandler(makeBaseConfig(), {
-          checkUpdatesResponse: { tier: 'binary', update_available: false, channel: 'nightly' },
-          onOperationRun: (_path, body) => {
-            ranBody = body;
-          },
-        })
-      );
-
-      await (element as any).checkForUpdates();
-      await (element as any).triggerUpdate();
-
-      expect(ranBody).toEqual({ params: { target_version: 'latest:nightly', pin: 'latest' } });
-    });
-
-    it('renders binary-tier version info in the update banner', async () => {
-      element = await createComponent(
-        createFetchHandler(makeBaseConfig(), {
-          checkUpdatesResponse: {
-            tier: 'binary',
-            update_available: true,
-            current_version: '1.0.0',
-            latest_version: '1.1.0',
-            channel: 'stable',
-            release_url: 'https://example.com/releases/1.1.0',
-          },
-        })
-      );
-
-      await (element as any).checkForUpdates();
-      await (element as any).updateComplete;
-
-      const text = shadowText(element);
-      expect(text).toContain('1.0.0');
-      expect(text).toContain('1.1.0');
-      expect(text).toContain('stable');
-    });
-
-    it('omits the commit count in the source-tier banner when commits_behind is missing', async () => {
-      element = await createComponent(
-        createFetchHandler(makeBaseConfig(), {
-          checkUpdatesResponse: { tier: 'source', update_available: true },
-        })
-      );
-
-      await (element as any).checkForUpdates();
-      await (element as any).updateComplete;
-
-      const text = shadowText(element);
-      expect(text).toContain('Update');
-      expect(text).not.toContain('undefined');
-      expect(text).not.toMatch(/new\s+commit/);
-    });
-
-    it('renders the commit count in the source-tier banner when commits_behind is set', async () => {
-      element = await createComponent(
-        createFetchHandler(makeBaseConfig(), {
-          checkUpdatesResponse: { tier: 'source', update_available: true, commits_behind: 3 },
-        })
-      );
-
-      await (element as any).checkForUpdates();
-      await (element as any).updateComplete;
-
-      expect(shadowText(element)).toMatch(/3\s+new\s+commits/);
-    });
-
-    it('shows binary-tier confirm dialog text', async () => {
-      element = await createComponent(
-        createFetchHandler(makeBaseConfig(), {
-          checkUpdatesResponse: {
-            tier: 'binary',
-            update_available: true,
-            current_version: '1.0.0',
-            latest_version: '1.1.0',
-            channel: 'stable',
-          },
-        })
-      );
-
-      await (element as any).checkForUpdates();
-      (element as any).showUpdateConfirm = true;
-      await (element as any).updateComplete;
-
-      const text = shadowText(element);
-      expect(text).toContain('download the latest release binary');
-      expect(text).not.toContain('pull the latest code');
-    });
-
-    it('shows source-tier confirm dialog text', async () => {
-      element = await createComponent(
-        createFetchHandler(makeBaseConfig(), {
-          checkUpdatesResponse: { tier: 'source', update_available: true, commits_behind: 3 },
-        })
-      );
-
-      await (element as any).checkForUpdates();
-      (element as any).showUpdateConfirm = true;
-      await (element as any).updateComplete;
-
-      const text = shadowText(element);
-      expect(text).toContain('pull the latest code');
-      expect(text).not.toContain('download the latest release binary');
+      expect((element as any).checkForUpdates).toBeUndefined();
+      expect((element as any).triggerUpdate).toBeUndefined();
     });
   });
 
@@ -3231,8 +3590,13 @@ describe('scion-page-admin-server-config', () => {
             s.querySelector('sl-option[value="cloudrun-instances"]')
           ) as HTMLElement & { value: string };
           expect(typeSelect).toBeDefined();
+          vi.mocked(showConfirm).mockClear();
           typeSelect.value = to;
           typeSelect.dispatchEvent(new Event('sl-change'));
+          // The switch clears the loaded block, so it is confirmed first.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          expect(showConfirm).toHaveBeenCalledTimes(1);
+          expect(vi.mocked(showConfirm).mock.calls[0][0]).toContain(fromBlock);
           await (element as any).updateComplete;
 
           const { project, location } = cloudRunInputs(element);
@@ -3247,7 +3611,9 @@ describe('scion-page-admin-server-config', () => {
           expect(capturedPayload).not.toBeNull();
           const crun = capturedPayload!.runtimes.crun;
           expect(crun.type).toBe(to);
-          expect(fromBlock in crun).toBe(false);
+          // A key removed from a loaded entry is sent as null, so the hub
+          // clears it (ptone/scion#6580).
+          expect(crun[fromBlock]).toBeNull();
           expect(crun[toBlock]).toEqual(toFields);
           expect(crun.env).toEqual({ FOO: 'bar' });
           expect(crun.sync).toBe('tar');
@@ -3295,7 +3661,7 @@ describe('scion-page-admin-server-config', () => {
           expect(capturedPayload).not.toBeNull();
           const crun = capturedPayload!.runtimes.crun;
           expect(crun.type).toBe(type);
-          expect(block in crun).toBe(false);
+          expect(crun[block]).toBeNull();
           expect(crun.env).toEqual({ FOO: 'bar' });
         });
 
@@ -3311,17 +3677,1130 @@ describe('scion-page-admin-server-config', () => {
           expect(typeSelect).toBeDefined();
           typeSelect.value = 'docker';
           typeSelect.dispatchEvent(new Event('sl-change'));
+          await new Promise((resolve) => setTimeout(resolve, 0));
           await saveAndCapture(element);
 
           expect(capturedPayload).not.toBeNull();
           const crun = capturedPayload!.runtimes.crun;
           expect(crun.type).toBe('docker');
-          expect('cloudrun' in crun).toBe(false);
-          expect('cloudrun_instances' in crun).toBe(false);
+          // The loaded block is sent as null; the other was never set.
+          expect(crun[block]).toBeNull();
+          const other = block === 'cloudrun' ? 'cloudrun_instances' : 'cloudrun';
+          expect(other in crun).toBe(false);
           expect(crun.env).toEqual({ FOO: 'bar' });
         });
       }
     }
+  });
+
+  describe('runtime keys and resource quantities (ptone/scion#6580, ptone/scion#6581)', () => {
+    const k8sRuntime = {
+      type: 'kubernetes',
+      namespace: 'agents',
+      node_selector: { 'scion.dev/pool': 'agents' },
+      tolerations: [
+        { key: 'scion.dev/pool', operator: 'Equal', value: 'agents', effect: 'NoSchedule' },
+      ],
+      kubernetes_service_account_mappings: { 'sa@example.iam.gserviceaccount.com': 'agent-ksa' },
+    };
+
+    async function clickSave(el: HTMLElement): Promise<void> {
+      await (el as any).updateComplete;
+      const saveBtn = queryAll(el, 'sl-button[variant="primary"]').find(
+        (b) => b.textContent?.trim() === 'Save & Reload'
+      ) as HTMLElement;
+      saveBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+
+    // Shoelace is not loaded in these tests, so read the disabled attribute
+    // Lit's ?disabled binding sets.
+    function saveDisabled(el: HTMLElement): boolean {
+      const btn = queryAll(el, 'sl-button[variant="primary"]').find(
+        (b) => b.textContent?.trim() === 'Save & Reload'
+      ) as HTMLElement;
+      return btn.hasAttribute('disabled');
+    }
+
+    function inputByLabel(el: HTMLElement, label: string): HTMLElement & { value: string } {
+      const field = queryAll(el, '.runtime-card .form-field').find(
+        (f) => f.querySelector('label')?.textContent?.trim() === label
+      );
+      return field?.querySelector('sl-input') as HTMLElement & { value: string };
+    }
+
+    for (const [mode, tier] of [
+      ['file', {}],
+      ['db', { settings_tier: 'db' }],
+    ] as const) {
+      it(`${mode} mode: a save keeps unrendered keys and sends null for a cleared field`, async () => {
+        let captured: Record<string, any> | null = null;
+        element = await createComponent(
+          createFetchHandler(makeBaseConfig({ ...tier, runtimes: { gke: k8sRuntime } }), {
+            schemaResponse: {
+              sections: { ...SCHEMA_RESPONSE.sections, runtimes: { koanf_paths: ['runtimes'] } },
+            },
+            putHandler: (body) => {
+              if ('runtimes' in body) captured = body;
+              return { status: 200, body: { reload: { applied: [] } } };
+            },
+          })
+        );
+        const ns = inputByLabel(element, 'Namespace');
+        expect(ns.getAttribute('value')).toBe('agents');
+        ns.value = '';
+        ns.dispatchEvent(new Event('sl-input'));
+        await clickSave(element);
+
+        expect(captured).not.toBeNull();
+        const gke = captured!.runtimes.gke;
+        expect(gke.namespace).toBeNull();
+        expect(gke.type).toBe('kubernetes');
+        expect(gke.node_selector).toEqual(k8sRuntime.node_selector);
+        expect(gke.tolerations).toEqual(k8sRuntime.tolerations);
+        expect(gke.kubernetes_service_account_mappings).toEqual(
+          k8sRuntime.kubernetes_service_account_mappings
+        );
+      });
+    }
+
+    it('a removed runtime is left out of the payload', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await createComponent(
+        createFetchHandler(
+          makeBaseConfig({ runtimes: { gke: k8sRuntime, local: { type: 'docker' } } }),
+          {
+            putHandler: (body) => {
+              if ('runtimes' in body) captured = body;
+              return { status: 200, body: { reload: { applied: [] } } };
+            },
+          }
+        )
+      );
+      const removeBtn = queryAll(
+        element,
+        '.runtime-card sl-button[variant="danger"]'
+      )[1] as HTMLElement;
+      removeBtn.click();
+      await clickSave(element);
+      expect(Object.keys(captured!.runtimes)).toEqual(['gke']);
+    });
+
+    it('cancelling a type switch that clears fields keeps the runtime as it was', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await createComponent(
+        createFetchHandler(makeBaseConfig({ runtimes: { gke: k8sRuntime } }), {
+          putHandler: (body) => {
+            if ('runtimes' in body) captured = body;
+            return { status: 200, body: { reload: { applied: [] } } };
+          },
+        })
+      );
+      vi.mocked(showConfirm).mockClear();
+      vi.mocked(showConfirm).mockResolvedValueOnce(false);
+      const typeSelect = queryAll(element, 'sl-select').find((s) =>
+        s.querySelector('sl-option[value="cloudrun-instances"]')
+      ) as HTMLElement & { value: string };
+      typeSelect.value = 'cloudrun';
+      typeSelect.dispatchEvent(new Event('sl-change'));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(showConfirm).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(showConfirm).mock.calls[0][0]).toContain('namespace');
+      await (element as any).updateComplete;
+      expect(typeSelect.value).toBe('kubernetes');
+      await clickSave(element);
+      expect(captured!.runtimes.gke.type).toBe('kubernetes');
+      expect(captured!.runtimes.gke.namespace).toBe('agents');
+    });
+
+    it('a type switch that clears nothing does not ask', async () => {
+      element = await createComponent(
+        createFetchHandler(makeBaseConfig({ runtimes: { d: { type: 'docker' } } }))
+      );
+      vi.mocked(showConfirm).mockClear();
+      const typeSelect = queryAll(element, 'sl-select').find((s) =>
+        s.querySelector('sl-option[value="cloudrun-instances"]')
+      ) as HTMLElement & { value: string };
+      typeSelect.value = 'kubernetes';
+      typeSelect.dispatchEvent(new Event('sl-change'));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(showConfirm).not.toHaveBeenCalled();
+    });
+
+    function profileConfig(memory: string) {
+      return makeBaseConfig({
+        runtimes: { gke: { type: 'kubernetes' } },
+        profiles: { gke: { runtime: 'gke', resources: { limits: { memory } } } },
+      });
+    }
+
+    it('a unitless memory value below 1Mi is an error that blocks Save', async () => {
+      element = await createComponent(createFetchHandler(profileConfig('16')));
+      await (element as any).updateComplete;
+      const err = query(
+        element,
+        '[data-quantity-error="profiles.gke.resources.limits.memory"]'
+      ) as HTMLElement | null;
+      expect(err).not.toBeNull();
+      expect(err!.textContent).toContain('16 bytes');
+      expect(err!.textContent).toContain('16Gi');
+      expect(saveDisabled(element)).toBe(true);
+      expect(query(element, '.resource-quantity-blocked')).not.toBeNull();
+    });
+
+    it('fixing the value enables Save again', async () => {
+      element = await createComponent(createFetchHandler(profileConfig('16')));
+      const input = query(element, 'sl-input[placeholder="e.g. 4Gi"]') as HTMLElement & {
+        value: string;
+      };
+      input.value = '16Gi';
+      input.dispatchEvent(new Event('sl-input'));
+      await (element as any).updateComplete;
+      expect(query(element, '[data-quantity-error]')).toBeNull();
+      expect(saveDisabled(element)).toBe(false);
+    });
+
+    it('a unitless byte count is a warning that allows Save', async () => {
+      element = await createComponent(createFetchHandler(profileConfig('2147483648')));
+      await (element as any).updateComplete;
+      const warn = query(
+        element,
+        '[data-quantity-warning="profiles.gke.resources.limits.memory"]'
+      ) as HTMLElement | null;
+      expect(warn).not.toBeNull();
+      expect(warn!.textContent).toContain('2Gi');
+      expect(saveDisabled(element)).toBe(false);
+    });
+
+    it('default resources are checked too', async () => {
+      element = await createComponent(
+        createFetchHandler(makeBaseConfig({ default_resources: { requests: { memory: '512Ki' } } }))
+      );
+      await (element as any).updateComplete;
+      expect(
+        query(element, '[data-quantity-error="default_resources.requests.memory"]')
+      ).not.toBeNull();
+      expect(saveDisabled(element)).toBe(true);
+    });
+
+    it('shows the warnings a save returns', async () => {
+      element = await createComponent(
+        createFetchHandler(makeBaseConfig({ runtimes: { gke: k8sRuntime } }), {
+          putHandler: () => ({
+            status: 200,
+            body: {
+              reload: { applied: [] },
+              warnings: ['runtimes.gke.resources is not a runtime setting and has no effect'],
+            },
+          }),
+        })
+      );
+      await clickSave(element);
+      await (element as any).updateComplete;
+      const notice = query(element, '.save-warnings-notice');
+      expect(notice).not.toBeNull();
+      expect(notice!.textContent).toContain('runtimes.gke.resources');
+    });
+  });
+
+  describe('Kubernetes placement and identity fields (ptone/scion#6580)', () => {
+    const k8s = {
+      type: 'kubernetes',
+      namespace: 'agents',
+      node_selector: { 'scion.dev/pool': 'agents' },
+      tolerations: [
+        { key: 'scion.dev/pool', operator: 'Equal', value: 'agents', effect: 'NoSchedule' },
+      ],
+      kubernetes_service_account_mappings: { 'sa@p.iam.gserviceaccount.com': 'agent-ksa' },
+    };
+
+    async function save(el: HTMLElement): Promise<void> {
+      await (el as any).updateComplete;
+      withoutSectionFilter(el);
+      const btn = queryAll(el, 'sl-button[variant="primary"]').find(
+        (b) => b.textContent?.trim() === 'Save & Reload'
+      ) as HTMLElement;
+      btn.click();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+
+    function saveDisabled(el: HTMLElement): boolean {
+      const btn = queryAll(el, 'sl-button[variant="primary"]').find(
+        (b) => b.textContent?.trim() === 'Save & Reload'
+      ) as HTMLElement;
+      return btn.hasAttribute('disabled');
+    }
+
+    function load(runtimes: Record<string, unknown>, onPut?: (b: Record<string, any>) => void) {
+      return createComponent(
+        createFetchHandler(makeBaseConfig({ runtimes }), {
+          putHandler: (body) => {
+            if ('runtimes' in body && onPut) onPut(body as Record<string, any>);
+            return { status: 200, body: { reload: { applied: [] } } };
+          },
+        })
+      );
+    }
+
+    it('renders only for Kubernetes runtimes, with the stored values', async () => {
+      element = await load({ gke: k8s, local: { type: 'docker' } });
+      await (element as any).updateComplete;
+      const sections = queryAll(element, 'details.k8s-placement');
+      expect(sections.length).toBe(1);
+      expect(sections[0].hasAttribute('open')).toBe(true);
+      const keys = queryAll(element, '[data-k8s-field="node_selector"] sl-input.k8s-key');
+      expect(keys.map((k) => k.getAttribute('value'))).toEqual(['scion.dev/pool']);
+      const gsa = queryAll(
+        element,
+        '[data-k8s-field="kubernetes_service_account_mappings"] sl-input.k8s-key'
+      );
+      expect(gsa.map((k) => k.getAttribute('value'))).toEqual(['sa@p.iam.gserviceaccount.com']);
+      expect(queryAll(element, 'sl-input.tol-key').map((k) => k.getAttribute('value'))).toEqual([
+        'scion.dev/pool',
+      ]);
+    });
+
+    it('editing rows updates the payload; removing the last row sends null', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load({ gke: k8s }, (b) => (captured = b));
+      const value = query(
+        element,
+        '[data-k8s-field="node_selector"] sl-input.k8s-value'
+      ) as HTMLElement & { value: string };
+      value.value = 'batch';
+      value.dispatchEvent(new Event('sl-input'));
+      (query(element, '[data-k8s-field="node_selector"] sl-button.k8s-add') as HTMLElement).click();
+      await (element as any).updateComplete;
+      const keys = queryAll(
+        element,
+        '[data-k8s-field="node_selector"] sl-input.k8s-key'
+      ) as (HTMLElement & {
+        value: string;
+      })[];
+      const values = queryAll(
+        element,
+        '[data-k8s-field="node_selector"] sl-input.k8s-value'
+      ) as (HTMLElement & {
+        value: string;
+      })[];
+      keys[1].value = 'zone';
+      keys[1].dispatchEvent(new Event('sl-input'));
+      values[1].value = 'us-west2';
+      values[1].dispatchEvent(new Event('sl-input'));
+      const rm = query(
+        element,
+        '[data-k8s-field="kubernetes_service_account_mappings"] sl-icon-button.k8s-remove'
+      ) as HTMLElement;
+      rm.click();
+      await save(element);
+      expect(captured!.runtimes.gke.node_selector).toEqual({
+        'scion.dev/pool': 'batch',
+        zone: 'us-west2',
+      });
+      expect(captured!.runtimes.gke.kubernetes_service_account_mappings).toBeNull();
+      expect(captured!.runtimes.gke.tolerations).toEqual(k8s.tolerations);
+    });
+
+    it('a toleration can be added and the runtime class set', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load({ gke: { type: 'kubernetes' } }, (b) => (captured = b));
+      (query(element, '[data-k8s-field="tolerations"] sl-button.k8s-add') as HTMLElement).click();
+      await (element as any).updateComplete;
+      const op = query(element, 'sl-select.tol-operator') as HTMLElement & { value: string };
+      op.value = 'Exists';
+      op.dispatchEvent(new Event('sl-change'));
+      const cls = query(element, 'sl-input.k8s-runtime_class_name') as HTMLElement & {
+        value: string;
+      };
+      cls.value = 'gvisor';
+      cls.dispatchEvent(new Event('sl-input'));
+      await save(element);
+      expect(captured!.runtimes.gke.tolerations).toEqual([{ operator: 'Exists' }]);
+      expect(captured!.runtimes.gke.runtime_class_name).toBe('gvisor');
+    });
+
+    it('an invalid value the form sets blocks Save', async () => {
+      element = await load({ gke: { type: 'kubernetes' } });
+      const cls = query(element, 'sl-input.k8s-runtime_class_name') as HTMLElement & {
+        value: string;
+      };
+      cls.value = 'Not_Valid';
+      cls.dispatchEvent(new Event('sl-input'));
+      await (element as any).updateComplete;
+      expect(
+        query(element, '[data-placement-error="runtimes.gke.runtime_class_name"]')
+      ).not.toBeNull();
+      expect(saveDisabled(element)).toBe(true);
+      expect(query(element, '.placement-blocked')).not.toBeNull();
+    });
+
+    it('a stored invalid value the form does not touch is a warning and Save stays enabled', async () => {
+      element = await load({ gke: { type: 'kubernetes', runtime_class_name: 'Not_Valid' } });
+      await (element as any).updateComplete;
+      expect(
+        query(element, '[data-placement-warning="runtimes.gke.runtime_class_name"]')
+      ).not.toBeNull();
+      expect(query(element, '[data-placement-error]')).toBeNull();
+      expect(saveDisabled(element)).toBe(false);
+    });
+
+    it('a type switch to Cloud Run names the Kubernetes keys it clears', async () => {
+      element = await load({
+        gke: { ...k8s, shared_dir_storage_class: 'rwx-class', shared_dir_size: '10Gi' },
+      });
+      vi.mocked(showConfirm).mockClear();
+      vi.mocked(showConfirm).mockResolvedValueOnce(false);
+      const typeSelect = queryAll(element, 'sl-select').find((s) =>
+        s.querySelector('sl-option[value="cloudrun-instances"]')
+      ) as HTMLElement & { value: string };
+      typeSelect.value = 'cloudrun';
+      typeSelect.dispatchEvent(new Event('sl-change'));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const msg = vi.mocked(showConfirm).mock.calls[0][0] as string;
+      for (const k of [
+        'node_selector',
+        'tolerations',
+        'kubernetes_service_account_mappings',
+        'shared_dir_storage_class',
+        'shared_dir_size',
+      ]) {
+        expect(msg).toContain(k);
+      }
+    });
+
+    // The shared-dir PVC defaults are Kubernetes-only and follow the other
+    // Kubernetes keys: a switch to Cloud Run clears them.
+    for (const [key, value] of [
+      ['shared_dir_storage_class', 'rwx-class'],
+      ['shared_dir_size', '10Gi'],
+    ] as const) {
+      it(`a type switch to Cloud Run clears ${key}`, async () => {
+        let captured: Record<string, any> | null = null;
+        element = await load({ gke: { ...k8s, [key]: value } }, (b) => (captured = b));
+        vi.mocked(showConfirm).mockClear();
+        const typeSelect = queryAll(element, 'sl-select').find((s) =>
+          s.querySelector('sl-option[value="cloudrun-instances"]')
+        ) as HTMLElement & { value: string };
+        typeSelect.value = 'cloudrun';
+        typeSelect.dispatchEvent(new Event('sl-change'));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(showConfirm).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(showConfirm).mock.calls[0][0]).toContain(key);
+        await save(element);
+        expect(captured).not.toBeNull();
+        expect(captured!.runtimes.gke.type).toBe('cloudrun');
+        expect(captured!.runtimes.gke[key] ?? null).toBeNull();
+        expect(JSON.stringify(captured!.runtimes.gke)).not.toContain(value);
+      });
+    }
+  });
+
+  describe('switching a runtime to docker or podman (ptone/scion#2649)', () => {
+    const K8S_ONLY = [
+      'namespace',
+      'gke',
+      'list_all_namespaces',
+      'safe_to_evict',
+      'node_selector',
+      'tolerations',
+      'runtime_class_name',
+      'kubernetes_service_account_mappings',
+      'kubernetes_block_service_account',
+      'priority_class_name',
+      'shared_dir_storage_class',
+      'shared_dir_size',
+    ];
+    // A Kubernetes entry with the shared fields and every Kubernetes-only
+    // field set.
+    const fullK8s = {
+      type: 'kubernetes',
+      host: 'ssh://builder',
+      context: 'build-ctx',
+      sync: 'mutagen',
+      env: { FOO: 'bar' },
+      namespace: 'agents',
+      gke: true,
+      list_all_namespaces: true,
+      safe_to_evict: false,
+      node_selector: { 'scion.dev/pool': 'agents' },
+      tolerations: [
+        { key: 'scion.dev/pool', operator: 'Equal', value: 'agents', effect: 'NoSchedule' },
+      ],
+      runtime_class_name: 'gvisor',
+      kubernetes_service_account_mappings: { 'gsa-ref': 'agent-ksa' },
+      kubernetes_block_service_account: 'default',
+      priority_class_name: 'agents-low',
+      shared_dir_storage_class: 'rwx-class',
+      shared_dir_size: '10Gi',
+    };
+
+    function typeSelectOf(el: HTMLElement): HTMLElement & { value: string } {
+      const sel = queryAll(el, 'sl-select').find((s) =>
+        s.querySelector('sl-option[value="cloudrun-instances"]')
+      );
+      return sel as HTMLElement & { value: string };
+    }
+
+    async function switchType(el: HTMLElement, to: string): Promise<void> {
+      const sel = typeSelectOf(el);
+      sel.value = to;
+      sel.dispatchEvent(new Event('sl-change'));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await (el as any).updateComplete;
+    }
+
+    async function save(el: HTMLElement): Promise<void> {
+      await (el as any).updateComplete;
+      withoutSectionFilter(el);
+      const btn = queryAll(el, 'sl-button[variant="primary"]').find(
+        (b) => b.textContent?.trim() === 'Save & Reload'
+      ) as HTMLElement;
+      btn.click();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+
+    function load(
+      runtimes: Record<string, unknown>,
+      onPut?: (b: Record<string, any>) => void,
+      tier: Record<string, unknown> = {}
+    ) {
+      return createComponent(
+        createFetchHandler(makeBaseConfig({ ...tier, runtimes }), {
+          schemaResponse: {
+            sections: {
+              ...SCHEMA_RESPONSE.sections,
+              runtimes: { koanf_paths: ['runtimes'] },
+            },
+          },
+          putHandler: (body) => {
+            if ('runtimes' in body && onPut) onPut(body as Record<string, any>);
+            return { status: 200, body: { reload: { applied: [] } } };
+          },
+        })
+      );
+    }
+
+    // The Kubernetes-only controls a runtime card renders, by label.
+    function k8sControls(el: HTMLElement): string[] {
+      const found: string[] = [];
+      const card = query(el, '.runtime-card') as HTMLElement;
+      const labels = Array.from(card.querySelectorAll('.form-field > label')).map((l) =>
+        l.textContent?.trim()
+      );
+      const switches = Array.from(card.querySelectorAll('sl-switch')).map((s) =>
+        s.textContent?.trim()
+      );
+      if (labels.includes('Namespace')) found.push('Namespace');
+      if (switches.includes('GKE cluster')) found.push('GKE cluster');
+      if (switches.includes('List all namespaces')) found.push('List all namespaces');
+      if (card.querySelector('sl-select.safe-to-evict')) found.push('Safe to Evict');
+      if (card.querySelector('details.k8s-placement')) found.push('placement');
+      return found;
+    }
+
+    function hostAndContextShown(el: HTMLElement): boolean {
+      const card = query(el, '.runtime-card') as HTMLElement;
+      const labels = Array.from(card.querySelectorAll('.form-field > label')).map((l) =>
+        l.textContent?.trim()
+      );
+      return labels.includes('Host') && labels.includes('Context');
+    }
+
+    for (const to of ['docker', 'podman']) {
+      // Fails without the fix: the base returns only the two Cloud Run blocks.
+      it(`switch keys for ${to}: every Kubernetes-only key, not host or context`, async () => {
+        const { runtimeTypeSwitchKeys } = await import('./admin-server-config.js');
+        const keys = runtimeTypeSwitchKeys(to);
+        for (const k of [...K8S_ONLY, 'cloudrun', 'cloudrun_instances']) {
+          expect(keys).toContain(k);
+        }
+        for (const k of ['host', 'context', 'sync', 'env', 'type']) {
+          expect(keys).not.toContain(k);
+        }
+      });
+    }
+
+    // Guard: passes on the base too. Kubernetes types and no type clear only
+    // the Cloud Run blocks; the Cloud Run switches still clear host and context.
+    it('switch keys keep the Kubernetes, empty-type and Cloud Run branches', async () => {
+      const { runtimeTypeSwitchKeys } = await import('./admin-server-config.js');
+      for (const t of ['kubernetes', 'k8s', 'remote', '']) {
+        expect(runtimeTypeSwitchKeys(t)).toEqual(['cloudrun', 'cloudrun_instances']);
+      }
+      for (const t of ['cloudrun', 'cloudrun-instances']) {
+        const keys = runtimeTypeSwitchKeys(t);
+        for (const k of ['host', 'context', ...K8S_ONLY]) expect(keys).toContain(k);
+      }
+    });
+
+    // Fails without the fix: the base returns [] for a switch to docker.
+    it('runtimeTypeSwitchClears names the Kubernetes-only keys holding a value', async () => {
+      const { runtimeTypeSwitchClears } = await import('./admin-server-config.js');
+      expect([...runtimeTypeSwitchClears(fullK8s, 'docker')].sort()).toEqual([...K8S_ONLY].sort());
+    });
+
+    for (const to of ['docker', 'podman']) {
+      for (const [mode, tier] of [
+        ['file', {}],
+        ['db', { settings_tier: 'db' }],
+      ] as const) {
+        // Fails without the fix: the base asks nothing and sends every
+        // Kubernetes-only key back. The host, context, sync and env checks
+        // are guards that pass on the base too.
+        it(`${mode} mode: kubernetes -> ${to} clears K8s-only keys, keeps host`, async () => {
+          let captured: Record<string, any> | null = null;
+          element = await load({ gke: fullK8s }, (b) => (captured = b), tier);
+          vi.mocked(showConfirm).mockClear();
+          await switchType(element, to);
+          expect(showConfirm).toHaveBeenCalledTimes(1);
+          const msg = vi.mocked(showConfirm).mock.calls[0][0] as string;
+          for (const k of [
+            'namespace',
+            'node_selector',
+            'tolerations',
+            'kubernetes_service_account_mappings',
+            'shared_dir_storage_class',
+          ]) {
+            expect(msg).toContain(k);
+          }
+          expect(msg).not.toContain('host');
+          expect(msg).not.toContain('context');
+          await save(element);
+          expect(captured).not.toBeNull();
+          const sent = captured!.runtimes.gke;
+          expect(sent.type).toBe(to);
+          expect(sent.host).toBe('ssh://builder');
+          expect(sent.context).toBe('build-ctx');
+          expect(sent.sync).toBe('mutagen');
+          expect(sent.env).toEqual({ FOO: 'bar' });
+          for (const k of K8S_ONLY) {
+            expect(sent).toHaveProperty(k, null);
+          }
+          const json = JSON.stringify(sent);
+          for (const stale of ['agents', 'gvisor', 'agent-ksa', 'rwx-class', '10Gi']) {
+            expect(json).not.toContain(stale);
+          }
+        });
+      }
+    }
+
+    // Fails without the fix: the base never asks, so showConfirm is not called.
+    it('cancelling a switch to docker keeps the Kubernetes runtime as it was', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load({ gke: fullK8s }, (b) => (captured = b));
+      vi.mocked(showConfirm).mockClear();
+      vi.mocked(showConfirm).mockResolvedValueOnce(false);
+      await switchType(element, 'docker');
+      expect(showConfirm).toHaveBeenCalledTimes(1);
+      expect(typeSelectOf(element).value).toBe('kubernetes');
+      await save(element);
+      const sent = captured!.runtimes.gke;
+      expect(sent.type).toBe('kubernetes');
+      expect(sent.namespace).toBe('agents');
+      expect(sent.node_selector).toEqual({ 'scion.dev/pool': 'agents' });
+      expect(sent.shared_dir_size).toBe('10Gi');
+    });
+
+    // Fails on the base (the key is never cleared) and with a fix that does
+    // not drop the cached map rows (the stale rows render again).
+    it('kubernetes -> docker -> kubernetes shows no stale node selector rows', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load({ gke: fullK8s }, (b) => (captured = b));
+      await (element as any).updateComplete;
+      const before = queryAll(element, '[data-k8s-field="node_selector"] sl-input.k8s-key');
+      expect(before.map((k) => k.getAttribute('value'))).toEqual(['scion.dev/pool']);
+      await switchType(element, 'docker');
+      await switchType(element, 'kubernetes');
+      const after = queryAll(element, '[data-k8s-field="node_selector"] sl-input.k8s-key');
+      expect(after.map((k) => k.getAttribute('value')).filter((v) => v)).toEqual([]);
+      await save(element);
+      expect(captured!.runtimes.gke.type).toBe('kubernetes');
+      expect(captured!.runtimes.gke).toHaveProperty('node_selector', null);
+    });
+
+    // Guard (passes on the base too): docker -> kubernetes asks nothing and
+    // keeps host and context.
+    it('docker -> kubernetes keeps host and context', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load(
+        { d: { type: 'docker', host: 'ssh://builder', context: 'build-ctx' } },
+        (b) => (captured = b)
+      );
+      vi.mocked(showConfirm).mockClear();
+      await switchType(element, 'kubernetes');
+      expect(showConfirm).not.toHaveBeenCalled();
+      await save(element);
+      expect(captured!.runtimes.d.type).toBe('kubernetes');
+      expect(captured!.runtimes.d.host).toBe('ssh://builder');
+      expect(captured!.runtimes.d.context).toBe('build-ctx');
+    });
+
+    for (const t of ['docker', 'podman']) {
+      // Fails without the change: the base renders Namespace, GKE, List all
+      // namespaces and Safe to Evict on every non-Cloud-Run card.
+      it(`a ${t} card leaves out the Kubernetes-only controls`, async () => {
+        element = await load({ c: { type: t } });
+        await (element as any).updateComplete;
+        expect(k8sControls(element)).toEqual([]);
+        expect(hostAndContextShown(element)).toBe(true);
+      });
+    }
+
+    // Fails without the change for the docker step (the base still renders
+    // the fields after the switch); the kubernetes card is a guard.
+    it('a kubernetes card shows them, and a switch to docker hides them', async () => {
+      element = await load({ gke: fullK8s });
+      await (element as any).updateComplete;
+      expect(k8sControls(element)).toEqual([
+        'Namespace',
+        'GKE cluster',
+        'List all namespaces',
+        'Safe to Evict',
+        'placement',
+      ]);
+      await switchType(element, 'docker');
+      expect(k8sControls(element)).toEqual([]);
+      expect(hostAndContextShown(element)).toBe(true);
+    });
+
+    // Guard: an untyped entry (Kubernetes by its name, or not) keeps today's
+    // rendering of the container fields.
+    it('an untyped entry keeps the container fields', async () => {
+      element = await load({ local: {} });
+      await (element as any).updateComplete;
+      expect(k8sControls(element)).toEqual([
+        'Namespace',
+        'GKE cluster',
+        'List all namespaces',
+        'Safe to Evict',
+      ]);
+      // Not Kubernetes by its name, so the select is labelled ignored.
+      expect(query(element, '.runtime-card .safe-to-evict-ignored')).not.toBeNull();
+    });
+  });
+
+  describe('shared-dir PVC inputs (ptone/scion#2649 item 1)', () => {
+    const SIZE_ERROR =
+      'shared_dir_size must be a positive Kubernetes quantity, such as 10Gi or 1Ti.';
+
+    type Input = HTMLElement & { value: string };
+
+    function load(config: Record<string, unknown>, onPut?: (b: Record<string, any>) => void) {
+      return createComponent(
+        createFetchHandler(makeBaseConfig(config), {
+          putHandler: (body) => {
+            if (onPut) onPut(body as Record<string, any>);
+            return { status: 200, body: { reload: { applied: [] } } };
+          },
+        })
+      );
+    }
+
+    // Runtime and profile cards share the runtime-card class; names are unique per test.
+    function card(el: HTMLElement, name: string): HTMLElement {
+      return queryAll(el, '.runtime-card').find(
+        (c) => c.querySelector('strong')?.textContent?.trim() === name
+      ) as HTMLElement;
+    }
+
+    function sharedInputs(el: HTMLElement, name: string) {
+      const c = card(el, name);
+      return {
+        storageClass: c.querySelector('sl-input.shared-dir-storage-class') as Input | null,
+        size: c.querySelector('sl-input.shared-dir-size') as Input | null,
+      };
+    }
+
+    async function enter(el: HTMLElement, input: Input, value: string): Promise<void> {
+      input.value = value;
+      input.dispatchEvent(new Event('sl-input'));
+      await (el as any).updateComplete;
+    }
+
+    async function switchType(el: HTMLElement, to: string): Promise<void> {
+      const sel = queryAll(el, 'sl-select').find((s) =>
+        s.querySelector('sl-option[value="cloudrun-instances"]')
+      ) as HTMLElement & { value: string };
+      sel.value = to;
+      sel.dispatchEvent(new Event('sl-change'));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await (el as any).updateComplete;
+    }
+
+    async function save(el: HTMLElement): Promise<void> {
+      await (el as any).updateComplete;
+      withoutSectionFilter(el);
+      const btn = queryAll(el, 'sl-button[variant="primary"]').find(
+        (b) => b.textContent?.trim() === 'Save & Reload'
+      ) as HTMLElement;
+      btn.click();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+
+    // Shoelace is not loaded in these tests, so read the disabled attribute
+    // Lit's ?disabled binding sets.
+    function saveDisabled(el: HTMLElement): boolean {
+      const btn = queryAll(el, 'sl-button[variant="primary"]').find(
+        (b) => b.textContent?.trim() === 'Save & Reload'
+      ) as HTMLElement;
+      return btn.hasAttribute('disabled');
+    }
+
+    const k8sWithValues = {
+      type: 'kubernetes',
+      shared_dir_storage_class: 'rwx-class',
+      shared_dir_size: '10Gi',
+    };
+
+    // ── Runtime cards ──
+
+    it('a Kubernetes runtime card shows both shared-dir inputs with the stored values', async () => {
+      element = await load({ runtimes: { gke: k8sWithValues } });
+      await (element as any).updateComplete;
+      const { storageClass, size } = sharedInputs(element, 'gke');
+      expect(storageClass).not.toBeNull();
+      expect(size).not.toBeNull();
+      expect(storageClass!.getAttribute('value')).toBe('rwx-class');
+      expect(size!.getAttribute('value')).toBe('10Gi');
+    });
+
+    it('setting the shared-dir inputs writes both keys on save', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load({ runtimes: { gke: { type: 'kubernetes' } } }, (b) => (captured = b));
+      const { storageClass, size } = sharedInputs(element, 'gke');
+      await enter(element, storageClass!, 'premium-rwx');
+      await enter(element, size!, '20Gi');
+      await save(element);
+      expect(captured).not.toBeNull();
+      expect(captured!.runtimes.gke.shared_dir_storage_class).toBe('premium-rwx');
+      expect(captured!.runtimes.gke.shared_dir_size).toBe('20Gi');
+    });
+
+    // The page sends null for a key removed from a loaded runtime entry
+    // (runtimesPayload), as it does for Namespace; never an empty string.
+    it('clearing a shared-dir input removes the key, not an empty string', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load({ runtimes: { gke: k8sWithValues } }, (b) => (captured = b));
+      const { storageClass, size } = sharedInputs(element, 'gke');
+      await enter(element, storageClass!, '');
+      await enter(element, size!, '');
+      await save(element);
+      expect(captured).not.toBeNull();
+      const sent = captured!.runtimes.gke;
+      expect(sent).toHaveProperty('shared_dir_storage_class', null);
+      expect(sent).toHaveProperty('shared_dir_size', null);
+      const json = JSON.stringify(sent);
+      expect(json).not.toContain('"shared_dir_storage_class":""');
+      expect(json).not.toContain('"shared_dir_size":""');
+    });
+
+    it('an untyped runtime card shows the shared-dir inputs, as it shows Namespace', async () => {
+      element = await load({ runtimes: { plain: {} } });
+      await (element as any).updateComplete;
+      const { storageClass, size } = sharedInputs(element, 'plain');
+      expect(storageClass).not.toBeNull();
+      expect(size).not.toBeNull();
+    });
+
+    // Guard (passes on the base too): docker and podman cards leave them out.
+    it('docker and podman cards show no shared-dir inputs', async () => {
+      element = await load({
+        runtimes: {
+          dock: { type: 'docker', shared_dir_size: '10Gi' },
+          pod: { type: 'podman', shared_dir_size: '10Gi' },
+        },
+      });
+      await (element as any).updateComplete;
+      for (const name of ['dock', 'pod']) {
+        const { storageClass, size } = sharedInputs(element, name);
+        expect(storageClass).toBeNull();
+        expect(size).toBeNull();
+      }
+    });
+
+    // Guard (passes on the base too): Cloud Run cards leave them out.
+    it('Cloud Run cards show no shared-dir inputs', async () => {
+      element = await load({
+        runtimes: {
+          cr: { type: 'cloudrun' },
+          cri: { type: 'cloudrun-instances' },
+        },
+      });
+      await (element as any).updateComplete;
+      for (const name of ['cr', 'cri']) {
+        const { storageClass, size } = sharedInputs(element, name);
+        expect(storageClass).toBeNull();
+        expect(size).toBeNull();
+      }
+    });
+
+    // Fails on the base for the "before" step (no inputs). The clear after
+    // the switch already passes from ef50e964 and is kept as a regression guard.
+    it('switching kubernetes -> docker with both keys set clears them and hides the inputs', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load({ runtimes: { gke: k8sWithValues } }, (b) => (captured = b));
+      await (element as any).updateComplete;
+      const before = sharedInputs(element, 'gke');
+      expect(before.storageClass).not.toBeNull();
+      expect(before.size).not.toBeNull();
+      await switchType(element, 'docker');
+      const after = sharedInputs(element, 'gke');
+      expect(after.storageClass).toBeNull();
+      expect(after.size).toBeNull();
+      await save(element);
+      expect(captured).not.toBeNull();
+      const sent = captured!.runtimes.gke;
+      expect(sent.type).toBe('docker');
+      expect(sent).toHaveProperty('shared_dir_storage_class', null);
+      expect(sent).toHaveProperty('shared_dir_size', null);
+      const json = JSON.stringify(sent);
+      expect(json).not.toContain('rwx-class');
+      expect(json).not.toContain('10Gi');
+    });
+
+    // ── Validation ──
+
+    // The hub's verdict per row (config.ValidateSharedDirSize, resource.ParseQuantity
+    // plus a positive sign). Rows marked "Go test" are asserted in
+    // pkg/config TestValidateSharedDirSizes; the others follow the Kubernetes
+    // quantity grammar (sign, digits, ".digits", "digits.digits", binary or
+    // decimal SI suffix, or an e<signedNumber> exponent).
+    const PARITY: Array<[string, boolean, string]> = [
+      ['10Gi', true, 'Go test'],
+      ['1Ti', true, 'Go test'],
+      ['500Mi', true, 'Go test: binary SI suffix'],
+      ['1G', true, 'Go test: decimal SI suffix'],
+      ['+1Gi', true, 'explicit + sign'],
+      ['.5Gi', true, '".digits" number, positive'],
+      ['1e3', true, 'decimal exponent suffix'],
+      ['1.5Gi', true, '"digits.digits" number'],
+      ['10GB', false, 'Go test: not a suffix; same class as 1TB'],
+      ['1TB', false, 'Go test'],
+      ['-1Gi', false, 'Go test: not positive'],
+      ['0', false, 'Go test: not positive'],
+      ['abc', false, 'Go test: not a number; same class as "lots"'],
+      ['1e-400', true, 'Go test: positive, below the float64 range'],
+      ['0e5', false, 'Go test: zero mantissa'],
+      ['0.000', false, 'Go test: zero'],
+      ['1e400', true, 'positive, above the float64 range (Infinity as a number)'],
+      ['00', false, 'zero, more than one digit'],
+      ['', true, 'Go test: empty is unset (the UI removes the key)'],
+    ];
+
+    it.each(PARITY)(
+      'sharedDirSizeError matches the hub validator on the parity table: %s',
+      async (value, valid) => {
+        const { sharedDirSizeError } = await import('./admin-server-config.js');
+        const got = sharedDirSizeError(value);
+        if (valid) {
+          expect(got).toBeNull();
+        } else {
+          // The exact fixed text: the message never depends on the value.
+          expect(got).toBe(SIZE_ERROR);
+          // A value that is part of the fixed text itself ("0", in "10Gi")
+          // cannot be absent from it; for every other value, check it is.
+          if (!SIZE_ERROR.includes(value)) expect(got).not.toContain(value);
+        }
+      }
+    );
+
+    it('a bad shared_dir_size blocks save with an inline error that names the field, not the value', async () => {
+      element = await load({ runtimes: { gke: { type: 'kubernetes' } } });
+      const { size } = sharedInputs(element, 'gke');
+      await enter(element, size!, 'ten-gigs');
+      const err = query(
+        element,
+        '[data-quantity-error="runtimes.gke.shared_dir_size"]'
+      ) as HTMLElement | null;
+      expect(err).not.toBeNull();
+      expect(err!.textContent).toContain('shared_dir_size');
+      expect(err!.textContent).not.toContain('ten-gigs');
+      expect(saveDisabled(element)).toBe(true);
+      const banner = query(element, '.resource-quantity-blocked') as HTMLElement | null;
+      expect(banner).not.toBeNull();
+      expect(banner!.textContent).toContain('runtimes.gke.shared_dir_size');
+      expect(banner!.textContent).not.toContain('ten-gigs');
+    });
+
+    it('a valid shared_dir_size such as 10Gi or 1Ti saves', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load({ runtimes: { gke: { type: 'kubernetes' } } }, (b) => (captured = b));
+      const { size } = sharedInputs(element, 'gke');
+      for (const value of ['10Gi', '1Ti']) {
+        await enter(element, size!, value);
+        expect(query(element, '[data-quantity-error]')).toBeNull();
+        expect(saveDisabled(element)).toBe(false);
+      }
+      await save(element);
+      expect(captured).not.toBeNull();
+      expect(captured!.runtimes.gke.shared_dir_size).toBe('1Ti');
+    });
+
+    // Guard (passes on the base too): a stored value on an entry that hides
+    // the inputs does not block save; the hub stays the authority for it.
+    it('a hidden shared_dir_size (docker runtime with a stored bad value) does not block save', async () => {
+      element = await load({
+        runtimes: { dock: { type: 'docker', shared_dir_size: 'lots' } },
+        profiles: { pd: { runtime: 'dock', shared_dir_size: 'lots' } },
+      });
+      await (element as any).updateComplete;
+      expect(query(element, '[data-quantity-error]')).toBeNull();
+      expect(saveDisabled(element)).toBe(false);
+    });
+
+    it('a read-only runtime and profile disable both shared-dir inputs', async () => {
+      element = await load({
+        env_overrides: ['runtimes', 'profiles'],
+        runtimes: { gke: { type: 'kubernetes' } },
+        profiles: { pk: { runtime: 'gke' } },
+      });
+      await (element as any).updateComplete;
+      for (const name of ['gke', 'pk']) {
+        const { storageClass, size } = sharedInputs(element, name);
+        expect(storageClass).not.toBeNull();
+        expect(size).not.toBeNull();
+        expect(storageClass!.hasAttribute('disabled')).toBe(true);
+        expect(size!.hasAttribute('disabled')).toBe(true);
+      }
+    });
+
+    // Guard (passes on the base too): a stored value on a profile that hides
+    // the inputs does not block save.
+    it('a hidden shared_dir_size on a profile (docker runtime) does not block save', async () => {
+      element = await load({
+        runtimes: { dock: { type: 'docker' } },
+        profiles: { pd: { runtime: 'dock', shared_dir_size: 'lots' } },
+      });
+      await (element as any).updateComplete;
+      expect(query(element, '[data-quantity-error]')).toBeNull();
+      expect(saveDisabled(element)).toBe(false);
+    });
+
+    // ── Profile cards ──
+
+    it('a profile on a Kubernetes runtime shows both shared-dir inputs; setting writes and clearing removes the keys', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load(
+        {
+          runtimes: { gke: { type: 'kubernetes' } },
+          profiles: {
+            pk: { runtime: 'gke', shared_dir_storage_class: 'old-class', shared_dir_size: '1Gi' },
+          },
+        },
+        (b) => (captured = b)
+      );
+      await (element as any).updateComplete;
+      const { storageClass, size } = sharedInputs(element, 'pk');
+      expect(storageClass).not.toBeNull();
+      expect(size).not.toBeNull();
+      expect(storageClass!.getAttribute('value')).toBe('old-class');
+      expect(size!.getAttribute('value')).toBe('1Gi');
+      await enter(element, storageClass!, 'p-class');
+      await enter(element, size!, '');
+      await save(element);
+      expect(captured).not.toBeNull();
+      const sent = captured!.profiles.pk;
+      expect(sent.shared_dir_storage_class).toBe('p-class');
+      expect('shared_dir_size' in sent).toBe(false);
+      expect(JSON.stringify(sent)).not.toContain('"shared_dir_size":""');
+    });
+
+    // Guard (passes on the base too).
+    it('a profile on a docker or podman runtime shows no shared-dir inputs', async () => {
+      element = await load({
+        runtimes: { dock: { type: 'docker' }, pod: { type: 'podman' } },
+        profiles: { pd: { runtime: 'dock' }, pp: { runtime: 'pod' } },
+      });
+      await (element as any).updateComplete;
+      for (const name of ['pd', 'pp']) {
+        const { storageClass, size } = sharedInputs(element, name);
+        expect(storageClass).toBeNull();
+        expect(size).toBeNull();
+      }
+    });
+
+    // Guard (passes on the base too).
+    it('a profile on a Cloud Run runtime shows no shared-dir inputs', async () => {
+      element = await load({
+        runtimes: { cr: { type: 'cloudrun' }, cri: { type: 'cloudrun-instances' } },
+        profiles: { pc: { runtime: 'cr' }, pci: { runtime: 'cri' } },
+      });
+      await (element as any).updateComplete;
+      for (const name of ['pc', 'pci']) {
+        const { storageClass, size } = sharedInputs(element, name);
+        expect(storageClass).toBeNull();
+        expect(size).toBeNull();
+      }
+    });
+
+    it('a profile with no runtime set shows the shared-dir inputs', async () => {
+      element = await load({
+        runtimes: { gke: { type: 'kubernetes' } },
+        profiles: { pnone: {}, pempty: { runtime: '' } },
+      });
+      await (element as any).updateComplete;
+      for (const name of ['pnone', 'pempty']) {
+        const { storageClass, size } = sharedInputs(element, name);
+        expect(storageClass).not.toBeNull();
+        expect(size).not.toBeNull();
+      }
+    });
+
+    it('a profile on an unknown or untyped runtime shows the shared-dir inputs', async () => {
+      element = await load({
+        runtimes: { plain: {} },
+        profiles: { punknown: { runtime: 'missing' }, puntyped: { runtime: 'plain' } },
+      });
+      await (element as any).updateComplete;
+      for (const name of ['punknown', 'puntyped']) {
+        const { storageClass, size } = sharedInputs(element, name);
+        expect(storageClass).not.toBeNull();
+        expect(size).not.toBeNull();
+      }
+    });
+
+    // Guard (passes on the base too): the profile runtime select clears no
+    // shared-dir key; the inputs hide on a docker runtime and the values stay.
+    it('a profile runtime change clears neither shared-dir key', async () => {
+      let captured: Record<string, any> | null = null;
+      element = await load(
+        {
+          runtimes: { gke: { type: 'kubernetes' }, dock: { type: 'docker' } },
+          profiles: {
+            pk: { runtime: 'gke', shared_dir_storage_class: 'p-class', shared_dir_size: '5Gi' },
+          },
+        },
+        (b) => (captured = b)
+      );
+      await (element as any).updateComplete;
+      const runtimeSelect = card(element, 'pk').querySelector('sl-select') as Input;
+      runtimeSelect.value = 'dock';
+      runtimeSelect.dispatchEvent(new Event('sl-change'));
+      await (element as any).updateComplete;
+      expect(sharedInputs(element, 'pk').size).toBeNull();
+      await save(element);
+      expect(captured).not.toBeNull();
+      const sent = captured!.profiles.pk;
+      expect(sent.runtime).toBe('dock');
+      expect(sent.shared_dir_storage_class).toBe('p-class');
+      expect(sent.shared_dir_size).toBe('5Gi');
+    });
+
+    it('a bad shared_dir_size on a profile blocks save with an inline error at profiles.NAME.shared_dir_size that names the field, not the value', async () => {
+      element = await load({
+        runtimes: { gke: { type: 'kubernetes' } },
+        profiles: { pk: { runtime: 'gke', shared_dir_size: 'lots' } },
+      });
+      await (element as any).updateComplete;
+      const err = query(
+        element,
+        '[data-quantity-error="profiles.pk.shared_dir_size"]'
+      ) as HTMLElement | null;
+      expect(err).not.toBeNull();
+      expect(err!.textContent).toContain('shared_dir_size');
+      expect(err!.textContent).not.toContain('lots');
+      expect(saveDisabled(element)).toBe(true);
+    });
   });
 
   describe('Regression ptone/scion#1871 — masked secrets are not sent back', () => {
@@ -3361,18 +4840,17 @@ describe('scion-page-admin-server-config', () => {
       expect(JSON.stringify(el.buildFilePayload())).not.toContain('********');
     });
 
-    it('DB mode payload still sends blocks without masked values', async () => {
+    it('DB mode payload still sends blocks without masked values (and never echoes github_app)', async () => {
       const plain = {
         notification_channels: [{ type: 'slack', filter_urgent_only: true }],
         github_app: { app_id: 42, webhooks_enabled: true },
       };
       element = await createComponent(createFetchHandler(withServer('db', plain)));
       const el = element as any;
-      // Pin github_app: loadGitHubAppConfig may replace it after load.
       el.rawConfig.server.github_app = plain.github_app;
       const server = el.buildLayer1Payload().server as Record<string, unknown>;
       expect(server.notification_channels).toEqual(plain.notification_channels);
-      expect(server.github_app).toEqual(plain.github_app);
+      expect(server.github_app).toBeUndefined();
     });
 
     it('file mode payload still sends blocks without masked values', async () => {
@@ -3418,6 +4896,7 @@ describe('scion-page-admin-server-config', () => {
       );
       await edit(element);
       await (element as any).updateComplete;
+      withoutSectionFilter(element);
       const saveBtn = queryAll(element, 'sl-button[variant="primary"]').find(
         (b) => b.textContent?.trim() === 'Save & Reload'
       );
@@ -3496,6 +4975,107 @@ describe('scion-page-admin-server-config', () => {
     });
   });
 
+  // ── Content URL status row (ptone/scion#7107) ──
+
+  describe('Content URL status row (ptone/scion#7107)', () => {
+    function withContentUrl(contentUrl: string, status: Record<string, unknown> | undefined) {
+      const cfg = makeBaseConfig({ settings_tier: 'db', content_url_status: status }) as any;
+      cfg.server.hub.content_url = contentUrl;
+      return cfg;
+    }
+
+    function row(el: HTMLElement): Element | null {
+      const label = queryAll(el, 'label').find((l) => l.textContent?.trim() === 'Content URL');
+      return label ? label.closest('.form-field') : null;
+    }
+
+    it.each([
+      ['unset', '', {}, 'Not set', 'No content host'],
+      [
+        'in_effect',
+        'https://links.example.net',
+        { effective: 'https://links.example.net' },
+        'In effect',
+        'Shared artifacts are served from https://links.example.net.',
+      ],
+      ['ignored_invalid', 'ftp://links.example.net', {}, 'Ignored', 'The value is invalid'],
+      [
+        'refused_same_host',
+        'https://hub.example.com:8443',
+        {},
+        'Refused',
+        "on the hub's own host name",
+      ],
+      [
+        'ignored_same_site',
+        'https://links.example.com',
+        { override_key: 'server.hub.content_url_allow_same_site' },
+        'Ignored',
+        'or set server.hub.content_url_allow_same_site.',
+      ],
+      [
+        'ignored_agent_endpoint_host',
+        'https://agents.example.net',
+        {},
+        'Ignored',
+        'on the host name of server.hub.agent_endpoint',
+      ],
+    ])(
+      'shows the stored value, badge and reason for %s',
+      async (state, value, extra, badge, reason) => {
+        element = await createComponent(
+          createFetchHandler(withContentUrl(value, { state, ...extra }))
+        );
+        const f = row(element);
+        expect(f).not.toBeNull();
+        expect(f!.querySelector('sl-input')).toBeNull();
+        expect(f!.querySelector('.read-only-value')?.textContent).toContain(value || '—');
+        expect(f!.querySelector('sl-badge')?.textContent?.trim()).toBe(badge);
+        expect(f!.querySelector('.content-url-status-reason')?.textContent).toContain(reason);
+      }
+    );
+
+    it('is not shown when the hub reports no status', async () => {
+      element = await createComponent(createFetchHandler(withContentUrl('', undefined)));
+      expect(row(element)).toBeNull();
+    });
+
+    it('never sends content_url on save', async () => {
+      let captured: Record<string, unknown> | null = null;
+      element = await createComponent(
+        createFetchHandler(
+          withContentUrl('https://links.example.net', {
+            state: 'in_effect',
+            effective: 'https://links.example.net',
+          }),
+          {
+            putHandler: (body) => {
+              captured = body;
+              return { status: 200, body: { reload: { applied: [] } } };
+            },
+          }
+        )
+      );
+      (element as any).hubMonitoringDashboardUrl = 'https://dash.example.com/d';
+      (element as any).monitoringDashboardUrlTouched = true;
+      await (element as any).updateComplete;
+      await markDirty(element);
+      const saveBtn = queryAll(element, 'sl-button[variant="primary"]').find(
+        (b) => b.textContent?.trim() === 'Save & Reload'
+      );
+      (saveBtn as HTMLElement).click();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const body = captured as Record<string, unknown> | null;
+      expect(body).not.toBeNull();
+      expect(body).not.toHaveProperty('content_url_status');
+      const hub = ((body!.server as Record<string, unknown> | undefined)?.hub ?? {}) as Record<
+        string,
+        unknown
+      >;
+      expect(hub).not.toHaveProperty('content_url');
+    });
+  });
+
   // ── Public URL pinned state (ptone/scion#3905) ──
 
   describe('Public URL field (ptone/scion#3905)', () => {
@@ -3546,6 +5126,7 @@ describe('scion-page-admin-server-config', () => {
       (element as any).hubPublicUrl = 'https://other.example.com';
       (element as any).hubMonitoringDashboardUrl = 'https://dash.example.com/d';
       await (element as any).updateComplete;
+      await markDirty(element);
       const saveBtn = queryAll(element, 'sl-button[variant="primary"]').find(
         (b) => b.textContent?.trim() === 'Save & Reload'
       );
@@ -3719,6 +5300,7 @@ describe('scion-page-admin-server-config', () => {
           },
         })
       );
+      withoutSectionFilter(element);
       await clickSave(element);
 
       expect(sent).toBe('https://hub.example.com');
@@ -3746,31 +5328,6 @@ describe('scion-page-admin-server-config', () => {
       );
     }
 
-    /** Wraps createFetchHandler to answer PUT /api/v1/github-app. */
-    function withGitHubAppPut(
-      base: ReturnType<typeof createFetchHandler>,
-      result: { status: number; body: unknown },
-      onGet?: () => void,
-      onPut?: (body: Record<string, unknown>) => void
-    ) {
-      return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
-        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
-        if (path.endsWith('/api/v1/github-app')) {
-          if (init?.method === 'PUT') {
-            onPut?.(JSON.parse(init.body as string));
-            return Promise.resolve(
-              new Response(JSON.stringify(result.body), {
-                status: result.status,
-                headers: { 'Content-Type': 'application/json' },
-              })
-            );
-          }
-          onGet?.();
-        }
-        return base(url, init);
-      };
-    }
-
     it("validation_failed with the hub's capitalized Path/Message shows the message at the field and a section summary", async () => {
       const config = makeBaseConfig({ settings_tier: 'db' });
       element = await createComponent(
@@ -3787,6 +5344,7 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
       await clickButton(element, 'Save & Reload');
 
       expect(fieldError(element, 'server.hub.public_url')).toEqual(['must be an absolute URL']);
@@ -3815,6 +5373,7 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
       await clickButton(element, 'Save & Reload');
 
       const top = query(element, '.validation-errors')!.textContent ?? '';
@@ -3844,6 +5403,7 @@ describe('scion-page-admin-server-config', () => {
         return base(url, init);
       });
 
+      await markDirty(element);
       await clickButton(element, 'Save & Reload');
 
       const banner = query(element, '.conflict-banner');
@@ -3875,6 +5435,7 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
       await clickButton(element, 'Save & Reload');
 
       const [msg] = fieldError(element, 'server.mode');
@@ -3894,6 +5455,7 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
       await clickButton(element, 'Save & Reload');
 
       expect(query(element, '.status-message.error')!.textContent?.trim()).toBe(
@@ -3913,107 +5475,13 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
       await clickButton(element, 'Save & Reload');
 
       expect(query(element, '.status-message.error')!.textContent?.trim()).toBe(
         'Failed to save settings'
       );
       expect(query(element, '.validation-errors')).toBeNull();
-    });
-
-    it('GitHub App card: a validation error shows inline at the field and in the card summary', async () => {
-      const config = makeBaseConfig({ settings_tier: 'db' });
-      element = await createComponent(
-        withGitHubAppPut(createFetchHandler(config), {
-          status: 422,
-          body: {
-            error: {
-              code: 'validation_error',
-              message: 'must be a PEM-encoded key',
-              details: { field: 'private_key' },
-            },
-          },
-        })
-      );
-
-      await clickButton(element, 'Save GitHub App Configuration');
-
-      expect(fieldError(element, 'server.github_app.private_key')).toEqual([
-        'must be a PEM-encoded key',
-      ]);
-      const summary = query(element, '[data-section-errors="github_app_card"]');
-      expect(summary!.textContent).toContain('must be a PEM-encoded key');
-    });
-
-    it('GitHub App card: revision_conflict offers Reload, which refetches the card', async () => {
-      const config = makeBaseConfig({ settings_tier: 'db' });
-      let appGets = 0;
-      element = await createComponent(
-        withGitHubAppPut(
-          createFetchHandler(config),
-          {
-            status: 409,
-            body: { error: 'revision_conflict', message: 'changed', conflicted: [] },
-          },
-          () => appGets++
-        )
-      );
-
-      const el = element as any;
-      el.githubAppPrivateKey = '-----BEGIN RSA PRIVATE KEY-----';
-      el.githubAppWebhookSecret = 'whsec_typed';
-      await el.updateComplete;
-
-      await clickButton(element, 'Save GitHub App Configuration');
-      const notice = query(element, '[data-settings-conflict]');
-      expect(notice!.textContent).toContain('Settings changed since you loaded them');
-
-      const before = appGets;
-      (notice!.querySelector('[data-settings-reload]') as HTMLElement).click();
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      await (element as any).updateComplete;
-      expect(appGets).toBe(before + 1);
-      expect(query(element, '[data-settings-conflict]')).toBeNull();
-      // The typed secrets are not kept across Reload.
-      expect(el.githubAppPrivateKey).toBe('');
-      expect(el.githubAppWebhookSecret).toBe('');
-      const panel = query(element, 'sl-tab-panel[name="github-app"]') ?? element.shadowRoot!;
-      expect((panel.querySelector('sl-textarea') as any).value).toBe('');
-      expect((panel.querySelector('sl-input[type="password"]') as any).value).toBe('');
-    });
-
-    it('GitHub App card: the save payload is unchanged by the error handling', async () => {
-      const config = makeBaseConfig({ settings_tier: 'db' });
-      const bodies: Record<string, unknown>[] = [];
-      element = await createComponent(
-        withGitHubAppPut(
-          createFetchHandler(config),
-          { status: 422, body: { error: 'layer0_rejected', keys: ['server.github_app.app_id'] } },
-          undefined,
-          (b) => bodies.push(b)
-        )
-      );
-      const el = element as any;
-      el.githubAppId = 42;
-      el.githubAppApiBaseUrl = 'https://ghe.example.com/api/v3';
-      el.githubAppWebhooksEnabled = true;
-      el.githubAppInstallationUrl = 'https://github.com/apps/x/installations/new';
-      el.githubAppPrivateKey = '  PEM  ';
-      el.githubAppWebhookSecret = 'whsec';
-      await el.updateComplete;
-
-      await clickButton(element, 'Save GitHub App Configuration');
-      await clickButton(element, 'Save GitHub App Configuration');
-
-      const expected = {
-        app_id: 42,
-        api_base_url: 'https://ghe.example.com/api/v3',
-        webhooks_enabled: true,
-        installation_url: 'https://github.com/apps/x/installations/new',
-        private_key: 'PEM',
-        webhook_secret: 'whsec',
-      };
-      expect(bodies).toEqual([expected, expected]);
     });
 
     it('main save: the exact payload is sent by a failed save and by the save that follows it', async () => {
@@ -4036,6 +5504,7 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      withoutSectionFilter(element);
       await clickButton(element, 'Save & Reload');
       await clickButton(element, 'Save & Reload');
 
@@ -4062,9 +5531,6 @@ describe('scion-page-admin-server-config', () => {
             default_user_role: 'member',
             authorized_domains: [],
           },
-          // Empty GitHub App fields are echoed as explicit clears
-          // (ptone/scion#4416).
-          github_app: { app_id: 0, api_base_url: '', installation_url: '' },
         },
         // The telemetry switches and agent_secrets are tri-state and were
         // not changed, so they are left out (ptone/scion#3724).
@@ -4097,45 +5563,11 @@ describe('scion-page-admin-server-config', () => {
         })
       );
 
+      await markDirty(element);
       await clickButton(element, 'Save & Reload');
 
       expect(element.shadowRoot!.querySelector('img')).toBeNull();
       expect(fieldError(element, 'server.hub.public_url')).toEqual([markup]);
-    });
-
-    it('GitHub App card: layer0_rejected names the key and shows it at the field', async () => {
-      const config = makeBaseConfig({ settings_tier: 'db' });
-      element = await createComponent(
-        withGitHubAppPut(createFetchHandler(config), {
-          status: 422,
-          body: { error: 'layer0_rejected', keys: ['server.github_app.api_base_url'] },
-        })
-      );
-
-      await clickButton(element, 'Save GitHub App Configuration');
-
-      const notice = query(element, '[data-settings-layer0]');
-      expect(notice!.textContent).toContain('cannot be changed here');
-      expect(notice!.textContent).toContain('server.github_app.api_base_url');
-      expect(fieldError(element, 'server.github_app.api_base_url')[0]).toContain(
-        'managed by deployment configuration'
-      );
-    });
-
-    it('GitHub App card: an unknown error keeps the generic message plus the server text', async () => {
-      const config = makeBaseConfig({ settings_tier: 'db' });
-      element = await createComponent(
-        withGitHubAppPut(createFetchHandler(config), {
-          status: 500,
-          body: { error: { code: 'internal_error', message: 'failed to store private key' } },
-        })
-      );
-
-      await clickButton(element, 'Save GitHub App Configuration');
-
-      expect(shadowText(element)).toContain(
-        'Failed to save GitHub App configuration: failed to store private key'
-      );
     });
   });
 
@@ -4245,6 +5677,12 @@ describe('scion-page-admin-server-config', () => {
             soft_delete_retain_files: true,
             auto_suspend_stalled: true,
             stalled_threshold: '10m',
+            auto_suspend_idle: true,
+            idle_suspend_after: '30m',
+            start_claim_lease_ttl: '2m',
+            start_max_duration: '15m',
+            start_unconfirmed_hold: '18m',
+            start_create_unconfirmed_hold: '17m',
             gcp_iam_check_mode: 'enforce',
             gcp_iam_deny_unknown_policy: 'fail-closed',
             observability: { metrics_enabled: true, tracing_enabled: false },
@@ -4258,6 +5696,13 @@ describe('scion-page-admin-server-config', () => {
             broker_name: 'broker-a',
             broker_nickname: 'nick',
             auto_provide: true,
+            instances: [
+              {
+                key: 'local-docker',
+                name: 'Local Docker',
+                runtime_target: { type: 'docker' },
+              },
+            ],
           },
           database: { driver: 'postgres', url: '********' },
           auth: {
@@ -4291,6 +5736,7 @@ describe('scion-page-admin-server-config', () => {
         auto_expose_ports: { enabled: true },
         quotas: { enforce_broker_quotas: true },
         agent_secrets: { user_scope_only: true },
+        broker_policy: { admin_managed_only: true },
         runtimes: { docker: { type: 'docker' } },
         profiles: { default: { runtime: 'docker' } },
         harness_configs: { gemini: { harness: 'gemini' } },
@@ -4383,6 +5829,31 @@ describe('scion-page-admin-server-config', () => {
         clear: (el) => (el.hubStalledThreshold = ''),
         expected: '',
       },
+      'server.hub.auto_suspend_idle': {
+        clear: (el) => (el.hubAutoSuspendIdle = false),
+        expected: false,
+      },
+      'server.hub.idle_suspend_after': {
+        clear: (el) => (el.hubIdleSuspendAfter = ''),
+        expected: '',
+      },
+      'server.hub.start_claim_lease_ttl': {
+        clear: (el) => (el.hubStartTimings = { ...el.hubStartTimings, start_claim_lease_ttl: '' }),
+        expected: '',
+      },
+      'server.hub.start_max_duration': {
+        clear: (el) => (el.hubStartTimings = { ...el.hubStartTimings, start_max_duration: '' }),
+        expected: '',
+      },
+      'server.hub.start_unconfirmed_hold': {
+        clear: (el) => (el.hubStartTimings = { ...el.hubStartTimings, start_unconfirmed_hold: '' }),
+        expected: '',
+      },
+      'server.hub.start_create_unconfirmed_hold': {
+        clear: (el) =>
+          (el.hubStartTimings = { ...el.hubStartTimings, start_create_unconfirmed_hold: '' }),
+        expected: '',
+      },
       // gcp_iam: selects with no empty option; "cleared" is the default.
       'server.hub.gcp_iam_check_mode': {
         clear: (el) => (el.hubGcpIamCheckMode = 'off'),
@@ -4403,6 +5874,10 @@ describe('scion-page-admin-server-config', () => {
       },
       'agent_secrets.user_scope_only': {
         clear: (el) => (el.agentSecretsUserScopeOnly = false),
+        expected: false,
+      },
+      'broker_policy.admin_managed_only': {
+        clear: (el) => (el.brokerPolicyAdminManagedOnly = false),
         expected: false,
       },
       // hub_observability: "cleared" is unset (Use default), sent as null.
@@ -4471,6 +5946,14 @@ describe('scion-page-admin-server-config', () => {
         clear: (el) => (el.brokerAutoProvide = false),
         expected: false,
       },
+      'server.broker.instances': {
+        clear: (el) => {
+          el.brokerInstances = [];
+          el.brokerInstanceRowIds = [];
+          el.brokerInstancesTouched = true;
+        },
+        expected: null,
+      },
       'server.database.driver': { clear: (el) => (el.dbDriver = ''), expected: '' },
       'server.database.url': { clear: (el) => (el.dbUrl = ''), expected: '' },
       'server.auth.dev_mode': { clear: (el) => (el.authDevMode = false), expected: false },
@@ -4497,36 +5980,6 @@ describe('scion-page-admin-server-config', () => {
         expected: false,
       },
     };
-
-    /**
-     * Fields on the GitHub App tab. They are saved by the tab's own button
-     * (PUT /api/v1/github-app), not by Save & Reload, so they are checked
-     * against that request.
-     */
-    const GITHUB_APP_CLEAR: Record<string, ClearSpec> = {
-      // PUT /api/v1/github-app reads null as "keep", so app_id clears as 0.
-      'server.github_app.app_id': { clear: (el) => (el.githubAppId = 0), expected: 0 },
-      'server.github_app.api_base_url': {
-        clear: (el) => (el.githubAppApiBaseUrl = ''),
-        expected: '',
-      },
-      'server.github_app.webhooks_enabled': {
-        clear: (el) => (el.githubAppWebhooksEnabled = false),
-        expected: false,
-      },
-      'server.github_app.installation_url': {
-        clear: (el) => (el.githubAppInstallationUrl = ''),
-        expected: '',
-      },
-    };
-
-    /**
-     * Known payload gaps: GitHub App fields left out of the save when
-     * cleared. The three reported on ptone/scion#3924 (app_id, api_base_url,
-     * installation_url) were fixed in ptone/scion#4416. The test asserts this
-     * exact list, so a new gap fails it.
-     */
-    const KNOWN_GITHUB_APP_GAPS: string[] = [];
 
     const READ_ONLY_PROBE = 'readOnlyReason';
 
@@ -4588,12 +6041,11 @@ describe('scion-page-admin-server-config', () => {
       opts: { mutate?: (payload: Record<string, unknown>) => void } = {}
     ): Promise<{ shown: string[]; payload: Record<string, unknown> }> {
       const { el, shown, puts } = await renderShownKeys(config);
-      const mainShown = shown.filter((k) => !(k in GITHUB_APP_CLEAR));
       expect(
-        mainShown.filter((k) => !(k in CLEAR)),
+        shown.filter((k) => !(k in CLEAR)),
         'shown fields with no CLEAR entry (list the field and send it from the builder)'
       ).toEqual([]);
-      for (const key of mainShown) CLEAR[key]!.clear(el);
+      for (const key of shown) CLEAR[key]!.clear(el);
       await clickSave(el, 'Save & Reload');
       const put = puts.find((p) => p.path.includes('/api/v1/admin/server-config'));
       expect(put).toBeDefined();
@@ -4602,7 +6054,7 @@ describe('scion-page-admin-server-config', () => {
 
       const notSent: string[] = [];
       const wrongValue: string[] = [];
-      for (const key of mainShown) {
+      for (const key of shown) {
         const spec = CLEAR[key]!;
         const { present, value } = valueAtPath(payload, spec.bodyPath ?? key.split('.'));
         if (!present) notSent.push(key);
@@ -4635,6 +6087,7 @@ describe('scion-page-admin-server-config', () => {
       const { el, puts } = await renderShownKeys(
         makeFullConfig({ settings_tier: 'db', layer0_editable: true })
       );
+      await markDirty(element);
       await clickSave(el, 'Save & Reload');
       const put = puts.find((p) => p.path.includes('/api/v1/admin/server-config'));
       expect(unknownPayloadKeys(put!.body, 'settings')).toEqual([]);
@@ -4646,322 +6099,6 @@ describe('scion-page-admin-server-config', () => {
       const put = puts.find((p) => p.path.includes('/api/v1/admin/server-config'));
       expect(unknownPayloadKeys(put!.body, 'settings')).toEqual([]);
     });
-
-    it('GitHub App save: every shown field is sent when cleared (known gaps listed), and every key is in the registry', async () => {
-      const { el, shown, puts } = await renderShownKeys(makeFullConfig({ settings_tier: 'db' }));
-      // Loaded values, so clearing each one is a change.
-      el.githubAppId = 123;
-      el.githubAppApiBaseUrl = 'https://ghe.example.com/api/v3';
-      el.githubAppWebhooksEnabled = true;
-      el.githubAppInstallationUrl = 'https://github.com/apps/x/installations/new';
-      const ghShown = shown.filter((k) => k.startsWith('server.github_app.'));
-      expect(
-        ghShown.filter((k) => !(k in GITHUB_APP_CLEAR)),
-        'GitHub App fields with no GITHUB_APP_CLEAR entry'
-      ).toEqual([]);
-      expect(ghShown.length).toBeGreaterThan(0);
-      for (const key of ghShown) GITHUB_APP_CLEAR[key]!.clear(el);
-      await clickSave(el, 'Save GitHub App Configuration');
-      const put = puts.find((p) => p.path.includes('/api/v1/github-app'));
-      expect(put).toBeDefined();
-      const body = put!.body as Record<string, unknown>;
-
-      const notSent = ghShown.filter((k) => !(k.slice('server.github_app.'.length) in body));
-      expect(notSent.sort(), 'GitHub App fields dropped on clear').toEqual(KNOWN_GITHUB_APP_GAPS);
-      for (const key of ghShown.filter((k) => !notSent.includes(k))) {
-        expect(body[key.slice('server.github_app.'.length)], key).toEqual(
-          GITHUB_APP_CLEAR[key]!.expected
-        );
-      }
-      // Secrets (private_key, webhook_secret) go to the hub secret store,
-      // not settings; every other key is a server.github_app registry key.
-      const unknown = Object.keys(body)
-        .filter((k) => k !== 'private_key' && k !== 'webhook_secret')
-        .map((k) => `server.github_app.${k}`)
-        .filter((k) => owningSection(k) !== 'github_app');
-      expect(unknown).toEqual([]);
-    });
-  });
-  describe('GitHub App card sends explicit clears (ptone/scion#4416)', () => {
-    const LOADED = {
-      app_id: 123,
-      api_base_url: 'https://ghe.example.com/api/v3',
-      webhooks_enabled: true,
-      installation_url: 'https://github.com/apps/x/installations/new',
-    };
-
-    /** Ways the mock hub can fail a request. */
-    interface MockFailures {
-      /** GET /api/v1/admin/server-config answers 500. */
-      configGet?: boolean;
-      /** GET /api/v1/github-app answers 500, or throws (network error). */
-      githubAppGet?: 'status' | 'throw';
-      /** PUT /api/v1/github-app answers 500 and stores nothing. */
-      githubAppPut?: boolean;
-      /** A GET /api/v1/github-app after a PUT waits for this to settle. */
-      holdGetAfterPut?: Promise<void>;
-    }
-
-    const jsonResponse = (body: unknown, status = 200): Promise<Response> =>
-      Promise.resolve(
-        new Response(JSON.stringify(body), {
-          status,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      );
-
-    /**
-     * A fetch handler whose GET /api/v1/github-app returns the stored
-     * config and whose PUT applies the sent non-secret keys to it, as the
-     * hub does (a sent "" or 0 replaces the stored value; an omitted key
-     * keeps it). The GET leaves out empty URLs, as the hub's omitempty does.
-     */
-    function statefulGitHubApp(
-      config: Record<string, unknown>,
-      fail: MockFailures = {}
-    ): {
-      handler: (url: string | URL | Request, init?: RequestInit) => Promise<Response>;
-      puts: Array<Record<string, unknown>>;
-      stored: Record<string, unknown>;
-    } {
-      const stored: Record<string, unknown> = { ...LOADED };
-      const puts: Array<Record<string, unknown>> = [];
-      const base = createFetchHandler(config);
-      const handler = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
-        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
-        const isPut = init?.method === 'PUT';
-        if (fail.configGet && !isPut && path.includes('/api/v1/admin/server-config')) {
-          return jsonResponse({ error: 'internal', message: 'boom' }, 500);
-        }
-        if (!path.endsWith('/api/v1/github-app')) return base(url, init);
-        if (isPut) {
-          const body = JSON.parse(init.body as string) as Record<string, unknown>;
-          puts.push(body);
-          if (fail.githubAppPut) return jsonResponse({ error: 'internal', message: 'boom' }, 500);
-          for (const k of ['app_id', 'api_base_url', 'webhooks_enabled', 'installation_url']) {
-            if (k in body) stored[k] = body[k];
-          }
-        } else if (fail.holdGetAfterPut && puts.length > 0) {
-          return fail.holdGetAfterPut.then(storedResponse);
-        } else if (fail.githubAppGet === 'status') {
-          return jsonResponse({ error: 'internal', message: 'boom' }, 500);
-        } else if (fail.githubAppGet === 'throw') {
-          return Promise.reject(new TypeError('Failed to fetch'));
-        }
-        return storedResponse();
-      };
-      function storedResponse(): Promise<Response> {
-        const res: Record<string, unknown> = { ...stored, configured: true };
-        for (const k of ['api_base_url', 'installation_url']) {
-          if (!res[k]) delete res[k];
-        }
-        return jsonResponse(res);
-      }
-      return { handler, puts, stored };
-    }
-
-    /** The page members these tests drive. */
-    interface CardElement {
-      [state: string]: unknown;
-      handleSaveGitHubApp(): Promise<void>;
-      buildLayer1Payload(): { server?: { github_app?: Record<string, unknown> } };
-      buildFilePayload(): { server?: { github_app?: Record<string, unknown> } };
-    }
-
-    function saveButton(el: HTMLElement): HTMLElement {
-      const btn = query(el, 'sl-button[data-action="save-github-app"]');
-      expect(btn, 'card Save button').not.toBeNull();
-      return btn as HTMLElement;
-    }
-
-    const FIELDS = [
-      { state: 'githubAppId', key: 'app_id', cleared: 0 },
-      { state: 'githubAppApiBaseUrl', key: 'api_base_url', cleared: '' },
-      { state: 'githubAppInstallationUrl', key: 'installation_url', cleared: '' },
-    ] as const;
-
-    for (const field of FIELDS) {
-      it(`clearing ${field.key} sends ${JSON.stringify(field.cleared)}, the stored value is removed, and the other fields are unchanged`, async () => {
-        const { handler, puts, stored } = statefulGitHubApp(
-          makeBaseConfig({ settings_tier: 'db' })
-        );
-        element = await createComponent(handler);
-        const el = element as unknown as CardElement;
-        expect(el[field.state]).toEqual(LOADED[field.key]);
-
-        el[field.state] = field.cleared;
-        await el.handleSaveGitHubApp();
-
-        expect(puts).toHaveLength(1);
-        expect(puts[0]![field.key]).toBe(field.cleared);
-        expect(stored[field.key]).toBe(field.cleared);
-        // Untouched fields go back as loaded.
-        for (const other of FIELDS.filter((f) => f !== field)) {
-          expect(puts[0]![other.key], other.key).toEqual(LOADED[other.key]);
-        }
-        expect(puts[0]!.webhooks_enabled).toBe(true);
-        // Secrets are sent only when typed in.
-        expect('private_key' in puts[0]!).toBe(false);
-        expect('webhook_secret' in puts[0]!).toBe(false);
-        // The main save's echo carries the clear too.
-        const echo = el.buildLayer1Payload().server!.github_app!;
-        expect(echo[field.key]).toBe(field.cleared);
-      });
-    }
-
-    it('a set value is sent as entered', async () => {
-      const { handler, puts } = statefulGitHubApp(makeBaseConfig({ settings_tier: 'db' }));
-      element = await createComponent(handler);
-      const el = element as unknown as CardElement;
-      el.githubAppId = 456;
-      el.githubAppApiBaseUrl = 'https://ghe2.example.com/api/v3';
-      el.githubAppInstallationUrl = 'https://github.com/apps/y/installations/new';
-      el.githubAppPrivateKey = '  PEM  ';
-      await el.handleSaveGitHubApp();
-      expect(puts[0]).toEqual({
-        app_id: 456,
-        api_base_url: 'https://ghe2.example.com/api/v3',
-        webhooks_enabled: true,
-        installation_url: 'https://github.com/apps/y/installations/new',
-        private_key: 'PEM',
-      });
-    });
-
-    // A card that did not load holds defaults (app_id 0, empty URLs), not
-    // the stored config. Saving them would clear the stored App, so the
-    // card cannot be saved and the main save leaves github_app out.
-    const LOAD_FAILURES: Array<{ name: string; fail: MockFailures }> = [
-      { name: 'GET server-config answers 500', fail: { configGet: true } },
-      { name: 'GET github-app answers 500', fail: { githubAppGet: 'status' } },
-      { name: 'GET github-app throws', fail: { githubAppGet: 'throw' } },
-    ];
-
-    for (const { name, fail } of LOAD_FAILURES) {
-      it(`${name}: the card cannot be saved and sends no PUT`, async () => {
-        const { handler, puts, stored } = statefulGitHubApp(
-          makeBaseConfig({ settings_tier: 'db' }),
-          fail
-        );
-        element = await createComponent(handler);
-        const el = element as unknown as CardElement;
-        expect(el.githubAppLoaded).toBe(false);
-        expect(saveButton(element).hasAttribute('disabled')).toBe(true);
-        expect(query(element, '[data-github-app-not-loaded]')).not.toBeNull();
-
-        // Even a direct call (or a typed secret) sends nothing.
-        el.githubAppPrivateKey = 'PEM';
-        await el.handleSaveGitHubApp();
-        expect(puts).toEqual([]);
-        expect(stored).toEqual(LOADED);
-      });
-    }
-
-    for (const { name, fail } of LOAD_FAILURES.filter((f) => !f.fail.configGet)) {
-      for (const tier of ['db', 'file'] as const) {
-        it(`${name}: the ${tier} main save leaves github_app out`, async () => {
-          // The server-config GET carries a github_app block, so the
-          // payload would echo it if the card's load were not checked.
-          const base = makeBaseConfig({ settings_tier: tier });
-          const config = {
-            ...base,
-            server: { ...(base.server as Record<string, unknown>), github_app: { app_id: 123 } },
-          };
-          const { handler } = statefulGitHubApp(config, fail);
-          element = await createComponent(handler);
-          const el = element as unknown as CardElement;
-          const payload = tier === 'db' ? el.buildLayer1Payload() : el.buildFilePayload();
-          expect(payload.server?.github_app).toBeUndefined();
-        });
-      }
-    }
-
-    it('a loaded card can be saved', async () => {
-      const { handler } = statefulGitHubApp(makeBaseConfig({ settings_tier: 'db' }));
-      element = await createComponent(handler);
-      expect((element as unknown as CardElement).githubAppLoaded).toBe(true);
-      expect(saveButton(element).hasAttribute('disabled')).toBe(false);
-      expect(query(element, '[data-github-app-not-loaded]')).toBeNull();
-    });
-
-    it('the reload after a card save does not show the "did not load" hint while in flight', async () => {
-      let release!: () => void;
-      const hold = new Promise<void>((resolve) => (release = resolve));
-      const { handler, puts } = statefulGitHubApp(makeBaseConfig({ settings_tier: 'db' }), {
-        holdGetAfterPut: hold,
-      });
-      element = await createComponent(handler);
-      const el = element as unknown as CardElement & { updateComplete: Promise<boolean> };
-      el.githubAppApiBaseUrl = '';
-      const saving = el.handleSaveGitHubApp();
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      await el.updateComplete;
-      // The PUT is done and the reload GET is held.
-      expect(puts).toHaveLength(1);
-      expect(el.githubAppLoaded).toBe(true);
-      expect(query(element, '[data-github-app-not-loaded]')).toBeNull();
-
-      release();
-      await saving;
-      await el.updateComplete;
-      expect(el.githubAppLoaded).toBe(true);
-      expect(query(element, '[data-github-app-not-loaded]')).toBeNull();
-      expect(saveButton(element).hasAttribute('disabled')).toBe(false);
-    });
-
-    it('a reload that fails after a loaded card disables Save and shows the hint', async () => {
-      const { handler } = statefulGitHubApp(makeBaseConfig({ settings_tier: 'db' }));
-      element = await createComponent(handler);
-      const el = element as unknown as CardElement & {
-        updateComplete: Promise<boolean>;
-        loadGitHubAppConfig(): Promise<void>;
-      };
-      expect(el.githubAppLoaded).toBe(true);
-      vi.mocked(fetch).mockImplementation(() => Promise.reject(new TypeError('Failed to fetch')));
-      await el.loadGitHubAppConfig();
-      await el.updateComplete;
-      expect(el.githubAppLoaded).toBe(false);
-      expect(query(element, '[data-github-app-not-loaded]')).not.toBeNull();
-      expect(saveButton(element).hasAttribute('disabled')).toBe(true);
-    });
-
-    it('main save with the card untouched echoes the loaded values', async () => {
-      const { handler } = statefulGitHubApp(makeBaseConfig({ settings_tier: 'db' }));
-      element = await createComponent(handler);
-      const el = element as unknown as CardElement;
-      expect(el.buildLayer1Payload().server!.github_app).toEqual(LOADED);
-    });
-
-    it('main save after a failed card save still echoes the loaded values', async () => {
-      const { handler, puts, stored } = statefulGitHubApp(makeBaseConfig({ settings_tier: 'db' }), {
-        githubAppPut: true,
-      });
-      element = await createComponent(handler);
-      const el = element as unknown as CardElement;
-      el.githubAppId = 0;
-      el.githubAppApiBaseUrl = '';
-      await el.handleSaveGitHubApp();
-      expect(puts).toHaveLength(1);
-      expect(stored).toEqual(LOADED);
-      expect(el.buildLayer1Payload().server!.github_app).toEqual(LOADED);
-    });
-
-    for (const tier of ['db', 'file'] as const) {
-      it(`${tier} mode main save echoes empty GitHub App fields as explicit clears`, async () => {
-        const { handler, stored } = statefulGitHubApp(makeBaseConfig({ settings_tier: tier }));
-        stored.app_id = 0;
-        stored.api_base_url = '';
-        stored.installation_url = '';
-        element = await createComponent(handler);
-        const el = element as unknown as CardElement;
-        const payload = tier === 'db' ? el.buildLayer1Payload() : el.buildFilePayload();
-        expect(payload.server!.github_app).toEqual({
-          app_id: 0,
-          api_base_url: '',
-          webhooks_enabled: true,
-          installation_url: '',
-        });
-      });
-    }
   });
 });
 
@@ -4987,6 +6124,7 @@ describe('save report', () => {
         putHandler: () => ({ status: 200, body: { status: 'saved', reload } }),
       })
     );
+    withoutSectionFilter(el);
     const saveBtn = queryAll(el, 'sl-button[variant="primary"]').find(
       (b) => b.textContent?.trim() === 'Save & Reload'
     );
@@ -5169,6 +6307,7 @@ describe('hub observability export switches', () => {
 
   async function save(el: HTMLElement): Promise<void> {
     await (el as any).updateComplete;
+    withoutSectionFilter(el);
     const btn = queryAll(el, 'sl-button[variant="primary"]').find(
       (b) => b.textContent?.trim() === 'Save & Reload'
     );
@@ -5425,6 +6564,7 @@ describe('settings the page must not write unless changed (ptone/scion#3913)', (
   }
 
   async function save(el: HTMLElement): Promise<void> {
+    withoutSectionFilter(el);
     const btn = queryAll(el, 'sl-button[variant="primary"]').find(
       (b) => b.textContent?.trim() === 'Save & Reload'
     );
@@ -5908,5 +7048,248 @@ describe('env values in effect (env_values)', () => {
     );
     expect(field.querySelector('.env-value-in-effect')).toBeNull();
     expect(field.querySelector('.env-value-not-in-effect')).toBeNull();
+  });
+});
+
+// ── Section-level saves with revisions (ptone/scion#3922) ──
+
+describe('scion-page-admin-server-config — section-level saves with revisions', () => {
+  let element: HTMLElement | null = null;
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    vi.restoreAllMocks();
+  });
+
+  const META = {
+    access: { source: 'db', revision: 4 },
+    endpoints: { source: 'db', revision: 9 },
+    telemetry: { source: 'db', revision: 2 },
+    agent_defaults: { source: 'default' },
+  };
+
+  async function clickSaveButton(el: HTMLElement): Promise<void> {
+    const saveBtn = queryAll(el, 'sl-button[variant="primary"]').find(
+      (b) => b.textContent?.trim() === 'Save & Reload'
+    );
+    (saveBtn as HTMLElement).click();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await (el as any).updateComplete;
+  }
+
+  it('sends only the changed section, whole, with its revision; untouched sections are not sent', async () => {
+    let captured: Record<string, unknown> | null = null;
+    element = await createComponent(
+      createFetchHandler(makeBaseConfig({ settings_tier: 'db', section_metadata: META }), {
+        putHandler: (body) => {
+          captured = body;
+          return { status: 200, body: { reload: { applied: [] } } };
+        },
+      })
+    );
+    (element as any).hubPublicUrl = 'https://changed.example.com';
+    await (element as any).updateComplete;
+    await clickSaveButton(element);
+
+    expect(captured).not.toBeNull();
+    const body = captured!;
+    expect(body.expected_revisions).toEqual({ endpoints: 9 });
+    const server = body.server as Record<string, Record<string, unknown>>;
+    expect(server.hub.public_url).toBe('https://changed.example.com');
+    // The endpoints section is sent whole (its other field too).
+    expect(body.image_registry).toBe('ghcr.io/test');
+    // Untouched sections are not sent.
+    expect(server.hub).not.toHaveProperty('admin_emails');
+    expect(server.hub).not.toHaveProperty('soft_delete_retention');
+    expect(server).not.toHaveProperty('auth');
+    expect(body).not.toHaveProperty('telemetry');
+    expect(body).not.toHaveProperty('default_template');
+  });
+
+  it('a section with no stored row at load is sent with revision 0 (create-only)', async () => {
+    let captured: Record<string, unknown> | null = null;
+    element = await createComponent(
+      createFetchHandler(makeBaseConfig({ settings_tier: 'db', section_metadata: META }), {
+        putHandler: (body) => {
+          captured = body;
+          return { status: 200, body: { reload: { applied: [] } } };
+        },
+      })
+    );
+    await markDirty(element);
+    await clickSaveButton(element);
+    expect(captured).not.toBeNull();
+    expect(captured!.expected_revisions).toEqual({ agent_defaults: 0 });
+  });
+
+  it('an unchanged form sends no PUT and says there is nothing to save', async () => {
+    let puts = 0;
+    element = await createComponent(
+      createFetchHandler(makeBaseConfig({ settings_tier: 'db', section_metadata: META }), {
+        putHandler: () => {
+          puts++;
+          return { status: 200, body: { reload: { applied: [] } } };
+        },
+      })
+    );
+    await clickSaveButton(element);
+    expect(puts).toBe(0);
+    expect(shadowText(element)).toContain('No changes to save');
+  });
+
+  it('a stale section shows the reload banner; Reload re-baselines and the next save sends the new revision', async () => {
+    const config = makeBaseConfig({
+      settings_tier: 'db',
+      section_metadata: { ...META, endpoints: { source: 'db', revision: 9 } },
+    });
+    const bodies: Record<string, unknown>[] = [];
+    element = await createComponent(
+      createFetchHandler(config, {
+        putHandler: (body) => {
+          bodies.push(body);
+          return bodies.length === 1
+            ? {
+                status: 409,
+                body: {
+                  error: {
+                    code: 'revision_conflict',
+                    message: 'One or more sections have been modified since the expected revision.',
+                    details: {
+                      conflicted: [
+                        { section: 'endpoints', expected_revision: 9, current_revision: 10 },
+                      ],
+                    },
+                  },
+                },
+              }
+            : { status: 200, body: { reload: { applied: [] } } };
+        },
+      })
+    );
+    (element as any).hubPublicUrl = 'https://mine.example.com';
+    await (element as any).updateComplete;
+    await clickSaveButton(element);
+
+    const banner = query(element, '.conflict-banner');
+    expect(banner).not.toBeNull();
+    expect(banner!.textContent ?? '').toContain('endpoints');
+    expect((bodies[0] as Record<string, unknown>).expected_revisions).toEqual({ endpoints: 9 });
+
+    // Another admin's save is now the stored state.
+    (config as Record<string, unknown>).section_metadata = {
+      ...META,
+      endpoints: { source: 'db', revision: 10 },
+    };
+    ((config.server as Record<string, unknown>).hub as Record<string, unknown>).public_url =
+      'https://theirs.example.com';
+    (banner!.querySelector('sl-button') as HTMLElement).click();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await (element as any).updateComplete;
+    expect(query(element, '.conflict-banner')).toBeNull();
+    expect((element as any).hubPublicUrl).toBe('https://theirs.example.com');
+
+    (element as any).hubPublicUrl = 'https://mine-again.example.com';
+    await (element as any).updateComplete;
+    await clickSaveButton(element);
+    expect(bodies).toHaveLength(2);
+    expect((bodies[1] as Record<string, unknown>).expected_revisions).toEqual({ endpoints: 10 });
+  });
+
+  it('the file tier sends the full payload with no expected_revisions', async () => {
+    let captured: Record<string, unknown> | null = null;
+    element = await createComponent(
+      createFetchHandler(makeBaseConfig({ settings_tier: 'file' }), {
+        putHandler: (body) => {
+          captured = body;
+          return { status: 200, body: { reload: { applied: [] } } };
+        },
+      })
+    );
+    await clickSaveButton(element);
+    expect(captured).not.toBeNull();
+    expect(captured!).not.toHaveProperty('expected_revisions');
+    expect(captured!).toHaveProperty('server');
+  });
+
+  it('a workstation save still sends a changed Layer-0 field when no Layer-1 section changed', async () => {
+    let captured: Record<string, unknown> | null = null;
+    element = await createComponent(
+      createFetchHandler(
+        makeBaseConfig({ settings_tier: 'db', layer0_editable: true, section_metadata: META }),
+        {
+          putHandler: (body) => {
+            captured = body;
+            return { status: 200, body: { reload: { applied: [] } } };
+          },
+        }
+      )
+    );
+    (element as any).logLevel = 'debug';
+    await (element as any).updateComplete;
+    await clickSaveButton(element);
+    expect(captured).not.toBeNull();
+    expect((captured!.server as Record<string, unknown>).log_level).toBe('debug');
+    expect(captured!).not.toHaveProperty('expected_revisions');
+  });
+});
+
+describe('GitHub App moved out of Server Config (M2.1)', () => {
+  let element: ScionPageAdminServerConfig;
+
+  beforeAll(async () => {
+    vi.stubGlobal('fetch', vi.fn(createFetchHandler(makeBaseConfig())));
+    await import('./admin-server-config.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('has no github-app tab and renders the Integrations -> GitHub moved notice', async () => {
+    element = await createComponent(createFetchHandler(makeBaseConfig({ settings_tier: 'db' })));
+    expect(query(element, 'sl-tab[panel="github-app"]')).toBeNull();
+    expect(query(element, 'sl-tab-panel[name="github-app"]')).toBeNull();
+
+    const notice = query(element, '[data-github-app-moved-notice]');
+    expect(notice).not.toBeNull();
+    expect(notice!.textContent).toContain('Integrations → GitHub');
+    const link = notice!.querySelector('sl-button[href="/admin/integrations/github"]');
+    expect(link).not.toBeNull();
+  });
+
+  it('omits server.github_app from the real PUT /api/v1/admin/server-config body in both DB and file tiers', async () => {
+    for (const tier of ['db', 'file'] as const) {
+      const base = makeBaseConfig({ settings_tier: tier });
+      const config = {
+        ...base,
+        server: {
+          ...(base.server as Record<string, unknown>),
+          github_app: { app_id: 42, webhooks_enabled: true },
+        },
+      };
+      let captured: Record<string, unknown> | null = null;
+      element = await createComponent(
+        createFetchHandler(config, {
+          putHandler: (body) => {
+            captured = body;
+            return { status: 200, body: { reload: { applied: [] } } };
+          },
+        })
+      );
+      await markDirty(element);
+      const saveBtn = queryAll(element, 'sl-button[variant="primary"]').find(
+        (b) => b.textContent?.trim() === 'Save & Reload'
+      );
+      expect(saveBtn).toBeDefined();
+      (saveBtn as HTMLElement).click();
+      await vi.waitFor(() => {
+        expect(captured).not.toBeNull();
+      });
+      const server = captured!.server as Record<string, unknown> | undefined;
+      expect(server?.github_app).toBeUndefined();
+      element.remove();
+    }
   });
 });

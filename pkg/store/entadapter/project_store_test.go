@@ -19,6 +19,7 @@ package entadapter
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -265,6 +266,66 @@ func TestProjectOwnerID_UpdateProjectNilReturnsInvalidInput(t *testing.T) {
 	assert.ErrorIs(t, err, store.ErrInvalidInput)
 }
 
+// TestProject_UpdateProjectGitHubAppStatus pins G3 S7 / G1 S1 / G1 S4:
+// UpdateProjectGitHubAppStatus writes only github_app_status and leaves every
+// other field untouched so a concurrent admin unbind or remote change is never
+// reverted by a status writer holding a stale project snapshot.
+func TestProject_UpdateProjectGitHubAppStatus(t *testing.T) {
+	ps := newTestProjectStore(t)
+	ctx := context.Background()
+
+	instID := int64(4242)
+	p := &store.Project{
+		ID:                   uuid.NewString(),
+		Name:                 "Status Narrow Update",
+		Slug:                 "status-narrow-update",
+		GitRemote:            "https://github.com/acme/widgets",
+		GitHubInstallationID: &instID,
+		Annotations:          map[string]string{"k": "v1"},
+	}
+	require.NoError(t, ps.CreateProject(ctx, p))
+
+	// Simulate a concurrent admin unbind and remote update after another caller
+	// already took a snapshot of p.
+	concurrent, err := ps.GetProject(ctx, p.ID)
+	require.NoError(t, err)
+	concurrent.GitHubInstallationID = nil
+	concurrent.GitRemote = "https://github.com/acme/renamed"
+	concurrent.Annotations = map[string]string{"k": "v2"}
+	require.NoError(t, ps.UpdateProject(ctx, concurrent))
+
+	// Now write only GitHubAppStatus using the narrow store method.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	status := &store.GitHubAppProjectStatus{
+		State:        store.GitHubAppStateError,
+		ErrorCode:    "association_unauthorized",
+		ErrorMessage: "fixed content-free message",
+		LastChecked:  now,
+		LastError:    &now,
+	}
+	require.NoError(t, ps.UpdateProjectGitHubAppStatus(ctx, p.ID, status))
+
+	got, err := ps.GetProject(ctx, p.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got.GitHubAppStatus)
+	assert.Equal(t, store.GitHubAppStateError, got.GitHubAppStatus.State)
+	assert.Equal(t, "association_unauthorized", got.GitHubAppStatus.ErrorCode)
+	assert.Equal(t, "fixed content-free message", got.GitHubAppStatus.ErrorMessage)
+	assert.Nil(t, got.GitHubInstallationID, "narrow status write must not revert concurrent admin unbind")
+	assert.Equal(t, "https://github.com/acme/renamed", got.GitRemote, "narrow status write must not revert concurrent remote update")
+	assert.Equal(t, map[string]string{"k": "v2"}, got.Annotations, "narrow status write must not revert concurrent annotations")
+
+	// Passing nil clears github_app_status without touching other columns.
+	require.NoError(t, ps.UpdateProjectGitHubAppStatus(ctx, p.ID, nil))
+	got, err = ps.GetProject(ctx, p.ID)
+	require.NoError(t, err)
+	assert.Nil(t, got.GitHubAppStatus)
+	assert.Equal(t, "https://github.com/acme/renamed", got.GitRemote)
+
+	// Missing project returns store.ErrNotFound.
+	assert.ErrorIs(t, ps.UpdateProjectGitHubAppStatus(ctx, uuid.NewString(), status), store.ErrNotFound)
+}
+
 func TestProject_SharedDirsRoundTrip(t *testing.T) {
 	ps := newTestProjectStore(t)
 	ctx := context.Background()
@@ -300,8 +361,11 @@ func TestProject_ListFilters(t *testing.T) {
 	ctx := context.Background()
 
 	owner := uuid.NewString()
+	instA := int64(77001)
+	instB := int64(77002)
 	pub := newProject(1)
 	pub.OwnerID = owner
+	pub.GitHubInstallationID = &instA
 	require.NoError(t, ps.CreateProject(ctx, pub))
 
 	priv := newProject(2)
@@ -318,6 +382,17 @@ func TestProject_ListFilters(t *testing.T) {
 	byName, err := ps.ListProjects(ctx, store.ProjectFilter{Name: pub.Name}, store.ListOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, 1, byName.TotalCount)
+
+	byInstA, err := ps.ListProjects(ctx, store.ProjectFilter{GitHubInstallationID: &instA}, store.ListOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, byInstA.TotalCount)
+	require.Len(t, byInstA.Items, 1)
+	assert.Equal(t, pub.ID, byInstA.Items[0].ID)
+
+	byInstB, err := ps.ListProjects(ctx, store.ProjectFilter{GitHubInstallationID: &instB}, store.ListOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 0, byInstB.TotalCount)
+	assert.Empty(t, byInstB.Items)
 
 	limited, err := ps.ListProjects(ctx, store.ProjectFilter{}, store.ListOptions{Limit: 1})
 	require.NoError(t, err)
@@ -1024,6 +1099,95 @@ func TestProjectStore_AuthorizedProjectIDs(t *testing.T) {
 	})
 }
 
+// TestProjectStore_AuthorizedProjectIDs_WithTemplateExclusion verifies that
+// combining IsTemplate=false (the default project-list template exclusion) with
+// AuthorizedProjectIDs returns only authorized non-template projects, even when
+// unauthorized projects have non-null or null labels. Runs on SQLite locally
+// and against live Postgres in CI (enttest.NewClient) to guard against SQL OR
+// precedence regressions in projectLabelNotContains (ptone/scion#8531,
+// GoogleCloudPlatform/scion#5105).
+func TestProjectStore_AuthorizedProjectIDs_WithTemplateExclusion(t *testing.T) {
+	ctx := context.Background()
+	ps := newTestProjectStore(t)
+
+	authWithLabels := &store.Project{
+		ID:     uuid.NewString(),
+		Name:   "auth-with-labels",
+		Slug:   "auth-with-labels-" + uuid.NewString()[:8],
+		Labels: map[string]string{"env": "prod"},
+	}
+	authNilLabels := &store.Project{
+		ID:   uuid.NewString(),
+		Name: "auth-nil-labels",
+		Slug: "auth-nil-labels-" + uuid.NewString()[:8],
+	}
+	foreignWithLabels := &store.Project{
+		ID:     uuid.NewString(),
+		Name:   "foreign-with-labels",
+		Slug:   "foreign-with-labels-" + uuid.NewString()[:8],
+		Labels: map[string]string{"env": "prod"},
+	}
+	foreignNilLabels := &store.Project{
+		ID:   uuid.NewString(),
+		Name: "foreign-nil-labels",
+		Slug: "foreign-nil-labels-" + uuid.NewString()[:8],
+	}
+	authTemplate := &store.Project{
+		ID:     uuid.NewString(),
+		Name:   "auth-template",
+		Slug:   "auth-template-" + uuid.NewString()[:8],
+		Labels: map[string]string{store.LabelTemplate: "true"},
+	}
+	foreignTemplate := &store.Project{
+		ID:     uuid.NewString(),
+		Name:   "foreign-template",
+		Slug:   "foreign-template-" + uuid.NewString()[:8],
+		Labels: map[string]string{store.LabelTemplate: "true"},
+	}
+	for _, p := range []*store.Project{
+		authWithLabels, authNilLabels,
+		foreignWithLabels, foreignNilLabels,
+		authTemplate, foreignTemplate,
+	} {
+		require.NoError(t, ps.CreateProject(ctx, p))
+	}
+
+	isTemplateFalse := false
+
+	t.Run("member of one project sees only that project", func(t *testing.T) {
+		result, err := ps.ListProjects(ctx, store.ProjectFilter{
+			IsTemplate:           &isTemplateFalse,
+			AuthorizedProjectIDs: []string{authWithLabels.ID},
+		}, store.ListOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, result.TotalCount)
+		require.Len(t, result.Items, 1)
+		assert.Equal(t, authWithLabels.ID, result.Items[0].ID)
+	})
+
+	t.Run("authorized non-template projects with and without labels returned; template and foreign excluded", func(t *testing.T) {
+		result, err := ps.ListProjects(ctx, store.ProjectFilter{
+			IsTemplate:           &isTemplateFalse,
+			AuthorizedProjectIDs: []string{authWithLabels.ID, authNilLabels.ID, authTemplate.ID},
+		}, store.ListOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, result.TotalCount)
+		require.Len(t, result.Items, 2)
+		gotIDs := []string{result.Items[0].ID, result.Items[1].ID}
+		assert.ElementsMatch(t, []string{authWithLabels.ID, authNilLabels.ID}, gotIDs)
+	})
+
+	t.Run("empty authorized set with template exclusion returns zero projects", func(t *testing.T) {
+		result, err := ps.ListProjects(ctx, store.ProjectFilter{
+			IsTemplate:           &isTemplateFalse,
+			AuthorizedProjectIDs: []string{},
+		}, store.ListOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 0, result.TotalCount)
+		assert.Empty(t, result.Items)
+	})
+}
+
 // TestListProjects_MaxLimit verifies that ListProjects with a Limit exceeding
 // 1000 is capped at maxProjectListLimit=1000.
 func TestListProjects_MaxLimit(t *testing.T) {
@@ -1132,4 +1296,504 @@ func TestFindEmbeddedBroker_IgnoresOwnedRows(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, hubManaged.ID, got.ID)
+}
+
+func TestProject_LegacyEmptyGitHubPermissionsReadAsNil(t *testing.T) {
+	ps := newTestProjectStore(t)
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty object", raw: "{}"},
+		{name: "empty fields", raw: `{"contents":"","metadata":""}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProject(1)
+			require.NoError(t, ps.CreateProject(ctx, p))
+
+			uid, err := uuid.Parse(p.ID)
+			require.NoError(t, err)
+			require.NoError(t, ps.client.Project.UpdateOneID(uid).SetGithubPermissions(tc.raw).Exec(ctx))
+
+			got, err := ps.GetProject(ctx, p.ID)
+			require.NoError(t, err)
+			assert.Nil(t, got.GitHubPermissions, "legacy empty github_permissions row must read back as nil")
+
+			listed, err := ps.ListProjects(ctx, store.ProjectFilter{Slug: p.Slug}, store.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, listed.Items, 1)
+			assert.Nil(t, listed.Items[0].GitHubPermissions, "listed legacy empty github_permissions row must read back as nil")
+		})
+	}
+
+	t.Run("non-empty preserved", func(t *testing.T) {
+		p := newProject(2)
+		p.GitHubPermissions = &store.GitHubTokenPermissions{Contents: "read"}
+		require.NoError(t, ps.CreateProject(ctx, p))
+
+		got, err := ps.GetProject(ctx, p.ID)
+		require.NoError(t, err)
+		require.NotNil(t, got.GitHubPermissions)
+		assert.Equal(t, store.GitHubTokenPermissions{Contents: "read"}, *got.GitHubPermissions)
+	})
+}
+
+func seedSystemOneInstances(t *testing.T, is *SystemOneInstanceStore, names ...string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, name := range names {
+		err := is.CreateSystemOneInstance(ctx, &store.SystemOneInstance{
+			ID:       uuid.NewString(),
+			Name:     name,
+			Adapter:  "typesafe",
+			Model:    "jev-1.14.0",
+			Endpoint: "https://api.typesafe.ai",
+			Auth:     store.SystemOneInstanceAuth{Kind: store.SystemOneAuthKindAPIKey, SecretName: "sec-" + name},
+			Enabled:  true,
+		})
+		require.NoError(t, err, "seed instance %q", name)
+	}
+}
+
+func TestProject_SystemOneAllowedInstances(t *testing.T) {
+	client := enttest.NewClient(t)
+	ps := NewProjectStore(client)
+	is := NewSystemOneInstanceStore(client)
+	ctx := context.Background()
+
+	p := newProject(1)
+	require.NoError(t, ps.CreateProject(ctx, p))
+
+	seedSystemOneInstances(t, is, "typesafe-b", "gemini-a", "zeta-1", "alpha-1", "shared-inst", "keep-me", "other-inst")
+	maxNames := make([]string, store.MaxProjectSystemOneInstances)
+	for i := range maxNames {
+		maxNames[i] = fmt.Sprintf("inst-%03d", i)
+	}
+	seedSystemOneInstances(t, is, maxNames...)
+	seedSystemOneInstances(t, is, "inst-overflow")
+
+	// Empty by default on every new project.
+	got, err := ps.GetProjectSystemOneInstances(ctx, p.ID)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	assert.NotNil(t, got)
+
+	// Add is idempotent, sorted, and deduplicated; returns before and after snapshots.
+	before, got, err := ps.AddProjectSystemOneInstance(ctx, p.ID, "typesafe-b")
+	require.NoError(t, err)
+	assert.Empty(t, before)
+	assert.Equal(t, []string{"typesafe-b"}, got)
+
+	before, got, err = ps.AddProjectSystemOneInstance(ctx, p.ID, "gemini-a")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"typesafe-b"}, before)
+	assert.Equal(t, []string{"gemini-a", "typesafe-b"}, got)
+
+	before, got, err = ps.AddProjectSystemOneInstance(ctx, p.ID, "gemini-a")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"gemini-a", "typesafe-b"}, before)
+	assert.Equal(t, []string{"gemini-a", "typesafe-b"}, got)
+
+	// Remove is idempotent.
+	before, got, err = ps.RemoveProjectSystemOneInstance(ctx, p.ID, "typesafe-b")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"gemini-a", "typesafe-b"}, before)
+	assert.Equal(t, []string{"gemini-a"}, got)
+
+	before, got, err = ps.RemoveProjectSystemOneInstance(ctx, p.ID, "nonexistent")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"gemini-a"}, before)
+	assert.Equal(t, []string{"gemini-a"}, got)
+
+	// Set replaces full list with deduplication and sorting.
+	before, got, err = ps.SetProjectSystemOneInstances(ctx, p.ID, []string{"zeta-1", "alpha-1", "zeta-1"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"gemini-a"}, before)
+	assert.Equal(t, []string{"alpha-1", "zeta-1"}, got)
+
+	got, err = ps.GetProjectSystemOneInstances(ctx, p.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alpha-1", "zeta-1"}, got)
+
+	// Clearing via Set(nil) empties the list.
+	before, got, err = ps.SetProjectSystemOneInstances(ctx, p.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alpha-1", "zeta-1"}, before)
+	assert.Empty(t, got)
+
+	// 64-entry cap enforced atomically inside store for both Set and Add.
+	_, got, err = ps.SetProjectSystemOneInstances(ctx, p.ID, maxNames)
+	require.NoError(t, err)
+	assert.Len(t, got, store.MaxProjectSystemOneInstances)
+
+	// Unknown instance name returns ErrSystemOneInstanceNotFound inside tx.
+	_, _, err = ps.AddProjectSystemOneInstance(ctx, p.ID, "does-not-exist")
+	assert.ErrorIs(t, err, store.ErrSystemOneInstanceNotFound)
+	_, _, err = ps.SetProjectSystemOneInstances(ctx, p.ID, []string{"alpha-1", "does-not-exist"})
+	assert.ErrorIs(t, err, store.ErrSystemOneInstanceNotFound)
+
+	// Adding an already-present entry at the cap succeeds idempotently.
+	_, got, err = ps.AddProjectSystemOneInstance(ctx, p.ID, "inst-000")
+	require.NoError(t, err)
+	assert.Len(t, got, store.MaxProjectSystemOneInstances)
+
+	// Adding a 65th distinct entry fails with ErrSystemOneAllowlistLimitExceeded.
+	_, _, err = ps.AddProjectSystemOneInstance(ctx, p.ID, "inst-overflow")
+	assert.ErrorIs(t, err, store.ErrSystemOneAllowlistLimitExceeded)
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+
+	// Set with 65 distinct entries fails with ErrSystemOneAllowlistLimitExceeded.
+	_, _, err = ps.SetProjectSystemOneInstances(ctx, p.ID, append(maxNames, "inst-overflow"))
+	assert.ErrorIs(t, err, store.ErrSystemOneAllowlistLimitExceeded)
+
+	// Invalid names fail with ErrInvalidInput.
+	_, _, err = ps.AddProjectSystemOneInstance(ctx, p.ID, "INVALID NAME!")
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+	_, _, err = ps.RemoveProjectSystemOneInstance(ctx, p.ID, "")
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+	_, _, err = ps.SetProjectSystemOneInstances(ctx, p.ID, []string{"valid-1", "Bad_Upper"})
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+
+	// Missing project returns ErrNotFound.
+	missingID := uuid.NewString()
+	_, err = ps.GetProjectSystemOneInstances(ctx, missingID)
+	assert.ErrorIs(t, err, store.ErrNotFound)
+	_, _, err = ps.SetProjectSystemOneInstances(ctx, missingID, []string{"alpha-1"})
+	assert.ErrorIs(t, err, store.ErrNotFound)
+	_, _, err = ps.AddProjectSystemOneInstance(ctx, missingID, "alpha-1")
+	assert.ErrorIs(t, err, store.ErrNotFound)
+	_, _, err = ps.RemoveProjectSystemOneInstance(ctx, missingID, "alpha-1")
+	assert.ErrorIs(t, err, store.ErrNotFound)
+
+	// DeleteSystemOneInstanceByName atomically prunes the named instance across projects.
+	p2 := newProject(2)
+	p3 := newProject(3)
+	require.NoError(t, ps.CreateProject(ctx, p2))
+	require.NoError(t, ps.CreateProject(ctx, p3))
+	_, _, err = ps.SetProjectSystemOneInstances(ctx, p.ID, []string{"shared-inst", "keep-me"})
+	require.NoError(t, err)
+	_, _, err = ps.SetProjectSystemOneInstances(ctx, p2.ID, []string{"shared-inst"})
+	require.NoError(t, err)
+	_, _, err = ps.SetProjectSystemOneInstances(ctx, p3.ID, []string{"other-inst"})
+	require.NoError(t, err)
+
+	require.NoError(t, is.DeleteSystemOneInstanceByName(ctx, "shared-inst"))
+
+	got1, err := ps.GetProjectSystemOneInstances(ctx, p.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keep-me"}, got1)
+	got2, err := ps.GetProjectSystemOneInstances(ctx, p2.ID)
+	require.NoError(t, err)
+	assert.Empty(t, got2)
+	got3, err := ps.GetProjectSystemOneInstances(ctx, p3.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"other-inst"}, got3)
+
+	// Names > 63 characters are rejected with ErrInvalidInput (rev3-hub nit 5).
+	longSlug := "a123456789012345678901234567890123456789012345678901234567890123"
+	require.Len(t, longSlug, 64)
+	_, _, err = ps.AddProjectSystemOneInstance(ctx, p.ID, longSlug)
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+
+	// Instance name is immutable in UpdateSystemOneInstance so a rename cannot
+	// leave an allowlist naming a different instance (rev3-hub O3).
+	keepInst, err := is.GetSystemOneInstanceByName(ctx, "keep-me")
+	require.NoError(t, err)
+	renamed := keepInst.Clone()
+	renamed.Name = "keep-me-renamed"
+	err = is.UpdateSystemOneInstance(ctx, renamed)
+	require.ErrorIs(t, err, store.ErrInvalidInput)
+	stillKeep, err := is.GetSystemOneInstance(ctx, keepInst.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "keep-me", stillKeep.Name)
+	gotAfterRenameAttempt, err := ps.GetProjectSystemOneInstances(ctx, p.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keep-me"}, gotAfterRenameAttempt)
+}
+
+func TestProject_SystemOneAllowedInstances_ConcurrentAddRemove(t *testing.T) {
+	client := enttest.NewClient(t)
+	ps := NewProjectStore(client)
+	is := NewSystemOneInstanceStore(client)
+	ctx := context.Background()
+
+	p := newProject(10)
+	require.NoError(t, ps.CreateProject(ctx, p))
+
+	const workers = 16
+	for i := 0; i < workers; i++ {
+		seedSystemOneInstances(t, is, fmt.Sprintf("conc-inst-%02d", i))
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		name := fmt.Sprintf("conc-inst-%02d", i)
+		go func() {
+			defer wg.Done()
+			_, _, err := ps.AddProjectSystemOneInstance(ctx, p.ID, name)
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	got, err := ps.GetProjectSystemOneInstances(ctx, p.ID)
+	require.NoError(t, err)
+	require.Len(t, got, workers, "concurrent adds must not lose updates")
+
+	// Concurrently remove the even-numbered entries; all odd entries must remain.
+	errs2 := make(chan error, workers/2)
+	for i := 0; i < workers; i += 2 {
+		wg.Add(1)
+		name := fmt.Sprintf("conc-inst-%02d", i)
+		go func() {
+			defer wg.Done()
+			_, _, err := ps.RemoveProjectSystemOneInstance(ctx, p.ID, name)
+			if err != nil {
+				errs2 <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs2)
+	for err := range errs2 {
+		require.NoError(t, err)
+	}
+
+	got, err = ps.GetProjectSystemOneInstances(ctx, p.ID)
+	require.NoError(t, err)
+	var wantOdd []string
+	for i := 1; i < workers; i += 2 {
+		wantOdd = append(wantOdd, fmt.Sprintf("conc-inst-%02d", i))
+	}
+	assert.Equal(t, wantOdd, got, "concurrent removes must not lose updates")
+
+	// Concurrent remove + add on the same project must never resurrect the removed name.
+	pMix := newProject(11)
+	require.NoError(t, ps.CreateProject(ctx, pMix))
+	seedSystemOneInstances(t, is, "keep-base", "victim-inst")
+	const addWorkers = 12
+	for i := 0; i < addWorkers; i++ {
+		seedSystemOneInstances(t, is, fmt.Sprintf("mix-add-%02d", i))
+	}
+	_, _, err = ps.SetProjectSystemOneInstances(ctx, pMix.ID, []string{"keep-base", "victim-inst"})
+	require.NoError(t, err)
+
+	mixErrs := make(chan error, addWorkers+1)
+	startMix := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-startMix
+		_, _, rErr := ps.RemoveProjectSystemOneInstance(ctx, pMix.ID, "victim-inst")
+		if rErr != nil {
+			mixErrs <- rErr
+		}
+	}()
+	for i := 0; i < addWorkers; i++ {
+		wg.Add(1)
+		name := fmt.Sprintf("mix-add-%02d", i)
+		go func() {
+			defer wg.Done()
+			<-startMix
+			_, _, aErr := ps.AddProjectSystemOneInstance(ctx, pMix.ID, name)
+			if aErr != nil {
+				mixErrs <- aErr
+			}
+		}()
+	}
+	close(startMix)
+	wg.Wait()
+	close(mixErrs)
+	for mErr := range mixErrs {
+		require.NoError(t, mErr)
+	}
+	gotMix, err := ps.GetProjectSystemOneInstances(ctx, pMix.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, gotMix, "victim-inst", "concurrent adds must not resurrect a concurrently removed instance")
+	assert.Contains(t, gotMix, "keep-base")
+	for i := 0; i < addWorkers; i++ {
+		assert.Contains(t, gotMix, fmt.Sprintf("mix-add-%02d", i))
+	}
+
+	// Concurrent adds against the 64-entry cap must enforce the cap atomically.
+	pCap := newProject(12)
+	require.NoError(t, ps.CreateProject(ctx, pCap))
+	base60 := make([]string, store.MaxProjectSystemOneInstances-4)
+	for i := range base60 {
+		base60[i] = fmt.Sprintf("cap-base-%02d", i)
+	}
+	seedSystemOneInstances(t, is, base60...)
+	const capRacers = 12
+	for i := 0; i < capRacers; i++ {
+		seedSystemOneInstances(t, is, fmt.Sprintf("cap-race-%02d", i))
+	}
+	_, _, err = ps.SetProjectSystemOneInstances(ctx, pCap.ID, base60)
+	require.NoError(t, err)
+
+	capResults := make(chan error, capRacers)
+	startCap := make(chan struct{})
+	for i := 0; i < capRacers; i++ {
+		wg.Add(1)
+		name := fmt.Sprintf("cap-race-%02d", i)
+		go func() {
+			defer wg.Done()
+			<-startCap
+			_, _, aErr := ps.AddProjectSystemOneInstance(ctx, pCap.ID, name)
+			capResults <- aErr
+		}()
+	}
+	close(startCap)
+	wg.Wait()
+	close(capResults)
+
+	var okCount, limitCount int
+	for rErr := range capResults {
+		if rErr == nil {
+			okCount++
+		} else {
+			assert.ErrorIs(t, rErr, store.ErrSystemOneAllowlistLimitExceeded)
+			limitCount++
+		}
+	}
+	assert.Equal(t, 4, okCount, "exactly 4 concurrent adds should fit before the 64-entry cap")
+	assert.Equal(t, capRacers-4, limitCount, "remaining concurrent adds must fail with ErrSystemOneAllowlistLimitExceeded")
+	gotCap, err := ps.GetProjectSystemOneInstances(ctx, pCap.ID)
+	require.NoError(t, err)
+	assert.Len(t, gotCap, store.MaxProjectSystemOneInstances)
+}
+
+func TestProject_SystemOneAllowedInstances_AtomicDeletePruneFaultRollback(t *testing.T) {
+	client := enttest.NewClient(t)
+	ps := NewProjectStore(client)
+	is := NewSystemOneInstanceStore(client)
+	ctx := context.Background()
+
+	p := newProject(20)
+	require.NoError(t, ps.CreateProject(ctx, p))
+
+	instID := uuid.NewString()
+	require.NoError(t, is.CreateSystemOneInstance(ctx, &store.SystemOneInstance{
+		ID:       instID,
+		Name:     "fault-inst",
+		Adapter:  "typesafe",
+		Model:    "jev-1.14.0",
+		Endpoint: "https://api.typesafe.ai",
+		Auth:     store.SystemOneInstanceAuth{Kind: store.SystemOneAuthKindAPIKey, SecretName: "sec-fault"},
+		Enabled:  true,
+	}))
+	_, _, err := ps.AddProjectSystemOneInstance(ctx, p.ID, "fault-inst")
+	require.NoError(t, err)
+
+	// 1. Fault-injected prune failure rolls back the entire transaction:
+	//    instance row stays in place (not orphaned), allowlist stays intact.
+	prevHook := systemOnePruneFaultHook
+	t.Cleanup(func() { systemOnePruneFaultHook = prevHook })
+	systemOnePruneFaultHook = func(_ context.Context, _ string) error {
+		return fmt.Errorf("injected prune failure")
+	}
+
+	err = is.DeleteSystemOneInstance(ctx, instID)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "injected prune failure")
+
+	stillExists, err := is.GetSystemOneInstance(ctx, instID)
+	require.NoError(t, err, "instance must remain when delete+prune rolls back")
+	assert.Equal(t, "fault-inst", stillExists.Name)
+
+	gotBeforeRetry, err := ps.GetProjectSystemOneInstances(ctx, p.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"fault-inst"}, gotBeforeRetry)
+
+	// 2. Clear fault and retry delete: both instance and allowlist entry are removed atomically.
+	systemOnePruneFaultHook = nil
+	require.NoError(t, is.DeleteSystemOneInstance(ctx, instID))
+
+	_, err = is.GetSystemOneInstance(ctx, instID)
+	assert.ErrorIs(t, err, store.ErrNotFound)
+
+	gotAfterDelete, err := ps.GetProjectSystemOneInstances(ctx, p.ID)
+	require.NoError(t, err)
+	assert.Empty(t, gotAfterDelete, "atomic delete must prune allowlist entry")
+
+	// 3. Recreate an instance with the same name: project allowlist MUST remain empty.
+	require.NoError(t, is.CreateSystemOneInstance(ctx, &store.SystemOneInstance{
+		ID:       uuid.NewString(),
+		Name:     "fault-inst",
+		Adapter:  "typesafe",
+		Model:    "jev-1.14.0",
+		Endpoint: "https://api.typesafe.ai",
+		Auth:     store.SystemOneInstanceAuth{Kind: store.SystemOneAuthKindAPIKey, SecretName: "sec-fault-2"},
+		Enabled:  true,
+	}))
+	gotAfterRecreate, err := ps.GetProjectSystemOneInstances(ctx, p.ID)
+	require.NoError(t, err)
+	assert.Empty(t, gotAfterRecreate, "recreated same-name instance must NOT be silently authorized")
+}
+
+func TestProject_SystemOneAllowedInstances_AddVsDeleteRace(t *testing.T) {
+	client := enttest.NewClient(t)
+	ps := NewProjectStore(client)
+	is := NewSystemOneInstanceStore(client)
+	ctx := context.Background()
+
+	p := newProject(21)
+	require.NoError(t, ps.CreateProject(ctx, p))
+
+	for iter := 0; iter < 10; iter++ {
+		name := fmt.Sprintf("race-del-inst-%02d", iter)
+		instID := uuid.NewString()
+		require.NoError(t, is.CreateSystemOneInstance(ctx, &store.SystemOneInstance{
+			ID:       instID,
+			Name:     name,
+			Adapter:  "typesafe",
+			Model:    "jev-1.14.0",
+			Endpoint: "https://api.typesafe.ai",
+			Auth:     store.SystemOneInstanceAuth{Kind: store.SystemOneAuthKindAPIKey, SecretName: "sec-" + name},
+			Enabled:  true,
+		}))
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var delErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			delErr = is.DeleteSystemOneInstance(ctx, instID)
+		}()
+
+		const adders = 4
+		addErrs := make([]error, adders)
+		for a := 0; a < adders; a++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, _, addErrs[idx] = ps.AddProjectSystemOneInstance(ctx, p.ID, name)
+			}(a)
+		}
+		close(start)
+		wg.Wait()
+
+		require.NoError(t, delErr, "iter %d: delete must succeed", iter)
+		for _, aErr := range addErrs {
+			if aErr != nil {
+				assert.ErrorIs(t, aErr, store.ErrSystemOneInstanceNotFound, "iter %d: concurrent add after delete must fail with ErrSystemOneInstanceNotFound", iter)
+			}
+		}
+
+		// After delete commits, no orphan entry may exist in the project's allowlist.
+		got, err := ps.GetProjectSystemOneInstances(ctx, p.ID)
+		require.NoError(t, err)
+		assert.NotContains(t, got, name, "iter %d: add-vs-delete race must never leave an orphan allowlist entry", iter)
+	}
 }

@@ -19,7 +19,6 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -154,7 +153,7 @@ func TestAgentConfigPatch_ChangedFieldsNeverFromRequest(t *testing.T) {
 	stored, err := s.GetAgent(context.Background(), agent.ID)
 	require.NoError(t, err)
 	assert.Nil(t, stored.AppliedConfig.InlineConfig.ChangedFields)
-	assert.Equal(t, 8, stored.AppliedConfig.InlineConfig.MaxTurns)
+	assert.Equal(t, api.IntPtr(8), stored.AppliedConfig.InlineConfig.MaxTurns)
 }
 
 // TestWarnRerenderUnsupported_StartResponseWarning: the start dispatch adds
@@ -181,8 +180,9 @@ func TestWarnRerenderUnsupported_StartResponseWarning(t *testing.T) {
 // that applies cleared_fields (ptone/scion#4890), clearing max_turns (null)
 // and removing env keys on a stopped agent is reported applied with no
 // reincarnation warning, and the start dispatches the cleared paths; a
-// count limit set to 0 (Unlimited, ptone/scion#5605) and a clear the
-// broker cannot apply (the model) are still held.
+// count limit set to 0 (Unlimited) is refused, since this broker lacks
+// unlimitedCountLimits (ptone/scion#5605), and a clear the broker cannot
+// apply (the model) is still held.
 func TestAgentConfigPatch_ClearingBrokerAppliesClearsAtStart(t *testing.T) {
 	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
@@ -193,27 +193,24 @@ func TestAgentConfigPatch_ClearingBrokerAppliesClearsAtStart(t *testing.T) {
 	agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
 		a.Phase = string(state.PhaseStopped)
 		a.AppliedConfig.Model = "old-model"
-		a.AppliedConfig.InlineConfig = &api.ScionConfig{Harness: "claude", Model: "old-model", MaxTurns: 3, MaxModelCalls: 7, Env: map[string]string{"KEEP": "1", "DROP": "2"}}
+		a.AppliedConfig.InlineConfig = &api.ScionConfig{Harness: "claude", Model: "old-model", MaxTurns: api.IntPtr(3), MaxModelCalls: api.IntPtr(7), Env: map[string]string{"KEEP": "1", "DROP": "2"}}
 	})
 
 	resp, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{
-		"config": map[string]interface{}{"max_turns": nil, "env": map[string]string{"KEEP": "1"}},
+		"config": map[string]interface{}{"max_turns": nil, "env": map[string]interface{}{"KEEP": "1", "DROP": nil}},
 	})
 	require.Equal(t, http.StatusOK, code, body)
 	assert.Equal(t, []string{"config.env", "config.max_turns"}, resp.Disposition.Applied)
 	assert.Empty(t, resp.Disposition.HeldForReincarnate)
 	assert.Empty(t, resp.Warnings)
 
-	// Unlimited (0) on a count limit is not reported applied: no start
-	// removes an inherited limit (ptone/scion#5605).
-	resp, code, body = patchAgentBody(t, srv, agent.ID, map[string]interface{}{
+	// Unlimited (0) on a count limit is refused: this broker would keep
+	// the inherited limit (ptone/scion#5605).
+	_, code, body = patchAgentBody(t, srv, agent.ID, map[string]interface{}{
 		"config": map[string]interface{}{"max_model_calls": 0},
 	})
-	require.Equal(t, http.StatusOK, code, body)
-	assert.Empty(t, resp.Disposition.Applied)
-	assert.Equal(t, []string{"config.max_model_calls"}, resp.Disposition.HeldForReincarnate)
-	require.Len(t, resp.Warnings, 1, "%v", resp.Warnings)
-	assert.Contains(t, resp.Warnings[0], "config.max_model_calls: cleared now")
+	require.Equal(t, http.StatusUnprocessableEntity, code, body)
+	assert.Contains(t, body, "unlimited_not_supported_by_broker")
 
 	resp, code, body = patchAgentBody(t, srv, agent.ID, map[string]interface{}{
 		"config": map[string]interface{}{"model": ""},
@@ -225,14 +222,15 @@ func TestAgentConfigPatch_ClearingBrokerAppliesClearsAtStart(t *testing.T) {
 	ed := getAgentEditability(t, srv, nil, agent.ID)
 	assert.False(t, ed.Fields["config.resources"].ClearNeedsReincarnate)
 	assert.False(t, ed.Fields["config.thinking_level"].ClearNeedsReincarnate)
-	assert.True(t, ed.Fields["config.max_turns"].ClearNeedsReincarnate, "Unlimited on a count limit still needs a reincarnation note (ptone/scion#5605)")
+	assert.False(t, ed.Fields["config.max_turns"].ClearNeedsReincarnate, "a null clear of a count limit is applied by a clearedFields broker")
+	assert.True(t, ed.Fields["config.max_turns"].UnlimitedUnsupported, "this broker cannot apply Unlimited (ptone/scion#5605)")
 	assert.True(t, ed.Fields["config.model"].ClearNeedsReincarnate)
 
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/start", nil)
 	require.Less(t, rec.Code, 300, rec.Body.String())
 	starts := disp.snapshot()
 	require.Len(t, starts, 1)
-	assert.Equal(t, []string{"env.DROP", "max_model_calls", "max_turns"}, starts[0].inline.ClearedFields)
+	assert.Equal(t, []string{"env.DROP", "max_turns"}, starts[0].inline.ClearedFields)
 }
 
 // newT2EditAgent is a stopped agent whose inline config already sets all
@@ -329,15 +327,16 @@ func TestAgentConfigPatch_SystemPromptClearThenSet(t *testing.T) {
 }
 
 // TestAgentConfigPatch_EnvClearByCallerWithoutEnvView: a caller who may
-// update the agent but cannot view its env records no env.KEY clears, so on
-// a broker that applies cleared_fields an env edit that drops keys is still
-// held for reincarnation, not reported applied.
+// update the agent but cannot attach to it is refused with 403 on env edits
+// (ptone/scion#5599), and sending an empty env map is a no-op that leaves all
+// stored env keys and cleared_fields untouched.
 func TestAgentConfigPatch_EnvClearByCallerWithoutEnvView(t *testing.T) {
 	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
 	setBrokerCaps(t, s, broker, &store.BrokerCapabilities{ChangedFields: true, ClearedFields: true})
 	agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
 		a.Phase = string(state.PhaseStopped)
+		a.AppliedConfig.Env = map[string]string{"A": "1", "B": "2"}
 		a.AppliedConfig.InlineConfig = &api.ScionConfig{Harness: "claude", Env: map[string]string{"A": "1", "B": "2"}}
 	})
 	user := newReincarnateAuthzUser(t, s, "edit-no-env-view")
@@ -345,18 +344,26 @@ func TestAgentConfigPatch_EnvClearByCallerWithoutEnvView(t *testing.T) {
 	grantPermissionViaRoleBinding(t, s, user.ID, "agent.update", store.RoleScopeProject, project.ID)
 	identity := NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, "session")
 
+	// Empty env map is a no-op under key-level merge semantics.
 	rec := doRequestAsIdentity(t, srv, identity, http.MethodPatch, "/api/v1/agents/"+agent.ID, map[string]interface{}{
 		"config": map[string]interface{}{"env": map[string]string{}},
 	})
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var resp agentPatchResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.NotContains(t, resp.Disposition.Applied, "config.env")
-	assert.Equal(t, []string{"config.env"}, resp.Disposition.HeldForReincarnate)
-	assert.NotEmpty(t, resp.Warnings)
+	assert.Empty(t, resp.Disposition.Applied)
+	assert.Empty(t, resp.Disposition.HeldForReincarnate)
+
+	// Explicit null removal without agent.attach is refused with 403.
+	rec2 := doRequestAsIdentity(t, srv, identity, http.MethodPatch, "/api/v1/agents/"+agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"env": map[string]interface{}{"A": nil}},
+	})
+	require.Equal(t, http.StatusForbidden, rec2.Code, rec2.Body.String())
 
 	stored, err := s.GetAgent(context.Background(), agent.ID)
 	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"A": "1", "B": "2"}, stored.AppliedConfig.Env)
+	assert.Equal(t, map[string]string{"A": "1", "B": "2"}, stored.AppliedConfig.InlineConfig.Env)
 	for _, p := range stored.AppliedConfig.InlineConfig.ClearedFields {
 		assert.False(t, strings.HasPrefix(p, api.ClearedEnvPathPrefix), "no env clear recorded for a caller without env view: %s", p)
 	}
@@ -401,41 +408,6 @@ func countContaining(list []string, sub string) int {
 		}
 	}
 	return n
-}
-
-// TestAgentConfigPatch_ResourcesSubFieldDropIsHeld: a resources edit that
-// drops a stored sub-field is held for reincarnation with the cleared
-// warning on every broker, and nothing is recorded in cleared_fields (that
-// would revert the whole resources value) (ptone/scion#5676).
-func TestAgentConfigPatch_ResourcesSubFieldDropIsHeld(t *testing.T) {
-	for _, caps := range []*store.BrokerCapabilities{
-		{Reprovision: true},
-		{Reprovision: true, ChangedFields: true, ClearedFields: true},
-	} {
-		t.Run(fmt.Sprintf("clearedFields=%v", caps.ClearedFields), func(t *testing.T) {
-			disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
-			srv, s, project, broker := setupReincarnateTestServer(t, disp)
-			setBrokerCaps(t, s, broker, caps)
-			agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
-				a.Phase = string(state.PhaseStopped)
-				a.AppliedConfig.InlineConfig = &api.ScionConfig{Harness: "claude", Resources: &api.ResourceSpec{
-					Requests: api.ResourceList{CPU: "1", Memory: "1Gi"},
-				}}
-			})
-			resp, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{
-				"config": map[string]interface{}{"resources": map[string]interface{}{"requests": map[string]string{"cpu": "2"}}},
-			})
-			require.Equal(t, http.StatusOK, code, body)
-			assert.Empty(t, resp.Disposition.Applied)
-			assert.Equal(t, []string{"config.resources"}, resp.Disposition.HeldForReincarnate)
-			require.Len(t, resp.Warnings, 1, "%v", resp.Warnings)
-			assert.Contains(t, resp.Warnings[0], "config.resources: cleared now")
-			stored, err := s.GetAgent(context.Background(), agent.ID)
-			require.NoError(t, err)
-			assert.NotContains(t, stored.AppliedConfig.InlineConfig.ClearedFields, "resources")
-			assert.Equal(t, "2", stored.AppliedConfig.InlineConfig.Resources.Requests.CPU)
-		})
-	}
 }
 
 // TestAgentConfigPatch_ResourcesSubFieldChangeIsApplied: a resources edit

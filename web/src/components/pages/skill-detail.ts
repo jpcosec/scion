@@ -27,11 +27,13 @@ import type { PageData, Skill, SkillVersion, SkillDownloadUrl } from '../../shar
 import { can } from '../../shared/types.js';
 import type { StatusType } from '../shared/status-badge.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { current } from '../../client/crumbs.js';
 import '../shared/status-badge.js';
 import '../shared/detail-header.js';
 import '../shared/hash-display.js';
 import '../shared/skill-publish-dialog.js';
 import { showToast } from '../../utils/toast.js';
+import { copyWithToast } from '../../utils/clipboard.js';
 import { showConfirm } from '../shared/confirm-dialog.js';
 import { formatRelative } from '../../utils/time.js';
 import { navigateTo } from '../../client/navigation.js';
@@ -412,11 +414,7 @@ export class ScionPageSkillDetail extends LitElement {
   }
 
   private async copyUri(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(this.getSkillUri());
-    } catch {
-      /* ignore */
-    }
+    await copyWithToast(this.getSkillUri());
   }
 
   // -- Edit mode --
@@ -611,7 +609,10 @@ export class ScionPageSkillDetail extends LitElement {
     // prettier-ignore
     return html`
       <scion-detail-header heading=${skill.name}>
-        <scion-back-link slot="back" href="/skills">Back to Skills</scion-back-link>
+        <scion-breadcrumb
+          slot="back"
+          .crumbs=${[{ label: 'Skills', href: '/skills' }, current(skill.name || this.skillId)]}
+        ></scion-breadcrumb>
         <sl-icon slot="icon" name="lightning-charge"></sl-icon>
         <scion-status-badge
           status=${skill.status}
@@ -1007,7 +1008,8 @@ export class ScionPageSkillDetail extends LitElement {
       <sl-dialog
         label="Deprecate Version"
         ?open=${this.deprecateVersionId !== null}
-        @sl-after-hide=${() => {
+        @sl-after-hide=${(e: Event) => {
+          if (e.target !== e.currentTarget) return;
           this.deprecateVersionId = null;
         }}
       >
@@ -1056,7 +1058,14 @@ export class ScionPageSkillDetail extends LitElement {
         .skillId=${this.skillId}
         ?open=${this.publishDialogOpen}
         .latestVersion=${this.latestPublishedVersion}
-        @sl-after-hide=${() => {
+        @sl-after-hide=${(e: Event) => {
+          const origin = e.composedPath()[0];
+          if (
+            origin !== e.currentTarget &&
+            !(origin instanceof Element && origin.tagName === 'SL-DIALOG')
+          ) {
+            return;
+          }
           this.publishDialogOpen = false;
         }}
         @skill-version-published=${() => {
@@ -1069,6 +1078,7 @@ export class ScionPageSkillDetail extends LitElement {
 
   private renderLoading() {
     return html`
+      <scion-breadcrumb .crumbs=${[{ label: 'Skills', href: '/skills' }]}></scion-breadcrumb>
       <div class="loading-state">
         <sl-spinner></sl-spinner>
         <p>Loading skill...</p>
@@ -1078,7 +1088,7 @@ export class ScionPageSkillDetail extends LitElement {
 
   private renderError() {
     return html`
-      <scion-back-link href="/skills">Back to Skills</scion-back-link>
+      <scion-breadcrumb .crumbs=${[{ label: 'Skills', href: '/skills' }]}></scion-breadcrumb>
       <div class="error-state">
         <sl-icon name="exclamation-triangle"></sl-icon>
         <h2>Failed to Load Skill</h2>

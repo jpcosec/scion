@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,8 +34,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/hubexport"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -83,6 +86,11 @@ type ServerConfigDBResponse struct {
 	// Read-only.
 	PublicURLStatus *PublicURLStatus `json:"public_url_status,omitempty"`
 
+	// ContentURLStatus reports whether server.hub.content_url is in effect,
+	// and if not, why it is ignored (ptone/scion#7107). Read-only: a PUT
+	// body that sends it back has it dropped.
+	ContentURLStatus *ContentURLStatus `json:"content_url_status,omitempty"`
+
 	// ObservabilityExport reports whether the hub's own metrics and trace
 	// exporters run, why, and the export project with its source (env,
 	// file or metadata), as decided at startup. Read-only: the export
@@ -94,6 +102,14 @@ type ServerConfigDBResponse struct {
 	// reports a node env, and each profile's value (ptone/scion#3916).
 	// Read-only.
 	ImageRegistryProvenance *ImageRegistryProvenance `json:"image_registry_provenance,omitempty"`
+
+	// PlacementPreflight is the read-only Kubernetes placement pre-upgrade
+	// report (counts only). Set by the GET handler only.
+	PlacementPreflight *PlacementPreflightView `json:"placement_preflight,omitempty"`
+
+	// AgentLimits holds Hub-level run-limit ceilings (DB-only opsettings
+	// section agent_limits). Omitted when no ceilings are configured.
+	AgentLimits *opsettings.AgentLimitsSettings `json:"agent_limits,omitempty"`
 }
 
 // SupersededKey represents a bootstrap-material key whose value in the
@@ -127,8 +143,14 @@ type ServerConfigUpdateDBRequest struct {
 	// A section merged on its current row (mergeSectionOnCurrent) that has
 	// no entry uses the revision the merge read as an implicit CAS; the
 	// map sections (runtimes, profiles, harness_configs) use
-	// last-writer-wins.
+	// last-writer-wins. runtimes and profiles are written together in one
+	// transaction that also compares the revision of the one the body
+	// leaves out (placementPairForSave).
 	ExpectedRevisions map[string]int64 `json:"expected_revisions,omitempty"`
+
+	// AgentLimits updates the DB-only agent_limits operational settings section
+	// (run-limit ceilings). Omitted = unchanged; empty object or null = clear.
+	AgentLimits *opsettings.AgentLimitsSettings `json:"agent_limits,omitempty"`
 }
 
 // handleGetServerConfigDB handles GET /api/v1/admin/server-config
@@ -148,6 +170,7 @@ func (s *Server) handleGetServerConfigDB(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	resp.StorageOverrideErrors = s.removedStorageOverrideErrors()
+	resp.PlacementPreflight = s.placementPreflight(r.Context(), ops)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -220,6 +243,9 @@ func (s *Server) buildServerConfigDBResponse(ctx context.Context, ops *Operation
 	// Overlay Layer-1 fields from the operational settings snapshot.
 	snap := ops.Snapshot()
 	applySnapshotToResponse(&resp.ServerConfigResponse, snap)
+	if al := ops.AgentLimits(); !al.IsEmpty() {
+		resp.AgentLimits = &al
+	}
 	// hub_name: the effective value (DB, else bootstrap), so a client that
 	// echoes this body back sends an unchanged hub_name (ptone/scion#2073).
 	resp.Server.Hub.HubName = effectiveHubName(ops)
@@ -247,6 +273,8 @@ func (s *Server) buildServerConfigDBResponse(ctx context.Context, ops *Operation
 	resp.EnvOverrides = overrides
 	// How the hub endpoint was resolved at startup (ptone/scion#3905).
 	resp.PublicURLStatus = s.publicURLStatus()
+	// Whether the content host is in effect (ptone/scion#7107).
+	resp.ContentURLStatus = s.contentURLStatus()
 	// The hub observability exporters as started (ptone/scion#4914).
 	resp.ObservabilityExport = s.ObservabilityExportStatus()
 
@@ -269,9 +297,15 @@ func (s *Server) buildServerConfigDBResponse(ctx context.Context, ops *Operation
 	if ops.envKoanf != nil {
 		resp.EnvValues = s.dbTierEnvValues(ops.envKoanf, resp.EnvOverrides, &resp.ServerConfigResponse, dbStoredValues(fileStored, ops))
 	}
+	// The running values of the keys start-up sets, compared with the
+	// unmasked view (ptone/scion#3722).
+	resp.RunningValues = startupRunningValues(ops.envKoanf, s.config.StartupServerSettings, &resp.ServerConfigResponse)
 
 	// Mask sensitive fields — same logic as file mode.
 	maskSensitiveFields(&resp.ServerConfigResponse)
+
+	// Attach default_user_role fallback warning and eligible custom roles.
+	s.populateDefaultUserRoleView(ctx, &resp.ServerConfigResponse)
 
 	return &resp, nil
 }
@@ -302,7 +336,15 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 	resp.DefaultGCPIdentityServiceAccountID = snap.DefaultGCPIdentityServiceAccountID
 
 	// Telemetry — always set from snapshot (nil = no telemetry configured).
-	resp.Telemetry = snap.TelemetryConfig
+	if snap.TelemetryConfig != nil || snap.TelemetryEnforced {
+		ts := &opsettings.TelemetrySettings{Enforced: snap.TelemetryEnforced}
+		if snap.TelemetryConfig != nil {
+			ts.V1TelemetryConfig = *snap.TelemetryConfig
+		}
+		resp.Telemetry = ts
+	} else {
+		resp.Telemetry = nil
+	}
 
 	// Ensure server sub-structs exist.
 	if resp.Server == nil {
@@ -326,6 +368,9 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 	b := snap.AutoSuspendStalled
 	resp.Server.Hub.AutoSuspendStalled = &b
 	resp.Server.Hub.StalledThreshold = snap.StalledThreshold
+	bIdle := snap.AutoSuspendIdle
+	resp.Server.Hub.AutoSuspendIdle = &bIdle
+	resp.Server.Hub.IdleSuspendAfter = snap.IdleSuspendAfter
 	resp.Server.Hub.SoftDeleteRetention = snap.SoftDeleteRetention
 	resp.Server.Hub.StartClaimLeaseTTL = snap.StartClaimLeaseTTL
 	resp.Server.Hub.StartMaxDuration = snap.StartMaxDuration
@@ -336,6 +381,9 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 
 	// Endpoints
 	resp.Server.Hub.PublicURL = snap.PublicURL
+	resp.Server.Hub.ContentURL = snap.ContentURL
+	allowSameSite := snap.ContentURLAllowSameSite
+	resp.Server.Hub.ContentURLAllowSameSite = &allowSameSite
 	resp.Server.Hub.MonitoringDashboardURL = snap.MonitoringDashboardURL
 
 	// Hub observability export switches: the saved (or bootstrap) value;
@@ -349,6 +397,9 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 		}
 	}
 
+	// Branding: saved or bootstrap value; nil when unset.
+	resp.Server.Hub.Branding = snap.Branding.Clone()
+
 	// GitHub App
 	if resp.Server.GitHubApp == nil {
 		resp.Server.GitHubApp = &config.V1GitHubAppConfig{}
@@ -358,6 +409,8 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 	resp.Server.GitHubApp.WebhooksEnabled = snap.GitHubWebhooksEnabled
 	resp.Server.GitHubApp.InstallationURL = snap.GitHubInstallationURL
 	resp.Server.GitHubApp.PrivateKeyPath = snap.GitHubPrivateKeyPath
+	resp.Server.GitHubApp.AppSlug = snap.GitHubAppSlug
+	resp.Server.GitHubApp.CommandMentionAliases = slices.Clone(snap.GitHubCommandMentionAliases)
 
 	// Notifications — always set from snapshot so an explicit empty DB
 	// value overrides file-loaded channels.
@@ -381,6 +434,13 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 	if snap.AgentSecretsUserScopeOnly != nil {
 		resp.AgentSecrets = &config.AgentSecretsSettings{
 			UserScopeOnly: snap.AgentSecretsUserScopeOnly,
+		}
+	}
+
+	// Broker policy
+	if snap.BrokerPolicyAdminManagedOnly != nil {
+		resp.BrokerPolicy = &config.BrokerPolicySettings{
+			AdminManagedOnly: snap.BrokerPolicyAdminManagedOnly,
 		}
 	}
 
@@ -529,10 +589,12 @@ func (s *Server) computeSupersededKeys(ops *OperationalSettings) map[string][]Su
 
 		var superseded []SupersededKey
 		for key, bootstrapVal := range bootstrapMap {
-			if koanfPath := opsettings.KoanfPathFromSectionKey(sec.Name, key); startupOnlyLayer1Keys[koanfPath] != nil {
-				// The hub does not apply the saved value of this key, so it
-				// supersedes nothing: the startup value stays in effect
-				// (ptone/scion#6000).
+			if koanfPath := opsettings.KoanfPathFromSectionKey(sec.Name, key); opsettings.IsEnvPinnedLayer1Key(koanfPath) &&
+				koanfPath != config.PublicURLKey && ops.envOverrides[koanfPath] {
+				// A SCION_SERVER_* variable pins this key on this node, so
+				// the database value does not supersede it; the field's
+				// environment badge says so (authorized_domains,
+				// ptone/scion#6000; public_url is handled below).
 				continue
 			}
 			if sec.Name == "endpoints" && key == "public_url" && publicURLPinned {
@@ -576,10 +638,11 @@ func (s *Server) computeSupersededKeys(ops *OperationalSettings) map[string][]Su
 				continue
 			}
 			if sec.Name == "profiles" && exists {
-				// A managed profile without image_registry inherits the
-				// file value, so the profile is compared without it unless
-				// the row holds one (ptone/scion#3916).
-				bootstrapVal = withoutInheritedImageRegistry(bootstrapVal, dbVal)
+				// A managed profile without image_registry or image_tag
+				// inherits the file value, so the profile is compared
+				// without it unless the row holds one (ptone/scion#3916,
+				// ptone/scion#6625).
+				bootstrapVal = withoutInheritedProfileKeys(bootstrapVal, dbVal)
 			}
 			if !exists || !reflect.DeepEqual(dbVal, bootstrapVal) {
 				koanfPath := opsettings.KoanfPathFromSectionKey(sec.Name, key)
@@ -608,25 +671,31 @@ func (s *Server) computeSupersededKeys(ops *OperationalSettings) map[string][]Su
 	return result
 }
 
-// withoutInheritedImageRegistry returns the bootstrap profile bootstrapVal
-// without image_registry when the stored profile dbVal has none: the stored
-// profile then inherits the file value rather than superseding it.
-func withoutInheritedImageRegistry(bootstrapVal, dbVal interface{}) interface{} {
+// withoutInheritedProfileKeys returns the bootstrap profile bootstrapVal
+// without image_registry, and without image_tag, when the stored profile
+// dbVal has none: the stored profile then inherits the file value rather
+// than superseding it.
+func withoutInheritedProfileKeys(bootstrapVal, dbVal interface{}) interface{} {
 	boot, ok := bootstrapVal.(map[string]interface{})
 	if !ok {
 		return bootstrapVal
 	}
-	if db, ok := dbVal.(map[string]interface{}); ok {
-		if v, has := db[endpointsImageRegistryKey]; has && v != "" {
-			return bootstrapVal
+	db, _ := dbVal.(map[string]interface{})
+	drop := map[string]bool{}
+	for _, key := range []string{endpointsImageRegistryKey, profilesImageTagKey} {
+		if v, has := db[key]; has && v != "" {
+			continue
+		}
+		if _, has := boot[key]; has {
+			drop[key] = true
 		}
 	}
-	if _, has := boot[endpointsImageRegistryKey]; !has {
+	if len(drop) == 0 {
 		return bootstrapVal
 	}
 	out := make(map[string]interface{}, len(boot))
 	for k, v := range boot {
-		if k != endpointsImageRegistryKey {
+		if !drop[k] {
 			out[k] = v
 		}
 	}
@@ -656,8 +725,13 @@ func unseededSectionMap(unseededK *koanf.Koanf, sectionName string) map[string]i
 // endpoints hub_name and public_url: a managed endpoints row carries them
 // only after an admin sets them, and Snapshot falls back to the bootstrap
 // value (for public_url, so does the hub's endpoint resolution at startup,
-// ptone/scion#3905).
+// ptone/scion#3905). It is also the case for access authorized_domains: a
+// row without a list (a cleared list is stored that way) runs with the
+// startup list (authorizedDomainsForSnapshot, ptone/scion#6000).
 func bootstrapAppliesWhenAbsent(section, key string) bool {
+	if section == "access" && key == "authorized_domains" {
+		return true
+	}
 	return section == "endpoints" && (key == "hub_name" || key == "public_url" || key == endpointsImageRegistryKey)
 }
 
@@ -681,13 +755,22 @@ func (s *Server) applyRunningValuesForUnsetKeys(resp *ServerConfigResponse, snap
 	if snap.SoftDeleteRetainFiles == nil {
 		resp.Server.Hub.SoftDeleteRetainFiles = &retainFiles
 	}
+	// authorized_domains: with no saved list the hub runs with the startup
+	// list (authorizedDomainsForSnapshot, ptone/scion#6000), so GET shows
+	// it rather than an empty list that reads as "every domain".
+	if len(snap.AuthorizedDomains) == 0 && resp.Server.Auth != nil {
+		if running := s.AuthorizedDomains(); len(running) > 0 {
+			resp.Server.Auth.AuthorizedDomains = running
+		}
+	}
 	// image_registry: the managed value, else this replica's file tier,
-	// never a node env; profiles show managed values only. A save compares
-	// with exactly these values (ptone/scion#3916).
+	// never a node env; profiles show managed image_registry and image_tag
+	// values only. A save compares with exactly these values
+	// (ptone/scion#3916, ptone/scion#6625).
 	if ops := s.GetOperationalSettings(); ops != nil {
 		resp.ImageRegistry = shownImageRegistry(ops)
 		_, managed := ops.managedImageRegistries()
-		resp.Profiles = showManagedProfileImageRegistries(resp.Profiles, managed)
+		resp.Profiles = showManagedProfileImageSettings(resp.Profiles, managed, ops.managedProfileImageTags())
 	}
 }
 
@@ -697,8 +780,9 @@ const (
 	softDeleteRetainFilesKey = "server.hub.soft_delete_retain_files"
 )
 
-// echoedRunningValueKeys returns the keys of soft_delete_retention and
-// soft_delete_retain_files that the request sends back
+// echoedRunningValueKeys returns the keys of soft_delete_retention,
+// soft_delete_retain_files, content_url_allow_same_site and
+// authorized_domains that the request sends back
 // as the running value GET showed for them while no value is stored
 // (applyRunningValuesForUnsetKeys). Such a value is an echo, not a change:
 // writing it would pin this replica's startup value (which may come from
@@ -720,6 +804,14 @@ func (s *Server) echoedRunningValueKeys(ctx context.Context, ops *OperationalSet
 	s.mu.RUnlock()
 
 	echoed := map[string]bool{}
+	// authorized_domains: GET shows the running list while none is saved
+	// (ptone/scion#6000); sending it back is an echo.
+	if req.Server != nil && req.Server.Auth != nil && len(req.Server.Auth.AuthorizedDomains) > 0 {
+		if running := s.AuthorizedDomains(); len(running) > 0 && sameDomainSet(req.Server.Auth.AuthorizedDomains, running) &&
+			storedKeyUnset(ctx, ops, authorizedDomainsKey) {
+			echoed[authorizedDomainsKey] = true
+		}
+	}
 	if req.Server != nil && req.Server.Hub != nil {
 		hub := req.Server.Hub
 		if retention > 0 && hub.SoftDeleteRetention != "" {
@@ -731,6 +823,13 @@ func (s *Server) echoedRunningValueKeys(ctx context.Context, ops *OperationalSet
 		if hub.SoftDeleteRetainFiles != nil && *hub.SoftDeleteRetainFiles == retainFiles &&
 			storedKeyUnset(ctx, ops, softDeleteRetainFilesKey) {
 			echoed[softDeleteRetainFilesKey] = true
+		}
+		// content_url_allow_same_site: GET always shows the value in effect
+		// (false, or a bootstrap true); sending it back must not pin the
+		// override into the shared row (ptone/scion#7107).
+		if hub.ContentURLAllowSameSite != nil && *hub.ContentURLAllowSameSite == ops.Snapshot().ContentURLAllowSameSite &&
+			storedKeyUnset(ctx, ops, config.ContentURLAllowSameSiteKey) {
+			echoed[config.ContentURLAllowSameSiteKey] = true
 		}
 	}
 	return echoed
@@ -869,8 +968,8 @@ func dropEchoedHubName(keys []string, req *ServerConfigUpdateRequest, effective 
 
 // overlayEndpointsRequest applies the endpoints fields the request sets
 // onto d, which buildSingleSectionDoc then encodes as the request doc:
-//   - public_url, monitoring_dashboard_url and image_registry: their
-//     request values.
+//   - public_url, content_url, monitoring_dashboard_url and
+//     image_registry: their request values.
 //   - hub_name: set when hubNameChanged (see dropEchoedHubName, which drops
 //     an echo of the configured value).
 //
@@ -890,6 +989,17 @@ func overlayEndpointsRequest(d *opsettings.EndpointsSettings, req *ServerConfigU
 			d.MonitoringDashboardURL = req.Server.Hub.MonitoringDashboardURL
 		} else if hubFP.has("monitoring_dashboard_url") {
 			d.MonitoringDashboardURL = "" // explicitly cleared
+		}
+		if req.Server.Hub.ContentURL != "" {
+			d.ContentURL = req.Server.Hub.ContentURL
+		} else if hubFP.has("content_url") {
+			d.ContentURL = "" // explicitly cleared
+		}
+		if req.Server.Hub.ContentURLAllowSameSite != nil {
+			v := *req.Server.Hub.ContentURLAllowSameSite
+			d.ContentURLAllowSameSite = &v
+		} else if hubFP.has("content_url_allow_same_site") {
+			d.ContentURLAllowSameSite = nil // explicitly cleared
 		}
 		if hubNameChanged {
 			d.HubName = req.Server.Hub.HubName
@@ -913,7 +1023,9 @@ func accessNoRowBase(ops *OperationalSettings) map[string]json.RawMessage {
 }
 
 // endpointsNoRowBase is the endpoints base when no endpoints row exists:
-// the effective monitoring_dashboard_url. hub_name is left out: the
+// the effective monitoring_dashboard_url, content_url and
+// content_url_allow_same_site. hub_name is left
+// out: the
 // bootstrap value applies without being written
 // (bootstrapAppliesWhenAbsent). public_url and image_registry are left out
 // too: each is stored only when an admin sets it, so a bootstrap value
@@ -921,9 +1033,17 @@ func accessNoRowBase(ops *OperationalSettings) map[string]json.RawMessage {
 // change (ptone/scion#3905, ptone/scion#3916).
 func endpointsNoRowBase(ops *OperationalSettings) map[string]json.RawMessage {
 	snap := ops.Snapshot()
-	return structToRawMap(opsettings.EndpointsSettings{
+	base := opsettings.EndpointsSettings{
 		MonitoringDashboardURL: snap.MonitoringDashboardURL,
-	})
+		ContentURL:             snap.ContentURL,
+	}
+	// The same-site override goes with the content host it governs, so a
+	// first save keeps a bootstrap content_url that relies on it in effect.
+	if snap.ContentURLAllowSameSite {
+		allowSameSite := true
+		base.ContentURLAllowSameSite = &allowSameSite
+	}
+	return structToRawMap(base)
 }
 
 // endpointsSeededBase drops hub_name and public_url from a non-managed
@@ -1042,6 +1162,11 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	// ignored, so the echo of a changed report is not refused
 	// (ptone/scion#3916).
 	rawBody = dropImageRegistryProvenance(rawBody)
+	// Likewise the read-only placement pre-upgrade report of a GET body.
+	rawBody = dropTopLevelMember(rawBody, placementPreflightKey)
+	// And the read-only content URL status, which a save in between (on
+	// any replica) changes.
+	rawBody = dropTopLevelMember(rawBody, contentURLStatusKey)
 	if s.rejectGateProtectedSettingsKeys(w, rawBody) {
 		return
 	}
@@ -1065,6 +1190,9 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	rawBody = cl.body
+	if rejectRepeatedPlacementSections(w, rawBody) {
+		return
+	}
 	var req ServerConfigUpdateDBRequest
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Invalid request body", nil)
@@ -1098,6 +1226,14 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	// A public URL saved in the database must pass the stricter rule the
 	// hub applies to it at startup (ptone/scion#3905).
 	if !validatePublicURLRequest(w, &req.ServerConfigUpdateRequest, ops.Snapshot().PublicURL) {
+		return
+	}
+	// The content host must be an origin, and not on the hub's own host name
+	// or the agent endpoint's (ptone/scion#7107 phase A). A workstation
+	// writes a sent agent_endpoint to settings.yaml, so a save that sends one
+	// is checked against it, as file mode does.
+	dbRequestAgentEndpoint := requestAgentEndpoint(&req.ServerConfigUpdateRequest)
+	if !validateContentURLRequest(w, &req.ServerConfigUpdateRequest, s.HubEndpoints().Public, contentURLAllowSameSiteAfter(&req.ServerConfigUpdateRequest, s.contentURLAllowSameSiteLiveValue()), s.config.AgentEndpoint, dbRequestAgentEndpoint) {
 		return
 	}
 	if rejectInvalidThinkingLevel(w, req.DefaultThinkingLevel) {
@@ -1181,11 +1317,8 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if len(owned) > 0 {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
-				"error":   "hub_owned_keys_rejected",
-				"message": "The broker ID and token are written by the hub itself and cannot be changed through the server config API.",
-				"keys":    owned,
-			})
+			writeSettingsCodedKeysError(w, "hub_owned_keys_rejected",
+				"The broker ID and token are written by the hub itself and cannot be changed through the server config API.", owned)
 			return
 		}
 	}
@@ -1193,11 +1326,8 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	// Reject if any Layer-0 keys are present — 422 before any write.
 	if len(layer0Keys) > 0 {
 		sort.Strings(layer0Keys)
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
-			"error":   "layer0_rejected",
-			"message": "Bootstrap settings are managed via settings.yaml / deployment tooling; restart required.",
-			"keys":    layer0Keys,
-		})
+		writeSettingsCodedKeysError(w, "layer0_rejected",
+			"Bootstrap settings are managed via settings.yaml / deployment tooling; restart required.", layer0Keys)
 		return
 	}
 
@@ -1213,11 +1343,8 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			"keys", unclassifiedKeys,
 			"user", updatedBy,
 		)
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
-			"error":   "unclassified_keys_rejected",
-			"message": "These settings cannot be persisted in database mode. They must be configured via settings.yaml / deployment tooling.",
-			"keys":    unclassifiedKeys,
-		})
+		writeSettingsCodedKeysError(w, "unclassified_keys_rejected",
+			"These settings cannot be persisted in database mode. They must be configured via settings.yaml / deployment tooling.", unclassifiedKeys)
 		return
 	}
 
@@ -1286,10 +1413,12 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	// NestedDurations) must parse as a Go duration; "" or null clears.
 	// Checked on the documents built from the body, before any merge, so
 	// only the values sent are checked.
-	if fieldErr := validateDurationSettings(sectionDocs); fieldErr != nil {
-		writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, fieldErr.Error(), map[string]interface{}{
-			"field": fieldErr.field,
-		})
+	if bad := validateDurationSettings(sectionDocs); len(bad) > 0 {
+		entries := make([]settingsFieldError, 0, len(bad))
+		for _, fe := range bad {
+			entries = append(entries, settingsFieldError{Field: fe.field, Message: fe.msg})
+		}
+		writeSettingsValidation(w, bad[0].msg, entries, nil)
 		return
 	}
 
@@ -1343,12 +1472,61 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
+	// A save that sends authorized_domains or admin_emails may not leave
+	// access settings that refuse sign-in for the saving account
+	// (ptone/scion#6000). The check reads the merged access document, so a
+	// value kept from the row counts. It always checks the lists as saved:
+	// they apply on every replica that does not pin the domain list, and
+	// on this node once its pin is removed. When this node pins the list
+	// through SCION_SERVER_*, a save that sends admin_emails is also
+	// checked against the pinned list, which applies here. Either refuses.
+	if doc, ok := sectionDocs["access"]; ok {
+		fp := sectionBodyPresence("access", rawBody)
+		domainsSent := fp.has("authorized_domains") && !echoedRunning[authorizedDomainsKey]
+		adminsSent := fp.has("admin_emails")
+		defaultRoleSent := fp.has("default_user_role")
+		pinned := slices.Contains(ops.EnvOverriddenKeys(), authorizedDomainsKey)
+		if adminsSent || domainsSent || defaultRoleSent {
+			var merged opsettings.AccessSettings
+			if err := json.Unmarshal(doc, &merged); err != nil {
+				slog.Error("PUT server-config: failed to decode access document", "error", err)
+				writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to build section documents", nil)
+				return
+			}
+			if defaultRoleSent {
+				storedRole := ops.Snapshot().DefaultUserRole
+				if row, err := ops.store.GetHubSetting(r.Context(), "access"); err == nil && len(bytes.TrimSpace(row.Value)) > 0 {
+					var existing opsettings.AccessSettings
+					if json.Unmarshal(row.Value, &existing) == nil {
+						storedRole = existing.DefaultUserRole
+					}
+				}
+				if !s.validateDefaultUserRoleSave(w, r, merged.DefaultUserRole, storedRole) {
+					return
+				}
+			}
+			if adminsSent || domainsSent {
+				domains, admins := s.accessListsAfterDBSave(merged, false)
+				if s.rejectAuthorizedDomainsLockout(r.Context(), w, updatedBy, domains, admins) {
+					return
+				}
+				if pinned && adminsSent {
+					domains, admins = s.accessListsAfterDBSave(merged, true)
+					if s.rejectAuthorizedDomainsLockout(r.Context(), w, updatedBy, domains, admins) {
+						return
+					}
+				}
+			}
+		}
+	}
+
 	// profiles replaces the section wholesale: a profile the body leaves
 	// out is deleted with its values, and a profile's omitted or ""
-	// image_registry stores none. GET shows managed profile registries
-	// only, so an echo carries no file copies. A save equal to the
-	// filtered base from one row read (that row's revision is the CAS
-	// base) writes nothing (ptone/scion#3916).
+	// image_registry or image_tag stores none. GET shows managed profile
+	// image_registry and image_tag values only, so an echo carries no file
+	// copies. A save equal to the filtered base from one row read (that
+	// row's revision is the CAS base) writes nothing (ptone/scion#3916,
+	// ptone/scion#6625).
 	if doc, ok := sectionDocs["profiles"]; ok {
 		var row *store.HubSetting
 		rev := int64(0)
@@ -1368,10 +1546,80 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to read existing settings", nil)
 			return
 		}
+		// image_tag is refused while its experiment is off: a save that
+		// sets or changes a profile's image_tag gets 412
+		// experiment_disabled (ptone/scion#6625). An echo of a stored
+		// value, or a clear, passes, so the rest of the page still saves.
+		if !s.experimentEnabled(experiments.ImageTagSetting) && profilesSaveSetsImageTag(doc, base) {
+			writeImageTagExperimentDisabled(w)
+			return
+		}
 		mergedBaseRevs["profiles"] = rev
 		if sameAsFilteredBase(doc, base) {
 			noopRevs["profiles"] = rev
 		}
+	}
+
+	// broker_policy.admin_managed_only=true is refused while experiment
+	// hub.admin_managed_brokers is off (412 experiment_disabled; ptone/scion#7829).
+	// Echoing an already-stored true value or clearing it passes.
+	if doc, ok := sectionDocs["broker_policy"]; ok && !s.experimentEnabled(experiments.AdminManagedBrokers) {
+		var candidate opsettings.BrokerPolicySettings
+		if json.Unmarshal(doc, &candidate) == nil && candidate.AdminManagedOnly != nil && *candidate.AdminManagedOnly {
+			storedEnabled := ops.Snapshot().BrokerPolicyAdminManagedOnly != nil && *ops.Snapshot().BrokerPolicyAdminManagedOnly
+			if row, err := ops.store.GetHubSetting(r.Context(), "broker_policy"); err == nil && len(bytes.TrimSpace(row.Value)) > 0 {
+				var existing opsettings.BrokerPolicySettings
+				if json.Unmarshal(row.Value, &existing) == nil {
+					storedEnabled = existing.AdminManagedOnly != nil && *existing.AdminManagedOnly
+				}
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				slog.Error("PUT server-config: failed to read broker_policy section", "error", err)
+				writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to read existing settings", nil)
+				return
+			}
+			if !storedEnabled {
+				writeBrokerPolicyExperimentDisabled(w)
+				return
+			}
+		}
+	}
+
+	// runtimes: the body's map decides which entries exist, and each sent
+	// entry is merged key by key on the stored one, so a stored key the
+	// body leaves out, including one V1RuntimeConfig does not model, is
+	// kept (ptone/scion#6580; mergeRuntimeEntries). The row revision read
+	// is the CAS base.
+	var runtimeMergeWarnings []string
+	var runtimesBefore map[string]config.V1RuntimeConfig
+	if _, ok := sectionDocs["runtimes"]; ok {
+		var rowValue []byte
+		rev := int64(0)
+		got, err := ops.store.GetHubSetting(r.Context(), "runtimes")
+		switch {
+		case err == nil:
+			rowValue, rev = got.Value, got.Revision
+		case errors.Is(err, store.ErrNotFound):
+		default:
+			slog.Error("PUT server-config: failed to read runtimes section", "error", err)
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to read existing settings", nil)
+			return
+		}
+		// The stored runtimes for the placement save checks: the row, or
+		// the effective runtimes when there is no row or it does not
+		// decode (a bootstrap-origin hub), so a stored value never counts
+		// as one this save sets.
+		if len(bytes.TrimSpace(rowValue)) == 0 || json.Unmarshal(rowValue, &runtimesBefore) != nil {
+			runtimesBefore = ops.Snapshot().Runtimes
+		}
+		merged, warnings, err := mergeRuntimesRow(rowValue, req.Runtimes, sentRuntimesObject(rawBody))
+		if err != nil {
+			slog.Error("PUT server-config: failed to build runtimes document", "error", err)
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to build section documents", nil)
+			return
+		}
+		sectionDocs["runtimes"] = merged
+		mergedBaseRevs["runtimes"] = rev
+		runtimeMergeWarnings = warnings
 	}
 
 	// The start-claim keys are checked on the merged lifecycle document,
@@ -1384,7 +1632,7 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		var lc opsettings.LifecycleSettings
 		if err := json.Unmarshal(doc, &lc); err == nil {
 			if err := validateStartClaimSettingStrings(s.config.StartClaim, lc); err != nil {
-				writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, err.Error(), nil)
+				writeSettingsFieldError(w, startClaimErrorField(err), err.Error())
 				return
 			}
 		}
@@ -1417,7 +1665,7 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		// that sends an invalid telemetry.cloud member next to a masked
 		// header gets this 400 rather than the validation 400; either way
 		// nothing is written.
-		if len(maskedTelemetryHeaderNames(req.Telemetry)) > 0 {
+		if req.Telemetry != nil && len(maskedTelemetryHeaderNames(&req.Telemetry.V1TelemetryConfig)) > 0 {
 			var restored int
 			merged, restored, err = restoreMaskedTelemetryHeadersInDoc(merged, cur)
 			if err != nil {
@@ -1428,17 +1676,29 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			// read, so the write must be a CAS on that row's revision. A
 			// client revision that differs (-1 included) cannot carry it.
 			if pinned, ok := req.ExpectedRevisions["telemetry"]; ok && restored > 0 && pinned != rev {
-				writeJSON(w, http.StatusConflict, map[string]interface{}{
-					"error":   "revision_conflict",
-					"message": "telemetry.cloud.headers holds masked values, which are kept only on the current revision of the telemetry section; reload and save again.",
-					"applied": map[string]int64{},
-					"conflicted": []map[string]interface{}{{
-						"section":           "telemetry",
-						"expected_revision": pinned,
-						"current_revision":  rev,
-					}},
-				})
+				writeSettingsRevisionConflict(w,
+					"telemetry.cloud.headers holds masked values, which are kept only on the current revision of the telemetry section; reload and save again.",
+					[]map[string]interface{}{settingsConflictEntry("telemetry", pinned, rev)},
+					map[string]interface{}{"applied": map[string]int64{}})
 				return
+			}
+		}
+		// telemetry.enforced=true is refused while experiment
+		// agent_policy.telemetry_enforcement is off (412 experiment_disabled;
+		// ptone/scion#9370). Echoing an already-stored true value or clearing
+		// it passes so other telemetry settings can still be saved.
+		if !s.experimentEnabled(experiments.AgentPolicyTelemetryEnforcement) {
+			var candidate opsettings.TelemetrySettings
+			if json.Unmarshal(merged, &candidate) == nil && candidate.Enforced {
+				var existing opsettings.TelemetrySettings
+				storedEnforced := false
+				if len(bytes.TrimSpace(cur)) > 0 && json.Unmarshal(cur, &existing) == nil {
+					storedEnforced = existing.Enforced
+				}
+				if !storedEnforced {
+					writeTelemetryEnforcementExperimentDisabled(w)
+					return
+				}
 			}
 		}
 		sectionDocs["telemetry"] = merged
@@ -1457,6 +1717,42 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		}
 		sectionDocs["agent_defaults"] = merged
 		mergedBaseRevs["agent_defaults"] = rev
+	}
+
+	// agent_limits: DB-only Layer-1 section (no KoanfPaths). When present in
+	// the request body, build its section doc directly; setting or changing
+	// non-empty ceilings is refused while agent_policy.limit_ceilings is off
+	// (412 experiment_disabled), while echoing the stored value or clearing
+	// ceilings passes (matching broker_policy and image_tag).
+	if topFP.has(opsettings.AgentLimitsSectionName) {
+		var candidate opsettings.AgentLimitsSettings
+		if req.AgentLimits != nil {
+			candidate = *req.AgentLimits
+			candidate.MaxDuration = strings.TrimSpace(candidate.MaxDuration)
+		}
+		if !s.experimentEnabled(experiments.AgentPolicyLimitCeilings) && !candidate.IsEmpty() {
+			stored := ops.AgentLimits()
+			if row, err := ops.store.GetHubSetting(r.Context(), opsettings.AgentLimitsSectionName); err == nil && len(bytes.TrimSpace(row.Value)) > 0 {
+				if parsed, parseErr := opsettings.ParseAgentLimitsDoc(row.Value); parseErr == nil {
+					stored = parsed
+				}
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				slog.Error("PUT server-config: failed to read agent_limits section", "error", err)
+				writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to read existing settings", nil)
+				return
+			}
+			if candidate != stored {
+				writeAgentLimitsExperimentDisabled(w)
+				return
+			}
+		}
+		rawDoc, err := json.Marshal(candidate)
+		if err != nil {
+			slog.Error("PUT server-config: failed to marshal agent_limits document", "error", err)
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to build section documents", nil)
+			return
+		}
+		sectionDocs[opsettings.AgentLimitsSectionName] = rawDoc
 	}
 
 	// GCP permission-check section: carry an omitted key forward from the
@@ -1504,38 +1800,12 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	if doc, ok := sectionDocs["federation"]; ok {
 		var fedSettings opsettings.FederationSettings
 		if err := json.Unmarshal(doc, &fedSettings); err == nil {
-			// Validate duration strings before conversion (which silently
-			// falls back to zero for invalid values). Invalid durations like
-			// "1hour" would fail at time.ParseDuration during ApplySnapshot.
-			// A value sent in the body was checked by validateDurationSettings;
-			// this catches one carried over from the stored row by the merge.
-			if fedSettings.RefreshInterval != "" {
-				if _, err := time.ParseDuration(fedSettings.RefreshInterval); err != nil {
-					writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-						fmt.Sprintf("invalid refresh_interval %q: %v", fedSettings.RefreshInterval, err),
-						map[string]interface{}{"field": "server.federation.refresh_interval"})
-					return
-				}
-			}
-			if fedSettings.DebounceInterval != "" {
-				if _, err := time.ParseDuration(fedSettings.DebounceInterval); err != nil {
-					writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-						fmt.Sprintf("invalid debounce_interval %q: %v", fedSettings.DebounceInterval, err),
-						map[string]interface{}{"field": "server.federation.debounce_interval"})
-					return
-				}
-			}
-
-			fedCfg := convertFederationSettingsToConfig(fedSettings)
-			if errs := fedCfg.Validate(); len(errs) > 0 {
-				var errMsgs []string
-				for _, e := range errs {
-					errMsgs = append(errMsgs, e.Error())
-				}
-				writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-					"federation config validation failed", map[string]interface{}{
-						"errors": errMsgs,
-					})
+			// Every failure is reported in one response (ptone/scion#4450).
+			if entries := federationSaveErrors(fedSettings); len(entries) > 0 {
+				// The message is the first entry's "<field>: <message>", so
+				// it names the key like the other settings errors
+				// (ptone/scion#4451).
+				writeSettingsValidation(w, "", entries, nil)
 				return
 			}
 		} else {
@@ -1550,6 +1820,9 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	// schema — Kubernetes quantity check), naming the offending key so a bad
 	// value is rejected here instead of failing every agent start later.
 	var saveWarnings []string
+	// runtimes and profiles are written below in one transaction that
+	// compares the revision of an omitted section the save checks used.
+	var placement placementPair
 	{
 		var runtimes opsettings.RuntimesSettings
 		var profiles opsettings.ProfilesSettings
@@ -1559,15 +1832,16 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		if doc, ok := sectionDocs["profiles"]; ok {
 			_ = json.Unmarshal(doc, &profiles)
 		}
+		sentProfiles := profiles
 		if errs := config.ValidateSharedDirSizes(runtimes, profiles); len(errs) > 0 {
-			writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, errs[0].Error(), nil)
+			writeSettingsValidationErrors(w, errs)
 			return
 		}
 		// The per-runtime and per-profile storage overrides are removed
 		// (server.project_storage decides storage; volumes: replaces
 		// node-local overrides).
 		if errs := config.RemovedStorageOverrideErrors(runtimes, profiles, nil); len(errs) > 0 {
-			writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, errs[0].Error(), nil)
+			writeSettingsValidationErrors(w, errs)
 			return
 		}
 		// safe_to_evict on a non-Kubernetes runtime is accepted and ignored,
@@ -1576,7 +1850,15 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		_, hasRuntimes := sectionDocs["runtimes"]
 		_, hasProfiles := sectionDocs["profiles"]
 		if hasRuntimes || hasProfiles {
+			// The guard revision of an omitted section is read before the
+			// snapshot the checks use, so a write that lands after it fails
+			// the guarded write below (409) rather than passing a check
+			// made on an older value.
+			placement = placementPairForSave(ops, sectionDocs)
 			snap := ops.Snapshot()
+			if placementSnapshotHook != nil {
+				placementSnapshotHook()
+			}
 			if !hasRuntimes {
 				runtimes = snap.Runtimes
 			}
@@ -1584,7 +1866,43 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 				profiles = snap.Profiles
 			}
 			saveWarnings = safeToEvictSaveWarnings(runtimes, profiles)
+			// Kubernetes placement and identity fields (ptone/scion#6580):
+			// a problem this save causes is refused; one already stored
+			// that the save does not touch is a warning.
+			profilesBefore := snap.Profiles
+			if !hasRuntimes {
+				runtimesBefore = snap.Runtimes
+			}
+			pErrs, pWarnings := config.RuntimeSaveChecks(runtimesBefore, runtimes, profilesBefore, profiles)
+			// The rules across runtime entries and profiles, in the same
+			// form (PlacementPairSaveChecks).
+			xErrs, xWarnings := config.PlacementPairSaveChecks(runtimesBefore, runtimes, profilesBefore, profiles)
+			pErrs, pWarnings = append(pErrs, xErrs...), append(pWarnings, xWarnings...)
+			if len(pErrs) > 0 {
+				writeSettingsValidationErrors(w, pErrs)
+				return
+			}
+			saveWarnings = append(saveWarnings, resourceQuantityWarnings(pWarnings)...)
+			saveWarnings = append(saveWarnings, config.PlacementIgnoredWarnings(runtimes, profiles)...)
+			saveWarnings = append(saveWarnings, config.PlacementSettingsWarnings(runtimes, profiles)...)
 		}
+		// Resource quantities (ptone/scion#6581): the profiles the body
+		// sends, and default_resources when the body sends it.
+		var defaultResources *api.ResourceSpec
+		if doc, ok := sectionDocs["agent_defaults"]; ok {
+			adSent := applySectionPatch("agent_defaults", map[string]json.RawMessage{}, nil, agentDefaultsPresence(topFP))
+			var agentDefaults opsettings.AgentDefaultsSettings
+			if adSent["default_resources"] && json.Unmarshal(doc, &agentDefaults) == nil {
+				defaultResources = agentDefaults.DefaultResources
+			}
+		}
+		qErrs, qWarnings := config.ValidateResourceQuantities(defaultResources, sentProfiles)
+		if len(qErrs) > 0 {
+			writeSettingsValidationErrors(w, qErrs)
+			return
+		}
+		saveWarnings = append(saveWarnings, resourceQuantityWarnings(qWarnings)...)
+		saveWarnings = append(saveWarnings, runtimeMergeWarnings...)
 	}
 	// Validate hub-level default_timezone (IANA name check; rejects "Local",
 	// same rule as the file-mode handler and as the per-user display
@@ -1598,8 +1916,8 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			adSent := applySectionPatch("agent_defaults", map[string]json.RawMessage{}, nil, agentDefaultsPresence(topFP))
 			if adSent["default_timezone"] {
 				if err := validateDefaultTimezone(agentDefaults.DefaultTimezone); err != nil {
-					writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-						fmt.Sprintf("invalid default_timezone %q: %v", agentDefaults.DefaultTimezone, err), nil)
+					writeSettingsFieldError(w, "default_timezone",
+						fmt.Sprintf("invalid default_timezone %q: %v", agentDefaults.DefaultTimezone, err))
 					return
 				}
 			}
@@ -1628,12 +1946,24 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			allValidationErrors[secName] = errs
 		}
 	}
+	// Validate agent_defaults and agent_limits against each other using the
+	// effective post-request values before writing any section so a violation
+	// returns a clean 422 with no partial writes across sections.
+	validateAgentLimitsSectionDocs(ops, sectionDocs, allValidationErrors)
 	if len(allValidationErrors) > 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
-			"error":  "validation_failed",
-			"errors": allValidationErrors,
-		})
+		writeSettingsValidation(w, "", sortedSectionValidationEntries(allValidationErrors), nil)
 		return
+	}
+
+	// harness_configs.<name>.args is honoured only by the "generic" harness;
+	// for other harnesses it is saved and ignored, with the same warning as
+	// config validate and settings load (ptone/scion#8532). Checked after
+	// section validation so a rejected save does not log a save warning.
+	if doc, ok := sectionDocs["harness_configs"]; ok {
+		var harnessConfigs opsettings.HarnessConfigsSettings
+		if err := json.Unmarshal(doc, &harnessConfigs); err == nil {
+			saveWarnings = append(saveWarnings, harnessArgsIgnoredSaveWarnings(harnessConfigs)...)
+		}
 	}
 
 	// Workstation: validate and prepare the settings.yaml part before any DB
@@ -1645,9 +1975,12 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		if err := validateServerConfigFileKeys(&req.ServerConfigUpdateRequest, fileKeys, ops); err != nil {
 			var fieldErr *serverConfigFileFieldError
 			if errors.As(err, &fieldErr) {
-				writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, fieldErr.Error(), map[string]interface{}{
-					"field": fieldErr.field,
-				})
+				writeSettingsFieldError(w, fieldErr.field, fieldErr.Error())
+				return
+			}
+			var valErr *serverConfigFileValidationError
+			if errors.As(err, &valErr) {
+				writeSettingsValidation(w, valErr.Error(), valErr.entries, nil)
 				return
 			}
 			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil)
@@ -1664,8 +1997,8 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 				return
 			}
 			if errors.Is(err, config.ErrSettingsPathEditUnsupported) {
-				writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-					"settings.yaml cannot be edited in place (it uses YAML anchors/aliases or is JSON); edit the file by hand", nil)
+				writeSettingsFieldError(w, "settings",
+					"settings.yaml cannot be edited in place (it uses YAML anchors/aliases or is JSON); edit the file by hand")
 				return
 			}
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to write settings file", nil)
@@ -1683,11 +2016,8 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		}
 		if len(bad) > 0 {
 			fileTxn.abort()
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
-				"error":   "unsaved_keys_rejected",
-				"message": "These settings would not take effect as sent; nothing was saved.",
-				"keys":    bad,
-			})
+			writeSettingsCodedKeysError(w, "unsaved_keys_rejected",
+				"These settings would not take effect as sent; nothing was saved.", bad)
 			return
 		}
 	}
@@ -1719,7 +2049,85 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	}
 	sort.Strings(sortedSections)
 
+	// runtimes and profiles are saved first, together, in one guarded
+	// transaction: either both are written or neither is, and a conflict
+	// leaves every section of the save unwritten. The runtimes write's
+	// expected revision is the row the merge read (ptone/scion#6580).
+	if placement.active {
+		var writes []guardedSectionWrite
+		reads := placement.reads
+		for _, secName := range placementSections {
+			doc, sent := sectionDocs[secName]
+			if !sent {
+				continue
+			}
+			expectedRev := int64(-1)
+			if rev, ok := req.ExpectedRevisions[secName]; ok {
+				expectedRev = rev
+			} else if rev, ok := mergedBaseRevs[secName]; ok {
+				expectedRev = rev
+			}
+			if rev, ok := noopRevs[secName]; ok && expectedRev == rev {
+				applied[secName] = rev
+				unchanged = append(unchanged, secName)
+				reads[secName] = rev
+				continue
+			}
+			if rev, same := unchangedManagedRow(r.Context(), ops, secName, doc, expectedRev); same {
+				applied[secName] = rev
+				unchanged = append(unchanged, secName)
+				reads[secName] = rev
+				continue
+			}
+			writes = append(writes, guardedSectionWrite{section: secName, doc: doc, expectedRevision: expectedRev})
+		}
+		if len(writes) > 0 {
+			revs, notApplied, err := ops.updateGuarded(r.Context(), writes, reads, updatedBy, "managed")
+			switch {
+			case errors.Is(err, store.ErrRevisionConflict):
+				written := map[string]bool{}
+				for _, wr := range writes {
+					written[wr.section] = true
+					conflicted = append(conflicted, map[string]interface{}{
+						"section":           wr.section,
+						"expected_revision": wr.expectedRevision,
+						"current_revision":  s.getCurrentRevision(ops, wr.section),
+					})
+				}
+				// The sections checked but not written, whose revision
+				// changed, are listed too.
+				conflicted = append(conflicted, placementReadConflicts(r.Context(), ops, reads, written)...)
+			case errors.Is(err, errGuardedBatchUnsupported):
+				slog.Error("PUT server-config: the settings store cannot save runtimes and profiles together", "error", err)
+				fileTxn.abort()
+				writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+					"Failed to save runtimes and profiles: the settings store cannot save them in one transaction", nil)
+				return
+			case err != nil:
+				slog.Error("Failed to update runtimes and profiles", "error", err)
+				fileTxn.abort()
+				writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to update runtimes and profiles", nil)
+				return
+			default:
+				for sec, rev := range revs {
+					applied[sec] = rev
+					if notApplied[sec] {
+						notInEffect[sec] = true
+					}
+				}
+			}
+		}
+	}
+
 	for _, secName := range sortedSections {
+		if len(conflicted) > 0 {
+			// A conflict on the runtimes and profiles save writes nothing
+			// else.
+			break
+		}
+		if placement.active && (secName == "runtimes" || secName == "profiles") {
+			continue
+		}
 		doc := sectionDocs[secName]
 		expectedRev := int64(-1) // last-writer-wins by default
 		if rev, ok := req.ExpectedRevisions[secName]; ok {
@@ -1768,12 +2176,13 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		// A change to the stored public URL is recorded before it is
 		// written, like a GCP permission-check change; if the record cannot
 		// be written, the change is not made (ptone/scion#3905).
-		publicURLBefore, publicURLAfter := "", ""
-		publicURLChange := false
+		// A failure records every change already recorded as not applied
+		// (endpointURLAudits).
+		endpointAudits := &endpointURLAudits{s: s, ctx: r.Context(), surface: gcpIAMSurfaceSave}
 		if secName == "endpoints" {
-			publicURLBefore, publicURLAfter = storedManagedPublicURL(ops), publicURLFromSectionDoc(doc)
-			if publicURLChange = publicURLBefore != publicURLAfter; publicURLChange {
-				if err := s.auditPublicURLChange(r.Context(), gcpIAMSurfaceSave, publicURLBefore, publicURLAfter); err != nil {
+			publicURLBefore, publicURLAfter := storedManagedPublicURL(ops), publicURLFromSectionDoc(doc)
+			if publicURLBefore != publicURLAfter {
+				if err := endpointAudits.record(config.PublicURLKey, publicURLBefore, publicURLAfter); err != nil {
 					slog.Error("PUT server-config: failed to record public URL change", "error", err)
 					fileTxn.abort()
 					writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
@@ -1783,9 +2192,56 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			}
 		}
 
-		newRev, inEffect, err := ops.update(r.Context(), secName, doc, updatedBy, expectedRev, "managed")
-		if publicURLChange && err != nil {
-			s.auditPublicURLNotApplied(r.Context(), gcpIAMSurfaceSave, publicURLBefore, publicURLAfter, err)
+		// So is a change to the content host in effect (ptone/scion#7107
+		// phase A).
+		if secName == "endpoints" {
+			contentURLBefore, contentURLAfter := ops.Snapshot().ContentURL, contentURLInEffectWith(ops, doc)
+			if contentURLBefore != contentURLAfter {
+				if err := endpointAudits.record(config.ContentURLKey, contentURLForAudit(contentURLBefore), contentURLForAudit(contentURLAfter)); err != nil {
+					slog.Error("PUT server-config: failed to record content URL change", "error", err)
+					fileTxn.abort()
+					writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+						fmt.Sprintf("Failed to update section %q", secName), map[string]interface{}{"applied": applied})
+					return
+				}
+			}
+		}
+
+		// And a change to the same-site override in effect (phase B item 1).
+		if secName == "endpoints" {
+			allowSameSiteBefore := strconv.FormatBool(ops.Snapshot().ContentURLAllowSameSite)
+			allowSameSiteAfter := strconv.FormatBool(contentURLAllowSameSiteInEffectWith(ops, doc))
+			if allowSameSiteBefore != allowSameSiteAfter {
+				if err := endpointAudits.record(config.ContentURLAllowSameSiteKey, allowSameSiteBefore, allowSameSiteAfter); err != nil {
+					slog.Error("PUT server-config: failed to record content URL same-site override change", "error", err)
+					fileTxn.abort()
+					writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+						fmt.Sprintf("Failed to update section %q", secName), map[string]interface{}{"applied": applied})
+					return
+				}
+			}
+		}
+
+		// When both agent_defaults and agent_limits are in the same PUT,
+		// validateAgentLimitsSectionDocs already validated the pair upfront.
+		// Skip the intermediate single-section cross-check on agent_defaults
+		// (which runs alphabetically before agent_limits) so simultaneous
+		// raise/lower updates do not trip against the stale cached ceiling;
+		// agent_limits still validates against the newly cached agent_defaults.
+		//
+		// Note: the section write loop is non-transactional. If agent_defaults
+		// commits with the skip and the subsequent agent_limits write fails
+		// (e.g. a stale expected_revisions.agent_limits CAS conflict -> 409, or
+		// a concurrent agent_defaults writer racing between validation and
+		// write -> 500), the stored defaults may temporarily exceed the stored
+		// ceiling until the next edit; broker-side clamping remains the runtime
+		// backstop and any standalone edit of either section gets 422 until the
+		// pair is brought back into compliance.
+		_, hasAgentLimitsInPut := sectionDocs[opsettings.AgentLimitsSectionName]
+		skipCrossSection := secName == "agent_defaults" && hasAgentLimitsInPut
+		newRev, inEffect, err := ops.updateInternal(r.Context(), secName, doc, updatedBy, expectedRev, "managed", skipCrossSection)
+		if err != nil {
+			endpointAudits.notApplied(err)
 		}
 		if secName == gcpIAMSection {
 			// The approval covers only this write's own self-apply.
@@ -1798,11 +2254,7 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			if errors.Is(err, store.ErrRevisionConflict) {
 				// Report the conflict with current revision.
 				currentRev := s.getCurrentRevision(ops, secName)
-				conflicted = append(conflicted, map[string]interface{}{
-					"section":           secName,
-					"expected_revision": expectedRev,
-					"current_revision":  currentRev,
-				})
+				conflicted = append(conflicted, settingsConflictEntry(secName, expectedRev, currentRev))
 				// Stop writing further sections on CAS conflict.
 				break
 			}
@@ -1877,16 +2329,14 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		for _, sec := range unchanged {
 			unchangedRevs[sec] = applied[sec]
 		}
-		writeJSON(w, http.StatusConflict, map[string]interface{}{
-			"error":               "revision_conflict",
-			"message":             "One or more sections have been modified since the expected revision.",
-			"applied":             written,
-			"unchanged_revisions": unchangedRevs,
-			"conflicted":          conflicted,
-			"applied_keys":        keyReport.Applied,
-			"pending_restart":     keyReport.PendingRestart,
-			"skipped":             keyReport.Skipped,
-		})
+		writeSettingsRevisionConflict(w, "One or more sections have been modified since the expected revision.",
+			conflicted, map[string]interface{}{
+				"applied":             written,
+				"unchanged_revisions": unchangedRevs,
+				"applied_keys":        keyReport.Applied,
+				"pending_restart":     keyReport.PendingRestart,
+				"skipped":             keyReport.Skipped,
+			})
 		return
 	}
 	slog.Info("Server config updated via admin API (DB-backed)",
@@ -1968,23 +2418,56 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 //
 // Used by both the DB-mode and file-mode PUT handlers.
 func (s *Server) validateHubDefaultGCPIdentity(w http.ResponseWriter, ctx context.Context, d opsettings.AgentDefaultsSettings) bool {
+	p := s.hubDefaultGCPIdentityProblem(ctx, d)
+	if p == nil {
+		return true
+	}
+	switch {
+	case p.err != nil:
+		writeErrorFromErr(w, p.err, "")
+	case p.notVerified:
+		writeError(w, http.StatusUnprocessableEntity, ErrCodeIdentityNotVerified, p.msg, map[string]interface{}{
+			"field":  p.field,
+			"errors": []settingsFieldError{{Field: p.field, Message: p.msg}},
+		})
+	default:
+		writeSettingsFieldError(w, p.field, p.msg)
+	}
+	return false
+}
+
+// gcpIdentityProblem is why a hub default GCP identity pair is refused:
+// a validation failure on field (msg; notVerified for an unverified
+// account, which has its own error code), or err, a store error.
+type gcpIdentityProblem struct {
+	field       string
+	msg         string
+	notVerified bool
+	err         error
+}
+
+// hubDefaultGCPIdentityProblem checks a hub default GCP identity pair and
+// returns why it is refused, or nil. It writes nothing:
+// validateHubDefaultGCPIdentity turns the result into the response, and the
+// settings.yaml-mode PUT also uses it to warn about a stored pair that is
+// valid only because the environment pins one of its keys.
+func (s *Server) hubDefaultGCPIdentityProblem(ctx context.Context, d opsettings.AgentDefaultsSettings) *gcpIdentityProblem {
+	const saField = "default_gcp_identity_service_account_id"
 	switch d.DefaultGCPIdentityMode {
 	case "", store.GCPMetadataModeBlock, store.GCPMetadataModePassthrough, store.GCPMetadataModeAssign:
 	default:
-		writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-			fmt.Sprintf("invalid default_gcp_identity_mode %q: must be one of block, passthrough, assign", d.DefaultGCPIdentityMode), nil)
-		return false
+		return &gcpIdentityProblem{field: "default_gcp_identity_mode",
+			msg: fmt.Sprintf("invalid default_gcp_identity_mode %q: must be one of block, passthrough, assign", d.DefaultGCPIdentityMode)}
 	}
 
 	if d.DefaultGCPIdentityMode == store.GCPMetadataModeAssign && d.DefaultGCPIdentityServiceAccountID == "" {
-		writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-			"default GCP identity mode 'assign' requires a service account; set default_gcp_identity_service_account_id or choose another mode", nil)
-		return false
+		return &gcpIdentityProblem{field: saField,
+			msg: "default GCP identity mode 'assign' requires a service account; set default_gcp_identity_service_account_id or choose another mode"}
 	}
 
 	if d.DefaultGCPIdentityServiceAccountID == "" {
 		// Empty means clear. Clearing must always be permitted.
-		return true
+		return nil
 	}
 
 	sa, err := s.store.GetGCPServiceAccount(ctx, d.DefaultGCPIdentityServiceAccountID)
@@ -1993,43 +2476,36 @@ func (s *Server) validateHubDefaultGCPIdentity(w http.ResponseWriter, ctx contex
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-				"default GCP service account not found", nil)
-			return false
+			return &gcpIdentityProblem{field: saField, msg: "default GCP service account not found"}
 		}
-		writeErrorFromErr(w, err, "")
-		return false
+		return &gcpIdentityProblem{err: err}
 	}
 
 	if !gcpServiceAccountVerified(sa) {
-		writeError(w, http.StatusUnprocessableEntity, ErrCodeIdentityNotVerified,
-			"GCP service account is not verified; verify it before setting it as the hub default. "+
-				identityVerifyRemedy(sa.Scope), nil)
-		return false
+		return &gcpIdentityProblem{field: saField, notVerified: true,
+			msg: "GCP service account is not verified; verify it before setting it as the hub default. " +
+				identityVerifyRemedy(sa.Scope)}
 	}
 
 	if sa.Scope != store.ScopeHub {
-		writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-			"hub default service account must be hub-scoped; a project-scoped account is unavailable in every other project", nil)
-		return false
+		return &gcpIdentityProblem{field: saField,
+			msg: "hub default service account must be hub-scoped; a project-scoped account is unavailable in every other project"}
 	}
 
 	if saReferencePreconditions(sa) != nil {
-		writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, saAssignTranslationRecordMsg, nil)
-		return false
+		return &gcpIdentityProblem{field: saField, msg: saAssignTranslationRecordMsg}
 	}
 
 	s.mu.RLock()
 	mode := s.saAssignCheckMode
 	s.mu.RUnlock()
 	if mode != SAAssignCheckEnforce {
-		writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-			"hub-scoped service account assignment requires gcpIamCheckMode=enforce; "+
-				"agent creation would be denied for every user until it is enabled", nil)
-		return false
+		return &gcpIdentityProblem{field: saField,
+			msg: "hub-scoped service account assignment requires gcpIamCheckMode=enforce; " +
+				"agent creation would be denied for every user until it is enabled"}
 	}
 
-	return true
+	return nil
 }
 
 // getCurrentRevision reads the current revision for a section from the cache.
@@ -2138,6 +2614,10 @@ func extractKoanfKeysFromRequest(req *ServerConfigUpdateRequest) []string {
 		keys = append(keys, "agent_secrets.user_scope_only")
 	}
 
+	if req.BrokerPolicy != nil {
+		keys = append(keys, "broker_policy.admin_managed_only")
+	}
+
 	if req.Telemetry != nil {
 		keys = append(keys, "telemetry.enabled")
 	}
@@ -2185,6 +2665,12 @@ func extractKoanfKeysFromRequest(req *ServerConfigUpdateRequest) []string {
 			if hub.MonitoringDashboardURL != "" {
 				keys = append(keys, config.MonitoringDashboardURLKey)
 			}
+			if hub.ContentURL != "" {
+				keys = append(keys, config.ContentURLKey)
+			}
+			if hub.ContentURLAllowSameSite != nil {
+				keys = append(keys, config.ContentURLAllowSameSiteKey)
+			}
 			if o := hub.Observability; o != nil {
 				if o.MetricsEnabled != nil {
 					keys = append(keys, config.HubMetricsEnabledKey)
@@ -2201,6 +2687,12 @@ func extractKoanfKeysFromRequest(req *ServerConfigUpdateRequest) []string {
 			}
 			if hub.StalledThreshold != "" {
 				keys = append(keys, "server.hub.stalled_threshold")
+			}
+			if hub.AutoSuspendIdle != nil {
+				keys = append(keys, "server.hub.auto_suspend_idle")
+			}
+			if hub.IdleSuspendAfter != "" {
+				keys = append(keys, "server.hub.idle_suspend_after")
 			}
 			if hub.SoftDeleteRetention != "" {
 				keys = append(keys, "server.hub.soft_delete_retention")
@@ -2261,6 +2753,12 @@ func extractKoanfKeysFromRequest(req *ServerConfigUpdateRequest) []string {
 			}
 			if hub.LaunchKeepaliveSeconds != nil {
 				keys = append(keys, "server.hub.launch_keepalive_seconds")
+			}
+			if hub.AuditRetentionDays != nil {
+				keys = append(keys, "server.hub.audit_retention_days")
+			}
+			if hub.Branding != nil && !hub.Branding.IsZero() {
+				keys = append(keys, config.BrandingSectionKey)
 			}
 		}
 		if srv.Auth != nil {
@@ -2588,6 +3086,10 @@ func buildSingleSectionDoc(req *ServerConfigUpdateRequest, secName string, fp *f
 			if req.Server.Hub.StalledThreshold != "" {
 				d.StalledThreshold = req.Server.Hub.StalledThreshold
 			}
+			d.AutoSuspendIdle = req.Server.Hub.AutoSuspendIdle
+			if req.Server.Hub.IdleSuspendAfter != "" {
+				d.IdleSuspendAfter = req.Server.Hub.IdleSuspendAfter
+			}
 			if req.Server.Hub.SoftDeleteRetention != "" {
 				d.SoftDeleteRetention = req.Server.Hub.SoftDeleteRetention
 			}
@@ -2674,6 +3176,10 @@ func buildSingleSectionDoc(req *ServerConfigUpdateRequest, secName string, fp *f
 			}
 			d.InstallationURL = ga.InstallationURL
 			d.PrivateKeyPath = ga.PrivateKeyPath
+			d.AppSlug = ga.AppSlug
+			if len(ga.CommandMentionAliases) > 0 {
+				d.CommandMentionAliases = slices.Clone(ga.CommandMentionAliases)
+			}
 		}
 		doc = d
 
@@ -2702,9 +3208,25 @@ func buildSingleSectionDoc(req *ServerConfigUpdateRequest, secName string, fp *f
 		}
 		doc = d
 
+	case opsettings.BrandingSectionName:
+		// handlePutServerConfigDB deep-merges this doc on the current row
+		// (bodyMergedSections + deepMergeSections).
+		d := &opsettings.BrandingSettings{}
+		if req.Server != nil && req.Server.Hub != nil && req.Server.Hub.Branding != nil {
+			d.BrandingConfig = req.Server.Hub.Branding.CloneValue()
+		}
+		doc = d
+
 	case "agent_secrets":
 		if req.AgentSecrets != nil {
 			doc = req.AgentSecrets
+		} else {
+			return nil, nil
+		}
+
+	case "broker_policy":
+		if req.BrokerPolicy != nil {
+			doc = req.BrokerPolicy
 		} else {
 			return nil, nil
 		}
@@ -3183,6 +3705,7 @@ var serverConfigTokenSections = map[string]settingsTokenClass{
 	"federation":        settingsTokenRefused,       // trusted external issuers
 	"github_app":        settingsTokenRefused,       // the hub's GitHub App credential
 	"agent_secrets":     settingsTokenRefused,       // which secret scopes agents may write
+	"broker_policy":     settingsTokenRefused,       // which Runtime Brokers may register and run agents
 	"auto_expose_ports": settingsTokenRefused,       // whether agent ports are reachable
 	"runtimes":          settingsTokenRefused,       // where and how agents run
 	"profiles":          settingsTokenRefused,       // runtime, image and environment agents run with
@@ -3197,12 +3720,16 @@ var serverConfigTokenSections = map[string]settingsTokenClass{
 	"telemetry":         settingsTokenConfiguration, // telemetry export
 	"quotas":            settingsTokenConfiguration, // broker quota enforcement switch
 	"hub_observability": settingsTokenRefused,       // where the hub's own metrics and traces go
+	"branding":          settingsTokenRefused,       // unauthenticated /login content, logos, icons and palette
 	"gcp_iam":           settingsTokenRefused,       // service account permission check
 	"notifications":     settingsTokenConfiguration, // notification channels
 	"project_defaults":  settingsTokenConfiguration, // see projectDefaultsTokenKeys
 	"artifacts":         settingsTokenConfiguration, // artifact limits
 
-	"agent_delegation_policy": settingsTokenRefused, // which permissions may be delegated to agents
+	"agent_delegation_policy":         settingsTokenRefused, // which permissions may be delegated to agents
+	"chat_retention":                  settingsTokenRefused, // written through PUT /api/v1/admin/chat-retention
+	"decision_retention":              settingsTokenRefused, // written through PUT /api/v1/admin/decision-retention
+	opsettings.AgentLimitsSectionName: settingsTokenRefused, // hub-operator run-limit ceilings
 }
 
 // serverConfigTokenKeys classifies each key of a settingsTokenPerKey
@@ -3225,8 +3752,11 @@ var serverConfigTokenKeys = map[string]settingsTokenClass{
 	"default_timezone":                        settingsTokenConfiguration,
 	// endpoints
 	"server.hub.public_url": settingsTokenRefused, // the origin users and agents reach the hub on
-	"image_registry":        settingsTokenRefused, // the registry agent images come from
-	"server.hub.hub_name":   settingsTokenConfiguration,
+	config.ContentURLKey:    settingsTokenRefused, // the origin users open shared artifacts on
+	// whether that origin may share the hub's registrable domain
+	config.ContentURLAllowSameSiteKey: settingsTokenRefused,
+	"image_registry":                  settingsTokenRefused, // the registry agent images come from
+	"server.hub.hub_name":             settingsTokenConfiguration,
 	// the link operators follow from the Health page
 	"server.hub.monitoring_dashboard_url": settingsTokenRefused,
 }

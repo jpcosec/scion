@@ -17,6 +17,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -158,6 +159,12 @@ type OAuthService struct {
 	oidcLoginConfig *config.OIDCLoginConfig // nil when OIDC login is disabled
 	httpClient      *http.Client
 	oidcCache       *oidcDiscoveryCache // lazy-initialized when oidcLoginConfig != nil
+
+	// oidcIDTokenKeys verifies OIDC ID tokens; built on first use for the
+	// discovered jwks_uri (see oidcIDTokenKeySource).
+	oidcIDTokenKeysMu  sync.Mutex
+	oidcIDTokenKeys    jwtKeySource
+	oidcIDTokenKeysURL string
 }
 
 // NewOAuthService creates a new OAuth service.
@@ -387,6 +394,9 @@ type tokenResponse struct {
 	ExpiresIn    int    `json:"expires_in"`
 	RefreshToken string `json:"refresh_token"`
 	Scope        string `json:"scope"`
+	// IDToken is the OIDC ID token, present when the "openid" scope was
+	// requested. Only OIDC login reads it (oidcIDTokenVouchesForEmail).
+	IDToken string `json:"id_token"`
 }
 
 // exchangeCodeForToken exchanges an authorization code for an access token (Google).
@@ -417,13 +427,20 @@ func (s *OAuthService) exchangeCodeForToken(ctx context.Context, tokenURL, clien
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("token exchange failed: %s - %s", resp.Status, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrorBodyReadLimit))
+		return nil, fmt.Errorf("token exchange failed: %d - %s", resp.StatusCode, upstreamText(string(body)))
+	}
+
+	// Read the body once, so a decode failure can be reported through
+	// tokenDecodeError.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, oauthResponseMaxBytes))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read token response: %w", err)
 	}
 
 	var tokenResp tokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to decode token response: %w", err)
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return nil, tokenDecodeError(err, body)
 	}
 
 	return &tokenResp, nil
@@ -452,22 +469,102 @@ func (s *OAuthService) exchangeGitHubCodeForTokenWithConfig(ctx context.Context,
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("token exchange failed: %s - %s", resp.Status, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrorBodyReadLimit))
+		return nil, fmt.Errorf("token exchange failed: %d - %s", resp.StatusCode, upstreamText(string(body)))
+	}
+
+	// Read the body once: GitHub answers a failed exchange with 200 and the
+	// error in the body, which the decoder would otherwise have consumed.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, oauthResponseMaxBytes))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read token response: %w", err)
 	}
 
 	var tokenResp tokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to decode token response: %w", err)
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return nil, tokenDecodeError(err, body)
 	}
 
 	if tokenResp.AccessToken == "" {
-		// GitHub sometimes returns error in the body
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("no access token in response: %s", string(body))
+		return nil, fmt.Errorf("no access token in response: %s", githubTokenErrorText(body))
 	}
 
 	return &tokenResp, nil
+}
+
+// oauthResponseMaxBytes bounds a successful OAuth token endpoint response
+// the hub reads into memory.
+const oauthResponseMaxBytes = 1 << 20
+
+// githubTokenErrorText renders a GitHub token response that carried no
+// access token, through upstreamText. A JSON body with an error or
+// error_description field renders the non-empty fields only; any other body
+// (an HTML error page, plain text, or JSON without those fields) renders the
+// raw body, so a proxy or outage answer stays visible.
+//
+// Every caller's error reaches the server log only: the handlers answer the
+// client with fixed text (ptone/scion#7498).
+func githubTokenErrorText(body []byte) string {
+	var e struct {
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+		AccessToken      string `json:"access_token"`
+		RefreshToken     string `json:"refresh_token"`
+		IDToken          string `json:"id_token"`
+	}
+	if err := json.Unmarshal(body, &e); err != nil || (e.Error == "" && e.ErrorDescription == "") {
+		// A JSON body that carries a credential field but no error field is
+		// never rendered: the raw body would put the credential in the log.
+		if err == nil && (e.AccessToken != "" || e.RefreshToken != "" || e.IDToken != "") {
+			return "token response without an error field"
+		}
+		// A body that names a credential field in any other shape (JSON cut
+		// short or with trailing bytes, a malformed form body) is not
+		// rendered either.
+		if hasCredentialKey(body) {
+			return "token response naming a credential field"
+		}
+		return upstreamText(string(body))
+	}
+	switch {
+	case e.Error == "":
+		return upstreamText(e.ErrorDescription)
+	case e.ErrorDescription == "":
+		return upstreamText(e.Error)
+	default:
+		return upstreamText(e.Error + ": " + e.ErrorDescription)
+	}
+}
+
+// formTokenBody reports whether body parses as form-urlencoded and carries a
+// credential field. GitHub answers a token request that way, with 200 and
+// the token, when it does not honour the Accept header.
+func formTokenBody(body []byte) bool {
+	v, _ := url.ParseQuery(string(body))
+	return v.Has("access_token") || v.Has("refresh_token") || v.Has("id_token")
+}
+
+// tokenDecodeError reports a token response body that did not decode as
+// JSON. A form-encoded body carrying a credential gets a fixed text, so the
+// credential never reaches an error or a log. Any other body is rendered
+// through githubTokenErrorText (ptone/scion#7498).
+func tokenDecodeError(err error, body []byte) error {
+	if formTokenBody(body) {
+		return errors.New("failed to decode token response: unexpected form-encoded body")
+	}
+	if hasCredentialKey(body) {
+		return errors.New("failed to decode token response: body names a credential field")
+	}
+	return fmt.Errorf("failed to decode token response: %w: %s", err, githubTokenErrorText(body))
+}
+
+// hasCredentialKey reports whether body names a credential field anywhere,
+// in any case and any format: JSON cut short by the read cap or followed by
+// trailing bytes, and form bodies that url.ParseQuery rejects, all fail the
+// decoders but can still carry a token.
+func hasCredentialKey(body []byte) bool {
+	b := strings.ToLower(string(body))
+	return strings.Contains(b, "access_token") || strings.Contains(b, "refresh_token") || strings.Contains(b, "id_token")
 }
 
 // googleUserInfo represents the response from Google's userinfo endpoint.
@@ -496,8 +593,8 @@ func (s *OAuthService) getGoogleUserInfo(ctx context.Context, accessToken string
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("failed to get user info: %s - %s", resp.Status, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrorBodyReadLimit))
+		return nil, fmt.Errorf("failed to get user info: %d - %s", resp.StatusCode, upstreamText(string(body)))
 	}
 
 	var userInfo googleUserInfo
@@ -552,8 +649,8 @@ func (s *OAuthService) getGitHubUserInfo(ctx context.Context, accessToken string
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("failed to get user info: %s - %s", resp.Status, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrorBodyReadLimit))
+		return nil, fmt.Errorf("failed to get user info: %d - %s", resp.StatusCode, upstreamText(string(body)))
 	}
 
 	var user githubUser
@@ -607,8 +704,8 @@ func (s *OAuthService) getGitHubEmails(ctx context.Context, accessToken string) 
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("failed to get emails: %s - %s", resp.Status, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrorBodyReadLimit))
+		return nil, fmt.Errorf("failed to get emails: %d - %s", resp.StatusCode, upstreamText(string(body)))
 	}
 
 	var emails []githubEmail
@@ -729,8 +826,8 @@ func (s *OAuthService) requestGoogleDeviceCode(ctx context.Context, cfg OAuthPro
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("device code request failed: %s - %s", resp.Status, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrorBodyReadLimit))
+		return nil, fmt.Errorf("device code request failed: %d - %s", resp.StatusCode, upstreamText(string(body)))
 	}
 
 	// Google returns "verification_url" instead of the RFC 8628 "verification_uri"
@@ -773,8 +870,8 @@ func (s *OAuthService) requestGitHubDeviceCode(ctx context.Context, cfg OAuthPro
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("device code request failed: %s - %s", resp.Status, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrorBodyReadLimit))
+		return nil, fmt.Errorf("device code request failed: %d - %s", resp.StatusCode, upstreamText(string(body)))
 	}
 
 	var result DeviceCodeResponse
@@ -826,7 +923,7 @@ func (s *OAuthService) pollGoogleDeviceToken(ctx context.Context, cfg OAuthProvi
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, oauthResponseMaxBytes))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read device token response: %w", err)
 	}
@@ -834,7 +931,7 @@ func (s *OAuthService) pollGoogleDeviceToken(ctx context.Context, cfg OAuthProvi
 	if resp.StatusCode == http.StatusOK {
 		var tokenResp tokenResponse
 		if err := json.Unmarshal(body, &tokenResp); err != nil {
-			return nil, fmt.Errorf("failed to decode token response: %w", err)
+			return nil, tokenDecodeError(err, body)
 		}
 		return &tokenResp, nil
 	}
@@ -842,14 +939,14 @@ func (s *OAuthService) pollGoogleDeviceToken(ctx context.Context, cfg OAuthProvi
 	// Parse error response
 	var errResp deviceTokenErrorResponse
 	if err := json.Unmarshal(body, &errResp); err != nil {
-		return nil, fmt.Errorf("device token poll failed: %s - %s", resp.Status, string(body))
+		return nil, fmt.Errorf("device token poll failed: %d - %s", resp.StatusCode, upstreamText(string(body)))
 	}
 
 	switch errResp.Error {
 	case "authorization_pending", "slow_down", "expired_token":
 		return nil, &DeviceAuthError{Code: errResp.Error, Interval: errResp.Interval}
 	default:
-		return nil, fmt.Errorf("device token poll failed: %s", errResp.Error)
+		return nil, fmt.Errorf("device token poll failed: %s", upstreamText(errResp.Error))
 	}
 }
 
@@ -873,7 +970,7 @@ func (s *OAuthService) pollGitHubDeviceToken(ctx context.Context, cfg OAuthProvi
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, oauthResponseMaxBytes))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read device token response: %w", err)
 	}
@@ -885,22 +982,22 @@ func (s *OAuthService) pollGitHubDeviceToken(ctx context.Context, cfg OAuthProvi
 		case "authorization_pending", "slow_down", "expired_token":
 			return nil, &DeviceAuthError{Code: errCheck.Error, Interval: errCheck.Interval}
 		default:
-			return nil, fmt.Errorf("device token poll failed: %s", errCheck.Error)
+			return nil, fmt.Errorf("device token poll failed: %s", upstreamText(errCheck.Error))
 		}
 	}
 
 	if resp.StatusCode == http.StatusOK {
 		var tokenResp tokenResponse
 		if err := json.Unmarshal(body, &tokenResp); err != nil {
-			return nil, fmt.Errorf("failed to decode token response: %w", err)
+			return nil, tokenDecodeError(err, body)
 		}
 		if tokenResp.AccessToken == "" {
-			return nil, fmt.Errorf("no access token in response: %s", string(body))
+			return nil, fmt.Errorf("no access token in response: %s", githubTokenErrorText(body))
 		}
 		return &tokenResp, nil
 	}
 
-	return nil, fmt.Errorf("device token poll failed: %s - %s", resp.Status, string(body))
+	return nil, fmt.Errorf("device token poll failed: %d - %s", resp.StatusCode, upstreamText(string(body)))
 }
 
 // --- OIDC Login Methods ---
@@ -915,10 +1012,12 @@ func (s *OAuthService) OIDCDisplayName() string {
 }
 
 // oidcUserInfoResponse represents the standard OIDC userinfo response.
+// EmailVerified is nil only when the provider omits the claim (Microsoft
+// Entra ID never sends it from userinfo); see getOIDCUserInfoChecked.
 type oidcUserInfoResponse struct {
 	Sub               string `json:"sub"`
 	Email             string `json:"email"`
-	EmailVerified     bool   `json:"email_verified"`
+	EmailVerified     *bool  `json:"email_verified"`
 	Name              string `json:"name"`
 	PreferredUsername string `json:"preferred_username"`
 	Picture           string `json:"picture"`
@@ -977,11 +1076,29 @@ func (s *OAuthService) exchangeOIDCCode(ctx context.Context, code, callbackURL s
 		return nil, fmt.Errorf("OIDC token exchange failed: %w", err)
 	}
 
-	return s.getOIDCUserInfo(ctx, tokenResp.AccessToken, doc.UserinfoEndpoint)
+	vouch := func(sub, email string) (string, error) {
+		return s.oidcIDTokenVouchesForEmail(tokenResp.IDToken, doc, sub, email)
+	}
+	return s.getOIDCUserInfoChecked(ctx, tokenResp.AccessToken, doc.UserinfoEndpoint, vouch)
 }
 
 // getOIDCUserInfo fetches user information from the OIDC userinfo endpoint.
+// It has no ID token to consult, so a userinfo response without
+// email_verified is refused.
 func (s *OAuthService) getOIDCUserInfo(ctx context.Context, accessToken, userinfoURL string) (*OAuthUserInfo, error) {
+	return s.getOIDCUserInfoChecked(ctx, accessToken, userinfoURL, nil)
+}
+
+// oidcEmailVoucher reports which ID token claim marks email as verified for
+// the user sub ("" with a reason when none does).
+type oidcEmailVoucher func(sub, email string) (claim string, err error)
+
+// getOIDCUserInfoChecked fetches user information from the OIDC userinfo
+// endpoint. The userinfo email_verified claim decides, as it always has,
+// whenever the provider sends it. Only when the provider omits it, and
+// vouch is not nil, may the ID token from the same exchange vouch for the
+// address.
+func (s *OAuthService) getOIDCUserInfoChecked(ctx context.Context, accessToken, userinfoURL string, vouch oidcEmailVoucher) (*OAuthUserInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", userinfoURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create userinfo request: %w", err)
@@ -997,13 +1114,29 @@ func (s *OAuthService) getOIDCUserInfo(ctx context.Context, accessToken, userinf
 	if resp.StatusCode != http.StatusOK {
 		// Limit error body to 1 KB to avoid OOM on malicious responses.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
-		return nil, fmt.Errorf("OIDC userinfo endpoint returned %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("OIDC userinfo endpoint returned %d: %s", resp.StatusCode, upstreamText(string(body)))
 	}
 
-	var userInfo oidcUserInfoResponse
 	// Limit userinfo response to 1 MB to prevent OOM from oversized payloads.
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&userInfo); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read OIDC userinfo response: %w", err)
+	}
+	var userInfo oidcUserInfoResponse
+	if err := json.Unmarshal(body, &userInfo); err != nil {
 		return nil, fmt.Errorf("failed to decode OIDC userinfo response: %w", err)
+	}
+	// An explicit "email_verified": null decodes to nil like an absent
+	// claim; treat it as false, as before, so only a response that omits
+	// the claim can be vouched for by the ID token.
+	if userInfo.EmailVerified == nil {
+		var keys map[string]json.RawMessage
+		if json.Unmarshal(body, &keys) == nil {
+			if _, present := keys["email_verified"]; present {
+				f := false
+				userInfo.EmailVerified = &f
+			}
+		}
 	}
 
 	// The "sub" claim is the primary user identifier in OIDC; it must be
@@ -1013,13 +1146,27 @@ func (s *OAuthService) getOIDCUserInfo(ctx context.Context, accessToken, userinf
 		return nil, fmt.Errorf("OIDC provider did not return a 'sub' claim; the identity provider must include a subject identifier")
 	}
 
-	email, err := requireVerifiedEmail(hubclient.OAuthProviderOIDC, userInfo.Email, userInfo.EmailVerified)
+	verified := userInfo.EmailVerified != nil && *userInfo.EmailVerified
+	var vouchErr error
+	if userInfo.EmailVerified == nil && vouch != nil && strings.TrimSpace(userInfo.Email) != "" {
+		var claim string
+		claim, vouchErr = vouch(userInfo.Sub, userInfo.Email)
+		if vouchErr == nil {
+			verified = true
+			slog.Info("OIDC sign-in: email verified by the ID token", "claim", claim)
+		}
+	}
+
+	email, err := requireVerifiedEmail(hubclient.OAuthProviderOIDC, userInfo.Email, verified)
 	if err != nil {
 		if strings.TrimSpace(userInfo.Email) == "" {
 			// The shared message only names what's missing; OIDC configuration
 			// is the one case here where an operator can readily fix the
 			// upstream cause, so keep pointing at it.
 			return nil, fmt.Errorf("%w; ensure the 'email' scope is requested and the user has an email address configured in the identity provider", err)
+		}
+		if vouchErr != nil {
+			return nil, fmt.Errorf("%w; the userinfo response has no email_verified claim and the ID token did not vouch for the address: %v", err, vouchErr)
 		}
 		return nil, err
 	}

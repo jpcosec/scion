@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -28,8 +29,10 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/brokercontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
+	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -207,8 +210,9 @@ func TestResolveSharedDirs_NFS_UnsupportedRuntime_FailsClosed(t *testing.T) {
 }
 
 // On a shared backend that is not the split legacy export, a runtime that
-// places shared dirs itself (Cloud Run) keeps the local layout, as it did
-// before the Layout (workspace_storage nfs never moved its shared dirs).
+// still places shared dirs itself (cloudrun-sandbox) keeps the local layout,
+// as it did before the Layout (workspace_storage nfs never moved its shared
+// dirs).
 func TestResolveSharedDirs_SharedBackend_OtherRuntimeKeepsLocalLayout(t *testing.T) {
 	projectDir := newTestProjectDir(t)
 	hostBase := t.TempDir()
@@ -216,13 +220,119 @@ func TestResolveSharedDirs_SharedBackend_OtherRuntimeKeepsLocalLayout(t *testing
 	sdCfg.NFS.Shares[0].ID = filepath.Base(hostBase)
 	dirs := []api.SharedDir{{Name: "scratchpad"}}
 
-	volumes, realization, err := resolveSharedDirs(sdLayoutFor(t, sdCfg), false, projectDir, "", "cloudrun", dirs, "/workspace")
+	volumes, realization, err := resolveSharedDirs(sdLayoutFor(t, sdCfg), false, projectDir, "", "cloudrun-sandbox", dirs, "/workspace")
 	require.NoError(t, err)
 	assert.Nil(t, realization)
 	want, err := config.SharedDirsToVolumeMounts(projectDir, dirs, "/workspace")
 	require.NoError(t, err)
 	assert.Equal(t, want, volumes)
 	assertDirEmpty(t, hostBase)
+}
+
+// TestResolveSharedDirs_CloudRun_NFS_ResolvesAndCreatesLeaves pins that the
+// Cloud Run Instances runtime ("cloudrun") resolves shared dirs on a unified
+// NFS project-storage layout, creating each leaf on the broker-mounted share
+// with 02755 intermediates and 02775 leaf permissions and returning the inline
+// share details on SharedDirRealization (ptone/scion#5926).
+func TestResolveSharedDirs_CloudRun_NFS_ResolvesAndCreatesLeaves(t *testing.T) {
+	withZeroUmask(t)
+
+	mountRoot := newResolvedTempDir(t)
+	shareID := "scion-shared"
+	hostBase := filepath.Join(mountRoot, shareID)
+	require.NoError(t, os.MkdirAll(hostBase, 0o775))
+
+	sdCfg := nfsSharedDirStorageCfg(mountRoot)
+	sdCfg.NFS.Shares[0].ID = shareID
+	dirs := []api.SharedDir{
+		{Name: "scratchpad"},
+		{Name: "notes", ReadOnly: true, InWorkspace: true},
+	}
+
+	volumes, realization, err := resolveSharedDirs(sdLayoutFor(t, sdCfg), false, "/unused", "pid-42", "cloudrun", dirs, "/repo-root/sub")
+	require.NoError(t, err)
+	require.Len(t, volumes, 2)
+	assert.Equal(t, filepath.Join(hostBase, "projects", "pid-42", "shared-dirs", "scratchpad"), volumes[0].Source)
+	assert.Equal(t, "/scion-volumes/scratchpad", volumes[0].Target)
+	assert.False(t, volumes[0].ReadOnly)
+	assert.Equal(t, filepath.Join(hostBase, "projects", "pid-42", "shared-dirs", "notes"), volumes[1].Source)
+	assert.Equal(t, "/repo-root/sub/.scion-volumes/notes", volumes[1].Target)
+	assert.True(t, volumes[1].ReadOnly)
+
+	for _, name := range []string{"scratchpad", "notes"} {
+		leaf := filepath.Join(hostBase, "projects", "pid-42", "shared-dirs", name)
+		info, statErr := os.Stat(leaf)
+		require.NoError(t, statErr)
+		assert.Equal(t, os.FileMode(0o775), info.Mode().Perm())
+		assert.NotZero(t, info.Mode()&os.ModeSetgid)
+	}
+
+	require.NotNil(t, realization)
+	assert.Equal(t, "nfs", realization.Backend)
+	assert.Equal(t, "10.128.15.241", realization.Server)
+	assert.Equal(t, "/srv/scion-shared", realization.Export)
+	assert.Equal(t, "projects", realization.SubPathRoot)
+	assert.Equal(t, "pid-42", realization.ProjectID)
+	assert.Equal(t, map[string]string{
+		"scratchpad": "projects/pid-42/shared-dirs/scratchpad",
+		"notes":      "projects/pid-42/shared-dirs/notes",
+	}, realization.SubPaths)
+}
+
+// TestResolveSharedDirs_CloudRun_FailsClosed verifies that "cloudrun" fails
+// closed on shared backends when the project ID is missing, when the NFS host
+// base is not mounted on the broker (even if pv_name is set for Kubernetes),
+// or when the shared backend is not NFS (gke-shared-volume, cloudrun-volume).
+func TestResolveSharedDirs_CloudRun_FailsClosed(t *testing.T) {
+	dirs := []api.SharedDir{{Name: "scratchpad"}}
+
+	t.Run("missing hub project ID", func(t *testing.T) {
+		hostBase := t.TempDir()
+		sdCfg := nfsSharedDirStorageCfg(filepath.Dir(hostBase))
+		sdCfg.NFS.Shares[0].ID = filepath.Base(hostBase)
+
+		volumes, realization, err := resolveSharedDirs(sdLayoutFor(t, sdCfg), false, "/unused", "", "cloudrun", dirs, "/workspace")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "hub project ID")
+		assert.Nil(t, volumes)
+		assert.Nil(t, realization)
+	})
+
+	t.Run("missing host base even with pv_name set", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		missingBase := filepath.Join(tmpDir, "does-not-exist")
+		sdCfg := nfsSharedDirStorageCfg(tmpDir)
+		sdCfg.NFS.Shares[0].ID = "does-not-exist"
+		sdCfg.NFS.Shares[0].PVName = "scion-shared"
+
+		volumes, realization, err := resolveSharedDirs(sdLayoutFor(t, sdCfg), false, "/unused", "pid-1", "cloudrun", dirs, "/workspace")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), missingBase)
+		assert.Contains(t, err.Error(), "require this broker to have the share mounted")
+		assert.Nil(t, volumes)
+		assert.Nil(t, realization)
+		_, statErr := os.Stat(missingBase)
+		assert.True(t, os.IsNotExist(statErr))
+	})
+
+	for _, backend := range []projectfs.Backend{projectfs.BackendGKESharedVolume, projectfs.BackendCloudRunVolume} {
+		t.Run("non-nfs shared backend "+string(backend), func(t *testing.T) {
+			hostBase := newResolvedTempDir(t)
+			layout := projectfs.Layout{
+				Backend:     backend,
+				HostBase:    hostBase,
+				SubPathRoot: "projects",
+				Share:       projectfs.Share{ID: "vol", PVName: "claim"},
+			}
+			volumes, realization, err := resolveSharedDirs(layout, false, "/unused", "pid-1", "cloudrun", dirs, "/workspace")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), string(backend))
+			assert.Contains(t, err.Error(), "cloudrun")
+			assert.Nil(t, volumes)
+			assert.Nil(t, realization)
+			assertDirEmpty(t, hostBase)
+		})
+	}
 }
 
 // TestResolveSharedDirs_NFS_TraversalProjectID_GuardBeforeMkdir is item
@@ -643,7 +753,7 @@ func TestResolveSharedDirs_NFS_PoC_TraversalNamesAndProjectID(t *testing.T) {
 
 	for _, poc := range pocs {
 		t.Run(poc.name, func(t *testing.T) {
-			for _, runtimeName := range []string{"docker", "kubernetes"} {
+			for _, runtimeName := range []string{"docker", "kubernetes", "cloudrun"} {
 				t.Run(runtimeName, func(t *testing.T) {
 					mountRoot := newResolvedTempDir(t)
 					shareID := "scion-shared"
@@ -1201,7 +1311,7 @@ func assertDirEmpty(t *testing.T, dir string) {
 // default) must still accept a non-default value rather than false-positive
 // reject every agent start for an otherwise valid config.
 func TestResolveSharedDirs_NFS_CustomSubPathRoot_StillWorks(t *testing.T) {
-	for _, runtimeName := range []string{"docker", "kubernetes"} {
+	for _, runtimeName := range []string{"docker", "kubernetes", "cloudrun"} {
 		t.Run(runtimeName, func(t *testing.T) {
 			mountRoot := newResolvedTempDir(t)
 			shareID := "scion-shared"
@@ -1389,4 +1499,232 @@ func TestResolveSharedDirs_GKESharedVolume(t *testing.T) {
 	info, err := os.Stat(volumes[0].Source)
 	require.NoError(t, err)
 	assert.True(t, info.IsDir())
+}
+
+// The realization carries the share's server, export and subpath root for
+// inline pod volumes only when the shared dirs are on the Layout's own nfs
+// share, never on the transitional split.
+func TestResolveSharedDirs_NFS_RealizationCarriesInlineShareUnlessSplit(t *testing.T) {
+	hostBase := t.TempDir()
+	sdCfg := nfsSharedDirStorageCfg(filepath.Dir(hostBase))
+	sdCfg.NFS.Shares[0].ID = filepath.Base(hostBase)
+	dirs := []api.SharedDir{{Name: "scratchpad"}}
+
+	_, realization, err := resolveSharedDirs(sdLayoutFor(t, sdCfg), false, "/unused", "pid-1", "kubernetes", dirs, "/workspace")
+	require.NoError(t, err)
+	require.NotNil(t, realization)
+	assert.Equal(t, "10.128.15.241", realization.Server)
+	assert.Equal(t, "/srv/scion-shared", realization.Export)
+	assert.Equal(t, "projects", realization.SubPathRoot)
+
+	_, realization, err = resolveSharedDirs(sdLayoutFor(t, sdCfg), true, "/unused", "pid-1", "kubernetes", dirs, "/workspace")
+	require.NoError(t, err)
+	require.NotNil(t, realization)
+	assert.Empty(t, realization.Server, "the split never mounts inline")
+	assert.Empty(t, realization.Export)
+}
+
+// Inline shared dirs (no pv_name, Kubernetes): the broker must create them,
+// so a host base it has not mounted refuses the start as a share the broker
+// does not see (inline remedy) instead of leaving the directories to the
+// node.
+func TestResolveSharedDirs_NFS_InlineMissingHostBaseRefused(t *testing.T) {
+	tmpDir := t.TempDir()
+	missingBase := filepath.Join(tmpDir, "does-not-exist")
+	sdCfg := nfsSharedDirStorageCfg(tmpDir)
+	sdCfg.NFS.Shares[0].ID = "does-not-exist"
+	sdCfg.NFS.Shares[0].PVName = ""
+
+	dirs := []api.SharedDir{{Name: "scratchpad"}}
+	volumes, realization, err := resolveSharedDirs(sdLayoutFor(t, sdCfg), false, "/unused", "pid-1", "kubernetes", dirs, "/workspace")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrProjectShareNotMounted), "err = %v", err)
+	assert.Equal(t, `shared dir "scratchpad": `+runtime.ProjectShareInlineUnavailableText(missingBase), err.Error())
+	assert.Nil(t, volumes)
+	assert.Nil(t, realization)
+	_, statErr := os.Stat(missingBase)
+	assert.True(t, os.IsNotExist(statErr), "host base must not be created")
+}
+
+// Inline shared dirs (no pv_name, Kubernetes): a shared dir the broker is
+// not allowed to create refuses the start with the directory and the fix;
+// with a claim it is still left to the node.
+func TestResolveSharedDirs_NFS_InlinePermissionDeniedRefused(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	hostBase := t.TempDir()
+	projectDir := filepath.Join(hostBase, "projects", "pid-1")
+	require.NoError(t, os.MkdirAll(projectDir, 0o755))
+	require.NoError(t, os.Chmod(projectDir, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(projectDir, 0o755) })
+	dirs := []api.SharedDir{{Name: "scratchpad"}}
+
+	inlineCfg := nfsSharedDirStorageCfg(filepath.Dir(hostBase))
+	inlineCfg.NFS.Shares[0].ID = filepath.Base(hostBase)
+	inlineCfg.NFS.Shares[0].PVName = ""
+	volumes, realization, err := resolveSharedDirs(sdLayoutFor(t, inlineCfg), false, "/unused", "pid-1", "kubernetes", dirs, "/workspace")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, fs.ErrPermission), "got %v", err)
+	assert.Contains(t, err.Error(), `shared dir "scratchpad"`)
+	assert.Contains(t, err.Error(), "projects/pid-1/shared-dirs/scratchpad")
+	assert.Contains(t, err.Error(), "mount the share's export at \""+hostBase+"\"")
+	assert.Nil(t, volumes)
+	assert.Nil(t, realization)
+
+	claimCfg := nfsSharedDirStorageCfg(filepath.Dir(hostBase))
+	claimCfg.NFS.Shares[0].ID = filepath.Base(hostBase)
+	volumes, realization, err = resolveSharedDirs(sdLayoutFor(t, claimCfg), false, "/unused", "pid-1", "kubernetes", dirs, "/workspace")
+	require.NoError(t, err, "with a claim the node still creates it")
+	require.NotNil(t, realization)
+	assert.Equal(t, "scion-shared", realization.PVClaimName)
+	assert.Len(t, volumes, 1)
+	assert.NoDirExists(t, filepath.Join(projectDir, "shared-dirs"))
+}
+
+// Inline NFS shared dirs and the Runtime Broker control-path check
+// (brokercontrol, runtime.CheckVolumeSources): a shared-dir volume carries
+// the broker host path of its directory under the share's mount root (the
+// Kubernetes pod builder turns it into an nfs volume of the server path),
+// so the check judges that host path. A legitimate inline share passes;
+// a share whose mount root lies inside the Scion global directory, outside
+// its agent-data subtrees, is refused as a control-path mount.
+func TestResolveSharedDirs_NFS_InlineControlPathCheck(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".scion"), 0o755))
+	dirs := []api.SharedDir{{Name: "scratchpad"}}
+
+	hostBase := t.TempDir()
+	cfg := nfsSharedDirStorageCfg(filepath.Dir(hostBase))
+	cfg.NFS.Shares[0].ID = filepath.Base(hostBase)
+	cfg.NFS.Shares[0].PVName = ""
+	volumes, realization, err := resolveSharedDirs(sdLayoutFor(t, cfg), false, "/unused", "pid-1", "kubernetes", dirs, "/workspace")
+	require.NoError(t, err)
+	require.NotNil(t, realization)
+	require.Len(t, volumes, 1)
+	require.NoError(t, runtime.CheckVolumeSources(volumes), "a legitimate inline share is not refused")
+
+	mountRoot := filepath.Join(home, ".scion", "nfs")
+	require.NoError(t, os.MkdirAll(filepath.Join(mountRoot, "share"), 0o755))
+	ctl := nfsSharedDirStorageCfg(mountRoot)
+	ctl.NFS.Shares[0].ID = "share"
+	ctl.NFS.Shares[0].PVName = ""
+	volumes, _, err = resolveSharedDirs(sdLayoutFor(t, ctl), false, "/unused", "pid-1", "kubernetes", dirs, "/workspace")
+	require.NoError(t, err)
+	require.Len(t, volumes, 1)
+	err = runtime.CheckVolumeSources(volumes)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, brokercontrol.ErrControlPathMount), "got %v", err)
+}
+
+// treeOf lists every path under root (relative, in lexical order), so a test
+// can show that nothing was created anywhere except the paths it expects.
+func treeOf(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	require.NoError(t, filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		out = append(out, rel)
+		return nil
+	}))
+	return out
+}
+
+// captureSlogText sends the default slog output to a buffer for the test.
+func captureSlogText(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+const skipInvalidSharedDirMsg = "shared dirs: skipping an invalid shared-dir name; no directory is created for it"
+
+// On the local layout, a shared-dir name that fails api.ValidateSharedDirs
+// is skipped with one log line naming it (never a host path) and gets no
+// directory anywhere, while the valid names are still created and mounted
+// exactly as before (ptone/scion#6881).
+func TestResolveSharedDirs_LocalBranch_InvalidNamesSkipped(t *testing.T) {
+	projectDir := newTestProjectDir(t)
+	root := filepath.Dir(filepath.Dir(filepath.Dir(projectDir)))
+	before := treeOf(t, root)
+	logs := captureSlogText(t)
+
+	invalid := []string{"..", "../escape", "../../outside", "a/b", "/abs", "", "Upper", "-x"}
+	dirs := []api.SharedDir{{Name: "build-cache"}}
+	for _, n := range invalid {
+		dirs = append(dirs, api.SharedDir{Name: n})
+	}
+
+	volumes, realization, err := resolveSharedDirs(localSharedDirLayout, false, projectDir, "pid-1", "docker", dirs, "/workspace")
+	require.NoError(t, err)
+	assert.Nil(t, realization)
+
+	after := treeOf(t, root)
+	var added []string
+	seen := make(map[string]bool, len(before))
+	for _, p := range before {
+		seen[p] = true
+	}
+	for _, p := range after {
+		if !seen[p] {
+			added = append(added, p)
+		}
+	}
+	base := filepath.Join("project-configs", "test__abc12345", config.SharedDirsSubdir)
+	assert.Equal(t, []string{base, filepath.Join(base, "build-cache")}, added,
+		"only the valid shared dir (and its shared-dirs parent) may be created")
+
+	want, err := config.SharedDirsToVolumeMounts(projectDir, []api.SharedDir{{Name: "build-cache"}}, "/workspace")
+	require.NoError(t, err)
+	assert.Equal(t, want, volumes, "the valid shared dir is still mounted")
+
+	out := logs.String()
+	assert.Equal(t, len(invalid), strings.Count(out, skipInvalidSharedDirMsg), "one log line per skipped name")
+	assert.NotContains(t, out, root, "the log names the entry, never a host path")
+	// The index is the entry's position in the project's list ("-x" is the
+	// 9th entry, after 7 skipped ones), and the reason carries no
+	// kept-list index of its own.
+	assert.Contains(t, out, `index=8 name=-x reason="invalid name \"-x\"`)
+	assert.NotContains(t, out, "shared_dirs[")
+}
+
+// A repeated name is skipped after its first occurrence (logged), so it is
+// created and mounted once.
+func TestResolveSharedDirs_LocalBranch_DuplicateNameKeptOnce(t *testing.T) {
+	projectDir := newTestProjectDir(t)
+	logs := captureSlogText(t)
+	dirs := []api.SharedDir{{Name: "data"}, {Name: "data", ReadOnly: true}}
+
+	volumes, _, err := resolveSharedDirs(localSharedDirLayout, false, projectDir, "pid-1", "docker", dirs, "/workspace")
+	require.NoError(t, err)
+	want, err := config.SharedDirsToVolumeMounts(projectDir, dirs[:1], "/workspace")
+	require.NoError(t, err)
+	assert.Equal(t, want, volumes)
+	assert.Equal(t, 1, strings.Count(logs.String(), skipInvalidSharedDirMsg))
+	assert.Contains(t, logs.String(), `index=1 name=data reason="duplicate name \"data\""`)
+}
+
+// When every name is invalid, nothing is created and no volume is returned.
+func TestResolveSharedDirs_LocalBranch_AllInvalid_NoDirsNoVolumes(t *testing.T) {
+	projectDir := newTestProjectDir(t)
+	root := filepath.Dir(filepath.Dir(filepath.Dir(projectDir)))
+	before := treeOf(t, root)
+	_ = captureSlogText(t)
+
+	volumes, realization, err := resolveSharedDirs(localSharedDirLayout, false, projectDir, "pid-1", "docker",
+		[]api.SharedDir{{Name: ".."}, {Name: "../x"}}, "/workspace")
+	require.NoError(t, err)
+	assert.Nil(t, volumes)
+	assert.Nil(t, realization)
+	assert.Equal(t, before, treeOf(t, root), "nothing is created")
 }

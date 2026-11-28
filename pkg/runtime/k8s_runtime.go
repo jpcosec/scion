@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -35,6 +36,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/envpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/k8s"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
@@ -122,6 +124,24 @@ type KubernetesRuntime struct {
 	// that it cannot read claims, or events, and so checks less.
 	claimReadFallbackLogged   atomic.Bool
 	claimEventsFallbackLogged atomic.Bool
+
+	// mountFailGrace and mountEventReadInterval, when non-zero, replace
+	// the NFS mount check's 60s grace and 10s Events read interval (see
+	// k8s_mount_check.go). Tests shorten them.
+	mountFailGrace         time.Duration
+	mountEventReadInterval time.Duration
+
+	// mountEventsFallbackLogged makes the NFS mount check of
+	// waitForPodReady log only once per runtime that it cannot read
+	// events, and so waits as it would without the check.
+	mountEventsFallbackLogged atomic.Bool
+
+	// volumeHealthInterval and volumeHealthProbeTimeout, when non-zero,
+	// replace the NFS volume health check's 5s interval between checks and
+	// its 10s bound on each exec (see k8s_volume_health.go). Tests shorten
+	// them.
+	volumeHealthInterval     time.Duration
+	volumeHealthProbeTimeout time.Duration
 }
 
 // agentContainerName is the name of the primary scion agent container in
@@ -130,6 +150,37 @@ type KubernetesRuntime struct {
 // do not cause the API server to reject the exec request with an
 // "a container name must be specified" error.
 const agentContainerName = "agent"
+
+// k8sMetadataModeLabel is the pod label recording the resolved metadata mode
+// on Kubernetes ("block" or "passthrough", where "passthrough" includes
+// Workload Identity assign pods because the Runtime Broker rewrites assign to
+// passthrough before emitting SCION_METADATA_MODE). Cluster NetworkPolicy
+// objects can select on scion.metadata-mode=block without affecting
+// passthrough or assign pods.
+const k8sMetadataModeLabel = "scion.metadata-mode"
+
+// k8sMetadataModeLabelValue returns the canonical Kubernetes metadata mode for
+// the pod label ("block" or "passthrough"), or "" when none is configured.
+// KubernetesBlockIdentity takes precedence over env entries, and only those
+// canonical mode names are accepted so arbitrary values never become
+// Kubernetes label values.
+func k8sMetadataModeLabelValue(config RunConfig) string {
+	if config.KubernetesBlockIdentity {
+		return "block"
+	}
+	var mode string
+	for _, e := range config.Env {
+		if k, v, ok := strings.Cut(e, "="); ok && k == "SCION_METADATA_MODE" {
+			mode = v
+		}
+	}
+	switch mode {
+	case "block", "passthrough":
+		return mode
+	default:
+		return ""
+	}
+}
 
 var serviceAccountNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
@@ -887,7 +938,7 @@ func (r *KubernetesRuntime) Run(ctx context.Context, config RunConfig) (podName 
 
 	// Wait for Ready
 	runtimeLog().Info("Waiting for pod ready", "agent", config.Name, "namespace", namespace, "phase", "wait-schedule")
-	if err := r.waitForPodReady(ctx, namespace, createdPod.Name, hooks); err != nil {
+	if err := r.waitForPodReady(ctx, namespace, createdPod.Name, hooks, newPodMountWatch(pod, config)); err != nil {
 		return createdPod.Name, err
 	}
 
@@ -900,6 +951,15 @@ func (r *KubernetesRuntime) Run(ctx context.Context, config RunConfig) (podName 
 	runtimeLog().Info("Waiting for pod exec tunnel", "agent", config.Name, "namespace", namespace, "phase", "wait-exec")
 	if err := r.waitForExecReady(ctx, namespace, createdPod.Name, config.Name); err != nil {
 		return createdPod.Name, fmt.Errorf("pod exec tunnel not ready: %w", err)
+	}
+
+	// NFS volume health: every NFS volume the agent container mounts must
+	// be usable before anything is copied into the pod or the harness
+	// starts. Like the exec wait above, this runs for every pod this
+	// function creates, so a restart, resume or wake checks again (see
+	// k8s_volume_health.go).
+	if err := r.checkPodVolumeHealth(ctx, namespace, createdPod.Name, config.Name, volumeHealthTargets(pod, newPodMountWatch(pod, config))); err != nil {
+		return createdPod.Name, err
 	}
 
 	// NFS-home pods: home-prepare chose how this start fills the home.
@@ -1085,8 +1145,7 @@ func writeK8sRuntimeDebugFile(config RunConfig, namespace string, pod *corev1.Po
 }
 
 // createAgentSecret creates a K8s Secret containing all resolved secret values.
-// Environment-type secrets are stored as individual keys; variable-type secrets
-// are marshaled together as JSON under a "secrets.json" key. File-type secrets
+// Environment-type secrets are stored as individual keys. File-type secrets
 // are stored as individual keys named by secret name.
 // Returns the secret name, or empty string if no secrets need to be created.
 func (r *KubernetesRuntime) createAgentSecret(ctx context.Context, namespace, agentName string, secrets []api.ResolvedSecret, labels map[string]string) (string, error) {
@@ -1106,9 +1165,6 @@ func (r *KubernetesRuntime) createAgentSecretWithHooks(ctx context.Context, name
 	secretName := k8sAgentObjectNames(agentName, runID).Secret
 	data := make(map[string][]byte)
 
-	// Collect variable-type secrets for JSON aggregation
-	varSecrets := make(map[string]string)
-
 	for _, s := range secrets {
 		switch s.Type {
 		case "environment":
@@ -1119,17 +1175,7 @@ func (r *KubernetesRuntime) createAgentSecretWithHooks(ctx context.Context, name
 				decoded = []byte(s.Value)
 			}
 			data[s.Name] = decoded
-		case "variable":
-			varSecrets[s.Target] = s.Value
 		}
-	}
-
-	if len(varSecrets) > 0 {
-		jsonData, err := json.Marshal(varSecrets)
-		if err != nil {
-			return "", fmt.Errorf("failed to marshal variable secrets: %w", err)
-		}
-		data["secrets.json"] = jsonData
 	}
 
 	if len(data) == 0 {
@@ -1560,7 +1606,7 @@ func toStringInterfaceMap(m map[string]string) map[string]interface{} {
 // no-run Delete also removes the per-run objects of the pod's own run.
 func (r *KubernetesRuntime) cleanupAgentSecrets(ctx context.Context, namespace, agentName string) {
 	secretNames := []string{
-		fmt.Sprintf("scion-agent-%s", agentName), // env/variable/file secrets (createAgentSecret)
+		fmt.Sprintf("scion-agent-%s", agentName), // env/file secrets (createAgentSecret)
 		fmt.Sprintf("scion-auth-%s", agentName),  // ResolvedAuth files (createAuthFileSecret)
 	}
 	for _, name := range secretNames {
@@ -1982,29 +2028,40 @@ func (r *KubernetesRuntime) createSharedDirPVCs(ctx context.Context, namespace s
 // warning makes that visible, with the phase when the claim is still Pending
 // (for example because its class cannot provision ReadWriteMany volumes).
 func warnOnStorageClassMismatch(pvc *corev1.PersistentVolumeClaim, requested string) {
-	if pvc == nil || requested == "" {
-		return
-	}
-	existing := ""
-	if pvc.Spec.StorageClassName != nil {
-		existing = *pvc.Spec.StorageClassName
-	}
-	if existing == requested {
+	existing, pending, differs := storageClassMismatch(pvc, requested)
+	if !differs {
 		return
 	}
 	args := []any{"pvc", pvc.Name, "existing_storage_class", existing, "requested_storage_class", requested}
-	if pvc.Status.Phase == corev1.ClaimPending {
-		args = append(args, "phase", string(pvc.Status.Phase))
+	if pending {
+		args = append(args, "phase", string(corev1.ClaimPending))
 	}
 	runtimeLog().Warn("Reusing existing shared-dir PVC whose storage class differs from the requested class; existing claims are not changed", args...)
+}
+
+// storageClassMismatch reports whether claim pvc's storage class differs
+// from the requested (non-empty) class, with the claim's class (empty when
+// it names none) and whether the claim is still Pending. A nil claim or an
+// empty requested class never differs. It is the comparison both the
+// start-time warning (warnOnStorageClassMismatch) and the doctor's
+// shared-dir-claim-classes check use.
+func storageClassMismatch(pvc *corev1.PersistentVolumeClaim, requested string) (existing string, pending, differs bool) {
+	if pvc == nil || requested == "" {
+		return "", false, false
+	}
+	if pvc.Spec.StorageClassName != nil {
+		existing = *pvc.Spec.StorageClassName
+	}
+	return existing, pvc.Status.Phase == corev1.ClaimPending, existing != requested
 }
 
 // ensureProjectRWXClaim is the idempotent get-or-create core for project-scoped
 // RWX PVCs. It creates a PVC with a deterministic name if one does not already
 // exist. Used by both shared-dir and (future) workspace claim paths.
 //
-// An existing claim is reused as it is, with no policy needed, unless it is
-// labelled for a different project, which refuses the start. An existing
+// An existing claim (including one created concurrently by another agent start
+// between Get and Create) is reused as it is, with no policy needed, unless it
+// is labelled for a different project, which refuses the start. An existing
 // claim without a project ID label (one made by hand) is reused with a
 // warning. A claim that does not exist is created only when policy allows
 // it (sharedDirClaimPolicy.createSpec); otherwise the start is refused with
@@ -2020,18 +2077,7 @@ func (r *KubernetesRuntime) ensureProjectRWXClaim(
 	// Check if PVC already exists (project-scoped, may have been created by another agent)
 	existing, err := r.Client.Clientset.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvcName, metav1.GetOptions{})
 	if err == nil {
-		claimProjectID := projectkeys.ProjectIDFromLabels(existing.Labels)
-		switch {
-		case claimProjectID == "":
-			runtimeLog().Warn("Reusing shared-dir claim without a project ID label; it is used as is",
-				"pvc", pvcName, "namespace", namespace, "dir", dirName, "project_id", projectID)
-		case projectID != "" && claimProjectID != projectID:
-			return sharedDirClaimOtherProjectError(dirName, namespace, pvcName, claimProjectID, projectID)
-		default:
-			runtimeLog().Info("Project RWX PVC already exists, reusing", "pvc", pvcName, "dir", dirName)
-		}
-		warnOnStorageClassMismatch(existing, policy.Class)
-		return nil
+		return reuseProjectRWXClaim(existing, namespace, pvcName, projectID, dirName, policy)
 	}
 	if !k8serrors.IsNotFound(err) {
 		return fmt.Errorf("checking shared-dir claim %s/%s: %w", namespace, pvcName, err)
@@ -2073,9 +2119,35 @@ func (r *KubernetesRuntime) ensureProjectRWXClaim(
 
 	runtimeLog().Info("Creating project RWX PVC", "pvc", pvcName, "dir", dirName, "storage", storageQuantity.String())
 	if _, err := r.Client.Clientset.CoreV1().PersistentVolumeClaims(namespace).Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
+		if k8serrors.IsAlreadyExists(err) {
+			existing, getErr := r.Client.Clientset.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvcName, metav1.GetOptions{})
+			if getErr != nil {
+				return fmt.Errorf("reading concurrently created shared-dir claim %s/%s: %w", namespace, pvcName, getErr)
+			}
+			return reuseProjectRWXClaim(existing, namespace, pvcName, projectID, dirName, policy)
+		}
 		return fmt.Errorf("failed to create project RWX PVC %q: %w", pvcName, err)
 	}
 
+	return nil
+}
+
+func reuseProjectRWXClaim(
+	existing *corev1.PersistentVolumeClaim,
+	namespace, pvcName, projectID, dirName string,
+	policy sharedDirClaimPolicy,
+) error {
+	claimProjectID := projectkeys.ProjectIDFromLabels(existing.Labels)
+	switch {
+	case claimProjectID == "":
+		runtimeLog().Warn("Reusing shared-dir claim without a project ID label; it is used as is",
+			"pvc", pvcName, "namespace", namespace, "dir", dirName, "project_id", projectID)
+	case projectID != "" && claimProjectID != projectID:
+		return sharedDirClaimOtherProjectError(dirName, namespace, pvcName, claimProjectID, projectID)
+	default:
+		runtimeLog().Info("Project RWX PVC already exists, reusing", "pvc", pvcName, "dir", dirName)
+	}
+	warnOnStorageClassMismatch(existing, policy.Class)
 	return nil
 }
 
@@ -2106,6 +2178,11 @@ func applyKubernetesBlockIdentity(pod *corev1.Pod) {
 	pod.Spec.NodeSelector = selector
 }
 
+// k8sStartCmdEnv is the env var that carries the pod's start command to the
+// gate script in buildPod. buildPod skips the name in config.Env and in the
+// env-type secrets, so neither replaces the runtime's entry.
+const k8sStartCmdEnv = "SCION_START_CMD"
+
 func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev1.Pod, error) {
 	// The pod's annotations start from a copy, so the annotations added
 	// below do not modify the caller's config.Annotations.
@@ -2133,7 +2210,7 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 	// tmuxAgentWindowCmd for rationale). `sciontool init` reads this to
 	// report crashes accurately. K8s provides PID 1 a TTY, so attach like
 	// Docker/Podman (see buildCommonRunArgs).
-	agentWindowCmd := tmuxAgentWindowCmd("sh", cmdLine)
+	agentWindowCmd := tmuxAgentWindowCmdForConfig("sh", cmdLine, config)
 	tmuxCmd := buildTmuxStartCmd(agentWindowCmd, tmuxAttachSession)
 	// --- K8s Startup Gate ---
 	//
@@ -2163,41 +2240,58 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 	gateCmd := `while [ ! -f /tmp/.scion-home-ready ]; do sleep 0.2; done; exec sciontool init -- sh -c "$SCION_START_CMD"`
 	cmd = []string{"sh", "-c", gateCmd}
 
-	// Env Resolution — match local runtimes by including harness env + telemetry env.
-	envVars := []corev1.EnvVar{
-		// The real startup command, consumed by the gate script above.
-		{Name: "SCION_START_CMD", Value: tmuxCmd},
+	// Env Resolution follows the Docker order (buildCommonRunArgs).
+	// Kubernetes keeps the last entry for a duplicated name (dedupeEnvVars
+	// below), so for a name set by more than one source the later source
+	// in this list wins: resolved auth, the harness env, config.Env, then
+	// the env-type secrets. The runtime keys set further down win over all
+	// of them, and the template fallback fills only names none of them set.
+	var envVars []corev1.EnvVar
+	withheld := newHookWithheldTracker(config)
+	appendEnv := func(ev corev1.EnvVar, isWithheld bool) {
+		envVars = append(envVars, ev)
+		withheld.Record(ev.Name, isWithheld)
 	}
 
-	// Harness env (system prompt, agent name, etc.) — parity with buildCommonRunArgs.
-	if config.Harness != nil {
-		for k, v := range config.Harness.GetEnv(config.Name, config.HomeDir, config.UnixUsername) {
-			if v != "" {
-				envVars = append(envVars, corev1.EnvVar{Name: k, Value: v})
-			}
-		}
-		if config.TelemetryEnabled {
-			for k, v := range config.Harness.GetTelemetryEnv() {
-				envVars = append(envVars, corev1.EnvVar{Name: k, Value: v})
-			}
-		}
+	// Resolved auth env is the lowest source (resolvedAuthEnvEntries: sorted,
+	// an empty value skipped).
+	for _, e := range resolvedAuthEnvEntries(config.ResolvedAuth, nil) {
+		k, v, _ := strings.Cut(e, "=")
+		appendEnv(corev1.EnvVar{Name: k, Value: v}, false)
+	}
+
+	// The real startup command, consumed by the gate script above.
+	appendEnv(corev1.EnvVar{Name: k8sStartCmdEnv, Value: tmuxCmd}, false)
+
+	// Harness env (system prompt, agent name, etc.) with the Docker rules
+	// (harnessEnvEntriesWithSource): GetTelemetryEnv wins over GetEnv when
+	// telemetry is enabled, and an empty value is skipped.
+	for _, e := range harnessEnvEntriesWithSource(config, config.HomeDir) {
+		appendEnv(corev1.EnvVar{Name: e.Key, Value: e.Value}, e.FromTemplate)
 	}
 
 	for _, e := range config.Env {
 		// Parse "KEY=VALUE"
-		parts := strings.SplitN(e, "=", 2)
-		if len(parts) == 2 {
-			envVars = append(envVars, corev1.EnvVar{Name: parts[0], Value: parts[1]})
+		if name, value, ok := strings.Cut(e, "="); ok {
+			// The start command stays the runtime's, as on Docker, where
+			// the merged environment never replaces it.
+			if name == k8sStartCmdEnv {
+				continue
+			}
+			appendEnv(corev1.EnvVar{Name: name, Value: value}, withheld.IsConfigHC(name))
 		}
 	}
 
-	// System env set above always wins: track the names already present so
-	// the secret-injection loops below can skip any secret whose target
-	// collides with one. Symmetric with the docker/podman/apple_container
-	// runtime's equivalent check in buildCommonRunArgs.
-	envVarNames := make(map[string]struct{}, len(envVars))
-	for _, ev := range envVars {
-		envVarNames[ev.Name] = struct{}{}
+	// An env-type secret is skipped for a name config.Env sets, as in
+	// buildCommonRunArgs, and for SCION_START_CMD. With the config.Env skip
+	// above, neither the merged environment nor a secret replaces the pod's
+	// start command. A secret wins over resolved auth and the harness env,
+	// which are therefore not in this set.
+	envVarNames := map[string]struct{}{k8sStartCmdEnv: {}}
+	for _, e := range config.Env {
+		if name, _, ok := strings.Cut(e, "="); ok {
+			envVarNames[name] = struct{}{}
+		}
 	}
 
 	// Secret and auth-file mounting. Every file these volumes deliver comes
@@ -2280,10 +2374,10 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 
 			for _, s := range config.ResolvedSecrets {
 				if s.Type == "environment" {
-					if _, collides := envVarNames[s.Target]; collides {
+					if _, collides := envVarNames[s.Target]; collides || reservedAgentEnvName(s.Target) {
 						continue
 					}
-					envVars = append(envVars, corev1.EnvVar{
+					appendEnv(corev1.EnvVar{
 						Name: s.Target,
 						ValueFrom: &corev1.EnvVarSource{
 							SecretKeyRef: &corev1.SecretKeySelector{
@@ -2291,7 +2385,7 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 								Key:                  s.Name,
 							},
 						},
-					})
+					}, false)
 					envVarNames[s.Target] = struct{}{}
 					if s.Target == provision.GitTokenEnv {
 						gitTokenRef = &corev1.SecretKeySelector{
@@ -2303,14 +2397,14 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 			}
 		} else {
 			// Fallback path: K8s Secret with secretKeyRef for env, and a
-			// Secret volume for file-type secrets and secrets.json. The
+			// Secret volume for file-type secrets. The
 			// volume projects only the file keys, not the env values.
 			for _, s := range config.ResolvedSecrets {
 				if s.Type == "environment" {
-					if _, collides := envVarNames[s.Target]; collides {
+					if _, collides := envVarNames[s.Target]; collides || reservedAgentEnvName(s.Target) {
 						continue
 					}
-					envVars = append(envVars, corev1.EnvVar{
+					appendEnv(corev1.EnvVar{
 						Name: s.Target,
 						ValueFrom: &corev1.EnvVarSource{
 							SecretKeyRef: &corev1.SecretKeySelector{
@@ -2318,7 +2412,7 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 								Key:                  s.Name,
 							},
 						},
-					})
+					}, false)
 					envVarNames[s.Target] = struct{}{}
 					if s.Target == provision.GitTokenEnv {
 						gitTokenRef = &corev1.SecretKeySelector{
@@ -2348,12 +2442,10 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 		}
 	}
 
-	// ResolvedAuth is always applied when present (composes with ResolvedSecrets).
-	// Auth files are injected via a K8s Secret rather than hostPath for portability.
+	// ResolvedAuth files are applied when present (they compose with
+	// ResolvedSecrets; its env entries are emitted first, above). Auth files
+	// are injected via a K8s Secret rather than hostPath for portability.
 	if config.ResolvedAuth != nil {
-		for k, v := range config.ResolvedAuth.EnvVars {
-			envVars = append(envVars, corev1.EnvVar{Name: k, Value: v})
-		}
 		if len(config.ResolvedAuth.Files) > 0 {
 			extraVolumes = append(extraVolumes, corev1.Volume{
 				Name: k8sAuthFilesVolume,
@@ -2379,7 +2471,7 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 		if staged := r.k8sStagedPathFor(config, telemetryGCPCredentialsSecretName); nfsHome && staged != "" {
 			credPath = staged
 		}
-		envVars = append(envVars, corev1.EnvVar{Name: telemetryGCPCredentialsEnvVar, Value: credPath})
+		appendEnv(corev1.EnvVar{Name: telemetryGCPCredentialsEnvVar, Value: credPath}, false)
 	}
 
 	// NFS-home pods: the memory-backed directory and the env vars that
@@ -2392,17 +2484,17 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 		if err != nil {
 			return nil, err
 		}
-		envVars = append(envVars, nfsEnv...)
+		for _, ev := range nfsEnv {
+			appendEnv(ev, false)
+		}
 	}
 
 	// Pass host user UID/GID for container user synchronization
-	envVars = append(envVars, corev1.EnvVar{Name: "SCION_HOST_UID", Value: fmt.Sprintf("%d", os.Getuid())})
-	envVars = append(envVars, corev1.EnvVar{Name: "SCION_HOST_GID", Value: fmt.Sprintf("%d", os.Getgid())})
-	envVars = append(envVars,
-		corev1.EnvVar{Name: "HOME", Value: containerHome},
-		corev1.EnvVar{Name: "USER", Value: config.UnixUsername},
-		corev1.EnvVar{Name: "LOGNAME", Value: config.UnixUsername},
-	)
+	appendEnv(corev1.EnvVar{Name: "SCION_HOST_UID", Value: fmt.Sprintf("%d", os.Getuid())}, false)
+	appendEnv(corev1.EnvVar{Name: "SCION_HOST_GID", Value: fmt.Sprintf("%d", os.Getgid())}, false)
+	appendEnv(corev1.EnvVar{Name: "HOME", Value: containerHome}, false)
+	appendEnv(corev1.EnvVar{Name: "USER", Value: config.UnixUsername}, false)
+	appendEnv(corev1.EnvVar{Name: "LOGNAME", Value: config.UnixUsername}, false)
 
 	// Worktree-per-agent on NFS: the agent works in its own worktree at
 	// /repo-root/worktrees/<agent name>, not at /workspace. Point sciontool
@@ -2411,7 +2503,7 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 	// own directory. Appended last so it wins over any earlier value.
 	nfsWorktree := config.NFSWorktreeName != "" && nfsInitContainerInjected(config)
 	if nfsWorktree {
-		envVars = append(envVars, corev1.EnvVar{Name: "SCION_WORKSPACE_PATH", Value: NFSWorktreeContainerPath(config.NFSWorktreeName)})
+		appendEnv(corev1.EnvVar{Name: "SCION_WORKSPACE_PATH", Value: NFSWorktreeContainerPath(config.NFSWorktreeName)}, false)
 	}
 
 	// Resolve the container's resource requests/limits from the resolved
@@ -2471,11 +2563,21 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 	// as the agent user via runAsUser, so sciontool does no privilege drop
 	// here; the variable only drives the umask.
 	envVars = withSupplementalGIDsEnv(envVars, sharedDirGroups(config))
+	withheld.Record(SupplementalGIDsEnvVar, false)
 
-	// The template env fallback (ptone/scion#4524) is the LAST env step:
-	// only names no source above set (plain or secret-backed), never a
-	// suppressed key.
+	// The template env fallback (ptone/scion#4524) is the last env step that
+	// adds entries: only names no source above set (plain or secret-backed),
+	// never a suppressed key.
 	envVars = appendK8sFallbackEnv(envVars, config.FallbackEnv, config.SuppressedFallbackKeys)
+	// A reserved name never reaches the container, whatever its source: the
+	// drop runs after every step that adds entries.
+	envVars = slices.DeleteFunc(envVars, func(ev corev1.EnvVar) bool { return reservedAgentEnvName(ev.Name) })
+	withheld.DeleteReserved()
+	// Emit the runtime-owned hook-withheld marker last, derived directly from
+	// the winning provenance of the entries emitted above.
+	if marker := withheld.Marker(); marker != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: envpolicy.HookWithheldEnvVar, Value: marker})
+	}
 
 	// Determine image pull policy
 	pullPolicy := corev1.PullIfNotPresent
@@ -2493,23 +2595,27 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 	}
 
 	// Workspace volume: NFS-backed pods use a PVC+subPath for shared, persistent
-	// storage isolated to the project subtree (design §5.1/§9.4).
-	// Local-backend pods keep the existing EmptyDir (zero behavior change).
+	// storage isolated to the project subtree (design §5.1/§9.4), or, when
+	// the share has no claim, one inline NFS volume per directory
+	// (nfsPodVolumes). Local-backend pods keep the existing EmptyDir (zero
+	// behavior change).
 	var workspaceVolume corev1.Volume
 	var workspaceVolumeMount corev1.VolumeMount
-	if config.WorkspaceBackendName == "nfs" && config.NFSPVClaimName != "" {
-		workspaceVolume = corev1.Volume{
-			Name: "workspace",
-			VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-					ClaimName: config.NFSPVClaimName,
-				},
-			},
+	var nfsVols *nfsPodVolumes
+	if nfsWorkspaceOnShare(config) {
+		nfsVols = newWorkspaceNFSPodVolumes(config)
+		if !workspaceNFSShare(config).Inline() {
+			if workspaceVolume, err = nfsVols.claimVolume(); err != nil {
+				return nil, err
+			}
 		}
-		workspaceVolumeMount = corev1.VolumeMount{
-			Name:      "workspace",
-			MountPath: "/workspace",
-			SubPath:   config.NFSSubPath,
+		if !workspaceNFSShare(config).Inline() || config.NFSAgentDirName == "" {
+			// Inline, the shared workspace gets a volume only when a
+			// container mounts it: not in the agent-directory layouts,
+			// whose own mounts are added below.
+			if workspaceVolumeMount, err = nfsVols.mount(nfsVolWorkspace, config.NFSSubPath, "/workspace", false); err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		workspaceVolume = corev1.Volume{
@@ -2538,6 +2644,11 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 	if nfsAgentDir && nfsWorktree {
 		return nil, fmt.Errorf("an agent cannot use both a worktree and its own workspace on the NFS workspace")
 	}
+	if nfsWorktree && nfsVols != nil && workspaceNFSShare(config).Inline() {
+		// Run refuses this shape at start today; refusing it here as well
+		// keeps it refused if that start check ever moves.
+		return nil, errors.New("inline NFS volumes do not support worktree-per-agent yet")
+	}
 	if nfsAgentDir {
 		// Clone-per-agent: the agent's own workspace at
 		// <project>/agents/<agent name>/workspace, mounted at /workspace as
@@ -2548,10 +2659,14 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 		if err != nil {
 			return nil, err
 		}
-		agentVolumeMounts = []corev1.VolumeMount{
-			{Name: "workspace", MountPath: "/workspace", SubPath: filepath.Join(agentDirSubPath, provision.AgentWorkspaceDir)},
+		agentWorkspaceMount, err := nfsVols.mount(nfsVolWorkspace, filepath.Join(agentDirSubPath, provision.AgentWorkspaceDir), "/workspace", false)
+		if err != nil {
+			return nil, err
 		}
-		initWorkspaceMount = corev1.VolumeMount{Name: "workspace", MountPath: "/workspace", SubPath: agentDirSubPath}
+		agentVolumeMounts = []corev1.VolumeMount{agentWorkspaceMount}
+		if initWorkspaceMount, err = nfsVols.mount(nfsVolAgentDir, agentDirSubPath, "/workspace", false); err != nil {
+			return nil, err
+		}
 		m := initWorkspaceMount
 		provisionAgentDirMount = &m
 	}
@@ -2566,10 +2681,15 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 			return nil, err
 		}
 		agentWorkingDir = NFSWorktreeContainerPath(config.NFSWorktreeName)
-		agentVolumeMounts = []corev1.VolumeMount{
-			{Name: "workspace", MountPath: "/repo-root/.git", SubPath: gitSubPath},
-			{Name: "workspace", MountPath: agentWorkingDir, SubPath: worktreeSubPath},
+		gitMount, err := nfsVols.mount(nfsVolGit, gitSubPath, "/repo-root/.git", false)
+		if err != nil {
+			return nil, err
 		}
+		worktreeMount, err := nfsVols.mount(nfsVolWorktree, worktreeSubPath, agentWorkingDir, false)
+		if err != nil {
+			return nil, err
+		}
+		agentVolumeMounts = []corev1.VolumeMount{gitMount, worktreeMount}
 		// Read-only narrowing of the shared .git admin surface for the agent
 		// container: hooks/info/objects-info/worktrees read-only, the agent's
 		// own worktrees/<name>/ read-write. This shape is gated by the refusal in
@@ -2578,23 +2698,32 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 		// export) needs no mount changes. The init container stays writable (it
 		// provisions: clone + worktree add) and is hardened by pkg/provision's
 		// SafeGitCommand/HostGitArgs instead.
-		agentVolumeMounts = append(agentVolumeMounts, k8sGitAdminReadOnlyMounts(gitSubPath, config.NFSWorktreeName)...)
+		adminMounts, err := k8sNFSGitAdminMounts(nfsVols, gitSubPath, config.NFSWorktreeName)
+		if err != nil {
+			return nil, err
+		}
+		agentVolumeMounts = append(agentVolumeMounts, adminMounts...)
 	}
 	// Keep the in-project agents root of a shared /workspace mount out of
 	// the agent's view (k8sWorkspaceAgentsExcluded). The worktree and
 	// agent-dir layouts do not mount the shared workspace at /workspace.
-	podVolumes := []corev1.Volume{workspaceVolume}
+	// Inline NFS pods have no single workspace volume: their per-directory
+	// volumes are added once every container's mounts are known.
+	var podVolumes []corev1.Volume
+	if nfsVols == nil || !workspaceNFSShare(config).Inline() {
+		podVolumes = []corev1.Volume{workspaceVolume}
+	}
 	agentsExcluded := false
 	if !nfsAgentDir && !nfsWorktree {
 		var maskTarget string
-		nfsShared := config.WorkspaceBackendName == "nfs" && config.NFSPVClaimName != ""
+		nfsShared := nfsWorkspaceOnShare(config)
 		agentsExcluded, maskTarget = k8sWorkspaceAgentsExcluded(config, nfsShared)
 		// An NFS-shared workspace is mounted directly, so its project
 		// configuration directory is mounted read-only over it, as on the
 		// local runtimes. The local backend's per-pod copy is private to
 		// the pod and is never synced back to the broker.
 		if nfsShared {
-			m, ok, err := k8sProjectConfigVolumeMount(config)
+			m, ok, err := k8sProjectConfigVolumeMount(config, nfsVols)
 			if err != nil {
 				return nil, err
 			}
@@ -2612,22 +2741,31 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 	// containers (k8s_nfs_home.go).
 	var homeParts nfsHomePodParts
 	if nfsHome {
-		workspaceClaim := ""
-		if config.WorkspaceBackendName == "nfs" && config.NFSPVClaimName != "" {
-			workspaceClaim = config.NFSPVClaimName
+		var workspaceShare NFSPodShare
+		if nfsWorkspaceOnShare(config) {
+			workspaceShare = workspaceNFSShare(config)
 		}
-		homeParts, err = r.nfsHomePodSpec(config, containerHome, workspaceClaim)
+		homeParts, err = r.nfsHomePodSpec(config, containerHome, workspaceShare)
 		if err != nil {
 			return nil, err
 		}
 		agentVolumeMounts = append(agentVolumeMounts, homeParts.mount)
 	}
 
+	podLabels := maps.Clone(config.Labels)
+	delete(podLabels, k8sMetadataModeLabel)
+	if mode := k8sMetadataModeLabelValue(config); mode != "" {
+		if podLabels == nil {
+			podLabels = make(map[string]string, 1)
+		}
+		podLabels[k8sMetadataModeLabel] = mode
+	}
+
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        config.Name,
 			Namespace:   namespace,
-			Labels:      config.Labels,
+			Labels:      podLabels,
 			Annotations: withScionAnnotation(withScionAnnotation(config.Annotations, k8sHomeStorageAnnotation, HomeStorageNFS, nfsHome), k8sWorkspaceAgentsAnnotation, "true", agentsExcluded),
 		},
 		Spec: corev1.PodSpec{
@@ -2672,7 +2810,8 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 	// now creates the workspace subPath (and the subPaths of shared dirs
 	// served from the same claim) before the pod exists, so the
 	// kubelet only falls back to creating it when the broker has no mount.
-	// The gate now keys only on nfs backend + a bound PV claim, matching
+	// The gate now keys only on nfs backend + a bound PV claim (or an
+	// inline share, nfsWorkspaceOnShare), matching
 	// nfsProvisionCommand's own nil-safety (it already emits a plain
 	// `sciontool provision` when gc == nil); GitCloneForInit continues to
 	// select clone-vs-plain-provision behavior, not whether provisioning
@@ -2712,7 +2851,7 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 		// #2670: the sentinel and the provisioning lock live in the
 		// project's provisioning state directory, mounted next to the
 		// workspace (init containers only).
-		stateMount, stateEnv, err := nfsProvisionStateInitMount(config, nfsAgentDir)
+		stateMount, stateEnv, err := nfsProvisionStateInitMount(config, nfsAgentDir, nfsVols)
 		if err != nil {
 			return nil, fmt.Errorf("workspace-provision init container: %w", err)
 		}
@@ -2851,6 +2990,11 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 		}
 		pod.Spec.InitContainers = append(pod.Spec.InitContainers, initContainer)
 	}
+	if nfsVols != nil && len(nfsVols.inline) > 0 {
+		// Every container's workspace-share mounts are known: the inline
+		// per-directory volumes come first, where the claim volume would be.
+		pod.Spec.Volumes = append(append([]corev1.Volume{}, nfsVols.inline...), pod.Spec.Volumes...)
+	}
 
 	if nfsHome {
 		// The home init containers run first: the home directory must
@@ -2901,19 +3045,13 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 		volName := fmt.Sprintf("shared-dir-%d", i)
 
 		if config.SharedDirStorage.Shared() {
-			claim, sdSubPath, err := sharedDirClaimSubPath(config.SharedDirStorage, sd.Name)
+			// The claim by the dir's subPath, or, inline, the dir's own
+			// NFS volume of its server path (sdSubPath is then empty).
+			sdVolume, sdSubPath, err := sharedDirPodVolume(config.SharedDirStorage, i, sd.Name, sd.ReadOnly, target)
 			if err != nil {
 				return nil, err
 			}
-			pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
-				Name: volName,
-				VolumeSource: corev1.VolumeSource{
-					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-						ClaimName: claim,
-						ReadOnly:  sd.ReadOnly,
-					},
-				},
-			})
+			pod.Spec.Volumes = append(pod.Spec.Volumes, sdVolume)
 			pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
 				Name:      volName,
 				MountPath: target,
@@ -2946,8 +3084,14 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 	var gcsVolumes []gcsVolumeInfo
 
 	for i, v := range config.Volumes {
-		switch v.Type {
-		case "gcs":
+		switch RealizeVolume(v, r.Name()) {
+		case RealizeCSI:
+			// The entry is a user-owned Mount: Realize gives its target and
+			// read-only flag, the GCS FUSE CSI driver its volume.
+			realized, err := realizeUserVolume(v.Bucket, v.Target, v.ReadOnly, projectfs.RuntimePod)
+			if err != nil {
+				return nil, err
+			}
 			volName := fmt.Sprintf("gcs-vol-%d", i)
 			attrs := map[string]string{
 				"bucketName": v.Bucket,
@@ -2969,8 +3113,8 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 			})
 			pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
 				Name:      volName,
-				MountPath: v.Target,
-				ReadOnly:  v.ReadOnly,
+				MountPath: realized.Target,
+				ReadOnly:  realized.ReadOnly,
 			})
 
 			pod.Annotations = ensureAnnotations(pod.Annotations)
@@ -3038,6 +3182,13 @@ func (r *KubernetesRuntime) buildPod(namespace string, config RunConfig) (*corev
 			}
 		}
 	}
+
+	// Agent pods are created with automountServiceAccountToken false, in
+	// every GCP identity mode and whether or not config.Kubernetes is set.
+	// Nothing in Scion uses a Kubernetes API token from inside the pod,
+	// and GCP identity (Workload Identity) does not depend on it.
+	automount := false
+	pod.Spec.AutomountServiceAccountToken = &automount
 
 	if config.KubernetesBlockIdentity {
 		applyKubernetesBlockIdentity(pod)
@@ -3377,7 +3528,10 @@ func logPodLifecycleTimings(namespace, podName string, waitMs int64, t podLifecy
 // receives a progress step (podLaunchStep) each time the step changes.
 // Terminal failures are *LaunchFailure errors; so is the end of its own time
 // budget while ctx is still live (launch_timeout, in the last step seen).
-func (r *KubernetesRuntime) waitForPodReady(ctx context.Context, namespace, podName string, hooks launchHooks) error {
+// watch is the pod's NFS volumes: a mount failure on one of them that lasts
+// fails the start with volume_mount_failed (checkMounts). A zero watch
+// reads no Events.
+func (r *KubernetesRuntime) waitForPodReady(ctx context.Context, namespace, podName string, hooks launchHooks, watch podMountWatch) error {
 	waitStart := time.Now()
 	parentCtx := ctx
 	timeout := r.podReadyTimeout
@@ -3401,6 +3555,7 @@ func (r *KubernetesRuntime) waitForPodReady(ctx context.Context, namespace, podN
 	// last pod read, so a pod that is gone by the next poll is still
 	// reported as preempted or evicted.
 	lastDisruption := ""
+	mounts := r.newMountCheck(watch)
 
 	fmt.Printf("Waiting for pod '%s' to be ready...\n", podName)
 	for {
@@ -3557,6 +3712,12 @@ func (r *KubernetesRuntime) waitForPodReady(ctx context.Context, namespace, podN
 				if lastDisruption != "" {
 					return podDisruptionStartError(podName, failStep(lastStep), lastDisruption, err)
 				}
+				return err
+			}
+
+			// A pod still waiting for its volumes: fail a lasting mount
+			// failure on an NFS volume now rather than at the timeout.
+			if err := r.checkMounts(ctx, namespace, mounts, pod); err != nil {
 				return err
 			}
 		}
@@ -4150,7 +4311,7 @@ func (r *KubernetesRuntime) Attach(ctx context.Context, id string) error {
 
 	// For Kubernetes, we want to ensure it is in Running phase
 	if agent.Phase != string(state.PhaseRunning) {
-		return fmt.Errorf("agent '%s' is not running (status: %s), use 'scion start %s' to resume it", id, agent.ContainerStatus, id)
+		return fmt.Errorf("agent '%s' is not running (status: %s), use 'scion resume %s' to resume it", id, agent.ContainerStatus, id)
 	}
 
 	fmt.Printf("Attaching to pod '%s' (use Ctrl-b d to detach)...\n", podName)
@@ -4647,9 +4808,9 @@ func sharedDirClaimSubPath(r *SharedDirRealization, sharedDirName string) (claim
 	if err := api.ValidateSharedDirs([]api.SharedDir{{Name: sharedDirName}}); err != nil {
 		return "", "", fmt.Errorf("shared dir name %q: %w", sharedDirName, err)
 	}
-	if r.PVClaimName == "" {
+	if !sharedDirNFSShare(r).Mountable() {
 		return "", "", fmt.Errorf("shared dir %q: the %s shared-dir storage has no claim "+
-			"(server.project_storage nfs.shares[0].pv_name, or gke_shared_volume.pv_claim_name); cannot mount shared dir",
+			"(server.project_storage nfs.shares[0].pv_name, or gke_shared_volume.pv_claim_name) and no nfs server and export for inline volumes; cannot mount shared dir",
 			sharedDirName, r.Backend)
 	}
 	subPath = r.SubPaths[sharedDirName]
@@ -4666,6 +4827,16 @@ func sharedDirClaimSubPath(r *SharedDirRealization, sharedDirName string) (claim
 	project := filepath.Base(filepath.Dir(filepath.Dir(subPath)))
 	if r.ProjectID == "" || !shareddirs.ValidProjectID(project) || project != r.ProjectID {
 		return "", "", fmt.Errorf("shared dir %q: resolved subPath %q is not under this project's tree", sharedDirName, subPath)
+	}
+	// With the subpath root known (the shared dirs are on the Layout's own
+	// nfs share), the subPath must also be in this project's tree below it
+	// (checkNFSMountScope). Shared dirs not on the Layout's own nfs share
+	// (the transitional split, gke-shared-volume, cloudrun-volume) carry no
+	// subpath root, and the shape check above is the check.
+	if r.SubPathRoot != "" {
+		if err := checkNFSMountScope(filepath.ToSlash(subPath), r.SubPathRoot, r.ProjectID); err != nil {
+			return "", "", fmt.Errorf("shared dir %q: %w", sharedDirName, err)
+		}
 	}
 	return r.PVClaimName, subPath, nil
 }
@@ -4694,8 +4865,7 @@ type nfsSharedDirMount struct {
 // shared-dir export) or on the local backend: the init container does not
 // mount those.
 func nfsSharedDirInitMounts(config RunConfig) ([]nfsSharedDirMount, error) {
-	onWorkspaceClaim := config.WorkspaceBackendName == "nfs" && config.NFSPVClaimName != "" &&
-		config.SharedDirStorage.Shared() && config.SharedDirStorage.PVClaimName == config.NFSPVClaimName
+	onWorkspaceClaim := nfsWorkspaceOnShare(config) && workspaceNFSShare(config).Same(sharedDirNFSShare(config.SharedDirStorage))
 	if !onWorkspaceClaim || len(config.SharedDirs) == 0 {
 		return nil, nil
 	}
@@ -4711,7 +4881,9 @@ func nfsSharedDirInitMounts(config RunConfig) ([]nfsSharedDirMount, error) {
 		if sd.InWorkspace {
 			target = fmt.Sprintf("%s/.scion-volumes/%s", k8sContainerWorkspace, sd.Name)
 		}
-		_, subPath, err := sharedDirClaimSubPath(config.SharedDirStorage, sd.Name)
+		// The same volume and subPath as the agent container's mount
+		// (an empty subPath for an inline volume).
+		_, subPath, err := sharedDirPodVolume(config.SharedDirStorage, i, sd.Name, sd.ReadOnly, target)
 		if err != nil {
 			return nil, err
 		}
@@ -4755,7 +4927,7 @@ func NFSWorktreeContainerPath(name string) string {
 // agent, including a bare restart; and an NFS agent whose shape is unset/unknown is
 // refused fail-closed rather than brought up on a writable shared checkout.
 func k8sSharedRepoShapeRefusal(config RunConfig) (string, bool) {
-	if config.WorkspaceBackendName != "nfs" || config.NFSPVClaimName == "" {
+	if !nfsWorkspaceOnShare(config) {
 		return "", false
 	}
 	// worktree-per-agent: every agent mounts the shared .git.
@@ -4796,8 +4968,9 @@ func runConfigEnvValue(config RunConfig, key string) (string, bool) {
 
 // k8sSharedRepoShapeRefusalText is the exact neutral end-state message returned
 // when a Kubernetes start is refused for the shared-repository shape.
-const k8sSharedRepoShapeRefusalText = "Kubernetes does not support git projects that share one repository across agents " +
-	"(worktree-per-agent or shared-workspace on NFS). Re-create the agent as clone-per-agent, " +
+const k8sSharedRepoShapeRefusalText = "Kubernetes does not support agents that share one git repository on NFS: this agent is " +
+	"worktree-per-agent, or uses the project's shared workspace and the runtime broker cannot confirm " +
+	"that the shared workspace is not a git repository. Re-create the agent as clone-per-agent, " +
 	"or run it on a local or Docker broker. Work not pushed from the existing agent remains in " +
 	"the project's shared checkout on the workspace storage."
 
@@ -4844,6 +5017,23 @@ func k8sGitAdminReadOnlyMounts(gitSubPath, ownWorktreeName string) []corev1.Volu
 	return mounts
 }
 
+// k8sNFSGitAdminMounts places k8sGitAdminReadOnlyMounts' entries on the
+// workspace share. Entries inside .git are mounted from the .git volume so
+// the node resolves them within it: inline, each is a subPath mount of the
+// nfsVolGit volume (already added by mount), not a volume of its own; with
+// a claim, each is the claim subPath mount, as before.
+func k8sNFSGitAdminMounts(nfsVols *nfsPodVolumes, gitSubPath, ownWorktreeName string) ([]corev1.VolumeMount, error) {
+	var mounts []corev1.VolumeMount
+	for _, am := range k8sGitAdminReadOnlyMounts(gitSubPath, ownWorktreeName) {
+		placed, err := nfsVols.mountWithin(nfsVolGit, am.SubPath, am.MountPath, am.ReadOnly)
+		if err != nil {
+			return nil, err
+		}
+		mounts = append(mounts, placed)
+	}
+	return mounts, nil
+}
+
 // nfsWorktreeSubPaths returns the subPaths of the shared checkout's .git and
 // of the agent's worktree (<workspace>/worktrees/<agent name>) for
 // worktree-per-agent mode. name must be the agent's slug (lower-case
@@ -4876,11 +5066,12 @@ func NFSAgentDirSubPath(workspaceSubPath, name string) (string, error) {
 
 // nfsInitContainerInjected reports whether buildPod would add the
 // workspace-provision init container for this config — the same gate used
-// there (F-111: nfs backend + a bound PV claim, independent of git config).
+// there (F-111: nfs backend + a bound PV claim or an inline share,
+// independent of git config).
 // Used by Run() to decide whether it's safe to skip the tar-based workspace
 // sync (only true when something actually pre-populates the workspace).
 func nfsInitContainerInjected(config RunConfig) bool {
-	return config.WorkspaceBackendName == "nfs" && config.NFSPVClaimName != ""
+	return nfsWorkspaceOnShare(config)
 }
 
 // K8sContainerUID is the uid agent pods run as (pod RunAsUser/RunAsGroup):
@@ -4936,7 +5127,8 @@ func nfsProvisionCommand(gc *api.GitCloneConfig, uid, gid int64) []string {
 }
 
 // nfsProvisionEnv returns the environment variables for the NFS init
-// container. URL and branch are passed as env vars to prevent shell injection.
+// container. URL, branch and token remote are passed as env vars to prevent
+// shell injection.
 func nfsProvisionEnv(gc *api.GitCloneConfig) []corev1.EnvVar {
 	if gc == nil {
 		return nil
@@ -4946,6 +5138,12 @@ func nfsProvisionEnv(gc *api.GitCloneConfig) []corev1.EnvVar {
 	}
 	if gc.Branch != "" {
 		envs = append(envs, corev1.EnvVar{Name: "SCION_CLONE_BRANCH", Value: gc.Branch})
+	}
+	// The project's recorded remote, relayed unchanged: sciontool provision
+	// offers the git token to the clone only when the clone URL names it, and
+	// offers none without it.
+	if gc.TokenRemote != "" {
+		envs = append(envs, corev1.EnvVar{Name: api.EnvGitTokenRemote, Value: gc.TokenRemote})
 	}
 	return envs
 }
@@ -5075,7 +5273,7 @@ func withScionAnnotation(annotations map[string]string, key, value string, set b
 // no .scion entry. A workspace the broker cannot see (including a symlink
 // whose target is unreachable), or a .scion entry it cannot check, is an
 // error: the pod is refused rather than built without the read-only mount.
-func k8sProjectConfigVolumeMount(config RunConfig) (corev1.VolumeMount, bool, error) {
+func k8sProjectConfigVolumeMount(config RunConfig, vols *nfsPodVolumes) (corev1.VolumeMount, bool, error) {
 	// The NFS-shared pod mounts the project's shared workspace
 	// (config.Workspace, the export subPath) at /workspace, whatever repo
 	// root git metadata reports for it.
@@ -5087,11 +5285,14 @@ func k8sProjectConfigVolumeMount(config RunConfig) (corev1.VolumeMount, bool, er
 	if _, err := os.Stat(config.Workspace); err != nil {
 		return corev1.VolumeMount{}, false, fmt.Errorf("cannot check the shared workspace for project configuration to mount read-only: %w", err)
 	}
+	// A .scion marker file is mounted read-only like a directory, with a
+	// claim and inline alike: inline, the entry is a subPath mount of the
+	// workspace volume (below), which can mount a single file.
 	if _, _, ok, err := workspaceProjectConfigMount(config.Workspace, "/workspace", true); err != nil || !ok {
 		return corev1.VolumeMount{}, false, err
 	}
 	// The entry is realized through the layout authority as a pod mount of
-	// the workspace claim, by the workspace's subPath (design §P1a rule 3:
+	// the workspace share, by the workspace's subPath (design §P1a rule 3:
 	// the workspace's .scion entry, never the project root).
 	entry, err := projectfs.ProjectConfigEntry(projectfs.Resolved{
 		Backend: projectfs.BackendNFS, Kind: projectfs.KindWorkspace,
@@ -5100,16 +5301,17 @@ func k8sProjectConfigVolumeMount(config RunConfig) (corev1.VolumeMount, bool, er
 	if err != nil {
 		return corev1.VolumeMount{}, false, err
 	}
-	realized, err := projectfs.Layout{Backend: projectfs.BackendNFS, Share: projectfs.Share{PVName: config.NFSPVClaimName}}.Realize(entry, projectfs.RuntimePod)
+	if entry.SubPath == "" {
+		return corev1.VolumeMount{}, false, fmt.Errorf("projectfs: invalid subPath %q", entry.SubPath)
+	}
+	// Inline, the entry sits inside the agent-writable workspace directory,
+	// so it is mounted from the workspace volume by its subPath (the node
+	// resolves it within that volume), not as an inline volume of its own.
+	m, err := vols.mountWithin(nfsVolWorkspace, entry.SubPath, entry.Target, entry.ReadOnly)
 	if err != nil {
 		return corev1.VolumeMount{}, false, err
 	}
-	return corev1.VolumeMount{
-		Name:      "workspace",
-		MountPath: realized.Target,
-		SubPath:   realized.SubPath,
-		ReadOnly:  realized.ReadOnly,
-	}, true, nil
+	return m, true, nil
 }
 
 // k8sWorkspaceSyncExcludes returns the workspace paths a tar sync to a

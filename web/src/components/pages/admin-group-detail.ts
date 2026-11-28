@@ -45,10 +45,12 @@ import type { ScionGroupDeleteDialog } from '../shared/group-delete-dialog.js';
 import type { GroupUpdatedDetail } from '../shared/group-form-dialog.js';
 import type { GroupDeletedDetail } from '../shared/group-delete-dialog.js';
 import { apiFetch } from '../../client/api.js';
+import { current } from '../../client/crumbs.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
 import { navigateTo } from '../../client/navigation.js';
 import { getGroup, listMembers, GroupsApiError } from '../../client/groups-api.js';
 import { formatRelativeTime } from '../../utils/time.js';
+import { accessConstraintsEnabled } from '../../utils/feature-flags.js';
 
 @customElement('scion-page-admin-group-detail')
 export class ScionPageAdminGroupDetail extends LitElement {
@@ -103,7 +105,7 @@ export class ScionPageAdminGroupDetail extends LitElement {
     .group-icon {
       width: 2.5rem;
       height: 2.5rem;
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -327,6 +329,7 @@ export class ScionPageAdminGroupDetail extends LitElement {
   }
 
   private async loadBoundaries(): Promise<void> {
+    if (!accessConstraintsEnabled()) return;
     this.boundaryLoading = true;
     this.boundaryError = '';
 
@@ -376,7 +379,13 @@ export class ScionPageAdminGroupDetail extends LitElement {
 
     return html`
       <scion-detail-header heading=${this.group.name}>
-        <scion-back-link slot="back" href="/admin/groups">Back to Groups</scion-back-link>
+        <scion-breadcrumb
+          slot="back"
+          .crumbs=${[
+            { label: 'Groups', href: '/admin/groups' },
+            current(this.group.name || this.groupId),
+          ]}
+        ></scion-breadcrumb>
         <div slot="icon" class="group-icon ${this.group.groupType}" aria-hidden="true">
           <sl-icon name="${isProjectAgents ? 'cpu' : 'people'}"></sl-icon>
         </div>
@@ -481,15 +490,19 @@ export class ScionPageAdminGroupDetail extends LitElement {
         </div>
       </div>
 
-      <scion-boundary-summary-notice
-        label="Access constraints"
-        .groups=${this.boundaryGroups}
-        ?loading=${this.boundaryLoading}
-        error=${this.boundaryError}
-        filterUrl="/admin/access-boundaries?subjectKind=group&subjectId=${encodeURIComponent(
-          this.groupId
-        )}"
-      ></scion-boundary-summary-notice>
+      ${accessConstraintsEnabled()
+        ? html`
+            <scion-boundary-summary-notice
+              label="Access constraints"
+              .groups=${this.boundaryGroups}
+              ?loading=${this.boundaryLoading}
+              error=${this.boundaryError}
+              filterUrl="/admin/access-boundaries?subjectKind=group&subjectId=${encodeURIComponent(
+                this.groupId
+              )}"
+            ></scion-boundary-summary-notice>
+          `
+        : nothing}
 
       <scion-group-member-editor
         groupId=${this.group.id}
@@ -508,7 +521,16 @@ export class ScionPageAdminGroupDetail extends LitElement {
         .group=${this.group}
         .memberCount=${this.memberCount}
         @group-deleted=${(e: CustomEvent<GroupDeletedDetail>) => this.handleGroupDeleted(e)}
-        @sl-after-hide=${() => this.returnFocusToOverflowTrigger()}
+        @sl-after-hide=${(e: Event) => {
+          const origin = e.composedPath()[0];
+          if (
+            origin !== e.currentTarget &&
+            !(origin instanceof Element && origin.tagName === 'SL-DIALOG')
+          ) {
+            return;
+          }
+          this.returnFocusToOverflowTrigger();
+        }}
       ></scion-group-delete-dialog>
     `;
   }
@@ -552,6 +574,7 @@ export class ScionPageAdminGroupDetail extends LitElement {
 
   private renderLoading() {
     return html`
+      <scion-breadcrumb .crumbs=${[{ label: 'Groups', href: '/admin/groups' }]}></scion-breadcrumb>
       <div class="loading-state">
         <sl-spinner></sl-spinner>
         <p>Loading group...</p>
@@ -561,7 +584,7 @@ export class ScionPageAdminGroupDetail extends LitElement {
 
   private renderError() {
     return html`
-      <scion-back-link href="/admin/groups">Back to Groups</scion-back-link>
+      <scion-breadcrumb .crumbs=${[{ label: 'Groups', href: '/admin/groups' }]}></scion-breadcrumb>
 
       <div class="error-state" role="alert">
         <sl-icon name="exclamation-triangle" aria-hidden="true"></sl-icon>

@@ -92,6 +92,9 @@ func buildDaemonStartArgs(cmd *cobra.Command) []string {
 	if cmd.Flags().Changed(testModeFlag) {
 		daemonArgs = append(daemonArgs, fmt.Sprintf("--%s=%s", testModeFlag, testModeValue))
 	}
+	if cmd.Flags().Changed(testDecisionDismissMinAgeFlag) {
+		daemonArgs = append(daemonArgs, fmt.Sprintf("--%s=%s", testDecisionDismissMinAgeFlag, testDecisionDismissMinAge))
+	}
 	daemonArgs = appendDaemonBoolFlag(cmd, daemonArgs, "enable-debug-endpoints", enableDebugEndpoints)
 	daemonArgs = appendDaemonBoolFlag(cmd, daemonArgs, "simulate-remote-broker", simulateRemoteBroker)
 	// Only forward --host when explicitly set. The parent never loads config, so
@@ -184,12 +187,28 @@ func resolveDaemonServerMode(cmd *cobra.Command) error {
 	if err := validateDebugEndpoints(hostedMode, enableDebugEndpoints); err != nil {
 		return err
 	}
-	return validateTestModeFlagsEarly(cmd)
+	if err := validateTestModeFlagsEarly(cmd); err != nil {
+		return err
+	}
+	// Only the flag is visible here; dev auth enabled in settings is refused
+	// by the foreground child (loadAndReconcileConfig). With --test-mode the
+	// child decides it, once the test mode startup gate can be checked.
+	return validateHostedDevAuth(hostedMode, cmd.Flags().Changed("dev-auth") && enableDevAuth, testModeRequested())
 }
+
+// startServerDaemonFn launches the background server process; a var so tests
+// can exercise runServerStartOrDaemon's pre-spawn setup without re-execing the
+// test binary.
+var startServerDaemonFn = daemon.StartComponent
 
 // runServerStartOrDaemon handles the server start command. By default it launches
 // the server as a background daemon. When --foreground is set, it runs directly.
 func runServerStartOrDaemon(cmd *cobra.Command, args []string) error {
+	// Resolve a relative --config against the launch directory, for this
+	// process's own reads and for the daemon child's args alike.
+	if err := absolutizeServerConfigPath(); err != nil {
+		return err
+	}
 	if serverStartForeground {
 		return runServerStart(cmd, args)
 	}
@@ -232,6 +251,17 @@ func runServerStartOrDaemon(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("no server components enabled; use --enable-hub, --enable-runtime-broker, or --enable-web")
 	}
 
+	// The convert host lock check (convert-apply design section 4.7), run
+	// here too so a refusal is reported directly instead of as a failed
+	// daemon start. The foreground server process takes the lock itself.
+	if enableRuntimeBroker {
+		lock, err := acquireConvertStartLock(globalDir)
+		if err != nil {
+			return err
+		}
+		lock.Release()
+	}
+
 	// Find the scion executable
 	executable, err := os.Executable()
 	if err != nil {
@@ -255,7 +285,7 @@ func runServerStartOrDaemon(cmd *cobra.Command, args []string) error {
 		mode = "hosted"
 	}
 	fmt.Printf("Starting server as daemon (%s mode)...\n", mode)
-	if err := daemon.StartComponent(serverDaemonComponent, executable, daemonArgs, globalDir); err != nil {
+	if err := startServerDaemonFn(serverDaemonComponent, executable, daemonArgs, globalDir); err != nil {
 		return fmt.Errorf("failed to start daemon: %w", err)
 	}
 
@@ -988,10 +1018,7 @@ func serverStatusBaseURLs(globalDir string, daemonRunning bool) (webBase, hubBas
 	if err != nil {
 		cfg = nil
 	}
-	// The registry check only decides whether the broker runs, not where it
-	// listens; status probes every component.
-	noRegistryCheck := func() error { return nil }
-	l := serverListenersFromArgs(saved, cfg, config.LoadServerMode(), noRegistryCheck)
+	l := serverListenersFromArgs(saved, cfg, config.LoadServerMode())
 	base := func(host string, port int) string { return strings.TrimSuffix(healthzURL(host, port), "/healthz") }
 	return base(l.HubHost, l.WebPort), base(l.HubHost, l.HubPort), base(l.BrokerHost, l.BrokerPort)
 }
@@ -1137,13 +1164,12 @@ func quickstartReadyMessage(ready bool, lastHealth healthProbeResponse) (msg str
 // and, under the browser rule (browserAutoOpenAllowed), opens it. If the hub
 // cannot be asked, it falls back to settingsMissingBeforeStart: whether the
 // global settings file was absent before the daemon started (see
-// quickstartWebPath). When the co-located broker was skipped for lack of an
-// image registry, it prints the fix next to the URL.
+// quickstartWebPath).
 //
 // serverCfg is the server configuration the daemon child loads; its dev
 // token settings decide which token file the quickstart shows. A nil
 // serverCfg means the default settings.
-func printWorkstationQuickstart(settingsMissingBeforeStart bool, globalDir string, serverCfg *config.GlobalConfig, host string, wPort int, webEnabled, devAuth, hubEnabled, brokerEnabled bool) {
+func printWorkstationQuickstart(settingsMissingBeforeStart bool, globalDir string, serverCfg *config.GlobalConfig, host string, wPort int, webEnabled, devAuth, hubEnabled, _ bool) {
 	if serverCfg == nil {
 		serverCfg = &config.GlobalConfig{}
 	}
@@ -1171,9 +1197,16 @@ func printWorkstationQuickstart(settingsMissingBeforeStart bool, globalDir strin
 		status, statusErr := onboardingStatusResult{}, errOnboardingStatusNotAsked
 		// The token is sent only to the local server (the status and
 		// sign-in link endpoints), never printed: the settings token if
-		// one is set, else the token file's contents.
-		serverToken := serverDevToken(serverCfg, globalDir)
-		if serverUp && hubEnabled {
+		// one is set, else the token file's contents. The transport rule
+		// applies first: the token is read and sent only over a loopback
+		// (or TLS) connection. For another bind host it is not read, the
+		// status is not asked and the settings-file signal below is used.
+		tokenAllowed := quickstartStatusAllowed(baseURL)
+		serverToken := ""
+		if serverUp && tokenAllowed && (hubEnabled || devAuth) {
+			serverToken = readServerDevToken(serverCfg, globalDir)
+		}
+		if serverUp && hubEnabled && tokenAllowed {
 			status, statusErr = quickstartOnboardingStatus(baseURL, serverToken)
 		}
 		if statusErr != nil {
@@ -1187,9 +1220,15 @@ func printWorkstationQuickstart(settingsMissingBeforeStart bool, globalDir strin
 			fmt.Println(msg)
 		}
 		// With dev auth the web UI signs a browser in only from a
-		// single-use sign-in link: open that instead of the bare URL.
+		// single-use sign-in link: open that instead of the bare URL. The
+		// link is requested with the server's token, so the transport rule
+		// applies: only over a loopback (or TLS) connection.
 		openURL := url
-		if devAuth && serverUp {
+		if devAuth && serverUp && !tokenAllowed {
+			fmt.Printf("Sign-in links are requested only over a loopback or TLS connection, so no sign-in link was requested.\n"+
+				"Bind the server to 127.0.0.1 (or 0.0.0.0) and run scion server open; from another machine, use an SSH forward to http://127.0.0.1:%d.\n", wPort)
+		}
+		if devAuth && serverUp && tokenAllowed {
 			if link, err := quickstartDevSignIn(baseURL, serverToken, webPath); err == nil {
 				openURL = link.URL
 				// The link is printed only to a terminal, so a redirected
@@ -1205,13 +1244,6 @@ func printWorkstationQuickstart(settingsMissingBeforeStart bool, globalDir strin
 				fmt.Println("To sign in to the web UI, run: scion server open")
 			}
 		}
-		// The server runs in the global directory, so check the registry
-		// there: a registry set only in the current project does not keep
-		// its broker on.
-		if brokerSkippedForRegistry(brokerEnabled, status, statusErr, daemonRegistryCheck(globalDir)) {
-			fmt.Println(brokerSkippedNotice)
-		}
-
 		// Auto-open the browser in interactive terminals once the server is ready.
 		if serverUp && quickstartBrowserAllowed() {
 			_ = quickstartOpenBrowser(openURL)

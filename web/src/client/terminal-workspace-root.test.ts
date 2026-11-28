@@ -18,7 +18,13 @@ import type { Agent } from '../shared/types.js';
 import { _appFrameRefCountForTests } from '../components/shared/app-frame.js';
 import {
   TERMINAL_DRAG_MIME,
+  TERMINAL_DROPDOWN_SELECT_EVENT,
   TERMINAL_PALETTE_NEW_AGENT_EVENT,
+  TERMINAL_PANE_DIALOG_OPEN_EVENT,
+  TERMINAL_PANE_MENU_EVENT,
+  getTerminalWorkspaceSnapshot,
+  resetTerminalWorkspaceEventsForTests,
+  type TerminalDropdownSelectDetail,
   type TerminalPaletteNewAgentDetail,
 } from './terminal-workspace-events.js';
 import type { ScionQuickPalette } from '../components/shared/palette/quick-palette.js';
@@ -345,6 +351,287 @@ describe('compact pane headers in 4-up and narrow layouts (ptone/scion#4324)', (
     root.layoutManager.zoom(pane.session!.state.key);
     await flush();
     expect(pane.compactHeader).toBe(false);
+  });
+});
+
+describe('the phone drawer', () => {
+  let root: TerminalWorkspaceRoot;
+  let registry: TerminalSessionRegistry;
+  const AGENT_ID = '11111111-1111-4111-8111-111111111111';
+
+  beforeEach(() => {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ id: AGENT_ID, name: 'test', phase: 'running' }), {
+            status: 200,
+          })
+        )
+      )
+    );
+    stubWebSocketAndEventSource();
+    registry = new TerminalSessionRegistry({ hubUrl: window.location.origin, accountId: 'c' });
+  });
+
+  afterEach(() => {
+    root.dispose();
+    root.element.remove();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function mount(): Promise<ScionTerminalPane> {
+    root = new WorkspaceRoot();
+    document.body.append(root.element);
+    root.show(true);
+    root.create(registry, AGENT_ID);
+    await flush();
+    return paneFor(root, AGENT_ID);
+  }
+
+  const rail = (): HTMLElement => root.element.querySelector<HTMLElement>('.terminal-rail')!;
+  const header = (): Element => root.element.querySelector('scion-header')!;
+  const toggle = (pane: ScionTerminalPane): void => {
+    pane.dispatchEvent(
+      new CustomEvent(TERMINAL_PANE_MENU_EVENT, { bubbles: true, composed: true })
+    );
+  };
+
+  it('is off on a wide viewport', async () => {
+    const pane = await mount();
+    expect(root.element.dataset.phoneDrawer).toBe('off');
+    expect(pane.phoneChrome).toBe(false);
+    expect(header().parentElement).toBe(root.element);
+    expect(rail().inert).toBe(false);
+  });
+
+  it('on a narrow viewport with a terminal shown, holds the header and the list, closed and inert', async () => {
+    mockNarrowViewport();
+    const pane = await mount();
+    expect(pane.phoneChrome).toBe(true);
+    expect(root.element.dataset.phoneDrawer).toBe('closed');
+    expect(header().parentElement).toBe(rail());
+    expect(rail().inert).toBe(true);
+  });
+
+  it('the pane menu event toggles it, a modal dialog over an inert pane area', async () => {
+    mockNarrowViewport();
+    const pane = await mount();
+    const area = root.element.querySelector<HTMLElement>('.terminal-pane-area')!;
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+    expect(rail().inert).toBe(false);
+    expect(rail().getAttribute('role')).toBe('dialog');
+    expect(rail().getAttribute('aria-modal')).toBe('true');
+    expect(area.inert).toBe(true);
+    expect(pane.drawerOpen).toBe(true);
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('closed');
+    expect(rail().inert).toBe(true);
+    expect(rail().hasAttribute('role')).toBe(false);
+    expect(area.inert).toBe(false);
+    expect(pane.drawerOpen).toBe(false);
+  });
+
+  it('Escape closes an open drawer, and is left alone while it is closed', async () => {
+    mockNarrowViewport();
+    const pane = await mount();
+    const closed = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    pane.dispatchEvent(closed);
+    expect(closed.defaultPrevented).toBe(false);
+    toggle(pane);
+    const open = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    rail().dispatchEvent(open);
+    expect(open.defaultPrevented).toBe(true);
+    expect(root.element.dataset.phoneDrawer).toBe('closed');
+  });
+
+  it('closing the last terminal with the drawer open puts the list and the header back', async () => {
+    mockNarrowViewport();
+    const pane = await mount();
+    toggle(pane);
+    pane.session!.close();
+    await flush();
+    expect(root.element.dataset.phoneDrawer).toBe('off');
+    expect(header().parentElement).toBe(root.element);
+    expect(rail().inert).toBe(false);
+    expect(rail().hasAttribute('role')).toBe(false);
+  });
+
+  it('hiding the workspace closes the drawer without reparenting the header', async () => {
+    mockNarrowViewport();
+    const pane = await mount();
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+    root.show(false);
+    expect(root.element.dataset.phoneDrawer).toBe('closed');
+    expect(header().parentElement).toBe(rail());
+    expect(root.element.querySelector<HTMLElement>('.terminal-pane-area')!.inert).toBe(false);
+    root.show(true);
+    await flush();
+    expect(root.element.dataset.phoneDrawer).toBe('closed');
+    expect(header().parentElement).toBe(rail());
+  });
+
+  it('opening the drawer makes workspace banners inert and blurs the deep active element', async () => {
+    mockNarrowViewport();
+    const pane = await mount();
+    const testBanner = root.element.querySelector<HTMLElement>('.terminal-test-hub-banner')!;
+    const viewAsBanner = root.element.querySelector<HTMLElement>(
+      '.terminal-view-as-member-banner'
+    )!;
+
+    // Simulate xterm's helper textarea inside the pane's shadow root holding focus.
+    const helper = document.createElement('textarea');
+    helper.className = 'xterm-helper-textarea';
+    pane.shadowRoot!.append(helper);
+    helper.focus();
+    const blurSpy = vi.spyOn(helper, 'blur');
+
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+    expect(testBanner.inert).toBe(true);
+    expect(viewAsBanner.inert).toBe(true);
+    expect(blurSpy).toHaveBeenCalledTimes(1);
+
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('closed');
+    expect(testBanner.inert).toBe(false);
+    expect(viewAsBanner.inert).toBe(false);
+  });
+
+  it('selecting a terminal via TERMINAL_DROPDOWN_SELECT_EVENT closes the open drawer and un-inerts the pane area', async () => {
+    const AGENT_B = '22222222-2222-4222-8222-222222222222';
+    mockNarrowViewport();
+    const paneA = await mount();
+    root.withAutoSelectSuspended(() => root.create(registry, AGENT_B, { deferConnect: true }));
+    await flush();
+
+    const area = root.element.querySelector<HTMLElement>('.terminal-pane-area')!;
+    toggle(paneA);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+    expect(area.inert).toBe(true);
+
+    window.dispatchEvent(
+      new CustomEvent<TerminalDropdownSelectDetail>(TERMINAL_DROPDOWN_SELECT_EVENT, {
+        detail: { agentId: AGENT_B },
+      })
+    );
+    await flush();
+
+    expect(root.element.dataset.phoneDrawer).toBe('closed');
+    expect(area.inert).toBe(false);
+
+    // Selecting the already-shown terminal also closes the drawer cleanly.
+    const paneB = paneFor(root, AGENT_B);
+    toggle(paneB);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+    window.dispatchEvent(
+      new CustomEvent<TerminalDropdownSelectDetail>(TERMINAL_DROPDOWN_SELECT_EVENT, {
+        detail: { agentId: AGENT_B },
+      })
+    );
+    await flush();
+    expect(root.element.dataset.phoneDrawer).toBe('closed');
+    expect(area.inert).toBe(false);
+  });
+
+  it('Escape inside an open sl-dropdown inside the drawer keeps the drawer open', async () => {
+    mockNarrowViewport();
+    const pane = await mount();
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+
+    const dropdown = document.createElement('sl-dropdown');
+    dropdown.setAttribute('open', '');
+    rail().append(dropdown);
+    const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    dropdown.dispatchEvent(esc);
+
+    expect(esc.defaultPrevented).toBe(false);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+    dropdown.remove();
+  });
+
+  it('Escape inside the rail place menu closes the menu while keeping the phone drawer open', async () => {
+    mockNarrowViewport();
+    const pane = await mount();
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+
+    const placeBtn = rail().querySelector<HTMLButtonElement>('[data-rail-focus-id$=":place"]')!;
+    placeBtn.click();
+    const placeMenu = root.element.querySelector<HTMLElement>('.terminal-place-menu')!;
+    expect(placeMenu.hidden).toBe(false);
+
+    const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    placeMenu.dispatchEvent(esc);
+
+    expect(esc.defaultPrevented).toBe(true);
+    expect(placeMenu.hidden).toBe(true);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+  });
+
+  it('refresh() keeps an open place menu open on wide viewports', async () => {
+    await mount();
+    const widePlaceBtn = rail().querySelector<HTMLButtonElement>('[data-rail-focus-id$=":place"]')!;
+    widePlaceBtn.click();
+    const placeMenu = root.element.querySelector<HTMLElement>('.terminal-place-menu')!;
+    expect(placeMenu.hidden).toBe(false);
+    (root as unknown as { refresh(): void }).refresh();
+    expect(placeMenu.hidden).toBe(false);
+  });
+
+  it('refresh() keeps an open place menu open inside an open phone drawer, while closing the drawer or leaving drawer mode closes it', async () => {
+    mockNarrowViewport();
+    const pane = await mount();
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+
+    const placeMenu = root.element.querySelector<HTMLElement>('.terminal-place-menu')!;
+    const placeBtn = rail().querySelector<HTMLButtonElement>('[data-rail-focus-id$=":place"]')!;
+    placeBtn.click();
+    expect(placeMenu.hidden).toBe(false);
+    (root as unknown as { refresh(): void }).refresh();
+    expect(placeMenu.hidden).toBe(false);
+
+    // Closing the drawer closes the place menu.
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('closed');
+    expect(placeMenu.hidden).toBe(true);
+
+    // Leaving drawer mode (closing the last terminal) also closes the place menu.
+    toggle(pane);
+    expect(root.element.dataset.phoneDrawer).toBe('open');
+    rail().querySelector<HTMLButtonElement>('[data-rail-focus-id$=":place"]')!.click();
+    expect(placeMenu.hidden).toBe(false);
+    pane.session!.close();
+    await flush();
+    expect(root.element.dataset.phoneDrawer).toBe('off');
+    expect(placeMenu.hidden).toBe(true);
+  });
+
+  it('re-inserting detached banners while the header is inside the drawer does not throw', async () => {
+    mockNarrowViewport();
+    await mount();
+    expect(header().parentElement).toBe(rail());
+
+    const testBanner = root.element.querySelector<HTMLElement>('.terminal-test-hub-banner')!;
+    const viewAsBanner = root.element.querySelector<HTMLElement>(
+      '.terminal-view-as-member-banner'
+    )!;
+    testBanner.remove();
+    viewAsBanner.remove();
+
+    expect(() => root.setCurrentPath('/terminals/next')).not.toThrow();
+    expect(() => root.setUser(null)).not.toThrow();
+    expect(testBanner.parentElement).toBe(root.element);
+    expect(viewAsBanner.parentElement).toBe(root.element);
   });
 });
 
@@ -1323,6 +1610,43 @@ describe('the SSE bridge re-arms auto-reconnect regardless of which agent-state 
     expect(session.reconnecting).toBe(false); // still crashed: foregrounding alone never dials
 
     // The agent restarts and SSE reports it running again.
+    agentPhase = 'running';
+    source.dispatchEvent(
+      new MessageEvent('update', {
+        data: JSON.stringify({ subject: `agent.${agentId}.status`, data: { phase: 'running' } }),
+      })
+    );
+    expect(session.reconnecting).toBe(true);
+  });
+
+  it('a suspended agent (SSE phase suspended) marks unavailable and re-arms once running again (ptone/scion#8954)', async () => {
+    const registry = new TerminalSessionRegistry({
+      hubUrl: window.location.origin,
+      accountId: 'r2-suspended-phase',
+    });
+    const { session } = await attachVisibleThenHide(registry);
+    expect(session.state.connection).toBe('connected');
+
+    await vi.waitFor(() => expect(mySource()).toBeDefined());
+    const source = mySource();
+    source.onopen?.();
+
+    agentPhase = 'suspended';
+    source.dispatchEvent(
+      new MessageEvent('update', {
+        data: JSON.stringify({
+          subject: `agent.${agentId}.status`,
+          data: { phase: 'suspended', suspendReason: 'idle' },
+        }),
+      })
+    );
+    expect(session.state.connection).toBe('unavailable');
+    expect(session.state.disconnectReason).toBe('agent-stopped');
+    expect(session.state.error).toContain('suspended');
+
+    session.setFrontmost(true);
+    expect(session.reconnecting).toBe(false);
+
     agentPhase = 'running';
     source.dispatchEvent(
       new MessageEvent('update', {
@@ -3224,6 +3548,114 @@ describe('"Jump to agent" palette: palette and focus lifecycle', () => {
   });
 });
 
+// ptone/scion#2612: a pane dialog that opens while the palette is open or
+// pending closes the palette, so two modals are never open together.
+describe('"Jump to agent" palette: a pane dialog opening under it', () => {
+  let root: TerminalWorkspaceRoot;
+  let reg: TerminalSessionRegistry;
+  let invoker: HTMLButtonElement;
+
+  beforeEach(async () => {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+    stubFetchForPalette([{ id: AGENT_A }, { id: AGENT_NEW }]);
+    stubWebSocketAndEventSource();
+    reg = new TerminalSessionRegistry({ hubUrl: window.location.origin, accountId: 'r2612' });
+    root = new WorkspaceRoot();
+    document.body.append(root.element);
+    root.show(true);
+    root.create(reg, AGENT_A);
+    await flush();
+    invoker = document.createElement('button');
+    document.body.appendChild(invoker);
+  });
+
+  afterEach(() => {
+    invoker.remove();
+    root.dispose();
+    root.element.remove();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** Dispatches the pane's dialog-open event, as the pane does when a dialog renders. */
+  function paneDialogOpens(pane: ScionTerminalPane): void {
+    pane.dispatchEvent(
+      new CustomEvent(TERMINAL_PANE_DIALOG_OPEN_EVENT, { bubbles: true, composed: true })
+    );
+  }
+
+  /** Opens the palette from `invoker`, then moves focus off it, so a refocus is observable. */
+  async function openFromInvoker(): Promise<ScionQuickPalette> {
+    invoker.focus();
+    root['openPalette']();
+    const palette = await waitForPalette(root);
+    await vi.waitFor(() => expect(palette.open).toBe(true));
+    invoker.blur();
+    return palette;
+  }
+
+  it('closes the open palette and refocuses nothing', async () => {
+    const pane = paneFor(root, AGENT_A);
+    expect(pane.hidden).toBe(false);
+    const palette = await openFromInvoker();
+
+    paneDialogOpens(pane);
+    fireFromDialog(palette, 'sl-hide');
+    fireFromDialog(palette, 'sl-after-hide');
+    await nextTask();
+
+    expect(root['paletteHost'].isOpen).toBe(false);
+    expect(palette.open).toBe(false);
+    expect(document.activeElement).not.toBe(invoker);
+  });
+
+  it('cancels a pending open, so the palette never shows, and refocuses nothing', async () => {
+    const pane = paneFor(root, AGENT_A);
+    invoker.focus();
+    root['openPalette']();
+    expect(root['paletteHost'].isOpen).toBe(true);
+    // The palette module and element are still loading: the open is pending.
+    expect(root.element.querySelector('scion-quick-palette')?.open ?? false).toBe(false);
+    invoker.blur();
+
+    paneDialogOpens(pane);
+    const palette = await waitForPalette(root);
+    await nextTask();
+
+    expect(root['paletteHost'].isOpen).toBe(false);
+    expect(palette.open).toBe(false);
+    expect(document.activeElement).not.toBe(invoker);
+  });
+
+  it('a dialog in an off-screen pane leaves the palette open', async () => {
+    // A background restore creates the pane without showing it.
+    root.create(reg, AGENT_NEW, { deferConnect: true });
+    await flush();
+    const hiddenPane = paneFor(root, AGENT_NEW);
+    expect(hiddenPane.closest('[hidden]')).not.toBeNull();
+    const palette = await openFromInvoker();
+
+    paneDialogOpens(hiddenPane);
+    await nextTask();
+
+    expect(root['paletteHost'].isOpen).toBe(true);
+    expect(palette.open).toBe(true);
+  });
+
+  it('does nothing while the palette is closed: a later open still shows', async () => {
+    paneDialogOpens(paneFor(root, AGENT_A));
+    expect(root['paletteHost'].isOpen).toBe(false);
+
+    const palette = await openFromInvoker();
+
+    expect(root['paletteHost'].isOpen).toBe(true);
+    expect(palette.open).toBe(true);
+  });
+});
+
 describe('"Jump to agent" palette: the agent store\'s hub entry', () => {
   let root: TerminalWorkspaceRoot;
   let listRequests: string[];
@@ -4393,5 +4825,265 @@ describe('open terminals rail: a click fills the next free slot (ptone/scion#432
     const state = root.layoutManager.getState();
     expect(state.active).toBe('single');
     expect(state.four).toEqual([null, null, null, null]);
+  });
+});
+
+describe('openPaletteIfEmpty (ptone/scion#8468)', () => {
+  let root: TerminalWorkspaceRoot;
+  let reg: TerminalSessionRegistry;
+
+  // Load the palette module up front so a wrongly-triggered lazy mount finishes
+  // quickly even if a negative test is run in isolation.
+  beforeAll(async () => {
+    await import('../components/shared/palette/quick-palette.js');
+  });
+
+  /** Wait past the lazy palette import and mount microtasks/macrotask. */
+  async function waitPastLazyPaletteMount(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+    stubWebSocketAndEventSource();
+    reg = new TerminalSessionRegistry({ hubUrl: window.location.origin, accountId: 'r-empty' });
+    root = new WorkspaceRoot();
+    document.body.append(root.element);
+  });
+
+  afterEach(() => {
+    paletteLoad.override = null;
+    root.dispose();
+    root.element.remove();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('opens the Jump to agent palette when shown with zero terminals and restores focus to the footer button on dismiss', async () => {
+    stubFetchForPalette([{ id: AGENT_A, name: 'alpha' }]);
+    root.show(true);
+
+    root.openPaletteIfEmpty();
+
+    const palette = await waitForPalette(root);
+    await vi.waitFor(() => {
+      expect(palette.open).toBe(true);
+      expect(palette.label).toBe('Jump to agent');
+      expect(palette.groups.agents?.status).toBe('ready');
+    });
+
+    palette.dispatchEvent(new CustomEvent('palette-dismiss', { detail: { reason: 'escape' } }));
+    fireFromDialog(palette, 'sl-after-hide');
+    expect(document.activeElement).toBe(jumpButton(root));
+  });
+
+  it('does not open the palette when at least one terminal session is open', async () => {
+    stubFetchForPalette([{ id: AGENT_A, name: 'alpha' }]);
+    root.show(true);
+    root.create(reg, AGENT_A);
+    await flush();
+
+    root.openPaletteIfEmpty();
+    await waitPastLazyPaletteMount();
+
+    expect(root.element.querySelector('scion-quick-palette')).toBeNull();
+    expect(agentListLoads()).toBe(0);
+  });
+
+  it('does not open the palette when a restored idle terminal entry is present', async () => {
+    stubFetchForPalette([{ id: AGENT_A, name: 'alpha' }]);
+    root.show(true);
+    root.withAutoSelectSuspended(() => root.create(reg, AGENT_A, { deferConnect: true }));
+    await flush();
+
+    root.openPaletteIfEmpty();
+    await waitPastLazyPaletteMount();
+
+    expect(root.element.querySelector('scion-quick-palette')).toBeNull();
+    expect(agentListLoads()).toBe(0);
+  });
+
+  it('does not open the palette when terminals are open in another window (status action active)', async () => {
+    stubFetchForPalette([{ id: AGENT_A, name: 'alpha' }]);
+    root.show(true);
+    root.setStatus(TERMINALS_OPEN_ELSEWHERE_STATUS, {
+      label: TERMINALS_OPEN_ELSEWHERE_HELP_LABEL,
+      text: TERMINALS_OPEN_ELSEWHERE_HELP,
+    });
+    root.setStatusAction({ label: 'Move terminals to this window', onClick: () => {} });
+    await flush();
+
+    root.openPaletteIfEmpty();
+    await waitPastLazyPaletteMount();
+
+    expect(root.element.querySelector('scion-quick-palette')).toBeNull();
+    expect(agentListLoads()).toBe(0);
+  });
+
+  it('does not open the palette when the workspace is hidden', async () => {
+    stubFetchForPalette([{ id: AGENT_A, name: 'alpha' }]);
+    root.show(false);
+
+    root.openPaletteIfEmpty();
+    await waitPastLazyPaletteMount();
+
+    expect(root.element.querySelector('scion-quick-palette')).toBeNull();
+    expect(agentListLoads()).toBe(0);
+  });
+});
+
+describe('published terminal workspace snapshot (ptone/scion#8284)', () => {
+  let root: TerminalWorkspaceRoot;
+  let reg: TerminalSessionRegistry;
+
+  beforeEach(() => {
+    resetTerminalWorkspaceEventsForTests();
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+    const metadataByAgent: Record<string, { id: string; name: string; lastActivityEvent: string }> =
+      {
+        [AGENT_A]: {
+          id: AGENT_A,
+          name: 'zeta-agent',
+          lastActivityEvent: '2026-11-19T10:00:00Z',
+        },
+        [AGENT_B]: {
+          id: AGENT_B,
+          name: 'alpha-agent',
+          lastActivityEvent: '2026-11-19T12:00:00Z',
+        },
+        [AGENT_C]: {
+          id: AGENT_C,
+          name: 'middle-agent',
+          lastActivityEvent: '2026-11-19T14:00:00Z',
+        },
+      };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        const id =
+          [AGENT_A, AGENT_B, AGENT_C].find((agent) => String(url).includes(agent)) ?? AGENT_A;
+        return Promise.resolve(
+          new Response(JSON.stringify({ ...metadataByAgent[id], phase: 'running' }), {
+            status: 200,
+          })
+        );
+      })
+    );
+    stubWebSocketAndEventSource();
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(500);
+    reg = new TerminalSessionRegistry({ hubUrl: window.location.origin, accountId: 'r8284' });
+    root = new WorkspaceRoot();
+    document.body.append(root.element);
+    root.show(true);
+  });
+
+  afterEach(() => {
+    root.dispose();
+    root.element.remove();
+    resetTerminalWorkspaceEventsForTests();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function selectSort(mode: 'added' | 'alpha' | 'activity'): void {
+    const menu = root.element.querySelector('.terminal-sort-menu')!;
+    const item = menu.querySelector(`sl-menu-item[value="${mode}"]`)!;
+    menu.dispatchEvent(new CustomEvent('sl-select', { detail: { item } }));
+  }
+
+  it('publishes sessions in the rail sort order with status dots and updates when sort changes', async () => {
+    root.create(reg, AGENT_A);
+    root.withAutoSelectSuspended(() => root.create(reg, AGENT_B, { deferConnect: true }));
+    root.withAutoSelectSuspended(() => root.create(reg, AGENT_C, { deferConnect: true }));
+    reg.metadata.seed(AGENT_B, {
+      id: AGENT_B,
+      name: 'alpha-agent',
+      lastActivityEvent: '2026-11-19T12:00:00Z',
+      phase: 'running',
+    } as Agent);
+    reg.metadata.seed(AGENT_C, {
+      id: AGENT_C,
+      name: 'middle-agent',
+      lastActivityEvent: '2026-11-19T14:00:00Z',
+      phase: 'running',
+    } as Agent);
+
+    await vi.waitFor(() => {
+      const snap = getTerminalWorkspaceSnapshot();
+      expect(snap.sessions.map((s) => s.name)).toEqual([
+        'zeta-agent',
+        'alpha-agent',
+        'middle-agent',
+      ]);
+    });
+
+    const initial = getTerminalWorkspaceSnapshot();
+    expect(initial.count).toBe(3);
+    expect(initial.focusedAgentId).toBe(AGENT_A);
+    expect(initial.sessions[1]?.dot).toEqual({ colour: 'grey', meaning: 'Not connected' });
+
+    selectSort('alpha');
+    expect(getTerminalWorkspaceSnapshot().sessions.map((s) => s.name)).toEqual([
+      'alpha-agent',
+      'middle-agent',
+      'zeta-agent',
+    ]);
+
+    selectSort('activity');
+    expect(getTerminalWorkspaceSnapshot().sessions.map((s) => s.name)).toEqual([
+      'middle-agent',
+      'alpha-agent',
+      'zeta-agent',
+    ]);
+  });
+
+  it('updates focusedAgentId on multi-pane focusin and zoom changes', async () => {
+    root.layoutManager.setLayout('two-columns');
+    const sessionA = root.create(reg, AGENT_A);
+    const sessionB = root.create(reg, AGENT_B);
+    await flush();
+
+    // No pane focused yet in multi-pane mode.
+    expect(getTerminalWorkspaceSnapshot().focusedAgentId).toBeNull();
+
+    const paneB = paneFor(root, AGENT_B);
+    paneB.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+    expect(getTerminalWorkspaceSnapshot().focusedAgentId).toBe(AGENT_B);
+
+    const paneA = paneFor(root, AGENT_A);
+    paneA.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+    expect(getTerminalWorkspaceSnapshot().focusedAgentId).toBe(AGENT_A);
+
+    // Zooming pane B makes B the focused agent regardless of prior multi-pane focus.
+    root.layoutManager.zoom(sessionB.state.key);
+    await flush();
+    expect(getTerminalWorkspaceSnapshot().focusedAgentId).toBe(AGENT_B);
+    expect(sessionA.state.agentId).toBe(AGENT_A);
+  });
+
+  it('places an unplaced rail session into the next free multi-pane slot on TERMINAL_DROPDOWN_SELECT_EVENT', async () => {
+    root.layoutManager.setLayout('two-columns');
+    const sessionA = root.create(reg, AGENT_A);
+    const sessionB = root.withAutoSelectSuspended(() =>
+      root.create(reg, AGENT_B, { deferConnect: true })
+    );
+    await flush();
+    expect(root.layoutManager.getVisibleSlots()).toEqual([sessionA.state.key, null]);
+
+    window.dispatchEvent(
+      new CustomEvent<TerminalDropdownSelectDetail>(TERMINAL_DROPDOWN_SELECT_EVENT, {
+        detail: { agentId: AGENT_B },
+      })
+    );
+    await flush();
+
+    expect(root.layoutManager.getVisibleSlots()).toEqual([sessionA.state.key, sessionB.state.key]);
   });
 });

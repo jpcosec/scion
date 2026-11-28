@@ -31,7 +31,14 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import type { PropertyValues, TemplateResult } from 'lit';
-import { ACTIVITY_DISPLAY, stateLabel } from '../../../shared/agent-state-display.js';
+import {
+  ACTIVITY_DISPLAY,
+  activityTooltip,
+  stateLabel,
+  suspendReasonHint,
+  suspendedStatusLabel,
+} from '../../../shared/agent-state-display.js';
+import { isTerminalActivity, type DeletionInfo } from '../../../shared/types.js';
 import { apiFetch } from '../../../client/api.js';
 import { navigateTo } from '../../../client/main.js';
 import { openTerminal, terminalHref, agentGraphHref } from '../../../client/open-terminal.js';
@@ -50,6 +57,8 @@ import type { ActionSheetSelectDetail } from './chat-action-sheet.js';
 import './chat-action-sheet.js';
 import './chat-avatar.js';
 import '../status-badge.js';
+import { DeletionLeaseController } from '../deletion-badge.js';
+import '../deletion-badge.js';
 import { formatInstantWithZone, formatRelative } from '../../../utils/time.js';
 import { DisplayZoneController } from '../../../utils/display-zone-controller.js';
 
@@ -64,10 +73,12 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const TERMINAL_STATUSES = new Set([
   'blocked',
   'completed',
+  'idle',
   'stalled',
   'error',
   'waiting_for_input',
   'limits_exceeded',
+  'harness_error',
   'offline',
   'stopped',
   'suspended',
@@ -75,6 +86,45 @@ const TERMINAL_STATUSES = new Set([
 
 /** How long an agent avatar wobbles after a state change. */
 const WOBBLE_DURATION_MS = 3000;
+
+/** A foldable section of the members sidebar. */
+export type MembersSection = 'people' | 'agents';
+
+/**
+ * localStorage key for the folded members sections, scoped to the user like
+ * the space rail's thread-group collapse key (chat-space-rail.ts).
+ */
+const MEMBERS_COLLAPSE_STORAGE_KEY = 'scion-chat-members-collapse';
+
+function membersCollapseKey(userId: string): string {
+  return userId ? `${MEMBERS_COLLAPSE_STORAGE_KEY}:${userId}` : MEMBERS_COLLAPSE_STORAGE_KEY;
+}
+
+/**
+ * Read the folded sections. Missing or unavailable storage, a parse error or
+ * an unexpected shape fall back to nothing folded: folding is a nicety and
+ * must never hide the members list by accident.
+ */
+function loadCollapsedSections(userId: string): Set<MembersSection> {
+  try {
+    const raw = localStorage.getItem(membersCollapseKey(userId));
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((s): s is MembersSection => s === 'people' || s === 'agents'));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedSections(userId: string, sections: Set<MembersSection>): void {
+  try {
+    localStorage.setItem(membersCollapseKey(userId), JSON.stringify([...sections]));
+  } catch {
+    // Storage unavailable (private browsing) or full: the fold just won't
+    // survive a reload this time.
+  }
+}
 
 /** A human member from the GET /chat/spaces/{id}/members endpoint. */
 export interface ChatHumanMember {
@@ -95,12 +145,19 @@ export interface ChatAgentMember {
   slug?: string;
   phase?: string;
   activity?: string;
+  /**
+   * Why a suspended agent was suspended (user, idle, stalled). Explicitly
+   * `| undefined` because the mappers pass it through unconditionally.
+   */
+  suspendReason?: string | undefined;
   lastSeen?: string;
   projectId?: string;
   /** Freeform status detail — what the agent detail page shows as "Detail". */
   detailMessage?: string;
   /** When the agent last changed state (not the heartbeat in `lastSeen`). */
   lastActivityEvent?: string;
+  /** Backend-driven async/failed delete view when active or within display TTL. */
+  deletion?: DeletionInfo | null | undefined;
   /**
    * Whether the viewer may open a terminal on this agent, as decided by the
    * Hub. The sidebar lists every agent in the space's project, but attaching
@@ -134,6 +191,9 @@ export interface MemberClickDetail {
 export class ScionChatMembers extends LitElement {
   /** Re-renders absolute activity dates when the display zone changes. */
   readonly _zone = new DisplayZoneController(this);
+  private readonly deletionLease = new DeletionLeaseController(this, () =>
+    (this.agents || []).map((a) => ({ deletion: a.deletion ?? null }))
+  );
 
   /** Human members of the space. */
   @property({ type: Array })
@@ -194,6 +254,11 @@ export class ScionChatMembers extends LitElement {
   /** Sort mode: 'alpha' sorts A-Z by display name, 'activity' sorts by recent activity. */
   @state() private memberSort: 'alpha' | 'activity' = 'alpha';
 
+  /** Sections folded down to their heading, persisted per user. */
+  @state() private collapsedSections = new Set<MembersSection>();
+  /** The `currentUserId` that `collapsedSections` was last restored for. */
+  private _collapseRestoredFor: string | null = null;
+
   /** Agent IDs that recently changed state — drives wobble animation. */
   @state() private recentlyChangedAgents = new Set<string>();
   /** Timers for clearing the recently-changed state after WOBBLE_DURATION_MS. */
@@ -245,23 +310,77 @@ export class ScionChatMembers extends LitElement {
       color: var(--scion-text-muted, #94a3b8);
     }
 
+    /* A foldable section heading, styled like the plain label. */
+    .section-toggle {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+      border: none;
+      background: none;
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .section-toggle:hover {
+      color: var(--scion-text, #1e293b);
+    }
+
+    .section-toggle:focus-visible {
+      outline: 2px solid var(--scion-primary, #3b82f6);
+      outline-offset: -2px;
+    }
+
+    .section-toggle .chevron {
+      transition: transform 0.15s;
+      font-size: 0.625rem;
+      flex-shrink: 0;
+    }
+
+    .section-toggle .chevron.collapsed {
+      transform: rotate(-90deg);
+    }
+
+    .section-unread-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--scion-primary, #3b82f6);
+      flex-shrink: 0;
+    }
+
+    /* Text for assistive technology only. */
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
     .member-item {
       display: flex;
       align-items: center;
       gap: 10px;
       padding: 6px 16px;
       cursor: pointer;
-      border-radius: 4px;
+      border-radius: var(--scion-radius-sm);
       margin: 0 8px;
       transition: background 0.15s;
     }
 
     .member-item:hover {
-      background: var(--scion-surface-hover, rgba(0, 0, 0, 0.05));
+      background: var(--scion-bg-subtle, #f1f5f9);
     }
 
     .member-item.active-peer {
-      background: var(--scion-primary-50, #eff6ff);
+      background: var(--scion-primary-tint, #eff6ff);
       border-left: 2px solid var(--scion-primary, #3b82f6);
       padding-left: 14px;
     }
@@ -326,6 +445,13 @@ export class ScionChatMembers extends LitElement {
       transform-origin: left center;
     }
 
+    .member-badges {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
     /*
      * The agent tooltip is two lines (detail + updated time) joined by a
      * newline. Shoelace's tooltip body collapses whitespace by default, so
@@ -356,7 +482,7 @@ export class ScionChatMembers extends LitElement {
       height: 1.75rem;
       padding: 0 0.5rem;
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       background: var(--scion-surface, #ffffff);
       color: var(--scion-text, #1e293b);
       font-size: var(--chat-fs-sm);
@@ -387,7 +513,7 @@ export class ScionChatMembers extends LitElement {
       width: 8px;
       height: 8px;
       border-radius: 50%;
-      background: #3b82f6;
+      background: var(--scion-primary, #3b82f6);
       border: 2px solid var(--scion-bg, #1e293b);
       z-index: 1;
     }
@@ -406,7 +532,7 @@ export class ScionChatMembers extends LitElement {
       align-items: center;
       gap: 1.5px;
       background: var(--scion-surface, #ffffff);
-      border-radius: 6px;
+      border-radius: calc(var(--scion-radius) * 0.75);
       padding: 2px 3px;
       box-shadow: 0 0 0 1.5px var(--scion-surface, #ffffff);
     }
@@ -465,7 +591,7 @@ export class ScionChatMembers extends LitElement {
       z-index: 1000;
       background: var(--scion-surface, #ffffff);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
       min-width: 160px;
       padding: 0.25rem 0;
@@ -540,6 +666,45 @@ export class ScionChatMembers extends LitElement {
     // The search belongs to the bounded list it was typed over: a view
     // without one (a space) drops it, and so starts clean when it returns.
     if (changedProps.has('humansTruncated') && !this.humansTruncated) this.peopleQuery = '';
+    if (this._collapseRestoredFor !== this.currentUserId) {
+      this._collapseRestoredFor = this.currentUserId;
+      this.collapsedSections = loadCollapsedSections(this.currentUserId);
+    }
+  }
+
+  /** Fold or unfold a section and remember the choice. */
+  private toggleSection(section: MembersSection): void {
+    const next = new Set(this.collapsedSections);
+    if (next.has(section)) next.delete(section);
+    else next.add(section);
+    this.collapsedSections = next;
+    saveCollapsedSections(this.currentUserId, next);
+  }
+
+  /**
+   * The heading of a foldable section: a button showing the count, with an
+   * unread dot while folded so a folded section never hides new messages.
+   */
+  private renderSectionHeader(
+    section: MembersSection,
+    label: string,
+    unread: boolean
+  ): TemplateResult {
+    const collapsed = this.collapsedSections.has(section);
+    return html`<button
+      type="button"
+      class="section-label section-toggle"
+      data-section=${section}
+      aria-expanded=${collapsed ? 'false' : 'true'}
+      @click=${() => this.toggleSection(section)}
+    >
+      <sl-icon name="chevron-down" class="chevron ${collapsed ? 'collapsed' : ''}"></sl-icon>
+      <span>${label}</span>
+      ${collapsed && unread
+        ? html`<span class="section-unread-dot" aria-hidden="true"></span
+            ><span class="sr-only">, unread messages</span>`
+        : nothing}
+    </button>`;
   }
 
   override updated(changedProps: PropertyValues): void {
@@ -573,7 +738,10 @@ export class ScionChatMembers extends LitElement {
       const prevState = this._prevAgentStates.get(a.id);
 
       if (prevState !== undefined && prevState !== currentState) {
-        if (TERMINAL_STATUSES.has(this.resolveAgentStatus(a))) {
+        const lowerAct = (a.activity || '').toLowerCase();
+        const settledStatus =
+          a.phase === 'running' && lowerAct === 'idle' ? 'idle' : this.resolveAgentStatus(a);
+        if (TERMINAL_STATUSES.has(settledStatus)) {
           this.stopWobble(a.id);
         } else {
           this.startWobble(a.id);
@@ -777,7 +945,7 @@ export class ScionChatMembers extends LitElement {
 
   /** The people search box, shown while the people list is a bounded page. */
   private renderPeopleSearch(): TemplateResult | typeof nothing {
-    if (!this.humansTruncated) return nothing;
+    if (!this.humansTruncated || this.collapsedSections.has('people')) return nothing;
     return html`
       <div class="people-search">
         <input
@@ -814,7 +982,8 @@ export class ScionChatMembers extends LitElement {
   private renderHumans() {
     // Filter out the current user so they don't appear in their own
     // members sidebar.
-    let visible = this.humans.filter((m) => m.id !== this.currentUserId);
+    const others = this.humans.filter((m) => m.id !== this.currentUserId);
+    let visible = others;
 
     // Apply the people search (only offered for a bounded people list).
     const query = this.humansTruncated ? this.peopleQuery.trim().toLowerCase() : '';
@@ -838,23 +1007,35 @@ export class ScionChatMembers extends LitElement {
       return a.displayName.localeCompare(b.displayName);
     });
 
+    // Unread counts every other person, not just the search matches, so a
+    // folded section still signals messages from someone filtered out.
+    const unread = others.some((m) => this.unreadFromIds.includes(m.id));
+    // A folded heading hides the search box, so it counts everyone rather
+    // than the matches of a search the user can no longer see.
+    const collapsed = this.collapsedSections.has('people');
+    const count = collapsed ? others.length : sorted.length;
+    const header = this.renderSectionHeader('people', `People — ${count}`, unread);
+
     // The wrapper only groups the people part (it carries no styles), so it
-    // can be told apart from the agents part.
+    // can be told apart from the agents part. One template for both fold
+    // states keeps the heading button, and so its focus, across a toggle.
     return html`<div class="people-section">
-      <div class="section-label">People — ${sorted.length}</div>
-      ${sorted.length === 0
-        ? html`<div class="empty-note" role="status">
-            ${query ? (this.searching ? 'Searching…' : 'No matches') : 'No members'}
-          </div>`
-        : sorted.map((m) => this.renderHuman(m))}
-      ${query && this.searching && sorted.length > 0
-        ? html`<div class="empty-note" role="status">Searching…</div>`
-        : nothing}
-      ${this.humansTruncated && !query
-        ? html`<div class="empty-note">
-            Showing up to ${RECENT_USERS_LIMIT} people. Search to find others.
-          </div>`
-        : nothing}
+      ${header}
+      ${collapsed
+        ? nothing
+        : html`${sorted.length === 0
+            ? html`<div class="empty-note" role="status">
+                ${query ? (this.searching ? 'Searching…' : 'No matches') : 'No members'}
+              </div>`
+            : sorted.map((m) => this.renderHuman(m))}
+          ${query && this.searching && sorted.length > 0
+            ? html`<div class="empty-note" role="status">Searching…</div>`
+            : nothing}
+          ${this.humansTruncated && !query
+            ? html`<div class="empty-note">
+                Showing up to ${RECENT_USERS_LIMIT} people. Search to find others.
+              </div>`
+            : nothing}`}
     </div>`;
   }
 
@@ -921,16 +1102,23 @@ export class ScionChatMembers extends LitElement {
     const rest = defaultAgent ? agents.filter((a) => a !== defaultAgent) : agents;
     const sortedRest = this.sortAgents(rest);
 
+    const unread = agents.some((a) => this.unreadFromIds.includes(a.id));
+    const header = this.renderSectionHeader('agents', `Agents — ${agents.length}`, unread);
+
+    // One template for both fold states keeps the heading button, and so its
+    // focus, across a toggle; only the body is conditional.
     return html`
-      <div class="section-label">Agents — ${agents.length}</div>
-      ${agents.length === 0
-        ? html`<div class="empty-note">No agents</div>`
-        : html`
-            ${defaultAgent
-              ? this.renderDefaultAgentGroup(defaultAgent, sortedRest.length > 0)
-              : nothing}
-            ${sortedRest.map((a) => this.renderAgent(a))}
-          `}
+      ${header}
+      ${this.collapsedSections.has('agents')
+        ? nothing
+        : agents.length === 0
+          ? html`<div class="empty-note">No agents</div>`
+          : html`
+              ${defaultAgent
+                ? this.renderDefaultAgentGroup(defaultAgent, sortedRest.length > 0)
+                : nothing}
+              ${sortedRest.map((a) => this.renderAgent(a))}
+            `}
     `;
   }
 
@@ -966,16 +1154,33 @@ export class ScionChatMembers extends LitElement {
     // detail message is the same text the agent detail page shows, and
     // "Updated" is the last state change — matching the agent list's column,
     // not the `lastSeen` heartbeat.
+    const lowerActivity = a.activity ? a.activity.toLowerCase() : undefined;
+    const showActivity =
+      lowerActivity &&
+      (a.phase === 'running' || (a.phase === 'stopped' && isTerminalActivity(lowerActivity)));
+    const suspended = {
+      phase: a.phase,
+      activity: lowerActivity,
+      suspendReason: a.suspendReason,
+    };
+    const suspendedLabel = suspendedStatusLabel(suspended);
     const detailText =
       a.detailMessage ||
-      (a.activity ? stateLabel(a.activity.toLowerCase()) : '') ||
+      (showActivity ? stateLabel(lowerActivity) : '') ||
+      suspendedLabel ||
       a.phase ||
       'unknown';
+    const badgeStatus = this.resolveAgentStatus(a);
     const updated = a.lastActivityEvent ? this.formatRelativeTime(a.lastActivityEvent) : '';
     const updatedText = updated ? `Updated: ${updated}` : '';
-    const tooltipContent = updatedText ? `${detailText}\n${updatedText}` : detailText;
-
-    const badgeStatus = this.resolveAgentStatus(a);
+    const tooltipContent = [
+      detailText,
+      activityTooltip(badgeStatus),
+      suspendReasonHint(suspended),
+      updatedText,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const agentRow = html`
       <div
@@ -997,9 +1202,20 @@ export class ScionChatMembers extends LitElement {
         </div>
         <div class="member-info">
           <div class="member-name">${a.displayName}</div>
-          <scion-status-badge status=${badgeStatus} size="small"></scion-status-badge>
+          <div class="member-badges">
+            <scion-status-badge
+              status=${badgeStatus}
+              label=${suspendedLabel ?? ''}
+              size="small"
+            ></scion-status-badge>
+            <scion-deletion-badge
+              .deletion=${this.deletionLease.view({ deletion: a.deletion ?? null })}
+              size="small"
+              compact
+            ></scion-deletion-badge>
+          </div>
         </div>
-        ${a.canAttach !== true
+        ${a.canAttach !== true || this.deletionLease.isDeleting({ deletion: a.deletion ?? null })
           ? nothing
           : html`<a
               href=${terminalHref(a.id)}

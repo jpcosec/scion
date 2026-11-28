@@ -49,6 +49,7 @@ import {
 } from '../../../client/chat-list-cache.js';
 import { showConfirm } from '../confirm-dialog.js';
 import { showToast } from '../../../utils/toast.js';
+import { copyToClipboard } from '../../../utils/clipboard.js';
 import { formatInstantWithZone } from '../../../utils/time.js';
 import { touchMenuItemStyles } from '../touch-styles.js';
 import { TouchPrimaryController } from '../../../utils/input-modality.js';
@@ -64,8 +65,7 @@ import {
 } from './context-menu.js';
 import type { ActionSheetSelectDetail } from './chat-action-sheet.js';
 import { stateManager } from '../../../client/state.js';
-import { chatStarsLocalChanges, starredMessagesEnabled } from '../../../client/chat-stars.js';
-import { FEATURE_FLAGS_CHANGED_EVENT } from '../../../utils/feature-flags.js';
+import { chatStarsLocalChanges } from '../../../client/chat-stars.js';
 import {
   STARRED_RAIL_RECONCILE_MS,
   StarredRailController,
@@ -837,11 +837,11 @@ export class ScionChatSpaceRail extends LitElement {
 
     .space-header .unread-badge {
       background: var(--scion-primary, #3b82f6);
-      color: #fff;
+      color: var(--scion-primary-text, #ffffff);
       font-size: var(--chat-fs-2xs);
       font-weight: 700;
       padding: 0.0625rem 0.3125rem;
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       min-width: 1rem;
       text-align: center;
     }
@@ -852,7 +852,7 @@ export class ScionChatSpaceRail extends LitElement {
       font-size: var(--chat-fs-2xs);
       font-weight: 700;
       padding: 0.0625rem 0.3125rem;
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       min-width: 1rem;
       text-align: center;
     }
@@ -921,7 +921,7 @@ export class ScionChatSpaceRail extends LitElement {
     }
 
     .thread-item.selected {
-      background: var(--scion-primary-50, #eff6ff);
+      background: var(--scion-primary-tint, #eff6ff);
       font-weight: 600;
     }
 
@@ -1102,7 +1102,7 @@ export class ScionChatSpaceRail extends LitElement {
       z-index: 1000;
       background: var(--scion-surface, #ffffff);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
       min-width: 160px;
       padding: 0.25rem 0;
@@ -1211,7 +1211,7 @@ export class ScionChatSpaceRail extends LitElement {
     .filter-toggle {
       display: inline-flex;
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       overflow: hidden;
       flex: 1;
     }
@@ -1245,7 +1245,7 @@ export class ScionChatSpaceRail extends LitElement {
 
     .filter-toggle button.active {
       background: var(--scion-primary, #3b82f6);
-      color: white;
+      color: var(--scion-primary-text, #ffffff);
     }
 
     .filter-toggle button sl-icon {
@@ -1326,7 +1326,7 @@ export class ScionChatSpaceRail extends LitElement {
     .emoji-grid button {
       background: none;
       border: 1px solid transparent;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
       font-size: 1.25rem;
       line-height: 1;
       padding: 0.375rem;
@@ -1421,11 +1421,10 @@ export class ScionChatSpaceRail extends LitElement {
 
   override connectedCallback(): void {
     super.connectedCallback();
-    // Restore persisted filter/sort from localStorage. A stored Starred
-    // filter is ignored while the experiment is off.
+    // Restore persisted filter/sort from localStorage.
     const savedFilter = localStorage.getItem(RAIL_FILTER_STORAGE_KEY);
     if (savedFilter === 'unread') this.spaceFilter = 'unread';
-    if (savedFilter === 'starred' && starredMessagesEnabled()) this.spaceFilter = 'starred';
+    if (savedFilter === 'starred') this.spaceFilter = 'starred';
     this.starred.addEventListener('change', this.handleStarredChange);
     stateManager.addEventListener('chat-stars-updated', this.handleStarredInvalidate);
     stateManager.addEventListener('connected', this.handleStarredInvalidate);
@@ -1433,8 +1432,6 @@ export class ScionChatSpaceRail extends LitElement {
     // Returning to the tab refetches once (visibilitychange covers it; a
     // window focus listener as well would refetch twice).
     document.addEventListener('visibilitychange', this.handleStarredVisibility);
-    // A flag change re-runs syncStarredFilter (leaving Starred if it is off).
-    window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.handleFlagsChanged);
     if (this.spaceFilter === 'starred') this.startStarred();
     // Collapsed thread-groups are restored in willUpdate, not here — see its
     // doc comment (round-4 review, N7).
@@ -1634,7 +1631,6 @@ export class ScionChatSpaceRail extends LitElement {
     stateManager.removeEventListener('connected', this.handleStarredInvalidate);
     chatStarsLocalChanges.removeEventListener('changed', this.handleStarredInvalidate);
     document.removeEventListener('visibilitychange', this.handleStarredVisibility);
-    window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.handleFlagsChanged);
     this.stopStarred();
     if (this._pullAnnounceTimer) {
       clearTimeout(this._pullAnnounceTimer);
@@ -2176,8 +2172,8 @@ export class ScionChatSpaceRail extends LitElement {
       const rollupIsOlder = this._spacesStartedAt < pending.at;
       if (listIsOlder && rollupIsOlder) {
         // Both predate the change: apply it the normal way, row and badge.
-        if (pending.kind === 'read') this.markThreadRead(thread.id);
-        else this.markThreadUnread(thread.id);
+        if (pending.kind === 'read') this.markThreadRead(thread.id, projectId);
+        else this.markThreadUnread(thread.id, projectId);
       } else if (listIsOlder) {
         // The badge already reflects it; only the row is behind. Where
         // unread is not tracked there is no unread dot to restore, as in
@@ -3713,14 +3709,12 @@ export class ScionChatSpaceRail extends LitElement {
     this.groupContextMenuTarget = null;
   }
 
-  // _projectId is kept for the call site's symmetry with the other context-menu
-  // actions; markThreadRead finds the thread's space itself.
-  private async handleMarkRead(thread: ChatSpaceThread, _projectId: string): Promise<void> {
+  private async handleMarkRead(thread: ChatSpaceThread, projectId: string): Promise<void> {
     this.contextMenuTarget = null;
     // The server requires the watermark to move to a specific message. Without
     // an ID it rejects the request, and the dot comes back on the next reload.
     if (!thread.lastMessageId) {
-      this.markThreadRead(thread.id);
+      this.markThreadRead(thread.id, projectId);
       return;
     }
     try {
@@ -3737,10 +3731,42 @@ export class ScionChatSpaceRail extends LitElement {
       // uses. The badge arithmetic lives there and nowhere else: doing it
       // inline here is how "Mark as read" on an already-read thread came to
       // decrement the badge on every click (#1029).
-      this.markThreadRead(thread.id);
+      this.markThreadRead(thread.id, projectId);
     } catch {
       // Non-critical
     }
+  }
+
+  /** Lazily rebuilt `threadId -> projectId` index for `this.threadsBySpace`. */
+  private _threadProjectIndex = new Map<string, string>();
+  private _threadProjectIndexSource: Map<string, ChatSpaceThread[]> | null = null;
+
+  private getThreadProjectIndex(): Map<string, string> {
+    if (this._threadProjectIndexSource !== this.threadsBySpace) {
+      const index = new Map<string, string>();
+      for (const [projectId, threads] of this.threadsBySpace) {
+        for (const t of threads) {
+          index.set(t.id, projectId);
+        }
+      }
+      this._threadProjectIndex = index;
+      this._threadProjectIndexSource = this.threadsBySpace;
+    }
+    return this._threadProjectIndex;
+  }
+
+  /**
+   * Look up a loaded thread directly in `projectId` when the caller knows it,
+   * or via the `threadId -> projectId` index otherwise.
+   */
+  private findLoadedThread(
+    threadId: string,
+    projectId?: string
+  ): { projectId: string; thread: ChatSpaceThread } | null {
+    const resolvedProjectId = projectId ?? this.getThreadProjectIndex().get(threadId);
+    if (!resolvedProjectId) return null;
+    const thread = this.threadsBySpace.get(resolvedProjectId)?.find((t) => t.id === threadId);
+    return thread ? { projectId: resolvedProjectId, thread } : null;
   }
 
   /**
@@ -3753,15 +3779,15 @@ export class ScionChatSpaceRail extends LitElement {
    * thread only leaves it if it was in it: an already-read thread and a muted
    * one both take nothing off, or they would eat another thread's unread.
    */
-  markThreadRead(threadId: string): void {
-    for (const [projectId, threads] of this.threadsBySpace) {
-      const target = threads.find((t) => t.id === threadId);
-      if (!target || (!target.hasUnread && !target.hasUnreadMention)) continue;
-      this.updateThread(projectId, threadId, { hasUnread: false, hasUnreadMention: false });
-      if (!target.muted) this.adjustSpaceUnread(projectId, -1);
+  markThreadRead(threadId: string, projectId?: string): void {
+    const found = this.findLoadedThread(threadId, projectId);
+    if (found) {
+      if (!found.thread.hasUnread && !found.thread.hasUnreadMention) return;
+      this.updateThread(found.projectId, threadId, { hasUnread: false, hasUnreadMention: false });
+      if (!found.thread.muted) this.adjustSpaceUnread(found.projectId, -1);
       return;
     }
-    this.refreshRollupForUnloadedThread(threadId, 'read');
+    this.refreshRollupForUnloadedThread(threadId, 'read', projectId);
   }
 
   /**
@@ -3770,15 +3796,22 @@ export class ScionChatSpaceRail extends LitElement {
    * cannot be adjusted locally. While lists are loading, the change waits
    * for the one holding the thread (see `applyPendingReadState`); with none
    * loading, the rollup is refreshed from the server (reloads coalesce).
-   * With every list loaded, the thread is in no space the rail shows and
-   * there is nothing to fix.
+   * With the target space (or every space) already loaded, the thread is in
+   * no space the rail shows and there is nothing to fix.
    */
-  private refreshRollupForUnloadedThread(threadId: string, kind: 'read' | 'unread'): void {
-    for (const threads of this.threadsBySpace.values()) {
-      if (threads.some((t) => t.id === threadId)) return;
+  private refreshRollupForUnloadedThread(
+    threadId: string,
+    kind: 'read' | 'unread',
+    projectId?: string
+  ): void {
+    if (projectId !== undefined) {
+      if (this.threadsBySpace.has(projectId)) return;
+    } else if (this.spaces.every((s) => this.threadsBySpace.has(s.projectId))) {
+      return;
     }
-    if (this.spaces.every((s) => this.threadsBySpace.has(s.projectId))) return;
-    if (this.loadingThreads.size > 0) {
+    const waitingOnList =
+      projectId !== undefined ? this.loadingThreads.has(projectId) : this.loadingThreads.size > 0;
+    if (waitingOnList) {
       // The list holding it is probably on its way (the thread just opened);
       // apply the change when it lands instead of reloading the whole rail.
       this._pendingReadState.set(threadId, { kind, at: chatLoadClock() });
@@ -3807,7 +3840,7 @@ export class ScionChatSpaceRail extends LitElement {
    * render guard for an already-unread or empty thread, but this also
    * no-ops defensively for the same reasons handleMarkRead does.
    */
-  private async handleMarkUnread(thread: ChatSpaceThread, _projectId: string): Promise<void> {
+  private async handleMarkUnread(thread: ChatSpaceThread, projectId: string): Promise<void> {
     this.contextMenuTarget = null;
     if (thread.hasUnread || !thread.lastMessageId) return;
     try {
@@ -3816,7 +3849,7 @@ export class ScionChatSpaceRail extends LitElement {
         { method: 'POST' }
       );
       if (!res.ok) return;
-      this.markThreadUnread(thread.id);
+      this.markThreadUnread(thread.id, projectId);
       // Same-tab suppression must not wait on the SSE round trip: if this
       // thread is the one currently open, the page needs to know right now,
       // not once its own echo comes back.
@@ -3839,18 +3872,18 @@ export class ScionChatSpaceRail extends LitElement {
    * tabs reports the same change over the read-state SSE event (see
    * chat.ts's _handleOwnReadStateSSE).
    */
-  markThreadUnread(threadId: string): void {
-    for (const [projectId, threads] of this.threadsBySpace) {
-      const target = threads.find((t) => t.id === threadId);
-      if (!target || target.hasUnread) continue;
+  markThreadUnread(threadId: string, projectId?: string): void {
+    const found = this.findLoadedThread(threadId, projectId);
+    if (found) {
+      if (found.thread.hasUnread) return;
       // Where unread is not tracked the server reports no unread, and the
       // badge leaves the space out: a local dot would disagree with both.
-      if (!this.isUnreadTracked(projectId)) return;
-      this.updateThread(projectId, threadId, { hasUnread: true });
-      if (!target.muted) this.adjustSpaceUnread(projectId, 1);
+      if (!this.isUnreadTracked(found.projectId)) return;
+      this.updateThread(found.projectId, threadId, { hasUnread: true });
+      if (!found.thread.muted) this.adjustSpaceUnread(found.projectId, 1);
       return;
     }
-    this.refreshRollupForUnloadedThread(threadId, 'unread');
+    this.refreshRollupForUnloadedThread(threadId, 'unread', projectId);
   }
 
   /**
@@ -4028,10 +4061,9 @@ export class ScionChatSpaceRail extends LitElement {
     const messages = await this.fetchThreadMessages(thread.id);
     const markdown = this.formatThreadAsMarkdown(thread, messages);
 
-    try {
-      await navigator.clipboard.writeText(markdown);
+    if (await copyToClipboard(markdown)) {
       this.showExportToast('Copied to clipboard');
-    } catch {
+    } else {
       // Fallback: if clipboard fails, still offer the download
       this.showExportToast('Clipboard unavailable — use Download instead');
     }
@@ -4226,6 +4258,11 @@ export class ScionChatSpaceRail extends LitElement {
     this._createThreadGroupId = null;
   }
 
+  /** Update a cached thread's defaultAgent in place so subsequent rail selections carry the latest value. */
+  public updateThreadDefaultAgent(projectId: string, threadId: string, defaultAgent: string): void {
+    this.updateThread(projectId, threadId, { defaultAgent });
+  }
+
   private updateThread(
     projectId: string,
     threadId: string,
@@ -4384,16 +4421,14 @@ export class ScionChatSpaceRail extends LitElement {
             <sl-icon name="envelope" aria-hidden="true"></sl-icon>
             Unread
           </button>
-          ${starredMessagesEnabled()
-            ? html`<button
-                class=${this.spaceFilter === 'starred' ? 'active' : ''}
-                aria-pressed=${this.spaceFilter === 'starred' ? 'true' : 'false'}
-                @click=${() => this.setSpaceFilter('starred', true)}
-              >
-                <sl-icon name="star" aria-hidden="true"></sl-icon>
-                Starred
-              </button>`
-            : nothing}
+          <button
+            class=${this.spaceFilter === 'starred' ? 'active' : ''}
+            aria-pressed=${this.spaceFilter === 'starred' ? 'true' : 'false'}
+            @click=${() => this.setSpaceFilter('starred', true)}
+          >
+            <sl-icon name="star" aria-hidden="true"></sl-icon>
+            Starred
+          </button>
         </div>
         <sl-dropdown>
           <sl-icon-button
@@ -4440,12 +4475,11 @@ export class ScionChatSpaceRail extends LitElement {
    * Set the space filter. `fromUser` is a pick in the filter control: only
    * that is persisted to localStorage (the only thing the rail persists),
    * and the page is told (`rail-filter-change`) so it can apply or clear
-   * the starred-only center of an open conversation. A change the page or
-   * the experiment drives (a full-context permalink, a jump, the
-   * experiment turning off) leaves the stored preference alone.
+   * the starred-only center of an open conversation. A change the page
+   * drives (a full-context permalink, a jump) leaves the stored preference
+   * alone.
    */
   private setSpaceFilter(filter: RailFilter, fromUser = false): void {
-    if (filter === 'starred' && !starredMessagesEnabled()) filter = 'all';
     if (this.spaceFilter === filter) return;
     this.spaceFilter = filter;
     if (fromUser) {
@@ -4507,11 +4541,6 @@ export class ScionChatSpaceRail extends LitElement {
    * changed after it started applies to it.
    */
   private syncStarredFilter(changed: Map<string, unknown>): void {
-    // The experiment turned off in this browser: Starred is no longer offered.
-    if (this.spaceFilter === 'starred' && !starredMessagesEnabled()) {
-      this.setSpaceFilter('all');
-      return;
-    }
     if (changed.has('centerFilter') || changed.has('selectedKey')) {
       if (this.selectedKey && this.centerFilter === 'starred' && this.spaceFilter !== 'starred') {
         this.setSpaceFilter('starred');
@@ -4551,10 +4580,6 @@ export class ScionChatSpaceRail extends LitElement {
   /** A stars invalidation, a local star change, reconnect or focus: refetch. */
   private handleStarredInvalidate = (): void => {
     if (this.spaceFilter === 'starred') void this.starred.refresh();
-  };
-
-  private handleFlagsChanged = (): void => {
-    this.requestUpdate();
   };
 
   private handleStarredVisibility = (): void => {
@@ -5342,7 +5367,10 @@ export class ScionChatSpaceRail extends LitElement {
       <sl-dialog
         label="Set emoji for ${space.projectName}"
         open
-        @sl-after-hide=${() => this.closeEmojiPicker()}
+        @sl-after-hide=${(e: Event) => {
+          if (e.target !== e.currentTarget) return;
+          this.closeEmojiPicker();
+        }}
       >
         <div class="emoji-grid">
           ${ScionChatSpaceRail.EMOJI_LIST.map(

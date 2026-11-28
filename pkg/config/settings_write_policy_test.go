@@ -36,6 +36,8 @@ var notStoredKeys = []string{
 // globalOnlyKeys are rejected at the project layer only.
 var globalOnlyKeys = []string{
 	"server.auth.display_name", "server.auth.email", "server.auth.username",
+	"hub.brokerId", "hub.brokerToken", "hub.brokerNickname",
+	"use_host_credentials",
 }
 
 // writePolicySecret is the value every rejected write carries; no error
@@ -195,29 +197,39 @@ func TestValidateSettingWrite(t *testing.T) {
 		assertNotWritable(t, ValidateSettingWrite(key, false), key)
 		assert.NoError(t, ValidateSettingWrite(key, true), key)
 	}
-	// Writable keys, including ones that only look close to a rejected
-	// one, and hub_connections.* (left to UpdateSetting's internal callers).
+	// Writable project-scoped keys.
 	for _, key := range []string{
-		"active_profile", "hub.endpoint", "hub.brokerToken", "hub.brokerId",
-		"project_id", "hub.project_id", "hub.tokenx", "bucket", "server.authx",
-		"hub_connections.prod.endpoint",
+		"active_profile", "default_template", "hub.endpoint",
+		"project_id", "hub.project_id", "hub.tokenx",
 	} {
 		for _, global := range []bool{true, false} {
 			assert.NoError(t, ValidateSettingWrite(key, global), key)
 		}
 	}
+	// Unknown keys under denied roots are refused as unknown at both layers.
+	for _, key := range []string{
+		"server.broker.broker_id", "server.foo", "server.authx",
+		"bucket", "hub_connectionsx",
+	} {
+		for _, global := range []bool{true, false} {
+			assertUnknownKey(t, ValidateSettingWrite(key, global), key)
+		}
+	}
 }
 
-// TestValidateConfigSetKey checks that "config set" also rejects
-// hub_connections.*, which UpdateSetting itself accepts.
-func TestValidateConfigSetKey(t *testing.T) {
+// TestValidateSettingWrite_HubConnections checks that hub_connections and
+// every key under it are refused at every layer: no writer stores them
+// (ptone/scion#3493). A key that only starts with the same letters is not.
+func TestValidateSettingWrite_HubConnections(t *testing.T) {
 	for _, global := range []bool{true, false} {
-		assertNotWritable(t, ValidateConfigSetKey("hub_connections.prod.endpoint", global), "hub_connections.prod.endpoint")
-		assertNotWritable(t, ValidateConfigSetKey("hub.token", global), "hub.token")
-		assert.NoError(t, ValidateConfigSetKey("hub.endpoint", global))
+		for _, key := range []string{"hub_connections", "hub_connections.prod.endpoint", "hub_connections.prod", "hub_connections.prod.other"} {
+			assertNotWritable(t, ValidateSettingWrite(key, global), key)
+		}
+		assert.NotErrorIs(t, ValidateSettingWrite("hub_connectionsx", global), ErrSettingNotWritable)
+		assert.NoError(t, ValidateSettingWrite("hub.endpoint", global))
 	}
-	assertNotWritable(t, ValidateConfigSetKey("server.auth.email", false), "server.auth.email")
-	assert.NoError(t, ValidateConfigSetKey("server.auth.email", true))
+	assertNotWritable(t, ValidateSettingWrite("server.auth.email", false), "server.auth.email")
+	assert.NoError(t, ValidateSettingWrite("server.auth.email", true))
 }
 
 // unknownGlobalOnlyKeys are server.auth keys that no writer accepts. They
@@ -236,10 +248,9 @@ func assertUnknownKey(t *testing.T, err error, key string) {
 	assert.NotContains(t, err.Error(), writePolicySecret, key)
 }
 
-func TestValidateConfigSetKey_UnknownGlobalOnlyKeys(t *testing.T) {
+func TestValidateSettingWrite_UnknownGlobalOnlyKeys(t *testing.T) {
 	for _, key := range unknownGlobalOnlyKeys {
 		for _, global := range []bool{true, false} {
-			assertUnknownKey(t, ValidateConfigSetKey(key, global), key)
 			assertUnknownKey(t, ValidateSettingWrite(key, global), key)
 		}
 	}

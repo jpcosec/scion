@@ -84,7 +84,9 @@ run_script() {
     OUT="$(cd "${REPO_ROOT}" && env \
         -u CERT_EMAIL -u SKIP_TLS -u HEALTH_CHECK_INSECURE -u HUB_BASE_URL \
         -u DNS_ZONE_DESCRIPTION -u PROJECT_ID -u HUB_NAME -u BASE_DOMAIN \
-        -u HUB_DOMAIN -u CERT_DOMAIN -u ENABLE_GKE \
+        -u HUB_DOMAIN -u CERT_DOMAIN -u ENABLE_GKE -u IMAGE_REGISTRY \
+        -u SSH_USER \
+        USER=testop \
         PATH="${TESTS_DIR}/lib:${PATH}" \
         HUB_ENV_FILE="${STATE_DIR}/no-such-hub.env" \
         "${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}" \
@@ -244,6 +246,197 @@ test_full_unit_renders_values_verbatim() {
     assert_contains "$unit" $'\nExecStart=/opt/scion/bin/scion --global server start ' "custom SCION_BIN"
     assert_not_contains "$unit" "@" "no placeholder left"
     assert_not_contains "$unit" "##" "template notes dropped"
+}
+
+# --- gce-start-hub.sh --full image_registry (ptone/scion#7183) ---
+
+test_full_settings_default_image_registry() {
+    fresh_state
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}")
+    run_script gce-start-hub.sh --full
+    assert_eq 0 "$RC" "full deploy passes"
+    assert_contains "$(cat "${STUB_SCP_DIR}/scion-settings.yaml")" \
+        $'\nimage_registry: "localhost/scion"\n' "default image_registry is localhost/scion"
+}
+
+test_full_settings_image_registry_override() {
+    fresh_state
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}" IMAGE_REGISTRY=us-docker.pkg.dev/example/scion)
+    run_script gce-start-hub.sh --full
+    assert_eq 0 "$RC" "full deploy with IMAGE_REGISTRY passes"
+    assert_contains "$(cat "${STUB_SCP_DIR}/scion-settings.yaml")" \
+        $'\nimage_registry: "us-docker.pkg.dev/example/scion"\n' "IMAGE_REGISTRY is written"
+}
+
+test_full_rejects_unsafe_image_registry() {
+    fresh_state
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}" 'IMAGE_REGISTRY=bad"registry')
+    run_script gce-start-hub.sh --full
+    assert_eq 1 "$RC" "unsafe IMAGE_REGISTRY fails"
+    assert_contains "$OUT" "is not a registry path" "names the problem"
+    assert_not_contains "$CALLS" "compute scp" "stops before uploading"
+}
+
+# --- image_registry with ENABLE_GKE=true (ptone/scion#7183) ---
+
+test_full_gke_refuses_loopback_registry() {
+    fresh_state
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}" ENABLE_GKE=true)
+    run_script gce-start-hub.sh --full
+    assert_eq 1 "$RC" "ENABLE_GKE=true with the localhost/scion default fails"
+    assert_contains "$OUT" "is a loopback address on the VM. GKE nodes cannot pull from it." "names the problem"
+    assert_not_contains "$CALLS" "compute scp" "stops before uploading"
+
+    fresh_state
+    printf 'SCION_IMAGE_REGISTRY = "127.0.0.1:5000/scion"\r\n' > "${STATE_DIR}/hub.env"
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}" ENABLE_GKE=true IMAGE_REGISTRY=us-docker.pkg.dev/example/scion
+        "HUB_ENV_FILE=${STATE_DIR}/hub.env")
+    run_script gce-start-hub.sh --full
+    assert_eq 1 "$RC" "a loopback SCION_IMAGE_REGISTRY in hub.env wins over IMAGE_REGISTRY and fails"
+    assert_contains "$OUT" "'127.0.0.1:5000/scion' is a loopback address" "checks the hub.env value"
+    assert_not_contains "$CALLS" "compute scp" "stops before uploading (hub.env)"
+}
+
+test_full_gke_accepts_reachable_registry() {
+    fresh_state
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}" ENABLE_GKE=true IMAGE_REGISTRY=us-docker.pkg.dev/example/scion)
+    run_script gce-start-hub.sh --full
+    assert_eq 0 "$RC" "ENABLE_GKE=true with a reachable IMAGE_REGISTRY passes"
+    assert_contains "$(cat "${STUB_SCP_DIR}/scion-settings.yaml")" \
+        $'\nimage_registry: "us-docker.pkg.dev/example/scion"\n' "IMAGE_REGISTRY is written"
+    assert_not_contains "$OUT" "This script does not build them" "no local-store note for a remote registry"
+
+    fresh_state
+    printf 'SCION_IMAGE_REGISTRY=us-docker.pkg.dev/example/scion\n' > "${STATE_DIR}/hub.env"
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}" ENABLE_GKE=true "HUB_ENV_FILE=${STATE_DIR}/hub.env")
+    run_script gce-start-hub.sh --full
+    assert_eq 0 "$RC" "ENABLE_GKE=true with a reachable SCION_IMAGE_REGISTRY in hub.env passes"
+}
+
+test_full_local_registry_note() {
+    fresh_state
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}")
+    run_script gce-start-hub.sh --full
+    assert_eq 0 "$RC" "full deploy passes"
+    assert_contains "$OUT" "This script does not build them" "says the starter does not build agent images"
+}
+
+# registry_is_loopback (hub-config.sh) must give the same answer as deploy.sh's
+# _hybrid_registry_is_loopback (single-node-vm/hybrid-tier.sh) for every input.
+test_registry_loopback_matches_deploy_sh() {
+    local out
+    out="$(cd "${REPO_ROOT}" && PROJECT_ID=stub PATH="${TESTS_DIR}/lib:${PATH}" STUB_LOG=/dev/null bash -c '
+        source scripts/starter-hub/hub-config.sh
+        source scripts/single-node-vm/hybrid-tier.sh
+        for r in localhost/scion localhost:5000/scion localhost 127.0.0.1/scion 127.1.2.3:80/x \
+            0.0.0.0/scion "[::1]/scion" "[::1]:5000/scion" ::1 \
+            us-docker.pkg.dev/p/r ghcr.io/org localhost.example.com/x 10.0.0.1:5000/x \
+            "[2001:db8::1]:5000/x" my-localhost/x; do
+            registry_is_loopback "$r"; a=$?
+            _hybrid_registry_is_loopback "$r"; b=$?
+            echo "$r $a $b"
+        done' 2>&1)"
+    local n=0 reg mine theirs
+    while read -r reg mine theirs; do
+        n=$((n + 1))
+        assert_eq "$theirs" "$mine" "registry_is_loopback(${reg}) agrees with _hybrid_registry_is_loopback"
+    done <<< "$out"
+    assert_eq 15 "$n" "all inputs compared"
+    assert_contains "$out" "localhost:5000/scion 0 0" "localhost with a port is loopback"
+    assert_contains "$out" "us-docker.pkg.dev/p/r 1 1" "a remote registry is not loopback"
+}
+
+# --- gce-demo-preflight.sh image registry branches (ptone/scion#7183) ---
+
+# preflight_registry ENV_FILE_CONTENT [VAR=value...] -- runs the preflight
+# with a hub env file holding ENV_FILE_CONTENT; sets PLAIN (OUT without
+# colour codes). Other preflight checks may fail under the stubs; the tests
+# judge only the image registry lines.
+preflight_registry() {
+    local content="$1"
+    shift
+    fresh_state
+    printf '%s' "$content" > "${STATE_DIR}/hub.env"
+    EXTRA_ENV=("HUB_ENV_FILE=${STATE_DIR}/hub.env" "$@")
+    run_script gce-demo-preflight.sh
+    PLAIN="$(printf '%s' "$OUT" | sed 's/\x1b\[[0-9;]*m//g')"
+}
+
+test_preflight_registry_unset_passes() {
+    preflight_registry $'SCION_LOG_LEVEL=info\n'
+    assert_contains "$PLAIN" "[PASS] SCION_IMAGE_REGISTRY not set; settings.yaml uses image_registry localhost/scion" "unset passes"
+    assert_contains "$PLAIN" "[WARN] The starter scripts do not build agent images" "warns that images are not built"
+    assert_not_contains "$PLAIN" "[FAIL] SCION_IMAGE_REGISTRY" "no registry failure"
+}
+
+test_preflight_registry_real_value_passes() {
+    preflight_registry $'SCION_IMAGE_REGISTRY=us-docker.pkg.dev/acme/scion\n'
+    assert_contains "$PLAIN" "[PASS] SCION_IMAGE_REGISTRY"$'\n' "a real value passes"
+    assert_not_contains "$PLAIN" "do not build agent images" "no build warning for a set registry"
+}
+
+test_preflight_registry_placeholder_fails() {
+    preflight_registry $'SCION_IMAGE_REGISTRY=your-registry.example.com/your-project/your-repo\n'
+    assert_eq 1 "$RC" "a placeholder fails the preflight"
+    assert_contains "$PLAIN" "[FAIL] SCION_IMAGE_REGISTRY is still a placeholder" "placeholder fails"
+}
+
+test_preflight_registry_invalid_image_registry_fails() {
+    preflight_registry $'SCION_LOG_LEVEL=info\n' 'IMAGE_REGISTRY=bad registry'
+    assert_eq 1 "$RC" "an invalid IMAGE_REGISTRY fails the preflight"
+    assert_contains "$PLAIN" "[FAIL] IMAGE_REGISTRY 'bad registry' is not a registry path" "names the bad value"
+    assert_not_contains "$PLAIN" "SCION_IMAGE_REGISTRY not set" "invalid IMAGE_REGISTRY is reported once (no pass line)"
+
+    # With GKE, an invalid IMAGE_REGISTRY that looks like loopback gives only the
+    # path failure, not a second (loopback) failure.
+    preflight_registry $'SCION_LOG_LEVEL=info\n' ENABLE_GKE=true 'IMAGE_REGISTRY=localhost/bad reg'
+    assert_eq 1 "$RC" "an invalid IMAGE_REGISTRY fails the preflight with GKE"
+    assert_contains "$PLAIN" "[FAIL] IMAGE_REGISTRY 'localhost/bad reg' is not a registry path" "names the bad value with GKE"
+    assert_not_contains "$PLAIN" "is a loopback address" "invalid IMAGE_REGISTRY is reported once (no loopback failure)"
+    assert_not_contains "$PLAIN" "SCION_IMAGE_REGISTRY not set" "invalid IMAGE_REGISTRY is reported once with GKE (no pass line)"
+}
+
+test_preflight_registry_gke_refuses_loopback() {
+    preflight_registry $'SCION_LOG_LEVEL=info\n' ENABLE_GKE=true
+    assert_eq 1 "$RC" "ENABLE_GKE=true with the default fails the preflight"
+    assert_contains "$PLAIN" "[FAIL] ENABLE_GKE=true, but the image registry localhost/scion is a loopback address" "default refused"
+
+    preflight_registry $'SCION_IMAGE_REGISTRY=localhost:5000/scion\n' ENABLE_GKE=true
+    assert_contains "$PLAIN" "[FAIL] ENABLE_GKE=true, but SCION_IMAGE_REGISTRY localhost:5000/scion is a loopback address" "hub.env loopback refused"
+
+    preflight_registry $'SCION_IMAGE_REGISTRY=us-docker.pkg.dev/acme/scion\n' ENABLE_GKE=true
+    assert_contains "$PLAIN" "[PASS] SCION_IMAGE_REGISTRY"$'\n' "hub.env reachable registry passes with GKE"
+
+    preflight_registry $'SCION_LOG_LEVEL=info\n' ENABLE_GKE=true IMAGE_REGISTRY=us-docker.pkg.dev/acme/scion
+    assert_contains "$PLAIN" "[PASS] SCION_IMAGE_REGISTRY not set; settings.yaml uses image_registry us-docker.pkg.dev/acme/scion" "reachable IMAGE_REGISTRY passes with GKE"
+}
+
+# The preflight reads hub.env as --full and systemd do (hub_env_value): a
+# spaced assignment counts and the last assignment wins, so both agree.
+test_preflight_registry_reads_hub_env_like_full() {
+    local gke=(ENABLE_GKE=true IMAGE_REGISTRY=us-docker.pkg.dev/acme/scion)
+
+    preflight_registry $'SCION_IMAGE_REGISTRY = localhost:5000/scion\n' "${gke[@]}"
+    assert_contains "$PLAIN" "[FAIL] ENABLE_GKE=true, but SCION_IMAGE_REGISTRY localhost:5000/scion is a loopback address" "spaced key is read"
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}" "${gke[@]}" "HUB_ENV_FILE=${STATE_DIR}/hub.env")
+    run_script gce-start-hub.sh --full
+    assert_eq 1 "$RC" "--full also refuses the spaced key"
+
+    preflight_registry $'SCION_IMAGE_REGISTRY=us-docker.pkg.dev/acme/first\nSCION_IMAGE_REGISTRY=localhost/scion\n' "${gke[@]}"
+    assert_contains "$PLAIN" "[FAIL] ENABLE_GKE=true, but SCION_IMAGE_REGISTRY localhost/scion is a loopback address" "last assignment wins (loopback last)"
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}" "${gke[@]}" "HUB_ENV_FILE=${STATE_DIR}/hub.env")
+    run_script gce-start-hub.sh --full
+    assert_eq 1 "$RC" "--full also refuses when the loopback value is last"
+
+    preflight_registry $'SCION_IMAGE_REGISTRY=localhost/scion\nSCION_IMAGE_REGISTRY=us-docker.pkg.dev/acme/last\n' "${gke[@]}"
+    assert_contains "$PLAIN" "[PASS] SCION_IMAGE_REGISTRY"$'\n' "last assignment wins (reachable last)"
+    assert_not_contains "$PLAIN" "[FAIL] ENABLE_GKE=true" "no GKE refusal when the reachable value is last"
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}" "${gke[@]}" "HUB_ENV_FILE=${STATE_DIR}/hub.env")
+    run_script gce-start-hub.sh --full
+    assert_eq 0 "$RC" "--full also accepts when the reachable value is last"
+
+    preflight_registry $'SCION_IMAGE_REGISTRY=us-docker.pkg.dev/acme/scion\n' 'IMAGE_REGISTRY=bad registry'
+    assert_contains "$PLAIN" "[FAIL] IMAGE_REGISTRY 'bad registry' is not a registry path" "IMAGE_REGISTRY is checked even when hub.env sets a registry"
 }
 
 test_full_no_tls_needs_https_base_url() {
@@ -1122,6 +1315,842 @@ test_tls_certs_installs_rotation_on_existing_and_new_certs() {
     assert_contains "$ssh" "sudo bash /tmp/fix-tls-rotation.stub/fix-tls-rotation.sh --domain" "runs it on the VM"
     assert_contains "$ssh" "rm -rf /tmp/fix-tls-rotation.stub" "removes the dir"
     assert_not_contains "$ssh" "RENEWED_DOMAINS%%" "no inline deploy hook"
+}
+
+# --- merge-settings.py and gce-start-hub.sh --full settings placement (#3422) ---
+
+test_merge_settings_helper() {
+    local out rc
+    out="$(bash "${TESTS_DIR}/test-merge-settings.sh" 2>&1)"
+    rc=$?
+    assert_eq 0 "$rc" "test-merge-settings.sh passes (${out})"
+}
+
+settings_mode() {
+    python3 -c 'import os, sys; print(f"{os.stat(sys.argv[1]).st_mode & 0o777:04o}")' "$1"
+}
+
+settings_tmp_count() {
+    find "${VM_TMP}" "${VM_SCION}" -maxdepth 1 \
+        \( -name 'scion-settings.yaml' -o -name 'scion-merge-settings.py' -o -name 'settings.yaml.??????' -o -name '.settings.yaml.*' \) \
+        2>/dev/null | wc -l | tr -d ' '
+}
+
+settings_setup_vm() {
+    fresh_state
+    VM_DIR="${STATE_DIR}/vm"
+    VM_TMP="${VM_DIR}/tmp"
+    VM_SCION="${VM_DIR}/home/scion/.scion"
+    VM_BIN="${STATE_DIR}/vm-bin"
+    mkdir -p "${VM_TMP}" "${VM_DIR}/home/scion" "${VM_BIN}"
+    # shellcheck disable=SC2016 # the stub's own code, expanded when it runs
+    cat > "${VM_BIN}/sudo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+    chown) exit 0 ;;
+    apt-get) exit 0 ;;
+    install)
+        shift
+        args=()
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -o|-g) shift 2 ;;
+                *) args+=("$1"); shift ;;
+            esac
+        done
+        exec install "${args[@]}"
+        ;;
+    *) exec "$@" ;;
+esac
+EOF
+    chmod +x "${VM_BIN}/sudo"
+}
+
+settings_run_remote_placement() {
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}")
+    run_script gce-start-hub.sh --full "$@"
+    assert_eq 0 "$RC" "gce-start-hub.sh --full $* succeeds"
+    if [[ -f "${STUB_SCP_DIR}/scion-merge-settings.py" ]]; then pass; else fail "scion-merge-settings.py uploaded"; fi
+    if bash -n "${STUB_SSH_LOG}"; then pass; else fail "remote SSH script is valid bash syntax"; fi
+
+    cp "${STUB_SCP_DIR}/scion-settings.yaml" "${VM_TMP}/scion-settings.yaml"
+    chmod 0644 "${VM_TMP}/scion-settings.yaml"
+    cp "${STUB_SCP_DIR}/scion-merge-settings.py" "${VM_TMP}/scion-merge-settings.py"
+
+    python3 - "${STUB_SSH_LOG}" "${STATE_DIR}/remote-placement.sh" "${VM_DIR}" "${VM_TMP}" <<'PY'
+import pathlib, sys
+ssh_log, out_path, vm_dir, vm_tmp = sys.argv[1:5]
+text = pathlib.Path(ssh_log).read_text(encoding="utf-8")
+text = text.split("# Ensure all build/runtime dependencies are present")[0]
+text = text.replace("/home/scion", vm_dir + "/home/scion")
+text = text.replace("/tmp/hub.env", vm_tmp + "/hub.env")
+text = text.replace("/tmp/scion-", vm_tmp + "/scion-")
+pathlib.Path(out_path).write_text(text + "\n", encoding="utf-8")
+PY
+    if bash -n "${STATE_DIR}/remote-placement.sh"; then pass; else fail "extracted placement snippet is valid bash"; fi
+
+    PLACE_OUT="$(PATH="${VM_BIN}:${PATH}" bash "${STATE_DIR}/remote-placement.sh" 2>&1)"
+    PLACE_RC=$?
+}
+
+test_full_settings_remote_placement() {
+    # 1. Fresh instance: installed 0600, uploaded temp files cleaned up.
+    settings_setup_vm
+    settings_run_remote_placement
+    assert_eq 0 "$PLACE_RC" "fresh placement succeeds (${PLACE_OUT})"
+    assert_eq "0600" "$(settings_mode "${VM_SCION}/settings.yaml")" "fresh settings.yaml is 0600"
+    assert_eq "0" "$(settings_tmp_count)" "uploaded temp files removed after fresh install"
+
+    # 2. Update with existing 0644 settings.yaml: merges operator sections and tightens to 0600.
+    mkdir -p "${VM_SCION}"
+    cat > "${VM_SCION}/settings.yaml" <<'EOF'
+active_profile: remote
+server:
+  mode: production
+  message_broker:
+    enabled: true
+    backend: nats
+  plugins:
+    broker:
+      telegram:
+        db_path: /srv/tg.db
+EOF
+    chmod 0644 "${VM_SCION}/settings.yaml"
+    : > "${STUB_LOG}"
+    : > "${STUB_SSH_LOG}"
+    settings_run_remote_placement
+    assert_eq 0 "$PLACE_RC" "merge placement succeeds (${PLACE_OUT})"
+    assert_eq "0600" "$(settings_mode "${VM_SCION}/settings.yaml")" "merged settings.yaml is 0600"
+    assert_contains "$(cat "${VM_SCION}/settings.yaml")" "db_path: /srv/tg.db" "operator server.plugins survives --full"
+    assert_contains "$(cat "${VM_SCION}/settings.yaml")" "backend: nats" "operator message_broker survives --full"
+    assert_contains "$(cat "${VM_SCION}/settings.yaml")" "active_profile: local" "generated active_profile wins"
+    assert_eq "0" "$(settings_tmp_count)" "uploaded and merged temp files removed after merge"
+
+    # 3. Broken YAML in existing settings.yaml: non-zero exit, warning, existing untouched.
+    settings_setup_vm
+    mkdir -p "${VM_SCION}"
+    printf 'broken: [unclosed\n' > "${VM_SCION}/settings.yaml"
+    chmod 0600 "${VM_SCION}/settings.yaml"
+    cp "${VM_SCION}/settings.yaml" "${STATE_DIR}/before-broken.yaml"
+    settings_run_remote_placement
+    assert_ne 0 "$PLACE_RC" "failed merge exits non-zero"
+    assert_contains "$PLACE_OUT" "WARNING: settings.yaml NOT updated (merge failed:" "prints merge-failed warning"
+    if cmp -s "${STATE_DIR}/before-broken.yaml" "${VM_SCION}/settings.yaml"; then
+        pass
+    else
+        fail "existing settings.yaml must stay byte-identical on merge failure"
+    fi
+    assert_eq "0" "$(settings_tmp_count)" "temp files removed on merge failure"
+
+    # 4. Missing python3-yaml after apt: non-zero exit, warning, existing untouched.
+    settings_setup_vm
+    mkdir -p "${VM_SCION}"
+    printf 'active_profile: remote\n' > "${VM_SCION}/settings.yaml"
+    chmod 0600 "${VM_SCION}/settings.yaml"
+    cp "${VM_SCION}/settings.yaml" "${STATE_DIR}/before-noyaml.yaml"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "${VM_BIN}/python3"
+    chmod +x "${VM_BIN}/python3"
+    settings_run_remote_placement
+    rm -f "${VM_BIN}/python3"
+    assert_ne 0 "$PLACE_RC" "missing python3-yaml exits non-zero"
+    assert_contains "$PLACE_OUT" "WARNING: settings.yaml NOT updated (merge failed: python3-yaml" "names missing python3-yaml"
+    if cmp -s "${STATE_DIR}/before-noyaml.yaml" "${VM_SCION}/settings.yaml"; then
+        pass
+    else
+        fail "existing settings.yaml must stay byte-identical when PyYAML is missing"
+    fi
+    assert_eq "0" "$(settings_tmp_count)" "temp files removed when PyYAML is missing"
+
+    # 5. --reset-db backs up existing settings.yaml (0600, timestamped) and writes fresh 0600 file.
+    settings_setup_vm
+    mkdir -p "${VM_SCION}"
+    printf 'plugins:\n  keep_in_backup: true\n' > "${VM_SCION}/settings.yaml"
+    chmod 0644 "${VM_SCION}/settings.yaml"
+    settings_run_remote_placement --reset-db
+    assert_eq 0 "$PLACE_RC" "--reset-db placement succeeds (${PLACE_OUT})"
+    assert_eq "0600" "$(settings_mode "${VM_SCION}/settings.yaml")" "--reset-db settings.yaml is 0600"
+    assert_not_contains "$(cat "${VM_SCION}/settings.yaml")" "keep_in_backup" "--reset-db writes fresh settings.yaml"
+    local backups=("${VM_SCION}"/settings.yaml.bak.*)
+    assert_eq 1 "${#backups[@]}" "--reset-db writes one timestamped backup"
+    assert_eq "0600" "$(settings_mode "${backups[0]}")" "--reset-db backup is 0600"
+    assert_contains "$(cat "${backups[0]}")" "keep_in_backup: true" "--reset-db backup holds prior content"
+    assert_eq "0" "$(settings_tmp_count)" "temp files removed after --reset-db"
+}
+
+# --- Starter VM google-sudoers hardening (#7179) ---
+
+test_provision_sets_block_project_ssh_keys() {
+    fresh_state
+    EXTRA_ENV=(STUB_INSTANCE_MISSING=1 MACHINE_TYPE=e2-standard-4)
+    run_script gce-demo-provision.sh
+    EXTRA_ENV=()
+    assert_eq 0 "$RC" "gce-demo-provision.sh succeeds (${OUT})"
+    assert_contains "$CALLS" "compute instances create scion-demo" "creates the VM"
+    assert_contains "$CALLS" "--metadata=block-project-ssh-keys=TRUE" "sets block-project-ssh-keys=TRUE on VM create"
+}
+
+test_cloud_init_uses_posix_redirections() {
+    local ci="${STARTER_DIR}/gce-demo-cloud-init.yaml"
+    local content
+    content="$(cat "${ci}")"
+    assert_not_contains "$content" "&>/dev/null" "cloud-init runcmd must not use bash-only &>/dev/null redirection"
+    assert_contains "$content" "id scion >/dev/null 2>&1 || useradd -m -s /bin/bash scion" "cloud-init uses POSIX redirection for id scion"
+    assert_contains "$content" "getent group docker >/dev/null 2>&1 && usermod -aG docker scion" "cloud-init uses POSIX redirection for docker group"
+}
+
+test_setup_repo_refuses_ssh_user_scion() {
+    fresh_state
+    EXTRA_ENV=(USER=scion)
+    run_script gce-demo-setup-repo.sh
+    EXTRA_ENV=()
+    assert_ne 0 "$RC" "refuses when local USER is scion and SSH_USER is unset"
+    assert_contains "$OUT" "collides with the hub service user" "explains SSH user collision"
+    assert_not_contains "$CALLS" "compute ssh" "does not invoke gcloud compute ssh when USER=scion"
+
+    fresh_state
+    EXTRA_ENV=(USER=testop SSH_USER=scion)
+    run_script gce-demo-setup-repo.sh
+    EXTRA_ENV=()
+    assert_ne 0 "$RC" "refuses when SSH_USER=scion"
+    assert_not_contains "$CALLS" "compute ssh" "does not invoke gcloud compute ssh when SSH_USER=scion"
+
+    fresh_state
+    EXTRA_ENV=(USER=scion SSH_USER=operator)
+    run_script gce-demo-setup-repo.sh
+    EXTRA_ENV=()
+    assert_eq 0 "$RC" "succeeds when SSH_USER overrides local USER=scion (${OUT})"
+    assert_contains "$CALLS" "compute ssh operator@scion-demo" "targets explicit SSH_USER@INSTANCE_NAME"
+}
+
+test_setup_repo_refuses_scion_in_google_sudoers() {
+    fresh_state
+    run_script gce-demo-setup-repo.sh
+    assert_eq 0 "$RC" "gce-demo-setup-repo.sh succeeds against stub gcloud (${OUT})"
+
+    # Extract the user-setup remote command (the block from "if ! id scion" through the docker check).
+    local remote_cmd
+    remote_cmd="$(sed -n '/if ! id scion/,/skipping/p' "${STUB_SSH_LOG}")"
+    # Close the trailing "fi" after the skipping line.
+    remote_cmd="${remote_cmd}
+        fi"
+    assert_contains "$remote_cmd" "google-sudoers" "setup-repo remote script checks google-sudoers"
+    assert_not_contains "$remote_cmd" "&>/dev/null" "setup-repo remote script uses POSIX redirections"
+
+    local fake_bin="${STATE_DIR}/fake-bin"
+    mkdir -p "${fake_bin}"
+    cat > "${fake_bin}/sudo" <<'EOF'
+#!/bin/sh
+echo "sudo $*" >> "${FAKE_SUDO_LOG}"
+exit 0
+EOF
+    cat > "${fake_bin}/getent" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    cat > "${fake_bin}/id" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-nG" ]; then
+    printf '%s\n' "${FAKE_ID_GROUPS:-}"
+    exit 0
+fi
+[ "${FAKE_ID_EXISTS:-1}" = "1" ]
+EOF
+    chmod +x "${fake_bin}/sudo" "${fake_bin}/getent" "${fake_bin}/id"
+
+    local out rc
+    # Case 1: scion exists and is in google-sudoers -> refuses (exit 1).
+    : > "${STATE_DIR}/sudo.log"
+    out="$(PATH="${fake_bin}:${PATH}" FAKE_SUDO_LOG="${STATE_DIR}/sudo.log" \
+        FAKE_ID_EXISTS=1 FAKE_ID_GROUPS="scion docker google-sudoers" \
+        /bin/sh -c "${remote_cmd}" 2>&1)"
+    rc=$?
+    assert_ne 0 "$rc" "refuses when scion is in google-sudoers"
+    assert_contains "$out" "google-sudoers" "error mentions google-sudoers"
+    assert_contains "$out" "gpasswd -d scion google-sudoers" "error gives remediation command"
+
+    # Case 2: scion exists and is NOT in google-sudoers -> succeeds (exit 0).
+    : > "${STATE_DIR}/sudo.log"
+    out="$(PATH="${fake_bin}:${PATH}" FAKE_SUDO_LOG="${STATE_DIR}/sudo.log" \
+        FAKE_ID_EXISTS=1 FAKE_ID_GROUPS="scion docker" \
+        /bin/sh -c "${remote_cmd}" 2>&1)"
+    rc=$?
+    assert_eq 0 "$rc" "passes when scion is not in google-sudoers (${out})"
+
+    # Case 3: scion does not exist yet -> creates scion user and succeeds.
+    : > "${STATE_DIR}/sudo.log"
+    out="$(PATH="${fake_bin}:${PATH}" FAKE_SUDO_LOG="${STATE_DIR}/sudo.log" \
+        FAKE_ID_EXISTS=0 FAKE_ID_GROUPS="scion" \
+        /bin/sh -c "${remote_cmd}" 2>&1)"
+    rc=$?
+    assert_eq 0 "$rc" "creates scion user when missing (${out})"
+    assert_contains "$(cat "${STATE_DIR}/sudo.log")" "sudo useradd -m -s /bin/bash scion" "runs useradd when scion is missing"
+}
+
+# --- scion-install-rebuild.sh source validation & sudoers wiring (ptone/scion#6155) ---
+
+test_full_installs_rebuild_wrapper_and_sudoers() {
+    fresh_state
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}")
+    run_script gce-start-hub.sh --full
+    assert_eq 0 "$RC" "full deploy passes"
+
+    if [[ -f "${STUB_SCP_DIR}/scion-install-rebuild.sh" ]]; then
+        pass
+    else
+        fail "scion-install-rebuild.sh uploaded via scp"
+    fi
+    if bash -n "${STARTER_DIR}/scion-install-rebuild.sh"; then
+        pass
+    else
+        fail "scion-install-rebuild.sh is valid bash syntax"
+    fi
+
+    local ssh_cmd
+    ssh_cmd="$(cat "${STUB_SSH_LOG}")"
+    assert_contains "$ssh_cmd" "sudo install -d -m 0755 -o root -g root /usr/local/libexec/scion" \
+        "creates root-owned /usr/local/libexec/scion"
+    # shellcheck disable=SC2016 # literal remote command text captured by ssh stub
+    assert_contains "$ssh_cmd" 'sudo install -m 0755 -o root -g root /tmp/scion-install-rebuild.sh "$REBUILD_HELPER"' \
+        "installs root-owned rebuild helper"
+    assert_contains "$ssh_cmd" 'scion ALL=(root) NOPASSWD: /usr/local/libexec/scion/scion-install-rebuild.sh ""' \
+        "sudoers grants only the rebuild helper with no arguments"
+    assert_not_contains "$ssh_cmd" "NOPASSWD: /usr/bin/install -m 755 /home/scion/scion/scion.rebuild" \
+        "sudoers no longer grants raw /usr/bin/install on user-controlled path"
+    assert_contains "$(cat "${STUB_SCP_DIR}/scion-hub.service")" $'\nUser=scion\n' \
+        "hub unit runs as User=scion"
+}
+
+test_install_rebuild_wrapper_validation() {
+    fresh_state
+    local helper="${STARTER_DIR}/scion-install-rebuild.sh"
+    local work="${STATE_DIR}/rebuild"
+    local src="${work}/scion.rebuild"
+    local dest_dir="${work}/bin"
+    local dest="${dest_dir}/scion"
+    local me
+    me="$(id -un)"
+    mkdir -p "${work}" "${dest_dir}"
+
+    # 1. Valid regular file owned by expected user installs atomically with 0755.
+    printf 'old-binary\n' > "${dest}"
+    printf 'new-binary\n' > "${src}"
+    chmod 0644 "${src}"
+    local out rc
+    out="$(SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" SCION_REBUILD_OWNER="${me}" \
+        bash "${helper}" 2>&1)"
+    rc=$?
+    assert_eq 0 "$rc" "valid regular file installs (${out})"
+    assert_eq "new-binary" "$(cat "${dest}")" "destination holds installed content"
+    assert_eq "755" "$(stat -c '%a' "${dest}")" "installed binary is mode 755"
+    assert_eq "" "$(find "${dest_dir}" -name '.scion.rebuild.*')" "no leftover temp files"
+
+    # 2. Symlink to a valid regular file is rejected; destination stays untouched.
+    printf 'real-target\n' > "${work}/real-target"
+    rm -f "${src}"
+    ln -s "${work}/real-target" "${src}"
+    out="$(SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" SCION_REBUILD_OWNER="${me}" \
+        bash "${helper}" 2>&1)"
+    rc=$?
+    assert_ne 0 "$rc" "symlink source is rejected"
+    assert_contains "$out" "must not be a symlink" "symlink error names the reason"
+    assert_eq "new-binary" "$(cat "${dest}")" "destination unchanged after symlink rejection"
+
+    # 3. Directory source is rejected; destination stays untouched.
+    rm -f "${src}"
+    mkdir -p "${src}"
+    out="$(SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" SCION_REBUILD_OWNER="${me}" \
+        bash "${helper}" 2>&1)"
+    rc=$?
+    assert_ne 0 "$rc" "directory source is rejected"
+    assert_contains "$out" "must be a regular file" "directory error names the reason"
+    assert_eq "new-binary" "$(cat "${dest}")" "destination unchanged after directory rejection"
+    rmdir "${src}"
+
+    # 4. FIFO (named pipe) source is rejected without hanging; destination stays untouched.
+    mkfifo "${src}"
+    out="$(SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" SCION_REBUILD_OWNER="${me}" \
+        bash "${helper}" 2>&1)"
+    rc=$?
+    assert_ne 0 "$rc" "FIFO source is rejected"
+    assert_contains "$out" "must be a regular file" "FIFO error names the reason"
+    assert_eq "new-binary" "$(cat "${dest}")" "destination unchanged after FIFO rejection"
+    rm -f "${src}"
+
+    # 5. Source file owned by a different user is rejected.
+    printf 'other-owner\n' > "${src}"
+    local wrong_owner="root"
+    if [[ "$(id -u)" -eq 0 ]]; then
+        wrong_owner="nobody"
+    fi
+    out="$(SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" SCION_REBUILD_OWNER="${wrong_owner}" \
+        bash "${helper}" 2>&1)"
+    rc=$?
+    assert_ne 0 "$rc" "source owned by unexpected user is rejected"
+    assert_contains "$out" "must be owned by ${wrong_owner}" "owner mismatch error names expected owner"
+    assert_eq "new-binary" "$(cat "${dest}")" "destination unchanged after owner mismatch"
+
+    # 6. Missing source file is rejected cleanly.
+    rm -f "${src}"
+    out="$(SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" SCION_REBUILD_OWNER="${me}" \
+        bash "${helper}" 2>&1)"
+    rc=$?
+    assert_ne 0 "$rc" "missing source is rejected"
+    assert_contains "$out" "source file not found" "missing file error names the reason"
+    assert_eq "new-binary" "$(cat "${dest}")" "destination unchanged after missing source"
+
+    # 7. Unexpected CLI arguments are rejected.
+    printf 'new-binary-2\n' > "${src}"
+    out="$(SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" SCION_REBUILD_OWNER="${me}" \
+        bash "${helper}" /etc/passwd 2>&1)"
+    rc=$?
+    assert_ne 0 "$rc" "unexpected CLI arguments are rejected"
+    assert_contains "$out" "unexpected arguments" "argument error names the reason"
+    assert_eq "new-binary" "$(cat "${dest}")" "destination unchanged after argument rejection"
+
+    # 8. Malicious shutil.py / tempfile.py in caller's cwd are never imported.
+    local evil_cwd="${work}/evil-cwd"
+    local pwned="${work}/pwned"
+    mkdir -p "${evil_cwd}"
+    cat > "${evil_cwd}/shutil.py" <<EOF
+with open("${pwned}", "w") as f:
+    f.write("shutil-hijacked\\n")
+raise RuntimeError("shutil.py from cwd was imported")
+EOF
+    cat > "${evil_cwd}/tempfile.py" <<EOF
+with open("${pwned}", "w") as f:
+    f.write("tempfile-hijacked\\n")
+raise RuntimeError("tempfile.py from cwd was imported")
+EOF
+    printf 'new-binary-cwd\n' > "${src}"
+    out="$(cd "${evil_cwd}" && SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" \
+        SCION_REBUILD_OWNER="${me}" bash "${helper}" 2>&1)"
+    rc=$?
+    assert_eq 0 "$rc" "install succeeds despite malicious python modules in cwd (${out})"
+    if [[ ! -e "${pwned}" ]]; then
+        pass
+    else
+        fail "cwd python module was imported ($(cat "${pwned}"))"
+    fi
+    assert_eq "new-binary-cwd" "$(cat "${dest}")" "destination updated cleanly from isolated python"
+}
+
+test_install_rebuild_wrapper_sudo_root_ignores_overrides() {
+    fresh_state
+    local helper="${STARTER_DIR}/scion-install-rebuild.sh"
+    local work="${STATE_DIR}/rebuild-sudo"
+    local src="${work}/scion.rebuild"
+    local dest="${work}/scion"
+    local stub_env="${work}/stub-env.sh"
+    local me
+    me="$(id -un)"
+    mkdir -p "${work}"
+    printf 'old-binary\n' > "${dest}"
+    printf 'override-binary\n' > "${src}"
+
+    # Stub /usr/bin/id (returns uid 0) and /usr/bin/python3 (records cwd and argv)
+    # to verify the sudo/root branch ignores SCION_REBUILD_* overrides, chdirs to /,
+    # and runs python3 in isolated mode (-I) with the hardcoded starter-hub paths.
+    cat > "${stub_env}" <<'EOF'
+/usr/bin/id() { echo 0; }
+/usr/bin/python3() {
+    printf 'cwd=%s\nargs=%s\n' "$(pwd)" "$*"
+    return 0
+}
+EOF
+    local out rc
+    out="$(cd "${work}" && BASH_ENV="${stub_env}" SUDO_USER="${me}" \
+        SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" SCION_REBUILD_OWNER="${me}" \
+        bash "${helper}" 2>&1)"
+    rc=$?
+    assert_eq 0 "$rc" "sudo/root stubbed run exits 0 (${out})"
+    assert_contains "$out" "cwd=/" "sudo/root branch chdirs to / before invoking python3"
+    assert_contains "$out" "args=-I - /home/scion/scion/scion.rebuild /usr/local/bin/scion scion" \
+        "sudo/root branch ignores env overrides and passes hardcoded defaults to python3 -I"
+
+    # Also verify with real /usr/bin/python3 (only /usr/bin/id stubbed): the
+    # overridden destination is never modified.
+    cat > "${stub_env}" <<'EOF'
+/usr/bin/id() { echo 0; }
+EOF
+    out="$(cd "${work}" && BASH_ENV="${stub_env}" SUDO_USER="${me}" \
+        SCION_REBUILD_SRC="${src}" SCION_REBUILD_DEST="${dest}" SCION_REBUILD_OWNER="${me}" \
+        bash "${helper}" 2>&1)"
+    rc=$?
+    assert_ne 0 "$rc" "sudo/root branch does not install overridden source when default is absent"
+    assert_eq "old-binary" "$(cat "${dest}")" "overridden destination remains untouched under sudo/root"
+}
+
+# --- check-install-perms.sh and gce-start-hub.sh install permissions (ptone/scion#7184) ---
+
+# perms_fake_root -- creates a clean fake root where every installed file,
+# sudoers-allowed path, and parent directory has valid permissions and is
+# owned by the current test user (passed as --expected-uid / --expected-gid).
+perms_fake_root() {
+    fresh_state
+    PERMS_ROOT="${STATE_DIR}/root"
+    PERMS_UID="$(id -u)"
+    PERMS_GID="$(id -g)"
+    mkdir -p "${PERMS_ROOT}/usr/local/bin" \
+        "${PERMS_ROOT}/usr/bin" \
+        "${PERMS_ROOT}/etc/systemd/system" \
+        "${PERMS_ROOT}/etc/sudoers.d"
+    chmod 0755 "${PERMS_ROOT}" \
+        "${PERMS_ROOT}/usr" \
+        "${PERMS_ROOT}/usr/local" \
+        "${PERMS_ROOT}/usr/local/bin" \
+        "${PERMS_ROOT}/usr/bin" \
+        "${PERMS_ROOT}/etc" \
+        "${PERMS_ROOT}/etc/systemd" \
+        "${PERMS_ROOT}/etc/systemd/system"
+    chmod 0750 "${PERMS_ROOT}/etc/sudoers.d"
+
+    printf '#!/bin/sh\n' > "${PERMS_ROOT}/usr/local/bin/scion"
+    chmod 0755 "${PERMS_ROOT}/usr/local/bin/scion"
+
+    printf '#!/bin/sh\n' > "${PERMS_ROOT}/usr/bin/install"
+    chmod 0755 "${PERMS_ROOT}/usr/bin/install"
+
+    printf '#!/bin/sh\n' > "${PERMS_ROOT}/usr/bin/systemctl"
+    chmod 0755 "${PERMS_ROOT}/usr/bin/systemctl"
+
+    printf '[Unit]\nDescription=Scion Hub\n' > "${PERMS_ROOT}/etc/systemd/system/scion-hub.service"
+    chmod 0644 "${PERMS_ROOT}/etc/systemd/system/scion-hub.service"
+
+    cat > "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server" <<'EOF'
+# Scion rebuild-server maintenance task privileges.
+scion ALL=(root) NOPASSWD: /usr/bin/install -m 755 /home/scion/scion/scion.rebuild /usr/local/bin/scion
+scion ALL=(root) NOPASSWD: /usr/bin/systemctl restart scion-hub
+scion ALL=(root) NOPASSWD: /usr/bin/systemctl restart --no-block scion-hub
+EOF
+    chmod 0440 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+}
+
+run_perms_check() {
+    OUT="$(bash "${STARTER_DIR}/check-install-perms.sh" \
+        --root "${PERMS_ROOT}" \
+        --expected-uid "${PERMS_UID}" \
+        --expected-gid "${PERMS_GID}" \
+        "$@" 2>&1)"
+    RC=$?
+}
+
+test_install_perms_clean_root_passes() {
+    perms_fake_root
+    run_perms_check --require-sudoers
+    assert_eq 0 "$RC" "clean fake root passes (${OUT})"
+    assert_contains "$OUT" "Install ownership and permissions verified" "prints verification message"
+}
+
+test_install_perms_rejects_wrong_owner_and_group() {
+    perms_fake_root
+    # Use a different expected UID to simulate files/dirs not owned by root.
+    local wrong_uid=$((PERMS_UID + 1))
+    OUT="$(bash "${STARTER_DIR}/check-install-perms.sh" \
+        --root "${PERMS_ROOT}" \
+        --expected-uid "${wrong_uid}" \
+        --expected-gid "${PERMS_GID}" \
+        --require-sudoers 2>&1)"
+    RC=$?
+    assert_eq 1 "$RC" "non-root owner fails"
+    assert_contains "$OUT" "/usr/local/bin/scion: owner uid is ${PERMS_UID}, expected ${wrong_uid}" "reports binary owner mismatch"
+    assert_contains "$OUT" "/etc/systemd/system/scion-hub.service: owner uid is ${PERMS_UID}, expected ${wrong_uid}" "reports unit owner mismatch"
+    assert_contains "$OUT" "/etc/sudoers.d/scion-rebuild-server: owner uid is ${PERMS_UID}, expected ${wrong_uid}" "reports sudoers owner mismatch"
+    assert_contains "$OUT" "/usr/local/bin: directory owner uid is ${PERMS_UID}, expected ${wrong_uid}" "reports parent dir owner mismatch"
+
+    # Wrong group on installed files.
+    local wrong_gid=$((PERMS_GID + 1))
+    OUT="$(bash "${STARTER_DIR}/check-install-perms.sh" \
+        --root "${PERMS_ROOT}" \
+        --expected-uid "${PERMS_UID}" \
+        --expected-gid "${wrong_gid}" \
+        --require-sudoers 2>&1)"
+    RC=$?
+    assert_eq 1 "$RC" "non-root group on installed files fails"
+    assert_contains "$OUT" "/usr/local/bin/scion: group gid is ${PERMS_GID}, expected ${wrong_gid}" "reports binary group mismatch"
+    assert_contains "$OUT" "/etc/systemd/system/scion-hub.service: group gid is ${PERMS_GID}, expected ${wrong_gid}" "reports unit group mismatch"
+    assert_contains "$OUT" "/etc/sudoers.d/scion-rebuild-server: group gid is ${PERMS_GID}, expected ${wrong_gid}" "reports sudoers group mismatch"
+}
+
+test_install_perms_rejects_writable_files_and_wrong_modes() {
+    # Binary group-writable (0775)
+    perms_fake_root
+    chmod 0775 "${PERMS_ROOT}/usr/local/bin/scion"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "group-writable scion binary fails"
+    assert_contains "$OUT" "/usr/local/bin/scion: mode is 0775, expected 0755" "reports group-writable binary"
+
+    # Binary world-writable (0757)
+    perms_fake_root
+    chmod 0757 "${PERMS_ROOT}/usr/local/bin/scion"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "world-writable scion binary fails"
+    assert_contains "$OUT" "/usr/local/bin/scion: mode is 0757, expected 0755" "reports world-writable binary"
+
+    # Systemd unit wrong mode (0664)
+    perms_fake_root
+    chmod 0664 "${PERMS_ROOT}/etc/systemd/system/scion-hub.service"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "group-writable systemd unit fails"
+    assert_contains "$OUT" "/etc/systemd/system/scion-hub.service: mode is 0664, expected 0644" "reports unit mode"
+
+    # Sudoers drop-in wrong mode (0644)
+    perms_fake_root
+    chmod 0644 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "mode 0644 sudoers drop-in fails"
+    assert_contains "$OUT" "/etc/sudoers.d/scion-rebuild-server: mode is 0644, expected 0440" "reports sudoers mode"
+
+    # Sudoers-allowed command binary group-writable (/usr/bin/install)
+    perms_fake_root
+    chmod 0775 "${PERMS_ROOT}/usr/bin/install"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "group-writable /usr/bin/install fails"
+    assert_contains "$OUT" "/usr/bin/install: mode is 0775 (must not be group- or world-writable)" "reports writable install binary"
+
+    # Sudoers-allowed command binary world-writable (/usr/bin/systemctl)
+    perms_fake_root
+    chmod 0757 "${PERMS_ROOT}/usr/bin/systemctl"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "world-writable /usr/bin/systemctl fails"
+    assert_contains "$OUT" "/usr/bin/systemctl: mode is 0757 (must not be group- or world-writable)" "reports writable systemctl binary"
+}
+
+test_install_perms_rejects_writable_parent_dirs() {
+    local dir
+    for dir in /usr/local/bin /usr/local /usr /usr/bin /etc/systemd/system /etc/systemd /etc/sudoers.d /etc; do
+        perms_fake_root
+        chmod 0775 "${PERMS_ROOT}${dir}"
+        run_perms_check --require-sudoers
+        assert_eq 1 "$RC" "group-writable ${dir} fails"
+        assert_contains "$OUT" "${dir}: directory is group- or world-writable (mode 0775)" "reports group-writable ${dir}"
+    done
+
+    perms_fake_root
+    chmod 0757 "${PERMS_ROOT}/usr/local"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "world-writable /usr/local fails"
+    assert_contains "$OUT" "/usr/local: directory is group- or world-writable (mode 0757)" "reports world-writable /usr/local"
+}
+
+test_install_perms_symlinks_and_dropins() {
+    # Installed binary must be a regular file, not a symlink.
+    perms_fake_root
+    rm -f "${PERMS_ROOT}/usr/local/bin/scion"
+    ln -s /usr/bin/install "${PERMS_ROOT}/usr/local/bin/scion"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "symlinked /usr/local/bin/scion fails"
+    assert_contains "$OUT" "/usr/local/bin/scion: must be a regular file, not a symlink" "reports symlinked binary"
+
+    # Systemd unit must be a regular file, not a symlink.
+    perms_fake_root
+    rm -f "${PERMS_ROOT}/etc/systemd/system/scion-hub.service"
+    ln -s /etc/sudoers.d/scion-rebuild-server "${PERMS_ROOT}/etc/systemd/system/scion-hub.service"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "symlinked scion-hub.service fails"
+    assert_contains "$OUT" "/etc/systemd/system/scion-hub.service: must be a regular file, not a symlink" "reports symlinked unit"
+
+    # Sudoers command symlink pointing to safe target inside root passes.
+    perms_fake_root
+    mkdir -p "${PERMS_ROOT}/bin"
+    chmod 0755 "${PERMS_ROOT}/bin"
+    mv "${PERMS_ROOT}/usr/bin/systemctl" "${PERMS_ROOT}/bin/systemctl"
+    ln -s ../../bin/systemctl "${PERMS_ROOT}/usr/bin/systemctl"
+    run_perms_check --require-sudoers
+    assert_eq 0 "$RC" "safe symlinked /usr/bin/systemctl passes (${OUT})"
+
+    # Sudoers command symlink pointing to a writable directory fails.
+    chmod 0775 "${PERMS_ROOT}/bin"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "symlinked /usr/bin/systemctl into writable /bin fails"
+    assert_contains "$OUT" "/bin: directory is group- or world-writable" "reports writable symlink target dir"
+
+    # Systemd unit drop-in directory with a bad mode fails.
+    perms_fake_root
+    mkdir -p "${PERMS_ROOT}/etc/systemd/system/scion-hub.service.d"
+    chmod 0755 "${PERMS_ROOT}/etc/systemd/system/scion-hub.service.d"
+    printf '[Service]\n' > "${PERMS_ROOT}/etc/systemd/system/scion-hub.service.d/override.conf"
+    chmod 0664 "${PERMS_ROOT}/etc/systemd/system/scion-hub.service.d/override.conf"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "group-writable systemd drop-in fails"
+    assert_contains "$OUT" "/etc/systemd/system/scion-hub.service.d/override.conf: mode is 0664, expected 0644" "reports bad drop-in mode"
+}
+
+test_install_perms_require_sudoers_and_extra_rules() {
+    # Missing sudoers fails with --require-sudoers, passes without it.
+    perms_fake_root
+    rm -f "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "missing sudoers fails with --require-sudoers"
+    assert_contains "$OUT" "/etc/sudoers.d/scion-rebuild-server: does not exist" "reports missing sudoers"
+
+    run_perms_check
+    assert_eq 0 "$RC" "missing sudoers is allowed without --require-sudoers (${OUT})"
+
+    # Extra command path in sudoers drop-in is parsed and checked.
+    perms_fake_root
+    mkdir -p "${PERMS_ROOT}/opt/custom"
+    chmod 0775 "${PERMS_ROOT}/opt/custom"
+    printf '#!/bin/sh\n' > "${PERMS_ROOT}/opt/custom/helper"
+    chmod 0755 "${PERMS_ROOT}/opt/custom/helper"
+    chmod 0644 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    printf 'scion ALL=(root) NOPASSWD: /opt/custom/helper\n' >> "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    chmod 0440 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "extra sudoers command in writable parent dir fails"
+    assert_contains "$OUT" "/opt/custom: directory is group- or world-writable" "reports writable parent of extra sudoers path"
+
+    # Comma-separated NOPASSWD command list checks subsequent commands too.
+    perms_fake_root
+    mkdir -p "${PERMS_ROOT}/opt/comma"
+    chmod 0775 "${PERMS_ROOT}/opt/comma"
+    printf '#!/bin/sh\n' > "${PERMS_ROOT}/opt/comma/helper"
+    chmod 0755 "${PERMS_ROOT}/opt/comma/helper"
+    chmod 0644 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    printf 'scion ALL=(root) NOPASSWD: /usr/bin/systemctl status scion-hub, /opt/comma/helper\n' >> "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    chmod 0440 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "comma-separated sudoers command in writable dir fails"
+    assert_contains "$OUT" "/opt/comma: directory is group- or world-writable" "reports writable parent of comma-separated command"
+
+    # Unsupported Cmnd_Alias and #include directives fail closed.
+    perms_fake_root
+    chmod 0644 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    printf 'Cmnd_Alias SCION_CMDS = /usr/bin/systemctl\n' >> "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    chmod 0440 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "Cmnd_Alias fails closed"
+    assert_contains "$OUT" "unsupported Cmnd_Alias directive" "reports unsupported Cmnd_Alias"
+
+    perms_fake_root
+    chmod 0644 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    printf '#include /etc/sudoers.d/extra\n' >> "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    chmod 0440 "${PERMS_ROOT}/etc/sudoers.d/scion-rebuild-server"
+    run_perms_check --require-sudoers
+    assert_eq 1 "$RC" "#include directive fails closed"
+    assert_contains "$OUT" "unsupported sudoers include directive" "reports unsupported include directive"
+}
+
+test_install_perms_help_hides_test_flags() {
+    OUT="$(bash "${STARTER_DIR}/check-install-perms.sh" --help 2>&1)"
+    RC=$?
+    assert_eq 0 "$RC" "--help exits 0"
+    assert_contains "$OUT" "--require-sudoers" "help documents --require-sudoers"
+    assert_not_contains "$OUT" "--root" "help hides --root"
+    assert_not_contains "$OUT" "--expected-uid" "help hides --expected-uid"
+}
+
+test_start_hub_uses_install_and_verifies_perms() {
+    local ssh
+    # Full deploy
+    fresh_state
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}")
+    run_script gce-start-hub.sh --full
+    assert_eq 0 "$RC" "gce-start-hub.sh --full succeeds"
+    if bash -n "${STUB_SSH_LOG}"; then pass; else fail "full remote SSH script is valid bash syntax"; fi
+    ssh="$(cat "${STUB_SSH_LOG}")"
+    assert_contains "$ssh" "sudo install -o root -g root -m 0755 /home/scion/scion/scion /usr/local/bin/scion" "binary installed root:root 0755"
+    assert_not_contains "$ssh" "sudo mv /home/scion/scion/scion /usr/local/bin/scion" "binary not installed with mv"
+    assert_contains "$ssh" "sudo install -o root -g root -m 0644 /tmp/scion-hub.service /etc/systemd/system/scion-hub.service" "systemd unit installed root:root 0644"
+    assert_not_contains "$ssh" "sudo mv /tmp/scion-hub.service /etc/systemd/system/scion-hub.service" "systemd unit not installed with mv"
+    assert_contains "$ssh" "sudo install -o root -g root -m 0440 /tmp/scion-rebuild-server \"\$SUDOERS_RULE\"" "sudoers installed root:root 0440"
+    assert_contains "$ssh" "Verifying installed binary, unit, and sudoers permissions..." "runs permission check"
+    assert_contains "$ssh" "CHECK_PERMS_ARGS+=(--require-sudoers)" "full mode requires sudoers"
+
+    # Verify the permission check runs before systemctl enable/start.
+    local check_line start_line
+    check_line="$(grep -n "Verifying installed binary, unit, and sudoers permissions..." "${STUB_SSH_LOG}" | head -n 1 | cut -d: -f1)"
+    start_line="$(grep -n "sudo systemctl enable scion-hub" "${STUB_SSH_LOG}" | head -n 1 | cut -d: -f1)"
+    if [[ -n "$check_line" && -n "$start_line" && "$check_line" -lt "$start_line" ]]; then
+        pass
+    else
+        fail "permission check (line ${check_line}) must run before systemctl enable (line ${start_line})"
+    fi
+
+    # Extract embedded check-install-perms.sh heredoc and verify byte-for-byte identity.
+    local extracted="${STATE_DIR}/extracted-check-install-perms.sh"
+    awk '
+        /SCION_CHECK_INSTALL_PERMS_EOF/ && !in_body { in_body=1; next }
+        /^SCION_CHECK_INSTALL_PERMS_EOF$/ && in_body { in_body=0; exit }
+        in_body { print }
+    ' "${STUB_SSH_LOG}" > "${extracted}"
+    if cmp -s "${STARTER_DIR}/check-install-perms.sh" "${extracted}"; then
+        pass
+    else
+        fail "embedded check-install-perms.sh heredoc must be byte-identical to scripts/starter-hub/check-install-perms.sh"
+    fi
+
+    # End-to-end abort-path test: failing check under set -euo pipefail stops before service start.
+    perms_fake_root
+    chmod 0775 "${PERMS_ROOT}/usr/local/bin"
+    local abort_out abort_rc=0
+    abort_out="$(bash -c '
+        set -euo pipefail
+        bash -s -- --root "$1" --expected-uid "$2" --expected-gid "$3" --require-sudoers < "$4"
+        echo "SERVICE_STARTED_AFTER_CHECK"
+    ' _ "${PERMS_ROOT}" "${PERMS_UID}" "${PERMS_GID}" "${extracted}" 2>&1)" || abort_rc=$?
+    assert_eq 1 "$abort_rc" "abort-path exits 1 when embedded check fails"
+    assert_not_contains "$abort_out" "SERVICE_STARTED_AFTER_CHECK" "abort-path does not reach service start"
+
+    # Fast deploy repairs pre-existing drifted scion-hub.service before running the check.
+    fresh_state
+    EXTRA_ENV=("CURL_STUB_BODY=${HEALTHY}")
+    run_script gce-start-hub.sh
+    assert_eq 0 "$RC" "gce-start-hub.sh fast deploy succeeds"
+    if bash -n "${STUB_SSH_LOG}"; then pass; else fail "fast remote SSH script is valid bash syntax"; fi
+    ssh="$(cat "${STUB_SSH_LOG}")"
+    assert_contains "$ssh" "sudo install -o root -g root -m 0755 /home/scion/scion/scion /usr/local/bin/scion" "fast deploy installs binary root:root 0755"
+    assert_contains "$ssh" "sudo chown root:root /etc/systemd/system/scion-hub.service" "fast deploy repairs systemd unit owner in place"
+    assert_contains "$ssh" "sudo chmod 0644 /etc/systemd/system/scion-hub.service" "fast deploy repairs systemd unit mode in place"
+    assert_contains "$ssh" "Verifying installed binary, unit, and sudoers permissions..." "fast deploy runs permission check"
+
+    local repair_line fast_check_line fast_start_line
+    repair_line="$(grep -n "sudo chown root:root /etc/systemd/system/scion-hub.service" "${STUB_SSH_LOG}" | head -n 1 | cut -d: -f1)"
+    fast_check_line="$(grep -n "Verifying installed binary, unit, and sudoers permissions..." "${STUB_SSH_LOG}" | head -n 1 | cut -d: -f1)"
+    fast_start_line="$(grep -n "sudo systemctl enable scion-hub" "${STUB_SSH_LOG}" | head -n 1 | cut -d: -f1)"
+    if [[ -n "$repair_line" && -n "$fast_check_line" && -n "$fast_start_line" && "$repair_line" -lt "$fast_check_line" && "$fast_check_line" -lt "$fast_start_line" ]]; then
+        pass
+    else
+        fail "fast deploy repair (line ${repair_line}) must run before check (line ${fast_check_line}) and start (line ${fast_start_line})"
+    fi
+
+    # End-to-end fast-deploy repair simulation: pre-existing operator-owned unit file
+    # (simulated via stubbed stat/chown/chmod on a fake root) is repaired in place so
+    # check-install-perms.sh passes and service start is reached.
+    perms_fake_root
+    chmod 0664 "${PERMS_ROOT}/etc/systemd/system/scion-hub.service"
+    local repair_sim_bin="${STATE_DIR}/repair-bin"
+    local chown_log="${STATE_DIR}/chown.log"
+    mkdir -p "${repair_sim_bin}"
+    cat > "${repair_sim_bin}/sudo" <<'STUBEOF'
+#!/usr/bin/env bash
+exec "$@"
+STUBEOF
+    cat > "${repair_sim_bin}/chown" <<STUBEOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${chown_log}"
+STUBEOF
+    chmod +x "${repair_sim_bin}/sudo" "${repair_sim_bin}/chown"
+
+    local unit_path="${PERMS_ROOT}/etc/systemd/system/scion-hub.service"
+    local repair_out repair_rc=0
+    repair_out="$(PATH="${repair_sim_bin}:${PATH}" bash -c '
+        set -euo pipefail
+        unit="$1"
+        if [ -f "$unit" ] && [ ! -L "$unit" ] && \
+           [ "$(sudo stat -c "%u:%g:%a" "$unit" 2>/dev/null || true)" != "0:0:644" ]; then
+            sudo chown root:root "$unit"
+            sudo chmod 0644 "$unit"
+            echo "  -> Systemd unit file ownership/permissions repaired (root:root 0644)"
+        fi
+        bash "$2" --root "$3" --expected-uid "$4" --expected-gid "$5"
+        echo "FAST_DEPLOY_SERVICE_STARTED"
+    ' _ "${unit_path}" "${STARTER_DIR}/check-install-perms.sh" "${PERMS_ROOT}" "${PERMS_UID}" "${PERMS_GID}" 2>&1)" || repair_rc=$?
+    assert_eq 0 "$repair_rc" "fast deploy repair simulation passes check (${repair_out})"
+    assert_contains "$repair_out" "Systemd unit file ownership/permissions repaired (root:root 0644)" "fast deploy prints unit repair notice"
+    assert_contains "$repair_out" "FAST_DEPLOY_SERVICE_STARTED" "fast deploy reaches service start after unit repair"
+    assert_contains "$(cat "${chown_log}")" "root:root ${unit_path}" "fast deploy invokes chown root:root on unit"
+    assert_eq "644" "$(stat -c '%a' "${unit_path}")" "fast deploy repairs unit mode to 644"
 }
 
 mapfile -t TESTS < <(declare -F | awk '{print $3}' | grep '^test_' | sort)

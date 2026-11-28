@@ -547,7 +547,7 @@ var identityOperations = []OperationSpec{
 	{
 		ID:          "user.admin.suspend",
 		Domain:      "user.admin",
-		Description: "Suspend or reactivate a user account (dispatched from PATCH /api/v1/users/{id} when status field is present). A token needs user:suspend on a hub boundary, checked on the hub-level user record. The caller's own status and activating an invited user are refused for every credential",
+		Description: "Suspend or reactivate a user account (dispatched from PATCH /api/v1/users/{id} when status field is present). A token needs user:suspend on a hub boundary, checked on the hub-level user record. The caller's own status and changing an invited user's status are refused for every credential",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointInternalDispatch, Pattern: "updateUser:status-field"},
 		},
@@ -570,6 +570,7 @@ var identityOperations = []OperationSpec{
 			{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"},
 			{Package: "pkg/hub", Function: "TestUserPatchToken_StatusRequiresSuspendSelector"},
 			{Package: "pkg/hub", Function: "TestUserPatchToken_SelfStatusGuardStillApplies"},
+			{Package: "pkg/hub", Function: "TestUpdateUser_SuspendInvitedUserConflict"},
 		},
 		Bearer: BearerDisposition{Kind: BearerAdmit, Target: BearerTargetHubInstance, Boundaries: []BearerBoundary{BearerBoundaryHub}, Pin: "TestUserPatchToken_StatusRequiresSuspendSelector"},
 	},
@@ -670,12 +671,12 @@ var identityOperations = []OperationSpec{
 	{
 		ID:          "user.admin.promote",
 		Domain:      "user.admin",
-		Description: "Promote or demote a user's administrative level (dispatched from PATCH /api/v1/users/{id} when role field is present)",
+		Description: "Promote or demote a user's administrative level (dispatched from PATCH /api/v1/users/{id} when role field is present). A token needs user:promote on a hub boundary, checked on the hub-level user record. CanDelegate applies to every change that involves a super-admin binding, so a token never creates or removes one; the last super-admin, self-demotion, invited-user and binding-drift guards apply to every credential, and a token's own role is session-only",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointInternalDispatch, Pattern: "updateUser:role-field"},
 		},
 		Principals:            []PrincipalKind{PrincipalUser},
-		Credentials:           []CredentialKind{CredentialSessionJWT},
+		Credentials:           []CredentialKind{CredentialSessionJWT, CredentialScopedUAT},
 		ResourceResolver:      "user-from-url",
 		BasePermission:        "user.promote",
 		Effects:               []SecurityEffect{EffectChangeAuthority},
@@ -689,20 +690,28 @@ var identityOperations = []OperationSpec{
 			AfterFields:   []string{"new_level"},
 			Atomic:        true,
 		},
-		DenialCodes: []DenialCode{DenialForbidden},
-		TestRefs:    []TestRef{{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"}},
-		Bearer:      SessionOnly(ReasonGovernancePending),
+		// conflict: the last super-admin, self-demotion, an invited user, a
+		// test identity, or bindings changed after the authorization check
+		// (details.reason binding_state_drift).
+		DenialCodes: []DenialCode{DenialForbidden, DenialConflict},
+		TestRefs: []TestRef{
+			{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"},
+			{Package: "pkg/hub", Function: "TestUserRoleToken_PromotionToAdminDenied"},
+			{Package: "pkg/hub", Function: "TestUserRoleToken_LastSuperAdminProtected"},
+			{Package: "pkg/hub", Function: "TestUserPatchToken_MixedRoleAndStatusAllOrNothing"},
+		},
+		Bearer: BearerDisposition{Kind: BearerAdmit, Target: BearerTargetHubInstance, Boundaries: []BearerBoundary{BearerBoundaryHub}, Pin: "TestUserRoleToken_PromotionToAdminDenied"},
 	},
 
 	{
 		ID:          "user.admin.delete",
 		Domain:      "user.admin",
-		Description: "Delete a user account",
+		Description: "Delete a user account. A token needs user:delete on a hub boundary, checked on the hub-level user record, and is refused while the user holds a direct system-scope role binding of any lifecycle state (403 forbidden, details.reason system_role_binding_held; judged again in the transaction on the bindings the delete removes, 409 conflict with details.reason binding_state_drift), with or without force. The completion of a forced deletion a token requested applies the same rule",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/users/{id}", Method: "DELETE"},
 		},
 		Principals:       []PrincipalKind{PrincipalUser},
-		Credentials:      []CredentialKind{CredentialSessionJWT},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT},
 		ResourceResolver: "user-from-url",
 		BasePermission:   "user.delete",
 		Effects:          []SecurityEffect{EffectDeleteResource},
@@ -726,24 +735,36 @@ var identityOperations = []OperationSpec{
 		// change before the transaction (user_delete_blockers_changed).
 		// user_deletion_in_progress: a forced deletion of the user is in
 		// progress (a plain delete is refused; a forced one joins it).
+		// forbidden also covers a token's refusal for a user with a direct
+		// system-scope role binding (details.reason
+		// system_role_binding_held), and conflict such a binding found in
+		// the transaction (details.reason binding_state_drift); a user gone
+		// by the transaction answers not_found.
 		DenialCodes: []DenialCode{DenialForbidden, DenialLastOwner, DenialUserDeleteBlocked, DenialConflict,
-			DenialUserDeleteForceForbidden, DenialUserDeleteBlockersChanged, DenialUserDeletionInProgress},
+			DenialUserDeleteForceForbidden, DenialUserDeleteBlockersChanged, DenialUserDeletionInProgress,
+			DenialResourceNotFound},
 		TestRefs: []TestRef{
 			{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"},
 			{Package: "pkg/hub", Function: "TestDeleteUser_GuardOrder"},
 			{Package: "pkg/hub", Function: "TestForceDeleteUser_ForbiddenWritesNothing"},
+			{Package: "pkg/hub", Function: "TestUserDeleteToken_LastProjectOwnerProtected"},
+			{Package: "pkg/hub", Function: "TestUserDeleteToken_SystemBindingHolderRefused"},
+			{Package: "pkg/hub", Function: "TestUserDeleteToken_ForceUsesTokenAgentDelete"},
+			{Package: "pkg/hub", Function: "TestUserDeleteToken_BindingAddedAfterPreCheckRefused"},
+			{Package: "pkg/hub", Function: "TestUserDeleteToken_ForcedCompletionKeepsSystemBinding"},
+			{Package: "pkg/hub", Function: "TestUserDeleteToken_ConcurrentlyDeletedUserNotFound"},
 		},
-		Bearer: SessionOnly(ReasonGovernancePending),
+		Bearer: AdmitOn(BearerTargetHubInstance, BearerBoundaryHub),
 	},
 	{
 		ID:          "user.admin.deleteblockers",
 		Domain:      "user.admin",
-		Description: "List what blocks deleting a user (agents and active delegations), without deleting",
+		Description: "List what blocks deleting a user (agents and active delegations), without deleting. A token needs user:delete on a hub boundary, checked on the hub-level user record",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/users/{id}/delete-blockers", Method: "GET"},
 		},
 		Principals:       []PrincipalKind{PrincipalUser},
-		Credentials:      []CredentialKind{CredentialSessionJWT},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT},
 		ResourceResolver: "user-from-url",
 		BasePermission:   "user.delete",
 		Effects:          []SecurityEffect{EffectReadOne},
@@ -753,19 +774,19 @@ var identityOperations = []OperationSpec{
 		TestRefs: []TestRef{
 			{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"},
 			{Package: "pkg/hub", Function: "TestUserDeleteBlockers_RequiresUserDelete"},
-			{Package: "pkg/hub", Function: "TestSessionOnlyGate_ReasonIsReported"},
+			{Package: "pkg/hub", Function: "TestUserDeleteReadsToken_RequireDeleteSelectorAndHubBoundary"},
 		},
-		Bearer: SessionOnly(ReasonGovernancePending),
+		Bearer: AdmitOn(BearerTargetHubInstance, BearerBoundaryHub),
 	},
 	{
 		ID:          "user.admin.deletion",
 		Domain:      "user.admin",
-		Description: "Read the forced deletion of a user: its state and the outcome of each of the user's agents",
+		Description: "Read the forced deletion of a user: its state and the outcome of each of the user's agents. A token needs user:delete on a hub boundary, checked on the hub-level user record",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/users/{id}/deletion", Method: "GET"},
 		},
 		Principals:       []PrincipalKind{PrincipalUser},
-		Credentials:      []CredentialKind{CredentialSessionJWT},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT},
 		ResourceResolver: "user-from-url",
 		BasePermission:   "user.delete",
 		Effects:          []SecurityEffect{EffectReadOne},
@@ -777,8 +798,9 @@ var identityOperations = []OperationSpec{
 		TestRefs: []TestRef{
 			{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"},
 			{Package: "pkg/hub", Function: "TestUserDeletion_RequiresUserDelete"},
+			{Package: "pkg/hub", Function: "TestUserDeleteReadsToken_RequireDeleteSelectorAndHubBoundary"},
 		},
-		Bearer: SessionOnly(ReasonGovernancePending),
+		Bearer: AdmitOn(BearerTargetHubInstance, BearerBoundaryHub),
 	},
 
 	// =====================================================================
@@ -1012,6 +1034,28 @@ var identityOperations = []OperationSpec{
 		Bearer: AdmitOn(BearerTargetHubInstance, BearerBoundaryHub),
 	},
 	{
+		ID:          "role.binding.effectivepermissions",
+		Domain:      "role.binding",
+		Description: "Resolve a user principal's effective permissions and grant provenance. A token needs role_binding:read on a hub boundary; HEAD answers whether the caller may read it",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/admin/effective-permissions", Method: "GET"},
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/admin/effective-permissions", Method: "HEAD"},
+		},
+		Principals:       []PrincipalKind{PrincipalUser},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT},
+		ResourceResolver: "hub-scoped",
+		BasePermission:   "role_binding.read",
+		Effects:          []SecurityEffect{EffectReadOne},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		DenialCodes:      []DenialCode{DenialForbidden},
+		TestRefs: []TestRef{
+			{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"},
+			{Package: "pkg/hub", Function: "TestAdminEffectivePermissions_CallerGates"},
+		},
+		Bearer: AdmitOn(BearerTargetHubInstance, BearerBoundaryHub),
+	},
+	{
 		ID:          "access.constraint.read",
 		Domain:      "access.constraint",
 		Description: "Read access constraint definitions and the principals a constraint affects. A token needs access_constraint:read on a hub boundary; the write methods on the same routes also need access_constraint:admin",
@@ -1130,6 +1174,41 @@ var identityOperations = []OperationSpec{
 			Kind:   ExemptionAuthenticationOnly,
 			Reason: "The path names no user; the subject is always the caller, so no resource permission applies",
 			Scope:  "caller's own terminal workspace",
+			Waives: []WaivedObligation{WaiveBasePermission},
+		}},
+		Bearer: SessionOnly(ReasonInteractiveState),
+	},
+	{
+		ID:          "user.execcontainer",
+		Domain:      "user",
+		Description: "Read, set, or clear the caller's own execution container registration",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/users/me/exec-container", Method: "GET"},
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/users/me/exec-container", Method: "PUT"},
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/users/me/exec-container", Method: "DELETE"},
+		},
+		Principals:       []PrincipalKind{PrincipalUser},
+		Credentials:      []CredentialKind{CredentialSessionJWT},
+		ResourceResolver: "self-principal",
+		Effects:          []SecurityEffect{EffectReadOne, EffectUpdateResource, EffectDeleteResource},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		AuditObligation: &AuditObligation{
+			EventType:              "user.exec_container.set, user.exec_container.clear",
+			ContextFields:          []string{"actor_id"},
+			BeforeFields:           []string{"agent_id"},
+			AfterFields:            []string{"agent_id"},
+			NonAtomicJustification: "Single-row per-user upsert/delete; best-effort synchronous mutation audit follows PutUserExecContainer and DeleteUserExecContainer",
+		},
+		DenialCodes: []DenialCode{DenialForbidden},
+		TestRefs: []TestRef{
+			{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"},
+			{Package: "pkg/hub", Function: "TestSessionOnlyGate_ReasonIsReported"},
+		},
+		Exemptions: []Exemption{{
+			Kind:   ExemptionAuthenticationOnly,
+			Reason: "The path names no user; the subject is always the caller, so no resource permission applies",
+			Scope:  "caller's own execution container registration",
 			Waives: []WaivedObligation{WaiveBasePermission},
 		}},
 		Bearer: SessionOnly(ReasonInteractiveState),
@@ -1393,7 +1472,7 @@ var identityOperations = []OperationSpec{
 	{
 		ID:          "user.self.scopes",
 		Domain:      "user",
-		Description: "List the token selectors and, for a requested boundary, the caller's own mint eligibility for each. Any token reads it",
+		Description: "List the token selectors and, for a requested boundary, the caller's own mint eligibility for each. Any token reads the selector list. Eligibility needs an interactive session: a token request naming a boundary or project is refused",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/auth/scopes", Method: "GET"},
 		},
@@ -1406,6 +1485,7 @@ var identityOperations = []OperationSpec{
 		DenialCodes:      []DenialCode{DenialForbidden},
 		TestRefs: []TestRef{
 			{Package: "pkg/hub", Function: "TestSelfIdentityReadsToken_AnyTokenReads"},
+			{Package: "pkg/hub", Function: "TestAuthScopes_TokenCannotRequestBoundaryEligibility"},
 		},
 		Exemptions: []Exemption{{
 			Kind:   ExemptionAuthenticationOnly,

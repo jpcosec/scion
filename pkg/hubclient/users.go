@@ -69,6 +69,22 @@ type UserService interface {
 	// GET /api/v1/users/{id}/deletion. It answers after the user is
 	// deleted; a user with no deletion is a 404 API error.
 	GetDeletion(ctx context.Context, userID string) (*UserDeletion, error)
+
+	// GetExecContainer returns the caller's registered execution container
+	// status through GET /api/v1/users/me/exec-container.
+	GetExecContainer(ctx context.Context) (*ExecContainerStatus, error)
+
+	// SetExecContainer registers agentID as the caller's default execution
+	// container through PUT /api/v1/users/me/exec-container.
+	SetExecContainer(ctx context.Context, agentID string) (*ExecContainerStatus, error)
+
+	// ClearExecContainer clears the caller's execution container registration
+	// through DELETE /api/v1/users/me/exec-container.
+	ClearExecContainer(ctx context.Context) error
+
+	// InboxSummary returns the caller's aggregated inbox summary across
+	// categories through GET /api/v1/users/me/inbox/summary.
+	InboxSummary(ctx context.Context, opts *InboxSummaryOptions) (*InboxSummaryResponse, error)
 }
 
 // userService is the implementation of UserService.
@@ -134,7 +150,7 @@ func (s *userService) List(ctx context.Context, opts *ListUsersOptions) (*ListUs
 
 // Get returns a user by ID.
 func (s *userService) Get(ctx context.Context, userID string) (*User, error) {
-	resp, err := s.c.get(ctx, "/api/v1/users/"+userID, nil)
+	resp, err := s.c.get(ctx, "/api/v1/users/"+url.PathEscape(userID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +159,7 @@ func (s *userService) Get(ctx context.Context, userID string) (*User, error) {
 
 // Update updates a user.
 func (s *userService) Update(ctx context.Context, userID string, req *UpdateUserRequest) (*User, error) {
-	resp, err := s.c.patch(ctx, "/api/v1/users/"+userID, req, nil)
+	resp, err := s.c.patch(ctx, "/api/v1/users/"+url.PathEscape(userID), req, nil)
 	if err != nil {
 		return nil, err
 	}

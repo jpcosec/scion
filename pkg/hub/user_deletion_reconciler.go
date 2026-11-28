@@ -70,9 +70,28 @@ var (
 	userDeletionReconcileBatch = 100
 )
 
+const (
+	// userDeletionStopGrace bounds how long shutdown waits for in-flight
+	// background user-deletion reconcile goroutines before cancelling their
+	// contexts.
+	userDeletionStopGrace = 5 * time.Second
+	// userDeletionCancelDrainGrace bounds how long shutdown waits after
+	// cancelling stuck user-deletion reconcile contexts for cooperative
+	// goroutines to unwind before returning.
+	userDeletionCancelDrainGrace = 250 * time.Millisecond
+)
+
 // userDeletionBrokerUnavailable is an agent's last error when its Runtime
 // Broker is not connected, so no delete was attempted.
 const userDeletionBrokerUnavailable = "runtime broker unavailable"
+
+// userDeletionPlacementConflict is an agent's last error when its delete
+// was refused because its saved placement is inconsistent: the refusal's
+// code and guidance, so the record names the specific placement code as
+// the agent delete's answer does.
+func userDeletionPlacementConflict(refusal *RuntimeTargetRefusal) string {
+	return "placement conflict: " + refusal.Error()
+}
 
 // userDeletionLock returns the in-process mutex of deletion id.
 func (s *Server) userDeletionLock(id string) *sync.Mutex {
@@ -83,12 +102,33 @@ func (s *Server) userDeletionLock(id string) *sync.Mutex {
 // kickUserDeletion reconciles deletion id in the background, on a context
 // detached from any request. retryNow claims failed agents again without
 // waiting out their backoff (a repeated force request asks for that).
+// Once shutdown has closed admission, kickUserDeletion is a no-op so no
+// background reconcile races store close.
 func (s *Server) kickUserDeletion(id string, retryNow bool) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), userDeletionReconcileTimeout)
-		defer cancel()
+	s.userDeletionWork.goTracked(userDeletionReconcileTimeout, func(ctx context.Context) {
 		s.reconcileUserDeletion(ctx, id, retryNow)
-	}()
+	})
+}
+
+// stopUserDeletionWork closes admission for background user-deletion
+// reconcile work (kickUserDeletion and noteUserDeletionAgentFinished) and
+// waits for in-flight goroutines to finish before the store closes, bounded
+// by min(ctx deadline, userDeletionStopGrace). Goroutines still running at
+// that bound have their contexts cancelled and are given up to
+// userDeletionCancelDrainGrace to unwind before returning. Safe to call
+// more than once.
+func (s *Server) stopUserDeletionWork(ctx context.Context) {
+	if cancelled, remaining := s.userDeletionWork.stop(ctx, userDeletionStopGrace, userDeletionCancelDrainGrace); remaining > 0 {
+		slog.Warn("User deletion reconcile work still running after cancellation grace; proceeding with shutdown",
+			"cancelled", cancelled,
+			"running", remaining,
+			"timeout", userDeletionStopGrace,
+			"cancel_grace", userDeletionCancelDrainGrace)
+	} else if cancelled > 0 {
+		slog.Warn("Cancelled in-flight user deletion reconcile work at shutdown deadline",
+			"cancelled", cancelled,
+			"timeout", userDeletionStopGrace)
+	}
 }
 
 // userDeletionReconcileHandler is the recurring handler that reconciles
@@ -289,6 +329,15 @@ func (s *Server) refreshUserDeletionAgent(ctx context.Context, d *store.UserDele
 	case a.DeletionState == store.DeletionStateFailed:
 		rec.Outcome = store.UserDeletionOutcomeFailed
 		rec.LastError = a.DeletionError
+		// The engine refused the delete for an inconsistent saved
+		// placement (rollbackPlacement): the stored error is the
+		// refusal's message only, so the remembered refusal for this
+		// claim supplies its code, as it does for a request that joins
+		// the delete (resolveJoinFromRow). On another hub process (or
+		// after a restart) there is no entry and the message stays.
+		if refusal := deletionPlacementRefusalFor(a.ID, a.DeletionClaim); refusal != nil {
+			rec.LastError = userDeletionPlacementConflict(refusal)
+		}
 	default:
 		// No delete in flight. A failure this cascade recorded without
 		// claiming (the broker was not connected) stays failed.
@@ -324,10 +373,15 @@ func (s *Server) userDeletionAgentRecord(ctx context.Context, id, agentID string
 }
 
 // claimUserDeletionAgent starts a plain delete of agent a for the
-// deletion and records the attempt. A delete is not attempted while the
-// agent's Runtime Broker is not connected (the agent is recorded failed),
-// matching the agent delete route; managed runtimes, a created agent with
-// no launch in flight and a finalizing row need no broker.
+// deletion and records the attempt. As on the agent delete route, the
+// placement pre-check runs first: an agent whose saved placement is
+// inconsistent is recorded failed with the placement refusal whether or
+// not its Runtime Broker is connected. The broker-unavailable remedy (the
+// operator deletes the agent with force) does not apply to it, since a
+// force delete is refused for the same placement. Then a delete is not
+// attempted while the agent's Runtime Broker is not connected (the agent
+// is recorded failed); managed runtimes, a created agent with no launch in
+// flight and a finalizing row need no broker.
 func (s *Server) claimUserDeletionAgent(ctx context.Context, d *store.UserDeletion, rec *store.UserDeletionAgent, a *store.Agent, ts time.Time) error {
 	rec.Attempts++
 	rec.UpdatedAt = ts
@@ -336,6 +390,17 @@ func (s *Server) claimUserDeletionAgent(ctx context.Context, d *store.UserDeleti
 			return fmt.Errorf("record agent %s: %w", rec.AgentID, err)
 		}
 		return nil
+	}
+
+	// The claim repeats this check on the row it re-reads.
+	if err := s.deletePlacementPreCheckRow(ctx, a); err != nil {
+		rec.Outcome = store.UserDeletionOutcomeFailed
+		if refusal, refused := placementRefusalOf(err); refused {
+			rec.LastError = userDeletionPlacementConflict(refusal)
+		} else {
+			rec.LastError = err.Error()
+		}
+		return save()
 	}
 
 	createdNoLaunch := a.Phase == string(state.PhaseCreated) && a.LaunchState != store.LaunchStateActive
@@ -352,7 +417,7 @@ func (s *Server) claimUserDeletionAgent(ctx context.Context, d *store.UserDeleti
 	})
 	if refusal, refused := placementRefusalOf(err); refused {
 		rec.Outcome = store.UserDeletionOutcomeFailed
-		rec.LastError = "placement conflict: " + refusal.Error()
+		rec.LastError = userDeletionPlacementConflict(refusal)
 		return save()
 	}
 	if err != nil {
@@ -412,24 +477,54 @@ func recordUserDeletionAgentStoppedTx(ctx context.Context, tx store.Store, a *st
 // ends with a deleted or failed outcome. Every stopping deletion that lists
 // the agent is reconciled (the outcome itself is recorded in the finalize
 // transaction, recordUserDeletionAgentStoppedTx, or read from the agent
-// row). It returns at once; the work runs in the background.
+// row). It returns at once; the work runs in the background. Once shutdown
+// has closed admission, noteUserDeletionAgentFinished is a no-op so no
+// lookup races store close.
 func (s *Server) noteUserDeletionAgentFinished(plan *agentDeletionPlan, out deletionOutcome) {
 	if out.kind != deletionOutcomeDeleted && out.kind != deletionOutcomeFailed {
 		return
 	}
 	agentID := plan.snapshot.ID
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), userDeletionReconcileTimeout)
-		defer cancel()
+	logger := slog.Default()
+	s.userDeletionWork.goTracked(userDeletionReconcileTimeout, func(ctx context.Context) {
 		recs, err := s.store.ListUserDeletionAgentsForAgent(ctx, agentID)
 		if err != nil {
-			slog.WarnContext(ctx, "user deletion: engine finish lookup failed", "agent_id", agentID, "error", err)
+			logger.WarnContext(ctx, "user deletion: engine finish lookup failed", "agent_id", agentID, "error", err)
 			return
 		}
 		for i := range recs {
+			if ctx.Err() != nil {
+				return
+			}
 			s.reconcileUserDeletion(ctx, recs[i].DeletionID, false)
 		}
-	}()
+	})
+}
+
+// errTokenDeletionSystemBindingHeld is returned by the completion of a
+// forced deletion that a user access token requested while the user holds
+// a direct system-scope role binding the token's delete rule refuses
+// (tokenRefusedSystemBinding): a token's deletion removes no such binding,
+// so the deletion stays stopping until the binding is removed.
+var errTokenDeletionSystemBindingHeld = errors.New("the user holds a system-scope role binding, which a deletion requested with a user access token does not remove; remove the binding to complete the deletion")
+
+// completionBindingsCheck returns the check the completion of deletion d
+// runs on the bindings its cascade deletes: for a deletion a user access
+// token requested, the token's system-binding rule, which returns
+// errTokenDeletionSystemBindingHeld; nil otherwise.
+func completionBindingsCheck(d *store.UserDeletion) userBindingsCheck {
+	if d.CredentialKind != userDeletionTokenCredentialKind {
+		return nil
+	}
+	return func(ctx context.Context, tx store.Store, userID string, bindings []*store.RoleBinding) error {
+		if err := tokenDeleteBindingsCheck(ctx, tx, userID, bindings); err != nil {
+			if errors.Is(err, errBindingStateDrift) {
+				return errTokenDeletionSystemBindingHeld
+			}
+			return err
+		}
+		return nil
+	}
 }
 
 // completeUserDeletion is the completion transaction of a forced deletion.
@@ -546,7 +641,7 @@ func (s *Server) completeUserDeletion(ctx context.Context, d *store.UserDeletion
 			if _, err := tx.DeactivateDelegationEdgesForDelegator(ctx, store.DelegationPrincipalUser, d.UserID, deact); err != nil {
 				return fmt.Errorf("deactivate delegation edges of user: %w", err)
 			}
-			if err := deleteUserRowCascadeModeTx(ctx, tx, d.UserID, s.membershipNow(), true); err != nil {
+			if err := deleteUserRowCascadeModeTx(ctx, tx, d.UserID, s.membershipNow(), true, completionBindingsCheck(d)); err != nil {
 				return err
 			}
 			b, err := json.Marshal(map[string]string{"email": u.Email, "role": u.Role, "status": u.Status})

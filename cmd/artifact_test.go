@@ -193,9 +193,10 @@ func TestAgentModeArtifactVerbs(t *testing.T) {
 	root.AddCommand(cloneCommandShape(real))
 	applyModeRestrictions(root, resolveMode())
 	names := collectCommandNames(root)
-	// list and view are agent-allowed read-only verbs (ptone/scion#4572,
-	// ptone/scion#4579); share, grants and delete are not.
-	assert.Equal(t, []string{"artifact", "artifact.get", "artifact.list", "artifact.publish", "artifact.versions", "artifact.view"}, names)
+	// list, view and comments are agent-allowed read-only verbs
+	// (ptone/scion#4572, ptone/scion#4579, ptone/scion#7115); share, grants
+	// and delete are not.
+	assert.Equal(t, []string{"artifact", "artifact.comments", "artifact.get", "artifact.list", "artifact.publish", "artifact.versions", "artifact.view"}, names)
 	assert.False(t, strings.Contains(strings.Join(names, ","), "share"))
 	assert.False(t, strings.Contains(strings.Join(names, ","), "grants"))
 }
@@ -273,6 +274,13 @@ func TestMissingScopeHint(t *testing.T) {
 
 	older := missingScopeHint(map[string]any{"scope": "project:artifact:write"})
 	assert.Contains(t, older, "the project:artifact:write scope.")
+
+	nonArtifact := missingScopeHint(map[string]any{
+		"scope":  "project:template:write",
+		"scopes": []any{"project:template:write"},
+	})
+	assert.Contains(t, nonArtifact, "the project:template:write scope.")
+	assert.NotContains(t, strings.ToLower(nonArtifact), "artifact", "missingScopeHint must stay generic across scopes")
 
 	assert.Contains(t, missingScopeHint(nil), "a required scope")
 

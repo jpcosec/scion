@@ -187,12 +187,16 @@ func (e *ReservationScopeConflictError) Error() string {
 func (e *ReservationScopeConflictError) Unwrap() error { return ErrReservationScopeConflict }
 
 // QuotaExceededError is the store.ErrQuotaExceeded refusal of Reserve,
-// naming the exhausted scope. It unwraps to store.ErrQuotaExceeded, so
-// errors.Is callers are unchanged, and its message is that sentinel's.
+// naming the exhausted scope, the active count it found there and the
+// effective limit it compared that count against. It unwraps to
+// store.ErrQuotaExceeded, so errors.Is callers are unchanged, and its message
+// is that sentinel's.
 type QuotaExceededError struct {
 	Limit     string
 	ScopeType string
 	ScopeID   string
+	Count     int64
+	Max       int64
 }
 
 func (e *QuotaExceededError) Error() string { return store.ErrQuotaExceeded.Error() }
@@ -235,6 +239,14 @@ func (qs *QuotaService) CheckAndReserve(ctx context.Context, limitName string, s
 // so when created is true; otherwise they would release a reservation an
 // earlier call made.
 func (qs *QuotaService) Reserve(ctx context.Context, limitName string, subjectID string, scopeType string, scopeID string, resourceID string) (created bool, err error) {
+	// A reservation needs a subject. A limit counted across subjects counts
+	// its whole scope whatever the subject, so a resource with no subject
+	// (an agent with no recorded creator) is recorded under the scope ID;
+	// no binding names a scope ID, so its cap is the default, as for an
+	// empty subject.
+	if subjectID == "" && countsAcrossSubjects(limitName) {
+		subjectID = scopeID
+	}
 	// 1. Look up LimitDefinition by name.
 	limitDef, err := qs.store.GetLimitDefinitionByName(ctx, limitName)
 	if err != nil {
@@ -271,8 +283,26 @@ func (qs *QuotaService) Reserve(ctx context.Context, limitName string, subjectID
 		return false, fmt.Errorf("quota: resolve effective limit for %q: %w", limitName, err)
 	}
 
-	// 3. Unlimited — no enforcement.
+	// 3. Unlimited — no enforcement. A limit counted across subjects
+	// (countsAcrossSubjects) still records the resource, without a lock or a
+	// cap check: its total is shared by every subject in the scope, so a
+	// subject whose own cap is unlimited must still be in it, or a capped
+	// subject in the same scope would be admitted against an undercount
+	// (ptone/scion#6033). The unique active (limit, resource) index makes the
+	// record idempotent. An unlocked record racing a capped admission
+	// serializes as the capped admission first: it saw a total below its cap,
+	// and an unlimited subject may exceed any cap.
 	if effectiveLimit <= 0 {
+		if countsAcrossSubjects(limitName) {
+			return qs.recordUnchecked(ctx, limitName, &store.UsageReservation{
+				LimitDefinitionID: limitDef.ID,
+				SubjectID:         subjectID,
+				ScopeType:         scopeType,
+				ScopeID:           scopeID,
+				ResourceID:        resourceID,
+				Reserved:          1,
+			})
+		}
 		return false, nil
 	}
 
@@ -337,8 +367,9 @@ func (qs *QuotaService) Reserve(ctx context.Context, limitName string, subjectID
 		return false, fmt.Errorf("quota: check existing reservation for %q: %w", limitName, err)
 	}
 
-	// 5. Count active reservations.
-	count, err := qs.store.CountActiveReservations(ctx, limitDef.ID, subjectID, scopeType, scopeID)
+	// 5. Count active reservations: across every subject in the scope for a
+	// limit counted that way (countsAcrossSubjects), else the subject's own.
+	count, err := qs.countActive(ctx, limitName, limitDef.ID, subjectID, scopeType, scopeID)
 	if err != nil {
 		return false, fmt.Errorf("quota: count active reservations for %q: %w", limitName, err)
 	}
@@ -354,7 +385,7 @@ func (qs *QuotaService) Reserve(ctx context.Context, limitName string, subjectID
 				"limit", limitName, "scope_type", scopeType, "scope_id", scopeID,
 				"count", count, "effective_limit", effectiveLimit)
 		} else {
-			return false, &QuotaExceededError{Limit: limitName, ScopeType: scopeType, ScopeID: scopeID}
+			return false, &QuotaExceededError{Limit: limitName, ScopeType: scopeType, ScopeID: scopeID, Count: count, Max: effectiveLimit}
 		}
 	}
 
@@ -374,6 +405,45 @@ func (qs *QuotaService) Reserve(ctx context.Context, limitName string, subjectID
 		return false, fmt.Errorf("quota: create reservation for %q: %w", limitName, err)
 	}
 
+	return true, nil
+}
+
+// countsAcrossSubjects reports whether limitName's cap is compared against
+// the active count of its whole scope, every subject included, rather than
+// the requesting subject's own count. max_agents_per_project is: its scope is
+// one project, and every creator's agents share that project's total, while
+// the cap compared against it is still resolved for the subject (the agent's
+// creator), so per-user and per-group raises keep working (ptone/scion#6033).
+// The broker and group limits use subject == scope, and
+// max_projects_per_user is per user, so they keep the per-subject count.
+func countsAcrossSubjects(limitName string) bool {
+	return limitName == store.LimitMaxAgentsPerProject
+}
+
+// countActive is Reserve's count of active reservations: the scope-wide
+// total for a limit counted across subjects, through the grouped per-scope
+// count, else the subject's own count in the scope.
+func (qs *QuotaService) countActive(ctx context.Context, limitName, limitDefID, subjectID, scopeType, scopeID string) (int64, error) {
+	if !countsAcrossSubjects(limitName) {
+		return qs.store.CountActiveReservations(ctx, limitDefID, subjectID, scopeType, scopeID)
+	}
+	counts, err := qs.store.CountActiveReservationsByScope(ctx, limitDefID, scopeType)
+	if err != nil {
+		return 0, err
+	}
+	return counts[scopeID], nil
+}
+
+// recordUnchecked records reservation without a cap check or a lock. created
+// is false when the resource already holds an active reservation for the
+// limit (the unique active index refuses a second one).
+func (qs *QuotaService) recordUnchecked(ctx context.Context, limitName string, reservation *store.UsageReservation) (bool, error) {
+	if _, err := qs.store.CreateUsageReservation(ctx, reservation); err != nil {
+		if errors.Is(err, store.ErrActiveReservationExists) {
+			return false, nil
+		}
+		return false, fmt.Errorf("quota: record reservation for %q: %w", limitName, err)
+	}
 	return true, nil
 }
 
@@ -401,8 +471,9 @@ type TransferOpts struct {
 // ErrQuotaLockContention when enforcement is on, and proceeds unchecked when
 // it is off; with enforcement off the cap is not applied. Both unlocks are
 // deferred, so they run after the transaction has committed or rolled back.
-// A full target returns a *QuotaExceededError naming it, and the source
-// reservation is unchanged.
+// A full target returns a *QuotaExceededError naming it along with the
+// observed active count and effective limit, and the source reservation is
+// unchanged.
 func (qs *QuotaService) TransferBroker(ctx context.Context, agentID, toBroker string, o TransferOpts) (res store.BrokerReservationTransferResult, limited bool, err error) {
 	const limitName = store.LimitMaxAgentsPerBroker
 	req, limited, err := brokerTransferRequest(ctx, qs.store, agentID, toBroker, o)
@@ -444,7 +515,13 @@ func (qs *QuotaService) TransferBroker(ctx context.Context, agentID, toBroker st
 
 	res, err = qs.store.TransferBrokerReservation(ctx, req)
 	if errors.Is(err, store.ErrQuotaExceeded) {
-		return res, true, &QuotaExceededError{Limit: limitName, ScopeType: store.QuotaScopeBroker, ScopeID: toBroker}
+		return res, true, &QuotaExceededError{
+			Limit:     limitName,
+			ScopeType: store.QuotaScopeBroker,
+			ScopeID:   toBroker,
+			Count:     res.TargetCount,
+			Max:       effectiveLimit,
+		}
 	}
 	if err != nil {
 		return res, true, fmt.Errorf("quota: transfer reservation for %q: %w", limitName, err)
@@ -654,26 +731,43 @@ func (qs *QuotaService) resolveEffectiveLimitWithSource(ctx context.Context, lim
 // reservations under several limits (an agent holds both
 // max_agents_per_broker and max_agents_per_project), and releasing one must
 // not release the others (ptone/scion#1978). It is a no-op when the limit is
-// not defined or the resource holds no active reservation for it. Errors
-// are logged but not returned: deletion must not be blocked by quota
-// bookkeeping.
+// not defined or the resource holds no active reservation for it.
+//
+// It detaches from ctx's cancellation with a dedicated timeout
+// (quotaReleaseTimeout) so an expiring lifecycle budget does not leak
+// reservations until sweep, and recovers from panics so subsequent cleanup
+// steps still run (ptone/scion#8862). Errors are logged but not returned:
+// deletion and suspend must not be blocked by quota bookkeeping.
 func (qs *QuotaService) Release(ctx context.Context, limitName string, resourceID string) {
-	limitDef, err := qs.store.GetLimitDefinitionByName(ctx, limitName)
-	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			qs.logger.Warn("failed to release quota reservation: limit lookup failed",
-				"limit", limitName, "resource_id", resourceID, "error", err)
-		}
+	if qs == nil || qs.store == nil {
 		return
 	}
-	if limitDef == nil {
-		// No limit defined — nothing to release.
-		return
+	logger := qs.logger
+	if logger == nil {
+		logger = slog.Default()
 	}
-	if err := qs.store.ReleaseReservation(ctx, limitDef.ID, resourceID); err != nil && !errors.Is(err, store.ErrNotFound) {
-		qs.logger.Warn("failed to release quota reservation",
-			"limit", limitName, "resource_id", resourceID, "error", err)
-	}
+	_ = runBestEffortCleanupStep(ctx, quotaReleaseTimeout, logger,
+		"quota_release", "recovered panic releasing quota reservation",
+		[]any{"limit", limitName, "resource_id", resourceID},
+		func(releaseCtx context.Context) error {
+			limitDef, err := qs.store.GetLimitDefinitionByName(releaseCtx, limitName)
+			if err != nil {
+				if !errors.Is(err, store.ErrNotFound) {
+					logger.Warn("failed to release quota reservation: limit lookup failed",
+						"limit", limitName, "resource_id", resourceID, "error", err)
+				}
+				return nil
+			}
+			if limitDef == nil {
+				// No limit defined — nothing to release.
+				return nil
+			}
+			if err := qs.store.ReleaseReservation(releaseCtx, limitDef.ID, resourceID); err != nil && !errors.Is(err, store.ErrNotFound) {
+				logger.Warn("failed to release quota reservation",
+					"limit", limitName, "resource_id", resourceID, "error", err)
+			}
+			return nil
+		})
 }
 
 // matchesScope checks whether a binding's scope matches the requested scope.

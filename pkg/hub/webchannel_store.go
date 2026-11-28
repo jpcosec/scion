@@ -25,6 +25,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/storedtime"
 	"github.com/google/uuid"
 )
@@ -108,10 +109,24 @@ type WebChatStore interface {
 	// GetTopic returns a topic by ID. Returns nil if not found or soft-deleted.
 	GetTopic(ctx context.Context, topicID string) (*WebChatTopic, error)
 
+	// GetTopicIncludingDeleted returns a topic by ID regardless of deletion
+	// state. Returns nil if not found.
+	GetTopicIncludingDeleted(ctx context.Context, topicID string) (*WebChatTopic, error)
+
 	// ListTopics returns all non-deleted topics for a project, ordered by
 	// last_activity_at DESC. It creates nothing; EnsureGeneralTopic is what
 	// creates a project's #general topic.
 	ListTopics(ctx context.Context, projectID string) ([]WebChatTopic, error)
+
+	// ListTopicsIncludingDeleted returns all topics (including soft-deleted
+	// ones) for a project, ordered by last_activity_at DESC.
+	ListTopicsIncludingDeleted(ctx context.Context, projectID string) ([]WebChatTopic, error)
+
+	// ListTopicsIncludingDeletedForProjects returns all topics (including
+	// soft-deleted ones) for the requested projects, keyed by project ID and
+	// ordered within each project by last_activity_at DESC. Queries are chunked
+	// at 500 project IDs. Empty projectIDs returns (nil, nil) without querying.
+	ListTopicsIncludingDeletedForProjects(ctx context.Context, projectIDs []string) (map[string][]WebChatTopic, error)
 
 	// ListTopicsByProjects returns the non-deleted topics of every project
 	// in projectIDs in one query: the union of ListTopics over those
@@ -308,11 +323,6 @@ type WebChatStore interface {
 	// unread check: handleListThreads only reports hasUnreadMention when
 	// hasUnread is also true.
 	UnreadMentionKeys(ctx context.Context, userID string, conversationKeys []string) (map[string]bool, error)
-
-	// PurgeOrphanMentions deletes mention rows whose message no longer
-	// exists in the messages table (hard-deleted by a retention purge).
-	// Returns the number of rows removed.
-	PurgeOrphanMentions(ctx context.Context) (int, error)
 }
 
 // ThreadPrefs holds per-thread display preferences from webchat_thread_prefs.
@@ -483,13 +493,34 @@ type ChatSearchResult struct {
 // NewWebChatStore creates a new WebChatStore backed by the given database.
 // The driverName selects the SQL dialect: "postgres" or "pgx" for Postgres,
 // anything else (including "" and "sqlite") for SQLite.
-func NewWebChatStore(db *sql.DB, driverName string) WebChatStore {
+func NewWebChatStore(db *sql.DB, driverName string, opts ...WebChatStoreOption) WebChatStore {
+	var o webChatStoreOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	switch driverName {
 	case "postgres", "pgx":
 		return &pgWebChatStore{db: db}
 	default:
-		return &sqliteWebChatStore{db: db}
+		return &sqliteWebChatStore{db: db, searchDB: o.searchDB}
 	}
+}
+
+// WebChatStoreOption configures a store built by NewWebChatStore.
+type WebChatStoreOption func(*webChatStoreOptions)
+
+type webChatStoreOptions struct {
+	searchDB *sql.DB
+}
+
+// WithSearchDB gives a SQLite store a separate read-only handle for
+// SearchChatMessages (ptone/scion#7586), opened by entc.OpenSQLiteSearchReader.
+// A slow search then holds a connection of its own, not the main handle's
+// single connection that every other request needs. A nil db, or a Postgres
+// store, keeps searching on the main handle: Postgres bounds a search with a
+// READ ONLY transaction and statement_timeout on its shared pool instead.
+func WithSearchDB(db *sql.DB) WebChatStoreOption {
+	return func(o *webChatStoreOptions) { o.searchDB = db }
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +531,17 @@ func NewWebChatStore(db *sql.DB, driverName string) WebChatStore {
 // Uses ? placeholders and SQLite-appropriate DDL types (TEXT, INTEGER).
 type sqliteWebChatStore struct {
 	db *sql.DB
+	// searchDB is the read-only search handle (WithSearchDB), or nil to
+	// search on db.
+	searchDB *sql.DB
+}
+
+// searchHandle returns the handle SearchChatMessages reads through.
+func (s *sqliteWebChatStore) searchHandle() *sql.DB {
+	if s.searchDB != nil {
+		return s.searchDB
+	}
+	return s.db
 }
 
 // DefaultMigrationBatchSize is the number of rows updated per batch
@@ -558,6 +600,10 @@ CREATE TABLE IF NOT EXISTS webchat_topic (
 
 CREATE INDEX IF NOT EXISTS idx_webchat_topic_project_activity
     ON webchat_topic (project_id, deleted_at, last_activity_at);
+
+-- Soft-deleted topics, for the chat retention grace purge.
+CREATE INDEX IF NOT EXISTS idx_webchat_topic_deleted
+    ON webchat_topic (deleted_at) WHERE deleted_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS webchat_read_state (
     user_id          TEXT NOT NULL,
@@ -676,8 +722,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_webchat_topic_project_name
 		return err
 	}
 
-	// Starred messages (webchat_star_store*.go); created whether or not
-	// the web.chat_starred_messages experiment is on.
+	// Starred messages (webchat_star_store*.go).
 	if err := s.initMessageStars(); err != nil {
 		return err
 	}
@@ -806,52 +851,23 @@ SELECT agent_id, COALESCE(last_message_id, ''), COALESCE(last_activity_at, ''), 
 // Wave-2 Topic methods (SQLite)
 // ---------------------------------------------------------------------------
 
-// CreateTopic inserts a new topic and, when ConversationID is set and the
-// conversations table exists, atomically creates a linked conversations row
-// inside the same transaction.
+// CreateTopic inserts a new topic and atomically creates a linked conversations
+// row inside the same transaction.
 func (s *sqliteWebChatStore) CreateTopic(ctx context.Context, topic WebChatTopic) error {
-	if topic.ConversationID != "" && topic.ProjectID == "" {
+	// DEF-89: generate ConversationID unconditionally when empty so every new
+	// topic is atomically linked to a conversations row. DEF-156 P2: the
+	// external_ref is derived from (projectID, topicID) via
+	// ThreadConversationExternalRef, not ''.
+	if topic.ConversationID == "" {
+		topic.ConversationID = uuid.New().String()
+	}
+	if topic.ProjectID == "" {
 		return fmt.Errorf("webchat store: project_id is required for topic conversations")
 	}
 
 	isGeneral := 0
 	if topic.IsGeneral {
 		isGeneral = 1
-	}
-
-	// INVARIANT U-TX-1: hasConversationsTable() touches s.db — must be
-	// called BEFORE BeginTx (same pattern as EnsureGeneralTopic).
-	hasConvTable := s.hasConversationsTable()
-
-	// DEF-89: when no ConversationID is provided and the conversations table
-	// exists, generate one so the existing dual-write branch creates the
-	// conversation atomically. DEF-156 P2: the external_ref is now derived
-	// from (projectID, topicID) via ThreadConversationExternalRef, not ''.
-	if topic.ConversationID == "" && hasConvTable {
-		topic.ConversationID = uuid.New().String()
-	}
-
-	if topic.ConversationID == "" {
-		// Legacy path: no conversation linkage (conversations table absent).
-		const query = `
-INSERT INTO webchat_topic (id, project_id, name, is_general, default_agent, created_by, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-`
-		_, err := s.db.ExecContext(ctx, query, topic.ID, topic.ProjectID, topic.Name,
-			isGeneral, nullableString(topic.DefaultAgent), topic.CreatedBy,
-			topic.CreatedAt.UTC().Format(time.RFC3339Nano))
-		if err != nil {
-			return fmt.Errorf("webchat store: create topic: %w", err)
-		}
-		return nil
-	}
-
-	// ConversationID is set — the handler expects an atomic dual-write
-	// (topic + conversation). If the conversations table doesn't exist,
-	// something is wrong with server initialization; fail explicitly
-	// rather than writing a dangling conversation_id (DEF-22).
-	if !hasConvTable {
-		return fmt.Errorf("webchat store: create topic: conversations table does not exist but conversation_id %q was provided", topic.ConversationID)
 	}
 
 	// DEF-156 P1/P2: derive the canonical external_ref for this topic's
@@ -952,9 +968,136 @@ SELECT id, project_id, name, is_general, COALESCE(default_agent, ''),
 	return &t, nil
 }
 
+// GetTopicIncludingDeleted returns a topic by ID regardless of deletion state.
+// Returns nil if not found.
+func (s *sqliteWebChatStore) GetTopicIncludingDeleted(ctx context.Context, topicID string) (*WebChatTopic, error) {
+	const query = `
+SELECT id, project_id, name, is_general, COALESCE(default_agent, ''),
+       COALESCE(conversation_id, ''),
+       created_by, created_at, COALESCE(last_message_id, ''),
+       COALESCE(last_activity_at, ''), deleted_at
+  FROM webchat_topic
+ WHERE id = ?
+`
+	var t WebChatTopic
+	var isGeneral int
+	var createdAtStr, activityStr string
+	var deletedAtStr *string
+	err := s.db.QueryRowContext(ctx, query, topicID).Scan(
+		&t.ID, &t.ProjectID, &t.Name, &isGeneral, &t.DefaultAgent,
+		&t.ConversationID,
+		&t.CreatedBy, &createdAtStr, &t.LastMessageID, &activityStr, &deletedAtStr)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("webchat store: get topic including deleted: %w", err)
+	}
+	t.IsGeneral = isGeneral != 0
+	t.CreatedAt = parseSQLiteTime(createdAtStr)
+	t.LastActivityAt = parseSQLiteTime(activityStr)
+	if deletedAtStr != nil && *deletedAtStr != "" {
+		parsed := parseSQLiteTime(*deletedAtStr)
+		t.DeletedAt = &parsed
+	}
+	return &t, nil
+}
+
 // ListTopics returns non-deleted topics for a project, ordered by last_activity_at DESC.
 func (s *sqliteWebChatStore) ListTopics(ctx context.Context, projectID string) ([]WebChatTopic, error) {
-	const query = `
+	return s.listTopics(ctx, projectID, false)
+}
+
+const webChatTopicsBatchChunkSize = 500
+
+func dedupeNonEmptyStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+// ListTopicsIncludingDeleted returns all topics (including soft-deleted ones)
+// for a project, ordered by last_activity_at DESC.
+func (s *sqliteWebChatStore) ListTopicsIncludingDeleted(ctx context.Context, projectID string) ([]WebChatTopic, error) {
+	return s.listTopics(ctx, projectID, true)
+}
+
+// ListTopicsIncludingDeletedForProjects returns all topics (including
+// soft-deleted ones) for the requested projects, keyed by project ID and
+// ordered within each project by last_activity_at DESC. Queries are chunked
+// at 500 project IDs to stay well below SQLite bind-parameter limits.
+func (s *sqliteWebChatStore) ListTopicsIncludingDeletedForProjects(ctx context.Context, projectIDs []string) (map[string][]WebChatTopic, error) {
+	unique := dedupeNonEmptyStrings(projectIDs)
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]WebChatTopic, len(unique))
+	for start := 0; start < len(unique); start += webChatTopicsBatchChunkSize {
+		end := start + webChatTopicsBatchChunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := fmt.Sprintf(`
+SELECT id, project_id, name, is_general, COALESCE(default_agent, ''),
+       COALESCE(conversation_id, ''),
+       created_by, created_at, COALESCE(last_message_id, ''),
+       COALESCE(last_activity_at, ''), deleted_at
+  FROM webchat_topic
+ WHERE project_id IN (%s)
+ ORDER BY project_id, last_activity_at DESC
+`, strings.Join(placeholders, ","))
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("webchat store: list topics including deleted for projects: %w", err)
+		}
+		for rows.Next() {
+			var t WebChatTopic
+			var isGeneral int
+			var createdAtStr, activityStr string
+			var deletedAtStr *string
+			if err := rows.Scan(&t.ID, &t.ProjectID, &t.Name, &isGeneral, &t.DefaultAgent,
+				&t.ConversationID,
+				&t.CreatedBy, &createdAtStr, &t.LastMessageID, &activityStr, &deletedAtStr); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("webchat store: scan topic: %w", err)
+			}
+			t.IsGeneral = isGeneral != 0
+			t.CreatedAt = parseSQLiteTime(createdAtStr)
+			t.LastActivityAt = parseSQLiteTime(activityStr)
+			if deletedAtStr != nil && *deletedAtStr != "" {
+				parsed := parseSQLiteTime(*deletedAtStr)
+				t.DeletedAt = &parsed
+			}
+			out[t.ProjectID] = append(out[t.ProjectID], t)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("webchat store: list topics including deleted for projects rows: %w", err)
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+func (s *sqliteWebChatStore) listTopics(ctx context.Context, projectID string, includeDeleted bool) ([]WebChatTopic, error) {
+	query := `
 SELECT id, project_id, name, is_general, COALESCE(default_agent, ''),
        COALESCE(conversation_id, ''),
        created_by, created_at, COALESCE(last_message_id, ''),
@@ -963,6 +1106,17 @@ SELECT id, project_id, name, is_general, COALESCE(default_agent, ''),
  WHERE project_id = ? AND deleted_at IS NULL
  ORDER BY last_activity_at DESC
 `
+	if includeDeleted {
+		query = `
+SELECT id, project_id, name, is_general, COALESCE(default_agent, ''),
+       COALESCE(conversation_id, ''),
+       created_by, created_at, COALESCE(last_message_id, ''),
+       COALESCE(last_activity_at, ''), deleted_at
+  FROM webchat_topic
+ WHERE project_id = ?
+ ORDER BY last_activity_at DESC
+`
+	}
 	rows, err := s.db.QueryContext(ctx, query, projectID)
 	if err != nil {
 		return nil, fmt.Errorf("webchat store: list topics: %w", err)
@@ -983,6 +1137,10 @@ SELECT id, project_id, name, is_general, COALESCE(default_agent, ''),
 		t.IsGeneral = isGeneral != 0
 		t.CreatedAt = parseSQLiteTime(createdAtStr)
 		t.LastActivityAt = parseSQLiteTime(activityStr)
+		if deletedAtStr != nil && *deletedAtStr != "" {
+			parsed := parseSQLiteTime(*deletedAtStr)
+			t.DeletedAt = &parsed
+		}
 		topics = append(topics, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -1041,37 +1199,58 @@ SELECT id, project_id, name, is_general, COALESCE(default_agent, ''),
 	return topics, nil
 }
 
-// UpdateTopic applies partial updates to a topic. When updates.DefaultAgentID
-// is set, it also converges the linked conversation's default_agent_id in
-// the same transaction (design doc: F1 write-time convergence) — skipped
-// when the topic has no linked conversation or the conversations table
-// doesn't exist (INVARIANT U-TX-1: hasConversationsTable() is called before
-// BeginTx).
+// UpdateTopic applies partial updates to a topic. Identity fields (display_name
+// for Name, default_agent_id for DefaultAgentID) are written to the
+// authoritative conversations row first and mirrored to webchat_topic in the
+// same transaction.
 func (s *sqliteWebChatStore) UpdateTopic(ctx context.Context, topicID string, updates TopicUpdate) error {
 	var sets []string
 	var args []interface{}
+	var convSets []string
+	var convArgs []interface{}
 
 	if updates.Name != nil {
 		sets = append(sets, "name = ?")
 		args = append(args, *updates.Name)
+		convSets = append(convSets, "display_name = ?")
+		convArgs = append(convArgs, *updates.Name)
 	}
 	if updates.DefaultAgent != nil {
 		sets = append(sets, "default_agent = ?")
 		args = append(args, nullableString(*updates.DefaultAgent))
 	}
-	if len(sets) == 0 && updates.DefaultAgentID == nil {
+	if updates.DefaultAgentID != nil {
+		convSets = append(convSets, "default_agent_id = ?")
+		convArgs = append(convArgs, nullableString(*updates.DefaultAgentID))
+	}
+	if len(sets) == 0 && len(convSets) == 0 {
 		return nil
 	}
-
-	// INVARIANT U-TX-1: hasConversationsTable() touches s.db — must be
-	// called BEFORE BeginTx.
-	updateConv := updates.DefaultAgentID != nil && s.hasConversationsTable()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("webchat store: begin update topic tx: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
+
+	if len(convSets) > 0 {
+		// Update authoritative conversations row first, then mirror to
+		// webchat_topic below in the same transaction.
+		//
+		// The subquery naturally no-ops (zero rows affected, not an error)
+		// when the topic's conversation_id is NULL — a legacy unlinked
+		// topic. Its "AND deleted_at IS NULL" ensures a soft-deleted topic
+		// cannot modify a conversation it no longer represents.
+		cArgs := append(append([]interface{}{}, convArgs...), topicID)
+		convQuery := fmt.Sprintf(
+			`UPDATE conversations SET %s
+			  WHERE id = (SELECT conversation_id FROM webchat_topic WHERE id = ? AND deleted_at IS NULL)
+			    AND deleted_at IS NULL`,
+			strings.Join(convSets, ", "))
+		if _, err := tx.ExecContext(ctx, convQuery, cArgs...); err != nil {
+			return fmt.Errorf("webchat store: update linked conversation: %w", err)
+		}
+	}
 
 	if len(sets) > 0 {
 		topicArgs := append(append([]interface{}{}, args...), topicID)
@@ -1082,33 +1261,14 @@ func (s *sqliteWebChatStore) UpdateTopic(ctx context.Context, topicID string, up
 		}
 	}
 
-	if updateConv {
-		// The subquery naturally no-ops (zero rows affected, not an error)
-		// when the topic's conversation_id is NULL — a legacy unlinked
-		// topic. This UPDATE only ever touches default_agent_id.
-		//
-		// The subquery's own "AND deleted_at IS NULL" (review round 1)
-		// matters even though the outer WHERE also filters deleted_at:
-		// without it, a soft-deleted topic would still resolve its
-		// conversation_id and change a conversation that the topic no
-		// longer represents.
-		_, err := tx.ExecContext(ctx,
-			`UPDATE conversations SET default_agent_id = ?
-			  WHERE id = (SELECT conversation_id FROM webchat_topic WHERE id = ? AND deleted_at IS NULL)
-			    AND deleted_at IS NULL`,
-			nullableString(*updates.DefaultAgentID), topicID)
-		if err != nil {
-			return fmt.Errorf("webchat store: update linked conversation default agent: %w", err)
-		}
-	}
-
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("webchat store: commit update topic tx: %w", err)
 	}
 	return nil
 }
 
-// DeleteTopic soft-deletes a topic. Returns an error if it is the last thread.
+// DeleteTopic soft-deletes a topic and its linked conversation in the same
+// transaction. Returns an error if it is the last thread.
 // The count-check and soft-delete are wrapped in a transaction to prevent a
 // TOCTOU race where two concurrent deletes both see count=2 and leave 0
 // threads. SQLite transactions serialize writes by default, so FOR UPDATE is
@@ -1158,10 +1318,28 @@ func (s *sqliteWebChatStore) DeleteTopic(ctx context.Context, topicID string) er
 		return fmt.Errorf("webchat store: delete topic: cannot delete the last thread")
 	}
 
-	// Soft-delete within the same transaction.
+	var convID sql.NullString
+	if err := tx.QueryRowContext(ctx,
+		"SELECT conversation_id FROM webchat_topic WHERE id = ? AND deleted_at IS NULL",
+		topicID).Scan(&convID); err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("webchat store: delete topic conversation lookup: %w", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if convID.Valid && convID.String != "" {
+		// Soft-delete the authoritative conversations row first.
+		// conversations is an Ent table: bind a time.Time, not RFC3339 text.
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE conversations SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`,
+			now, convID.String); err != nil {
+			return fmt.Errorf("webchat store: delete linked conversation: %w", err)
+		}
+	}
+
+	// Mirror soft-delete to webchat_topic within the same transaction.
 	_, err = tx.ExecContext(ctx,
 		"UPDATE webchat_topic SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
-		time.Now().UTC().Format(time.RFC3339Nano), topicID)
+		now.Format(time.RFC3339Nano), topicID)
 	if err != nil {
 		return fmt.Errorf("webchat store: delete topic: %w", err)
 	}
@@ -1300,6 +1478,12 @@ ON CONFLICT DO NOTHING`
 func (s *sqliteWebChatStore) hasConversationsTable() bool {
 	var count int
 	err := s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='conversations'").Scan(&count)
+	return err == nil && count > 0
+}
+
+func (s *sqliteWebChatStore) hasTableColumn(table, column string) bool {
+	var count int
+	err := s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?", table, column).Scan(&count)
 	return err == nil && count > 0
 }
 
@@ -1630,6 +1814,30 @@ func (s *sqliteWebChatStore) TouchDMActivity(ctx context.Context, conversationKe
 // Wave-2 Search methods (SQLite)
 // ---------------------------------------------------------------------------
 
+// escapeLikeTerm escapes a search term for a LIKE or ILIKE pattern written
+// with ESCAPE '\', so every character of the term matches literally. The
+// backslash is escaped FIRST: escaping % or _ first would add backslashes
+// that the backslash pass then doubles, turning "\%" back into a wildcard.
+// A term ending in a single backslash ("ab\") becomes "ab\\" and so cannot
+// escape the pattern's closing %.
+func escapeLikeTerm(term string) string {
+	term = strings.ReplaceAll(term, `\`, `\\`)
+	term = strings.ReplaceAll(term, `%`, `\%`)
+	term = strings.ReplaceAll(term, `_`, `\_`)
+	return term
+}
+
+// searchError wraps a search query error. When the search's context has
+// ended, the result also matches ctx.Err() (context.DeadlineExceeded or
+// context.Canceled) under errors.Is, whatever form the driver reported the
+// interrupt in, so the handler can map a timeout to 503 SEARCH_TIMEOUT.
+func searchError(ctx context.Context, step string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("webchat store: %s: %w", step, errors.Join(err, ctxErr))
+	}
+	return fmt.Errorf("webchat store: %s: %w", step, err)
+}
+
 // SearchChatMessages performs a case-insensitive substring search over the
 // messages table, scoped to channel='web'. SQLite LIKE is case-insensitive
 // for ASCII which covers most search queries.
@@ -1641,12 +1849,14 @@ func (s *sqliteWebChatStore) SearchChatMessages(ctx context.Context, filter Chat
 		filter.Limit = 200
 	}
 
-	// Check if the messages table exists.
-	tableExists, err := s.tableExists(ctx, "messages")
-	if err != nil {
-		return nil, "", err
+	// Check if the messages table exists, through the search handle, so a
+	// search never queues for the main handle's connection (round-2 R2-03).
+	var tables int
+	if err := s.searchHandle().QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = 'messages'").Scan(&tables); err != nil {
+		return nil, "", searchError(ctx, "check table messages exists", err)
 	}
-	if !tableExists {
+	if tables == 0 {
 		return nil, "", nil
 	}
 
@@ -1654,9 +1864,15 @@ func (s *sqliteWebChatStore) SearchChatMessages(ctx context.Context, filter Chat
 	var conditions []string
 	var args []interface{}
 
-	conditions = append(conditions, "channel = 'web'")
-	conditions = append(conditions, "msg LIKE '%' || ? || '%'")
-	args = append(args, filter.Query)
+	conditions = append(conditions, "m.channel = 'web'")
+	// The term is matched literally: escapeLikeTerm escapes \, % and _, so
+	// user input can never widen the pattern (design v3 section 9 item 3).
+	conditions = append(conditions, `m.msg LIKE '%' || ? || '%' ESCAPE '\'`)
+	args = append(args, escapeLikeTerm(filter.Query))
+	// A soft-deleted message is never a result, even before (or without)
+	// the best-effort blanking of its text: the rule the history endpoint
+	// applies (design v3 section 9 item 4).
+	conditions = append(conditions, "x.deleted_at IS NULL")
 
 	if filter.ConversationKey != "" {
 		conditions = append(conditions, "thread_id = ?")
@@ -1708,17 +1924,21 @@ func (s *sqliteWebChatStore) SearchChatMessages(ctx context.Context, filter Chat
 	}
 
 	query := fmt.Sprintf(`
-SELECT id, project_id, COALESCE(thread_id, ''), sender, msg, created
-  FROM messages
+SELECT m.id, m.project_id, COALESCE(m.thread_id, ''), m.sender, m.msg, m.created
+  FROM messages m
+  LEFT JOIN webchat_message_ext x ON x.message_id = m.id
  WHERE %s
- ORDER BY created DESC, id DESC
+ ORDER BY m.created DESC, m.id DESC
  LIMIT ?
 `, strings.Join(conditions, " AND "))
 	args = append(args, filter.Limit+1) // fetch one extra to detect next page
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	// The read-only search handle (WithSearchDB) keeps a slow search off the
+	// main handle. The caller's context deadline interrupts the statement
+	// (modernc calls sqlite3_interrupt when the context ends).
+	rows, err := s.searchHandle().QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, "", fmt.Errorf("webchat store: search messages: %w", err)
+		return nil, "", searchError(ctx, "search messages", err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -1734,7 +1954,7 @@ SELECT id, project_id, COALESCE(thread_id, ''), sender, msg, created
 		results = append(results, r)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, "", fmt.Errorf("webchat store: search rows: %w", err)
+		return nil, "", searchError(ctx, "search rows", err)
 	}
 
 	// Determine next cursor.
@@ -1834,6 +2054,9 @@ func (s *sqliteWebChatStore) runMigrations() error {
 	}
 	if err := s.backfillTopicConversations(); err != nil {
 		return fmt.Errorf("topic conversation backfill: %w", err)
+	}
+	if err := s.reconcileTopicConversations(); err != nil {
+		return fmt.Errorf("topic conversation reconcile: %w", err)
 	}
 	if err := s.addUserPrefsThreadColumns(); err != nil {
 		return fmt.Errorf("user prefs thread columns: %w", err)
@@ -2039,6 +2262,173 @@ func (s *sqliteWebChatStore) backfillTopicConversations() error {
 	}
 
 	return s.markMigrationCompleted("topic_conversation_backfill")
+}
+
+// reconcileTopicConversations is a one-time idempotent startup migration that
+// copies webchat_topic.name -> conversations.display_name and
+// webchat_topic.deleted_at -> conversations.deleted_at wherever linked rows
+// have drifted (webchat_topic wins, as it was previously the source of truth
+// for topic rename and soft-delete). It only updates values and never rewrites
+// them into a new format.
+// INVARIANT U-TX-1: hasConversationsTable() is called BEFORE BeginTx.
+func (s *sqliteWebChatStore) reconcileTopicConversations() error {
+	const migrationName = "topic_conversation_reconcile"
+	done, err := s.migrationCompleted(migrationName)
+	if err != nil {
+		return err
+	}
+	if done {
+		return nil
+	}
+
+	// conversations is Ent-managed and may not exist in bare test setups.
+	// Leave unrecorded so the next Init reconciles once the table exists.
+	if !s.hasConversationsTable() {
+		return nil
+	}
+
+	rows, err := s.db.Query(
+		`SELECT t.id, t.conversation_id, t.name, t.deleted_at,
+		        COALESCE(c.display_name, ''), c.deleted_at,
+		        c.surface, COALESCE(c.external_ref, '')
+		   FROM webchat_topic t
+		   JOIN conversations c ON c.id = t.conversation_id
+		  WHERE t.conversation_id IS NOT NULL AND t.conversation_id <> ''`)
+	if err != nil {
+		return fmt.Errorf("select linked topics for reconcile: %w", err)
+	}
+
+	type reconcileUpdate struct {
+		topicID     string
+		convID      string
+		name        string
+		deletedAt   *time.Time
+		resurrect   bool
+		surface     string
+		externalRef string
+	}
+	var drifted []reconcileUpdate
+	for rows.Next() {
+		var topicID, convID, topicName, convName, surface, externalRef string
+		var topicDeletedRaw, convDeletedRaw any
+		if err := rows.Scan(&topicID, &convID, &topicName, &topicDeletedRaw, &convName, &convDeletedRaw, &surface, &externalRef); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan linked topic for reconcile: %w", err)
+		}
+		tDel := parseSQLiteNullableTime(topicDeletedRaw)
+		cDel := parseSQLiteNullableTime(convDeletedRaw)
+		if convName != topicName || !nullableTimesEqualMicro(tDel, cDel) {
+			var normDel *time.Time
+			if tDel != nil {
+				u := tDel.UTC().Truncate(time.Microsecond)
+				normDel = &u
+			}
+			drifted = append(drifted, reconcileUpdate{
+				topicID:     topicID,
+				convID:      convID,
+				name:        topicName,
+				deletedAt:   normDel,
+				resurrect:   tDel == nil && cDel != nil,
+				surface:     surface,
+				externalRef: externalRef,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate linked topics for reconcile: %w", err)
+	}
+	_ = rows.Close()
+
+	if len(drifted) > 0 {
+		tx, err := s.db.BeginTx(context.Background(), nil)
+		if err != nil {
+			return fmt.Errorf("begin reconcile tx: %w", err)
+		}
+		defer tx.Rollback() //nolint:errcheck
+
+		for _, u := range drifted {
+			if u.resurrect && u.externalRef != "" {
+				var conflictID string
+				cErr := tx.QueryRow(
+					`SELECT id FROM conversations
+					  WHERE surface = ? AND external_ref = ? AND deleted_at IS NULL AND id <> ?
+					  LIMIT 1`,
+					u.surface, u.externalRef, u.convID).Scan(&conflictID)
+				if cErr != nil && cErr != sql.ErrNoRows {
+					return fmt.Errorf("check reconcile conflict for conversation %s: %w", u.convID, cErr)
+				}
+				if conflictID != "" {
+					slog.Warn("webchat reconcile: skipping conversation resurrection due to live external_ref conflict",
+						"topic_id", u.topicID,
+						"conversation_id", u.convID,
+						"conflicting_conversation_id", conflictID,
+						"surface", u.surface,
+						"external_ref", u.externalRef)
+					continue
+				}
+			}
+			var delArg any
+			if u.deletedAt != nil {
+				delArg = *u.deletedAt
+			}
+			if _, err := tx.Exec(
+				`UPDATE conversations SET display_name = ?, deleted_at = ? WHERE id = ?`,
+				u.name, delArg, u.convID); err != nil {
+				return fmt.Errorf("reconcile conversation %s: %w", u.convID, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit reconcile tx: %w", err)
+		}
+	}
+
+	return s.markMigrationCompleted(migrationName)
+}
+
+func parseSQLiteNullableTime(v any) *time.Time {
+	switch val := v.(type) {
+	case nil:
+		return nil
+	case time.Time:
+		if val.IsZero() {
+			return nil
+		}
+		u := val.UTC()
+		return &u
+	case string:
+		if val == "" {
+			return nil
+		}
+		parsed := parseSQLiteTime(val)
+		if parsed.IsZero() {
+			return nil
+		}
+		u := parsed.UTC()
+		return &u
+	case []byte:
+		if len(val) == 0 {
+			return nil
+		}
+		parsed := parseSQLiteTime(string(val))
+		if parsed.IsZero() {
+			return nil
+		}
+		u := parsed.UTC()
+		return &u
+	default:
+		return nil
+	}
+}
+
+func nullableTimesEqualMicro(a, b *time.Time) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.UTC().Truncate(time.Microsecond).Equal(b.UTC().Truncate(time.Microsecond))
 }
 
 // migrationCompleted checks whether a named migration has already run.
@@ -2624,6 +3014,8 @@ func (s *sqliteWebChatStore) PromoteDM(ctx context.Context, topic WebChatTopic, 
 	// ambient pool access inside the tx (which deadlocks at MaxOpenConns=1).
 	// INVARIANT U-TX-1.
 	hasConv := s.hasConversationsTable()
+	hasMsgSeq := s.hasTableColumn("messages", "conversation_seq")
+	hasConvLastSeq := hasConv && s.hasTableColumn("conversations", "last_message_seq")
 
 	// DEF-96 / DEF-89 pattern: when no ConversationID is provided and the
 	// conversations table exists, generate one so the conversation is created
@@ -2702,13 +3094,35 @@ func (s *sqliteWebChatStore) PromoteDM(ctx context.Context, topic WebChatTopic, 
 	// on moved rows (design §3.1 C2a).
 	var res sql.Result
 	if topic.ConversationID != "" {
-		res, err = tx.ExecContext(ctx,
-			`UPDATE messages SET thread_id = ?, conversation_id = ?
-			 WHERE (? <> '' AND conversation_id = ?)
-			    OR thread_id = ?`,
-			topic.ID, topic.ConversationID,
-			directConvID, directConvID,
-			dmKey)
+		if hasMsgSeq {
+			// Clear conversation_seq while moving rows so merged arms never
+			// carry duplicate or stale sequences, then immediately re-allocate
+			// contiguous seqs in (created, id) order and update
+			// conversations.last_message_seq in the same tx (ptone/scion#8136).
+			res, err = tx.ExecContext(ctx,
+				`UPDATE messages SET thread_id = ?, conversation_id = ?, conversation_seq = NULL
+				 WHERE (? <> '' AND conversation_id = ?)
+				    OR thread_id = ?`,
+				topic.ID, topic.ConversationID,
+				directConvID, directConvID,
+				dmKey)
+			if err != nil {
+				return nil, fmt.Errorf("webchat store: re-key messages in promote: %w", err)
+			}
+			if hasConvLastSeq {
+				if _, err = entadapter.BackfillConversationSeqInTx(ctx, tx, false, "messages", "conversations", topic.ConversationID); err != nil {
+					return nil, fmt.Errorf("webchat store: re-sequence promoted messages: %w", err)
+				}
+			}
+		} else {
+			res, err = tx.ExecContext(ctx,
+				`UPDATE messages SET thread_id = ?, conversation_id = ?
+				 WHERE (? <> '' AND conversation_id = ?)
+				    OR thread_id = ?`,
+				topic.ID, topic.ConversationID,
+				directConvID, directConvID,
+				dmKey)
+		}
 	} else {
 		res, err = tx.ExecContext(ctx,
 			`UPDATE messages SET thread_id = ?
@@ -2905,19 +3319,6 @@ SELECT DISTINCT wm.conversation_key
 		out[key] = true
 	}
 	return out, rows.Err()
-}
-
-// PurgeOrphanMentions deletes mention rows whose message row is gone.
-func (s *sqliteWebChatStore) PurgeOrphanMentions(ctx context.Context) (int, error) {
-	res, err := s.db.ExecContext(ctx, `
-DELETE FROM webchat_mention
- WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = webchat_mention.message_id)
-`)
-	if err != nil {
-		return 0, fmt.Errorf("webchat store: purge orphan mentions: %w", err)
-	}
-	n, _ := res.RowsAffected()
-	return int(n), nil
 }
 
 // AttachmentMeta holds metadata about a stored attachment.

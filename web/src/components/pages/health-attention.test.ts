@@ -134,7 +134,7 @@ describe('scion-health-attention', () => {
       // The broker list item is about the hub: no broker link.
       null,
       '/brokers/b%201',
-      '/admin/integrations/chat',
+      '/admin/integrations/chat/chat',
       // No integration identity (integrations_detail false): no link.
       null,
       null,
@@ -203,6 +203,24 @@ describe('scion-health-attention', () => {
     expect(li.className).toBe('sev-warning');
     expect(li.textContent).toContain('Runtime broker east runs v1.2.0; the hub runs v1.3.0');
     expect(li.querySelector('a')?.getAttribute('href')).toBe('/brokers/b%202');
+  });
+
+  it('renders a broker_version_unknown item as a warning linked to the broker (ptone/scion#7430)', async () => {
+    const root = await mount([
+      {
+        severity: 'warning',
+        kind: 'broker_version_unknown',
+        subject: { type: 'runtime_broker', id: 'b 3', name: 'cloudrun' },
+        message:
+          'Runtime broker cloudrun reports no version; cannot verify it matches the hub (v1.3.0)',
+      },
+    ]);
+    const li = root.querySelector('li[data-kind="broker_version_unknown"]')!;
+    expect(li.className).toBe('sev-warning');
+    expect(li.textContent).toContain(
+      'Runtime broker cloudrun reports no version; cannot verify it matches the hub (v1.3.0)'
+    );
+    expect(li.querySelector('a')?.getAttribute('href')).toBe('/brokers/b%203');
   });
 
   it('shows Nothing needs attention for an empty list', async () => {
@@ -309,7 +327,7 @@ const pausedItem: HealthAttentionItem = {
   kind: 'schedule',
   subject: { type: 'schedule', id: 'sc 2', name: 'weekly', project_id: 'p 1' },
   message:
-    'Scheduled event alpha / weekly was paused by the hub: the agent that created it was deleted',
+    'Scheduled event alpha / weekly was paused by the hub: the agent or user it runs under was deleted',
 };
 
 const pausedRow: HealthPausedSchedule = {
@@ -334,7 +352,7 @@ describe('scion-health-attention hub-paused schedules', () => {
     expect(li.querySelector('a')!.getAttribute('href')).toBe('/projects/p%201/schedules');
     expect(li.querySelector('a')!.textContent).toBe(pausedItem.message);
     const detail = li.querySelector('.paused-detail')!.textContent!;
-    expect(detail).toContain('Paused by the hub: the agent that created it was deleted');
+    expect(detail).toContain('Paused by the hub: the agent or user it runs under was deleted');
     expect(detail).toContain('Target: worker');
     expect(detail).toContain('updated ');
     expect(li.querySelector('.last-error')).toBeNull();
@@ -345,7 +363,7 @@ describe('scion-health-attention hub-paused schedules', () => {
       { ...pausedRow, reason: 'cron_zone_unsupported', target: '', updated_at: null },
     ]);
     expect(root.querySelector('.paused-detail')!.textContent!.trim()).toBe(
-      'Paused by the hub: its cron expression names a time zone, which is not supported'
+      'Paused by the hub: its cron expression has a zone prefix, which is not supported: set its time zone field instead'
     );
   });
 
@@ -380,9 +398,11 @@ describe('scion-health-attention hub-paused schedules', () => {
 
 describe('pausedReasonLabel', () => {
   it('maps known codes to fixed text and anything else to the generic label', () => {
-    expect(pausedReasonLabel('creator_deleted')).toBe('the agent that created it was deleted');
+    expect(pausedReasonLabel('creator_deleted')).toBe(
+      'the agent or user it runs under was deleted'
+    );
     expect(pausedReasonLabel('cron_zone_unsupported')).toBe(
-      'its cron expression names a time zone, which is not supported'
+      'its cron expression has a zone prefix, which is not supported: set its time zone field instead'
     );
     expect(pausedReasonLabel('other')).toBe(PAUSED_REASON_GENERIC);
     expect(pausedReasonLabel('constructor')).toBe(PAUSED_REASON_GENERIC);
@@ -433,7 +453,7 @@ describe('attentionHref', () => {
   });
 
   it('links an integration only when the summary carries integration identity', () => {
-    expect(attentionHref(items[3]!, true)).toBe('/admin/integrations/chat');
+    expect(attentionHref(items[3]!, true)).toBe('/admin/integrations/chat/chat');
     expect(attentionHref(items[3]!, false)).toBeNull();
     expect(attentionHref(items[2]!, false)).toBe('/brokers/b%201');
   });

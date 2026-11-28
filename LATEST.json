@@ -1,19 +1,19 @@
 {
   "channels": {
     "stable": {
-      "version": "",
-      "date": "",
-      "url": ""
+      "version": "v0.3.0",
+      "date": "2026-11-11T14:45:53Z",
+      "url": "https://github.com/GoogleCloudPlatform/scion/releases/tag/v0.3.0"
     },
     "preview": {
-      "version": "v0.3.0-preview.4",
-      "date": "2026-10-24T00:21:09Z",
-      "url": "https://github.com/GoogleCloudPlatform/scion/releases/tag/v0.3.0-preview.4"
+      "version": "v0.4.0-preview.3",
+      "date": "2026-11-20T15:19:14Z",
+      "url": "https://github.com/GoogleCloudPlatform/scion/releases/tag/v0.4.0-preview.3"
     },
     "nightly": {
-      "version": "nightly-20261029",
-      "date": "2026-10-29T02:29:48Z",
-      "url": "https://github.com/GoogleCloudPlatform/scion/releases/tag/nightly-20261029"
+      "version": "nightly-20261126",
+      "date": "2026-11-26T03:18:41Z",
+      "url": "https://github.com/GoogleCloudPlatform/scion/releases/tag/nightly-20261126"
     }
   }
 }

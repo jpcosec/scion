@@ -36,6 +36,11 @@ import (
 // the parameter changes nothing there.
 const paramStream = "stream"
 
+// paramDownload forces Content-Disposition: attachment for every media type,
+// including inline-safe types and cross-origin object-storage redirects
+// (ptone/scion#8958).
+const paramDownload = "download"
+
 // paramResolve selects a CriticMarkup projection of a text file:
 // "clean" (reject every mark) or "accept" (accept every mark). It implies
 // stream, because the hub produces the bytes. Files that are not text are
@@ -101,11 +106,16 @@ func (s *Service) canReadErr(ctx context.Context, b backend, a *Artifact) (bool,
 // request, and a loader that reads the grants of a window of candidates at
 // a time (grantsWindow).
 func canReadWith(ctx context.Context, host Host, a *Artifact, grants func() ([]Grant, error)) bool {
+	return canReadWithAt(ctx, host, a, time.Now(), grants)
+}
+
+// canReadWithAt is canReadWith evaluated at now, used by background passes
+// that supply an explicit clock.
+func canReadWithAt(ctx context.Context, host Host, a *Artifact, now time.Time, grants func() ([]Grant, error)) bool {
 	kind, ref, _, ok := host.Principal(ctx)
 	if !ok {
 		return false
 	}
-	now := time.Now()
 	if a.ExpiresAt != nil && !now.Before(*a.ExpiresAt) {
 		return false
 	}
@@ -174,13 +184,13 @@ func canReadAttachmentScope(ctx context.Context, host Host, a *Artifact, kind, r
 	return false
 }
 
-// Permission sets a grant must carry for each kind of access. A review
-// grant (ptone/scion#4538) is in none of the read sets: it never makes an
-// artifact readable. It lets a caller that can already read the artifact
-// another way append versions of kind review (grantsForReview; see
-// canWritePermittedErr), and only while that read lasts.
+// Permission sets a grant must carry for each kind of access. The levels
+// form a ladder (ptone/scion#5145): read ⊂ review ⊂ write ⊂ admin, so a
+// review grant reads, and it also lets its holder append versions of kind
+// review (grantsForReview; see canWritePermittedErr). The list query's SQL
+// pushdowns take the read set from grantsForRead (readGrantFilter).
 var (
-	grantsForRead   = []string{GrantRead, GrantWrite, GrantAdmin}
+	grantsForRead   = []string{GrantRead, GrantReview, GrantWrite, GrantAdmin}
 	grantsForReview = []string{GrantReview}
 	grantsForWrite  = []string{GrantWrite, GrantAdmin}
 	grantsForAdmin  = []string{GrantAdmin}
@@ -191,8 +201,11 @@ var (
 // naming the caller, or a scope grant for a scope in which the host
 // authorizes the caller for scopePerm. With excludeHome, a scope grant for
 // a's home scope does not count (the caller's checks already asked the
-// host about the home scope). Share links never count. It is the one place
-// grants are matched, for reading, writing and administering alike.
+// host about the home scope). Share links never count. A principal grant
+// in its automatic form (CreatedByRef SponsorReviewCreator) counts only
+// while the host authorizes the caller to read in a's home scope. It is
+// the one place grants are matched, for reading, writing and administering
+// alike.
 func grantAllows(ctx context.Context, host Host, a *Artifact, grants []Grant, now time.Time,
 	kind, ref string, perms []string, scopePerm string, excludeHome bool) bool {
 	for _, g := range grants {
@@ -204,9 +217,18 @@ func grantAllows(ctx context.Context, host Host, a *Artifact, grants []Grant, no
 		}
 		switch g.SubjectKind {
 		case SubjectPrincipal:
-			if g.SubjectRef == PrincipalRef(kind, ref) {
-				return true
+			if g.SubjectRef != PrincipalRef(kind, ref) {
+				continue
 			}
+			// An automatic review grant in its automatic form counts only
+			// while its subject holds a role that reads in the home
+			// project (ptone/scion#7134). Authorize is decided from roles,
+			// never from the artifact's grants, so the grant cannot
+			// justify itself; a failed lookup answers false.
+			if g.CreatedByRef == SponsorReviewCreator && !host.Authorize(ctx, a.ScopeRef, PermissionRead) {
+				continue
+			}
+			return true
 		case SubjectScope:
 			if g.SubjectRef == "" || (excludeHome && g.SubjectRef == a.ScopeRef) {
 				continue
@@ -225,7 +247,7 @@ func grantAllows(ctx context.Context, host Host, a *Artifact, grants []Grant, no
 func (s *Service) readableArtifact(w http.ResponseWriter, r *http.Request, id string) (backend, *Artifact, bool) {
 	b, ok := s.backend()
 	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "artifact storage is not configured")
+		writeBackendUnavailable(w, b, "artifact storage is not configured")
 		return b, nil, false
 	}
 	a, err := b.store.GetArtifact(r.Context(), id)
@@ -307,6 +329,7 @@ func (s *Service) handleGetArtifact(w http.ResponseWriter, r *http.Request, id s
 	if !s.capabilities(w, r, b, a, &resp) {
 		return
 	}
+	currentIsReview := false
 	if a.CurrentSeq > 0 {
 		v, ok := readyVersion(w, r, b, a, 0)
 		if !ok {
@@ -318,8 +341,11 @@ func (s *Service) handleGetArtifact(w http.ResponseWriter, r *http.Request, id s
 			writeError(w, http.StatusInternalServerError, "internal", "could not read the version")
 			return
 		}
+		currentIsReview = v.Kind == VersionKindReview
 		resp.Version = versionInfo(v, files)
+		resp.Archive = s.archiveInfo(r.Context(), b, files)
 	}
+	s.populateReviewState(r.Context(), b, a, currentIsReview, &resp)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -398,7 +424,7 @@ func serveResolved(w http.ResponseWriter, r *http.Request, b backend, f *File, m
 	ctx := r.Context()
 	h := w.Header()
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Disposition", contentDisposition(f.MediaType, f.Path))
+	h.Set("Content-Disposition", contentDispositionFor(f.MediaType, f.Path, wantsDownload(r)))
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "private, no-cache")
 	h.Set("Content-Security-Policy", fileCSP)
@@ -473,10 +499,20 @@ func serveFile(w http.ResponseWriter, r *http.Request, b backend, f *File, how d
 	serveFileTTL(w, r, b, f, how, immutable, signedURLTTL)
 }
 
+// wantsDownload reports whether the request asks for attachment disposition
+// via ?download=1 or ?download=true.
+func wantsDownload(r *http.Request) bool {
+	switch r.URL.Query().Get(paramDownload) {
+	case "1", "true":
+		return true
+	}
+	return false
+}
+
 // serveFileTTL is serveFile with ttl as the lifetime of a redirect URL.
 func serveFileTTL(w http.ResponseWriter, r *http.Request, b backend, f *File, how delivery, immutable bool, ttl time.Duration) {
 	ctx := r.Context()
-	disposition := contentDisposition(f.MediaType, f.Path)
+	disposition := contentDispositionFor(f.MediaType, f.Path, wantsDownload(r))
 	ctype := responseContentType(f.MediaType)
 	h := w.Header()
 	h.Set("X-Content-Type-Options", "nosniff")

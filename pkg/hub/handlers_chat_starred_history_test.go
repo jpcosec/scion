@@ -82,25 +82,7 @@ func TestChatStarredHistory_GateAndValidation(t *testing.T) {
 	plain := f.threadMsg(t, f.topicA, f.projA, "plain", time.Now())
 	f.starAs(t, f.admin, msg, f.topicA)
 
-	// Off: the filter is a 404 whatever its value; it never falls back to
-	// unfiltered history.
-	setStarsExperiment(t, f.srv, false, true)
-	for _, p := range []string{
-		starredHistoryPath(f.topicA),
-		chatConversationPath(f.topicA, "messages") + "?starred=false",
-		chatConversationPath(f.topicA, "messages") + "?starred=",
-		// The semicolon-separated form is the starred variant too.
-		chatConversationPath(f.topicA, "messages") + "?x=1;starred=true",
-		chatConversationPath(f.topicA, "messages") + "?starred=true;x=1",
-	} {
-		rec := f.session(t, f.admin, http.MethodGet, p, nil)
-		assert.Equal(t, http.StatusNotFound, rec.Code, p)
-		assert.NotContains(t, rec.Body.String(), plain, p)
-		assert.NotContains(t, rec.Body.String(), "messages\"", p)
-	}
 	// Ordinary history is unaffected.
-	assert.Equal(t, []string{plain, msg}, historyIDs(decodeHistory(t, f.session(t, f.admin, http.MethodGet, chatConversationPath(f.topicA, "messages"), nil))))
-	setStarsExperiment(t, f.srv, true, true)
 	assert.Equal(t, []string{plain, msg}, historyIDs(decodeHistory(t, f.session(t, f.admin, http.MethodGet, chatConversationPath(f.topicA, "messages"), nil))))
 
 	base := chatConversationPath(f.topicA, "messages")
@@ -259,13 +241,26 @@ func TestChatStarredHistory_CursorBinding(t *testing.T) {
 	next := decodeHistory(t, f.session(t, f.admin, http.MethodGet, starredHistoryPath(f.topicA, "limit=5", "cursor="+c), nil))
 	assert.Equal(t, []string{ids[1], ids[0]}, historyIDs(next))
 
+	// Tamper a character in the middle of the cursor's base64 body. Changing
+	// the last characters can leave the decoded bytes unchanged (the decoder
+	// ignores trailing bits), and the cursor would still be valid.
+	tampered := []byte(first.NextCursor)
+	mid := strings.LastIndex(first.NextCursor, ".") + 1
+	mid += (len(tampered) - mid) / 2
+	if tampered[mid] == 'A' {
+		tampered[mid] = 'B'
+	} else {
+		tampered[mid] = 'A'
+	}
+	require.NotEqual(t, first.NextCursor, string(tampered))
+
 	for _, c := range []struct {
 		name, user, path string
 	}{
 		{"another caller", f.owner, starredHistoryPath(f.topicA, "cursor="+c)},
 		{"another conversation", f.admin, starredHistoryPath(f.topicB, "cursor="+c)},
 		{"an ordinary history cursor", f.admin, starredHistoryPath(f.topicA, "cursor="+nc)},
-		{"a tampered cursor", f.admin, starredHistoryPath(f.topicA, "cursor="+url.QueryEscape(first.NextCursor[:len(first.NextCursor)-2]+"AA"))},
+		{"a tampered cursor", f.admin, starredHistoryPath(f.topicA, "cursor="+url.QueryEscape(string(tampered)))},
 	} {
 		rec := f.session(t, c.user, http.MethodGet, c.path, nil)
 		assert.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", c.name, rec.Body.String())

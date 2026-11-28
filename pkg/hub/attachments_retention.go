@@ -25,6 +25,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/rootopen"
 )
 
 // Attachment retention (ptone/scion#5832), in the artifact maintenance
@@ -136,6 +137,12 @@ func (s *Server) sweepLegacyAttachmentBlobs(ctx context.Context, cutoff time.Tim
 // (logged on the send path) leaves the blob unlinked; history lists
 // attachments through the same links, so such a blob is already not shown
 // with its message.
+//
+// The object-storage condition is deliberately not widened to hubs whose
+// attachment artifacts use local blob storage: there, blobs that sent
+// messages reference are what history downloads of attachments sent
+// before artifacts were on still read, so they are kept until they can be
+// moved or their messages are deleted.
 func (s *Server) legacyBlobSweepable(ctx context.Context, wcs WebChatStore, projectID, id string, objectStorage bool) bool {
 	meta, err := wcs.GetAttachment(ctx, id)
 	if err != nil || meta == nil || meta.ID != id || meta.ProjectID != projectID {
@@ -317,9 +324,9 @@ func openRealSubdir(parent *os.Root, name string) (*os.Root, error) {
 	return sub, nil
 }
 
-// readRootDir lists directory name inside root.
+// readRootDir lists directory name inside root without following symlinks.
 func readRootDir(root *os.Root, name string) ([]os.DirEntry, error) {
-	d, err := root.Open(name)
+	d, err := rootopen.OpenDir(root, name)
 	if err != nil {
 		return nil, err
 	}

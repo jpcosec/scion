@@ -1472,12 +1472,12 @@ func TestTestAdmin_AdminDomainsRefusedOnEmailPaths(t *testing.T) {
 			_, err = NormalizeInviteEmail(reserved)
 			assert.Error(t, err)
 			reached := false
-			handler := UnifiedAuthMiddleware(AuthConfig{Mode: "production", TrustedProxies: []string{"192.0.2.1"}})(
-				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true; w.WriteHeader(http.StatusOK) }))
+			handler := UnifiedAuthMiddleware(AuthConfig{
+				Mode:                 "production",
+				ProxyAuthenticator:   &fakeProxyAuthenticator{info: &ProxyUserInfo{Email: reserved}},
+				ProxyUserProvisioner: MakeProxyUserProvisioner(srv),
+			})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true; w.WriteHeader(http.StatusOK) }))
 			hreq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
-			hreq.RemoteAddr = "192.0.2.1:1234"
-			hreq.Header.Set("X-Forwarded-User-Id", "u1")
-			hreq.Header.Set("X-Forwarded-User-Email", reserved)
 			hrec := httptest.NewRecorder()
 			handler.ServeHTTP(hrec, hreq)
 			assert.Equal(t, http.StatusForbidden, hrec.Code)
@@ -1605,9 +1605,9 @@ func TestTestAdmin_OwnerPiercingFailsClosedOnRoleReadFault(t *testing.T) {
 	ms := newContainmentMockStore()
 	ms.users[ownerID] = &store.User{ID: ownerID, Email: "owner@example.com", Status: store.UserStatusActive, Role: "member"}
 	// Lineage mode: project-owner piercing is the owner's only allow.
-	target := &store.Agent{ID: "ta-pierce-target", Name: "t", Slug: "t", ProjectID: projectID, MessageMode: store.MessageModeLineage}
+	target := &store.Agent{ID: "ta-pierce-target", Name: "t", Slug: "t", ProjectID: projectID, MessageMode: store.MessageModeOwner}
 	ms.agents[target.ID] = target
-	ms.roleDefinitions["owner-role"] = &store.RoleDefinition{ID: "owner-role", Name: store.ProjectRoleOwner, ScopeType: store.RoleScopeProject}
+	ms.roleDefinitions["owner-role"] = &store.RoleDefinition{ID: "owner-role", Name: store.ProjectRoleOwner, ScopeType: store.RoleScopeProject, System: true}
 	ms.roleBindings = append(ms.roleBindings, &store.RoleBinding{
 		ID: "ta-pierce-binding", RoleDefinitionID: "owner-role",
 		PrincipalType: store.RoleBindingPrincipalUser, PrincipalID: ownerID,

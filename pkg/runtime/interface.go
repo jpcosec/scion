@@ -18,9 +18,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 )
 
 type RunConfig struct {
@@ -33,19 +35,28 @@ type RunConfig struct {
 	RepoRoot           string
 	ContainerWorkspace string // The container-side workspace path (e.g., /workspace or /repo-root/.scion/agents/foo/workspace)
 	Env                []string
-	ResolvedSecrets    []api.ResolvedSecret
-	Volumes            []api.VolumeMount
-	Labels             map[string]string
-	Annotations        map[string]string
-	ResolvedAuth       *api.ResolvedAuth
-	Harness            api.Harness
-	Task               string
-	CommandArgs        []string
-	Resume             bool
-	TelemetryEnabled   bool
-	Resources          *api.ResourceSpec
-	Kubernetes         *api.KubernetesConfig
-	GitClone           *api.GitCloneConfig
+	// HookWithheldEnv lists environment variable names in Env whose broker-side
+	// winning value came from a harness-config layer (bundle env, settings/profile
+	// harness_configs.<name>.env, no-auth-env.yaml, or legacy bundle keys), plus
+	// any explicit withheld names. Each runtime tracks these together with
+	// Harness.GetEnv() and all non-harness-config layers during its own container
+	// env assembly and emits the final winning withheld set authoritatively via
+	// envpolicy.HookWithheldEnvVar.
+	HookWithheldEnv  []string
+	ResolvedSecrets  []api.ResolvedSecret
+	Volumes          []api.VolumeMount
+	Labels           map[string]string
+	Annotations      map[string]string
+	ResolvedAuth     *api.ResolvedAuth
+	Harness          api.Harness
+	Task             string
+	CommandArgs      []string
+	Resume           bool
+	Persistence      api.Persistence // from the dispatch; ephemeral only where HasEphemeralPersistenceSupport (ptone/scion#7780)
+	TelemetryEnabled bool
+	Resources        *api.ResourceSpec
+	Kubernetes       *api.KubernetesConfig
+	GitClone         *api.GitCloneConfig
 	// AgentOwnWorkspace marks Workspace as the agent's own directory
 	// (<agent dir>/workspace: its worktree or private checkout), as the
 	// broker decided from its own paths. That workspace's .scion is the
@@ -84,7 +95,13 @@ type RunConfig struct {
 	// override can point the *agent's own* hub calls at a different value,
 	// but must never widen the egress allowlist to match it.
 	TrustedHubEndpoint string
-	SharedDirs         []api.SharedDir
+	// InitFirewall is the operator-authoritative egress firewall policy
+	// (extra allowed domains and SSH opt-in) passed only into the
+	// netns-setup container's argv when SCION_INIT_FIREWALL is effective.
+	// Set only from operator-controlled broker/hub configuration, never
+	// from Env, templates, harness-configs, or secrets.
+	InitFirewall firewallpolicy.Policy
+	SharedDirs   []api.SharedDir
 	// SharedDirStorage holds the resolved shared-dir mounts when the
 	// broker's shared-dir Layout is on a shared backend (nfs,
 	// gke-shared-volume or cloudrun-volume; design fs-cleanup §P2): every
@@ -92,17 +109,22 @@ type RunConfig struct {
 	// independent of WorkspaceBackendName/NFS* above, which describe
 	// workspace storage only. Nil means the local backend: shared dirs use
 	// the local layout (on Kubernetes, one claim per shared dir).
-	SharedDirStorage     *SharedDirRealization
-	BrokerMode           bool
-	NoAuth               bool
-	NoAuthMessage        string
-	NoAuthCommand        string
-	Debug                bool
-	MetadataInterception bool     // Add NET_ADMIN cap for iptables-based metadata server interception
-	ExtraHosts           []string // Extra /etc/hosts entries (e.g. "host.docker.internal:host-gateway")
-	NetworkMode          string   // Container network mode (e.g. "host" for --network=host)
-	Project              string   // Project name (e.g., "global" or "my-project")
-	ProjectID            string   // Project ID (e.g., "550e8400-e29b-41d4-a716-446655440000")
+	SharedDirStorage *SharedDirRealization
+	BrokerMode       bool
+	// GitHubTokenInstallationOnly mirrors api.StartOptions.GitHubTokenInstallationOnly:
+	// when true, host-env ${VAR} expansion in agent-visible runtime paths (such as
+	// volume sources and targets) refuses blocked GitHub token env keys in addition
+	// to server-reserved names.
+	GitHubTokenInstallationOnly bool
+	NoAuth                      bool
+	NoAuthMessage               string
+	NoAuthCommand               string
+	Debug                       bool
+	MetadataInterception        bool     // Configure runtime-managed iptables metadata server interception via netns-setup sidecar
+	ExtraHosts                  []string // Extra /etc/hosts entries (e.g. "host.docker.internal:host-gateway")
+	NetworkMode                 string   // Container network mode (e.g. "host" for --network=host)
+	Project                     string   // Project name (e.g., "global" or "my-project")
+	ProjectID                   string   // Project ID (e.g., "550e8400-e29b-41d4-a716-446655440000")
 
 	// PrivateGitConfigSource is the host path to the per-agent private copy of
 	// the repository's .git/config, seeded by the broker into the agent's
@@ -125,14 +147,11 @@ type RunConfig struct {
 	// RuntimeName is set by the calling runtime adapter (docker/podman/apple)
 	// before invoking buildCommonRunArgs, e.g. via runtime.Name(). It gates
 	// runtime-specific choices in buildCommonRunArgs that cannot yet be
-	// applied uniformly across adapters: the narrowed read-only mount over
-	// the shared base repo's .git admin surface (config/hooks/info) for
-	// hub-native worktree-per-agent projects, which the broker-git worktree
-	// change currently applies to Docker ("docker") only, and the form and
-	// condition of the shared workspace .scion/agents mask for Apple
-	// ("container"). Docker and Apple set it; Podman leaves it empty. Code
-	// gating on this field must fail closed (i.e. skip the mount narrowing)
-	// for any value it does not explicitly recognize.
+	// applied uniformly across adapters, such as the --cap-drop NET_RAW drop
+	// and the form and condition of the shared workspace .scion/agents mask
+	// for Apple ("container"). Because the NET_RAW drop applies only when
+	// RuntimeName is "docker" or "podman", every adapter that calls
+	// buildCommonRunArgs must set it.
 	RuntimeName string
 
 	// WorkspaceBackendName is the name of the backend chosen by the workspace
@@ -148,6 +167,9 @@ type RunConfig struct {
 	// HomeStorage describes the NFS agent home. Set exactly when
 	// HomeStorageBackend is HomeStorageNFS.
 	HomeStorage *HomeStorageRealization
+	// HomeResetID is the latest home reset ID from home-reset.json, empty
+	// when none. NFS-home runtimes compare it to their persistent leaf.
+	HomeResetID string
 	// NFSUID and NFSGID are the stable, node-independent UID/GID for NFS-backed
 	// workspaces. Advertised as SCION_HOST_UID/GID when WorkspaceBackendName is "nfs"
 	// instead of os.Getuid()/os.Getgid(). Default 1000:1000 (design §9.1).
@@ -261,13 +283,21 @@ type RunConfig struct {
 	// resources.
 	ObserveResourceCreated func(api.ResourceHandle)
 	// KubernetesBlockIdentity marks a pod whose GCP identity mode is
-	// "block" (ptone/scion#4034). The Kubernetes runtime then sets
-	// automountServiceAccountToken false and adds the Workload Identity node
-	// selector (KubernetesWorkloadIdentityNodeLabel). The ServiceAccount
+	// "block" (ptone/scion#4034). The Kubernetes runtime then adds the
+	// Workload Identity node selector (KubernetesWorkloadIdentityNodeLabel).
+	// automountServiceAccountToken is false on every agent pod, in every
+	// GCP identity mode, not only under block. The ServiceAccount
 	// itself comes from Kubernetes.ServiceAccountName, which the agent
 	// manager has already set to the block ServiceAccount or cleared.
 	// Ignored by other runtimes.
 	KubernetesBlockIdentity bool
+	// CloudRunIdentity is the broker-resolved Cloud Run instance identity
+	// for this dispatch (api.StartOptions.CloudRunIdentity). Nil: the Cloud
+	// Run runtime uses its configured service account, as before. Non-nil:
+	// the instance runs as its ServiceAccount, an empty ServiceAccount is
+	// refused before any create, and an existing instance is never started
+	// in place. Ignored by other runtimes.
+	CloudRunIdentity *api.CloudRunIdentity
 
 	// FallbackEnv is the template env layer (ptone/scion#4524): every
 	// runtime applies it with FallbackEnvEntries as the LAST step of its
@@ -318,6 +348,8 @@ func launchStepMessage(step string) string {
 		return "running init containers"
 	case api.LaunchStepContainerCreate:
 		return "preparing the container (image pull, volume mounts)"
+	case api.LaunchStepImagePull:
+		return "pulling the image"
 	case api.LaunchStepContainerStart:
 		return "starting the container"
 	case api.LaunchStepHomeSync:
@@ -393,6 +425,28 @@ func (h launchHooks) progress(step string) {
 	h.progressFn(step, launchStepMessage(step))
 }
 
+type launchProgressKey struct{}
+
+// WithLaunchProgress attaches an async launch's Progress hook to ctx so
+// runtime calls made before Run (such as PullImage) can report launch steps.
+// A nil fn returns ctx unchanged.
+func WithLaunchProgress(ctx context.Context, fn func(step, message string)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, launchProgressKey{}, fn)
+}
+
+// reportLaunchProgress reports step with its fixed launchStepMessage to the
+// Progress hook carried on ctx, if any.
+func reportLaunchProgress(ctx context.Context, step string) {
+	fn, _ := ctx.Value(launchProgressKey{}).(func(string, string))
+	if fn == nil {
+		return
+	}
+	fn(step, launchStepMessage(step))
+}
+
 // checkpoint is called immediately before a resource-creating call. A
 // non-nil error means the launch is over and the resource must not be
 // created.
@@ -466,9 +520,18 @@ type SharedDirRealization struct {
 	Backend string
 	// PVClaimName is the claim holding the share (the nfs share's pv_name,
 	// or the gke-shared-volume pv_claim_name). Empty means the share has no
-	// claim; buildPod must then fail closed rather than fall back to
-	// per-dir claims or an EmptyDir (design G5).
+	// claim; buildPod must then mount the dirs inline (Server, Export) or
+	// fail closed rather than fall back to per-dir claims or an EmptyDir
+	// (design G5).
 	PVClaimName string
+	// Server, Export and SubPathRoot are the nfs share's, set only when the
+	// shared dirs are on the Layout's own nfs share (not the transitional
+	// split). With no PVClaimName, buildPod then mounts each shared dir as
+	// an inline NFS volume of its server path; without them it fails
+	// closed.
+	Server      string
+	Export      string
+	SubPathRoot string
 	// ProjectID is the hub project ID the subPaths were resolved for;
 	// buildPod checks every subPath's project component against it.
 	ProjectID string
@@ -497,12 +560,17 @@ func (r *SharedDirRealization) Shared() bool {
 // to stop or remove; it is empty for legacy entries created before run IDs
 // existed.
 //
+// StopTimeout bounds how long Stop lets the entry shut down before it is
+// killed; zero means the backend's default (30s on Docker and Podman).
+// Backends without a stop timeout ignore it, and Delete ignores it.
+//
 // The signature change is deliberate (ptone/scion#2550): every backend must
 // decide how it honours RunID, rather than silently falling back to name
 // semantics through an optional side interface.
 type RunRef struct {
-	ID    string
-	RunID string
+	ID          string
+	RunID       string
+	StopTimeout time.Duration
 }
 
 // ErrRunMismatch is returned (wrapped) by a Delete whose RunRef names a run

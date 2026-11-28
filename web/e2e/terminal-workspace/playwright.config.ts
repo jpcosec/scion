@@ -1,15 +1,18 @@
 import { defineConfig } from '@playwright/test';
 
+import { chromiumLaunchOptions } from '../../playwright-chromium.js';
+
 const CI = !!process.env.CI;
 const WEB_DIR = new URL('../../', import.meta.url).pathname;
 const BASE_PATH_PORT = 4533;
 
 export default defineConfig({
   testDir: '.',
-  // Two projects share the settings below. 'default' runs the suite against
-  // the dev server at the root path. 'base-path' runs base.pw.ts against a
-  // second dev server started with PROXY_BASE_PATH=/tw/, so the app is served
-  // under a deployment base path (ptone/scion#4202).
+  // Three projects share the settings below. 'default' runs the suite against
+  // the dev server at the root path. 'mobile' runs mobile.pw.ts at a phone
+  // viewport (390x844). 'base-path' runs base.pw.ts against a second dev
+  // server started with PROXY_BASE_PATH=/tw/, so the app is served under a
+  // deployment base path (ptone/scion#4202).
   projects: [
     {
       name: 'default',
@@ -24,6 +27,17 @@ export default defineConfig({
         'persistence.pw.ts',
         'jump-to-agent.pw.ts',
       ],
+    },
+    {
+      // A phone: the terminal takes the screen (mobile.pw.ts).
+      name: 'mobile',
+      testMatch: 'mobile.pw.ts',
+      use: {
+        viewport: { width: 390, height: 844 },
+        isMobile: true,
+        hasTouch: true,
+        deviceScaleFactor: 3,
+      },
     },
     {
       name: 'base-path',
@@ -56,12 +70,7 @@ export default defineConfig({
     trace: CI ? 'on-first-retry' : 'off',
     baseURL: 'http://127.0.0.1:4532',
     viewport: { width: 1100, height: 700 },
-    launchOptions: {
-      ...(process.env.CHROMIUM_EXECUTABLE
-        ? { executablePath: process.env.CHROMIUM_EXECUTABLE }
-        : {}),
-      args: ['--no-sandbox'],
-    },
+    launchOptions: chromiumLaunchOptions(),
   },
   webServer: [
     {

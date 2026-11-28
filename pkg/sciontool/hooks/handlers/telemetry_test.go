@@ -201,6 +201,7 @@ func TestSpanMapping(t *testing.T) {
 		hooks.EventModelEnd:         "gen_ai.api.response",
 		hooks.EventAgentStart:       "agent.turn.start",
 		hooks.EventAgentEnd:         "agent.turn.end",
+		hooks.EventAgentError:       "agent.turn.end",
 		hooks.EventNotification:     "agent.notification",
 		hooks.EventResponseComplete: "agent.response.complete",
 	}
@@ -887,6 +888,56 @@ func TestTelemetryHandler_UsageTokenLabelsMatchContract(t *testing.T) {
 	}
 }
 
+// TestTelemetryHandler_APICallsOmitsHarnessWhenUnset verifies ptone/scion#5892:
+// when SCION_HARNESS is unset, gen_ai.api.calls emits {model, status} without
+// an empty harness label, matching UsageDeriver.record via
+// telemetrycontract.APICallsPointAttrs.
+func TestTelemetryHandler_APICallsOmitsHarnessWhenUnset(t *testing.T) {
+	scrubTelemetryEnv(t)
+	t.Setenv("SCION_USAGE_SOURCE", "hooks")
+	t.Setenv("SCION_HARNESS", "")
+	t.Setenv("SCION_MODEL", "test-model")
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+
+	h := NewTelemetryHandler(nil, nil, nil, mp)
+	if err := h.Handle(&hooks.Event{
+		Name: hooks.EventModelEnd,
+		Data: hooks.EventData{Success: true, InputTokens: 10},
+	}); err != nil {
+		t.Fatalf("Handle model-end error: %v", err)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("Collect error: %v", err)
+	}
+
+	sawCall := false
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != telemetrycontract.MetricAPICalls {
+				continue
+			}
+			sum := m.Data.(metricdata.Sum[int64])
+			for _, pt := range sum.DataPoints {
+				sawCall = true
+				if _, ok := pt.Attributes.Value(attribute.Key(telemetrycontract.HarnessLabel)); ok {
+					t.Errorf("gen_ai.api.calls should omit %q when SCION_HARNESS is unset, got attrs=%v", telemetrycontract.HarnessLabel, pt.Attributes.ToSlice())
+				}
+				if got := pt.Attributes.Len(); got != 2 {
+					t.Errorf("gen_ai.api.calls attr count = %d, want 2 (model, status): %v", got, pt.Attributes.ToSlice())
+				}
+			}
+		}
+	}
+	if !sawCall {
+		t.Fatal("expected gen_ai.api.calls point")
+	}
+}
+
 // TestTelemetryHandler_RecordsCacheWriteAndReasoningTokens pins design §3.7
 // "Hook token plumbing" (GoogleCloudPlatform/scion#2057 review): a model-end
 // with all five token fields populated emits exactly five
@@ -1320,4 +1371,95 @@ func TestTelemetryHandler_ModelAttributeOnSpansAndLogs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTelemetryHandler_SingleSpanUnpairedModelEndEmitsTokenAttributes(t *testing.T) {
+	scrubTelemetryEnv(t)
+	t.Setenv("SCION_USAGE_SOURCE", "hooks")
+	t.Setenv("SCION_HARNESS", "antigravity")
+
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	h := NewTelemetryHandler(tp, nil, nil)
+
+	// Unpaired model-end (hook-per-process singleSpan path) with all 5 token types > 0.
+	if err := h.Handle(&hooks.Event{
+		Name:    hooks.EventModelEnd,
+		RawName: "PostInvocation",
+		Dialect: "antigravity",
+		Data: hooks.EventData{
+			SessionID:        "conv-single-span",
+			Model:            "gemini-3.8-flash-medium",
+			InputTokens:      4889,
+			OutputTokens:     123,
+			CachedTokens:     3705,
+			CacheWriteTokens: 42,
+			ReasoningTokens:  19,
+		},
+	}); err != nil {
+		t.Fatalf("Handle unpaired model-end: %v", err)
+	}
+
+	// Second unpaired model-end with zero cache_write and reasoning tokens (must omit zero keys).
+	if err := h.Handle(&hooks.Event{
+		Name:    hooks.EventModelEnd,
+		RawName: "PostInvocation",
+		Dialect: "antigravity",
+		Data: hooks.EventData{
+			SessionID:    "conv-single-span",
+			Model:        "gemini-3.8-flash-medium",
+			InputTokens:  1000,
+			OutputTokens: 50,
+			CachedTokens: 200,
+		},
+	}); err != nil {
+		t.Fatalf("Handle second unpaired model-end: %v", err)
+	}
+
+	spans := sr.Ended()
+	if len(spans) != 2 {
+		t.Fatalf("ended spans = %d, want 2", len(spans))
+	}
+
+	assertIntAttrs := func(idx int, want map[string]int64, absent []string) {
+		t.Helper()
+		if spans[idx].Name() != "gen_ai.api.response" {
+			t.Errorf("spans[%d].Name = %q, want gen_ai.api.response", idx, spans[idx].Name())
+		}
+		got := map[string]int64{}
+		for _, kv := range spans[idx].Attributes() {
+			if kv.Value.Type() == attribute.INT64 {
+				got[string(kv.Key)] = kv.Value.AsInt64()
+			}
+		}
+		for k, w := range want {
+			if v, ok := got[k]; !ok || v != w {
+				t.Errorf("spans[%d] attr %s = (%d, %t), want %d", idx, k, v, ok, w)
+			}
+		}
+		for _, k := range absent {
+			if v, ok := got[k]; ok {
+				t.Errorf("spans[%d] unexpectedly has attr %s = %d", idx, k, v)
+			}
+		}
+	}
+
+	assertIntAttrs(0, map[string]int64{
+		"gen_ai.usage.input_tokens":       4889,
+		"gen_ai.usage.output_tokens":      123,
+		"gen_ai.usage.cached_tokens":      3705,
+		"gen_ai.usage.cache_write_tokens": 42,
+		"gen_ai.usage.reasoning_tokens":   19,
+	}, nil)
+
+	assertIntAttrs(1, map[string]int64{
+		"gen_ai.usage.input_tokens":  1000,
+		"gen_ai.usage.output_tokens": 50,
+		"gen_ai.usage.cached_tokens": 200,
+	}, []string{
+		"gen_ai.usage.cache_write_tokens",
+		"gen_ai.usage.reasoning_tokens",
+	})
 }

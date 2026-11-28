@@ -87,6 +87,12 @@ type ArtifactResponse struct {
 	// a steward, or an owner or admin of its home project (the custodian
 	// clause), each a user whose credential permits artifact.manage there.
 	CanRetire bool `json:"canRetire,omitempty"`
+	// CanTransfer, on a GET of the artifact or of one of its versions, is
+	// true when hub.artifacts_transfer is on, the owner is an agent, the
+	// caller holds a steward authority with a session or dev credential, and
+	// the live-owner rule passes. Advisory only; POST /{id}/transfer decides
+	// again.
+	CanTransfer bool `json:"canTransfer,omitempty"`
 	// CanPublish, on a GET of the artifact or of one of its versions, is
 	// true when the caller may publish new versions of it of any kind
 	// (edit, upload or review; see canWriteErr): the decision POST
@@ -97,21 +103,84 @@ type ArtifactResponse struct {
 	// a review grant (ptone/scion#4538). It is false whenever CanPublish is
 	// true, since a publisher may review too.
 	CanReview bool `json:"canReview,omitempty"`
-	// CanGrantReview, on a GET of the artifact or of one of its versions,
-	// is true when the caller may not manage the artifact but may give a
-	// user review access to it (a review grant; design D24,
-	// ptone/scion#4014): the delegating user of the agent that owns it, the
-	// project owners and admins of its home project, and super-admins. It
-	// is false whenever CanManage is true, since a manager grants through
-	// the full sharing routes. It is advisory: the grant itself is decided
-	// under the artifact's lock and can still be refused, for example for an
-	// existing admin grant or a concurrent move.
-	CanGrantReview bool `json:"canGrantReview,omitempty"`
 	// ScopeDeleted, on a GET of the artifact or of one of its versions, is
 	// true when the artifact's home project no longer exists, as on list
 	// rows. It is advisory: when the host cannot tell, it is left unset
 	// (see scopeDeleted).
 	ScopeDeleted bool `json:"scopeDeleted,omitempty"`
+	// Archive, on a GET of the artifact or of one of its versions while
+	// the archive route is on, says whether Version can be downloaded as
+	// one zip from /versions/{seq}/archive (ptone/scion#7106).
+	Archive *ArchiveInfo `json:"archive,omitempty"`
+	// ReviewDelivery, on a finalized review of an agent-owned artifact whose
+	// owner was suspended, reports whether the agent is being woken, was
+	// woken, or remains suspended (ptone/scion#8946). Omitted for running
+	// agents and non-agent owners.
+	ReviewDelivery *ReviewDeliveryInfo `json:"reviewDelivery,omitempty"`
+	// ReviewState, on a GET of the artifact or of one of its versions,
+	// reports the artifact's review state for the caller (ptone/scion#9296).
+	// RequestedOfMe is populated only while hub.artifacts_review_requests is on;
+	// MyDraft and DraftsInProgress are populated only while
+	// hub.artifacts_review_drafts is on.
+	ReviewState *ReviewStateInfo `json:"reviewState,omitempty"`
+}
+
+// ReviewDraftSummary describes the caller's saved review draft on an artifact
+// without exposing its body or note.
+type ReviewDraftSummary struct {
+	Base    int       `json:"base"`
+	SavedAt time.Time `json:"savedAt"`
+}
+
+// ReviewStateInfo carries viewer-specific review state on ArtifactResponse.
+type ReviewStateInfo struct {
+	ReviewOnLatest   bool                `json:"reviewOnLatest"`
+	RequestedOfMe    *ReviewRequestInfo  `json:"requestedOfMe,omitempty"`
+	MyDraft          *ReviewDraftSummary `json:"myDraft,omitempty"`
+	DraftsInProgress int                 `json:"draftsInProgress,omitempty"`
+}
+
+// ReviewRequestPrincipal identifies a reviewer or requester in API responses.
+type ReviewRequestPrincipal struct {
+	Kind        string `json:"kind,omitempty"`
+	Ref         string `json:"ref"`
+	DisplayName string `json:"displayName,omitempty"`
+}
+
+// ReviewRequestInfo is the JSON representation of one artifact review request.
+type ReviewRequestInfo struct {
+	ID           string                 `json:"id"`
+	Reviewer     ReviewRequestPrincipal `json:"reviewer"`
+	Requester    ReviewRequestPrincipal `json:"requester"`
+	RequestedSeq int                    `json:"requestedSeq"`
+	Note         string                 `json:"note,omitempty"`
+	Access       string                 `json:"access"`
+	State        string                 `json:"state"`
+	ResponseNote string                 `json:"responseNote,omitempty"`
+	ResolvedSeq  *int                   `json:"resolvedSeq,omitempty"`
+	CreatedAt    time.Time              `json:"createdAt"`
+	RemindedAt   *time.Time             `json:"remindedAt,omitempty"`
+	ResolvedAt   *time.Time             `json:"resolvedAt,omitempty"`
+}
+
+// ReviewDeliveryStatus values describe what happened to the review notice
+// for an agent-owned artifact whose owner was suspended at finalize time.
+const (
+	ReviewDeliveryAutoWaking  = "auto_waking"
+	ReviewDeliveryWoken       = "woken"
+	ReviewDeliveryWaking      = "waking"
+	ReviewDeliverySuspended   = "suspended"
+	ReviewDeliveryWakeRefused = "wake_refused"
+	ReviewDeliveryWakeFailed  = "wake_failed"
+)
+
+// ReviewDeliveryInfo reports the delivery/wake outcome of a finalized review
+// when the owning agent was suspended.
+type ReviewDeliveryInfo struct {
+	Status    string `json:"status"`
+	AgentID   string `json:"agentId,omitempty"`
+	AgentSlug string `json:"agentSlug,omitempty"`
+	Message   string `json:"message,omitempty"`
 }
 
 // CreateVersionRequest is the body of POST /api/v1/artifacts (create an
@@ -129,6 +198,16 @@ type CreateVersionRequest struct {
 	Note  string `json:"note,omitempty"`
 	// Files is the version's manifest.
 	Files []ManifestFile `json:"files"`
+	// Force skips the open-review check (ptone/scion#6849): without it a
+	// publish while reviews of the current version are open is refused
+	// with 409 review_open. Later steps of the create can still refuse it.
+	// It has no effect on a review, while the experiment is off, or when
+	// nothing is open.
+	Force bool `json:"force,omitempty"`
+	// ExpiresIn optionally sets the artifact's retention at publish time
+	// (e.g. "720h", "30d", or "never"). Applied when creating an artifact
+	// or publishing a new version by key (ptone/scion#8155).
+	ExpiresIn string `json:"expiresIn,omitempty"`
 }
 
 // FinalizeRequest is the optional JSON body of a finalize request.
@@ -136,6 +215,17 @@ type FinalizeRequest struct {
 	// Base is the version a review was started from. It is required to
 	// finalize a review and ignored otherwise.
 	Base int `json:"base,omitempty"`
+	// OfferWake, on a review finalize, asks the host to answer 409
+	// agent_not_running (details.canWake=true) before committing when the
+	// owning agent is user-suspended and the caller may wake it, so the
+	// client can ask the user to confirm first. Ignored when Wake is true
+	// or on non-review versions.
+	OfferWake bool `json:"offer_wake,omitempty"`
+	// Wake, on a review finalize, asks the host to wake a suspended owning
+	// agent (when authorized) before delivering the review notice. A refused
+	// or failed wake never discards the review; the outcome is reported in
+	// ArtifactResponse.ReviewDelivery.
+	Wake bool `json:"wake,omitempty"`
 }
 
 // ManifestFile is one file of a version manifest.
@@ -154,6 +244,9 @@ type PendingVersionResponse struct {
 	Artifact ArtifactInfo `json:"artifact"`
 	Version  *VersionInfo `json:"version"`
 	Upload   UploadInfo   `json:"upload"`
+	// Warnings are notes about the create that did not fail it, such as a
+	// publish forced over open reviews.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // UploadInfo tells the publisher what to upload before finalizing.
@@ -215,6 +308,12 @@ type ArtifactInfo struct {
 	// (a deleted agent or user; see the owner liveness reconciler). The
 	// artifact is otherwise unchanged.
 	OwnerDeleted bool `json:"ownerDeleted,omitempty"`
+	// FormerOwnerKind, FormerOwnerRef and TransferredAt record the most
+	// recent ownership transfer of the artifact, omitted when never
+	// transferred. Read-gated alongside the rest of ArtifactInfo.
+	FormerOwnerKind string     `json:"formerOwnerKind,omitempty"`
+	FormerOwnerRef  string     `json:"formerOwnerRef,omitempty"`
+	TransferredAt   *time.Time `json:"transferredAt,omitempty"`
 }
 
 // VersionInfo describes one version and its files.
@@ -252,7 +351,10 @@ func artifactInfo(a *Artifact) ArtifactInfo {
 		ID: a.ID, Ref: FormatRef(a.ID, 0), ScopeKind: a.ScopeKind, ScopeRef: a.ScopeRef,
 		OwnerKind: a.OwnerKind, OwnerRef: a.OwnerRef, Key: a.Key, Title: a.Title,
 		CurrentSeq: a.CurrentSeq, ExpiresAt: a.ExpiresAt, CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
-		OwnerDeleted: a.OrphanedAt != nil,
+		OwnerDeleted:    a.OrphanedAt != nil,
+		FormerOwnerKind: a.FormerOwnerKind,
+		FormerOwnerRef:  a.FormerOwnerRef,
+		TransferredAt:   a.TransferredAt,
 	}
 }
 

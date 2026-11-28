@@ -61,7 +61,7 @@ func (s *Server) authenticateBrokerUpgrade(w http.ResponseWriter, r *http.Reques
 	}
 	if _, err := s.brokerAuthService.ValidateBrokerSignature(r.Context(), r); err != nil {
 		slog.Error("HMAC validation failed for broker", "brokerID", brokerID, "error", err)
-		if errors.Is(err, errBrokerAuthBodyTooLarge) {
+		if errors.Is(err, errBrokerAuthBodyTooLarge) || errors.Is(err, errBrokerAuthUnknownBroker) {
 			writeBrokerAuthFailure(w, err)
 			return "", false
 		}
@@ -91,6 +91,14 @@ func brokerExecScope(b *store.RuntimeBroker) string {
 // authoritative value for it), and its exec_scope comes from the broker
 // row.
 func (s *Server) decideConduitBroker(w http.ResponseWriter, r *http.Request, forRelay bool) (conduitAdmission, bool) {
+	// Transport policy: the broker session carries broker RPCs with agent
+	// secrets. A direct arrival is judged here. A relay admission
+	// (forRelay) is a request the hub builds itself from the relay's admit
+	// call (hubAdmit, conduit_relay_admit.go), with a synthetic peer; the broker
+	// arrived at the relay, not here, so it is not judged by this check.
+	if !forRelay && !s.requireConfidentialArrival(w, r) {
+		return conduitAdmission{}, false
+	}
 	brokerID, ok := s.authenticateBrokerUpgrade(w, r)
 	if !ok {
 		return conduitAdmission{}, false
@@ -103,7 +111,7 @@ func (s *Server) decideConduitBroker(w http.ResponseWriter, r *http.Request, for
 	broker, err := s.store.GetRuntimeBroker(r.Context(), brokerID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized, "Runtime broker no longer exists", nil)
+			writeError(w, http.StatusUnauthorized, ErrCodeBrokerDeregistered, "Runtime broker no longer exists", nil)
 			return conduitAdmission{}, false
 		}
 		writeErrorFromErr(w, err, "")

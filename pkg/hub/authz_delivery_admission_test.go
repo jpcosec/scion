@@ -820,6 +820,21 @@ func TestHubDelivery_LivenessCausesMatchOrdinaryWalk(t *testing.T) {
 			},
 			want: DenyCauseCeilingOrphaned,
 		},
+		{
+			// The delegator agent is held (ptone/scion#3433): not live in
+			// either walk (checkAgentHoldsPermission, hubDeliveryDelegatorLiveness).
+			name: "agent_held",
+			setup: func(t *testing.T, f *goldenFixture) string {
+				a, c := tid("hd-live-agent-held-a"), tid("hd-live-agent-held-c")
+				hdAgent(t, f.store, a, f.projectAlpha.ID, []string{f.superAdminID})
+				hdAgent(t, f.store, c, f.projectAlpha.ID, []string{f.superAdminID, a})
+				hdEdge(t, f.store, store.DelegationPrincipalUser, f.superAdminID, a, f.projectAlpha.ID, nil)
+				hdEdge(t, f.store, store.DelegationPrincipalAgent, a, c, f.projectAlpha.ID, nil)
+				holdAgentFor(t, f.store, a, f.projectAlpha.ID, f.superAdminID)
+				return c
+			},
+			want: DenyCauseCeilingOrphaned,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1637,10 +1652,12 @@ func TestHubDelivery_AgentCreatedChain(t *testing.T) {
 	})
 
 	// U's UAT creates A: A's edge is bounded by the UAT's selectors, none
-	// of which covers a deliver permission. A's token then creates C, whose
-	// edge carries A's coverage and no deliver permission. Stage 2b's
-	// resolver is structural and passes; step 10 denies at C's hop.
-	t.Run("uat_parent_empty_subset", func(t *testing.T) {
+	// of which covers a deliver permission, but the deliver permissions are
+	// intrinsic to a hop recorded from a user access token
+	// (uatHopEffectCeiling). A's token then creates C, whose edge carries
+	// them (parentDeliverEligibility over A's chain), so the strict walk
+	// admits C through both hops, and the root admission runs.
+	t.Run("uat_parent_deliver_intrinsic", func(t *testing.T) {
 		f := newChainFixture(t, "hd-acc-uat")
 		withDeliveryCredentialKinds(t, CredentialKindHubDelivery)
 		authz := f.srv.authzService
@@ -1654,15 +1671,18 @@ func TestHubDelivery_AgentCreatedChain(t *testing.T) {
 		a, aEdge := f.createdAgent(t, rec, "hd-acc-uat-a")
 		require.Equal(t, store.EffectCeilingBounded, aEdge.Kind)
 		require.Contains(t, aEdge.PermissionIDs, "agent.create", "the UAT holds agent:create")
-		require.Empty(t, deliverOf(aEdge.PermissionIDs), "no UAT selector covers a deliver permission")
+		require.Empty(t, deliverOf(aEdge.PermissionIDs), "no UAT selector covers a deliver permission: the stored edge is the token's list")
 
 		c, cEdge := f.childOf(t, a, "hd-acc-uat-c")
 		require.Equal(t, []string{f.creator.ID, a.ID}, c.Ancestry)
 		require.Equal(t, store.EffectCeilingBounded, cEdge.Kind)
-		require.Empty(t, deliverOf(cEdge.PermissionIDs), "A's chain allows no deliver permission, so C's edge carries none")
+		assert.ElementsMatch(t, hubDeliveryPermissionList, deliverOf(cEdge.PermissionIDs), "A's chain allows the deliver permissions, so C's edge carries them")
 
 		d := decidePerm(authz, hdIdentity(t, authz, c.ID), userSecret(t, f, "hd-acc-uat"), ActionDeliver, "secret.deliver", true)
-		assertDeniedAtFirstHop(t, d)
+		require.True(t, d.Allowed, "reason %q", d.Reason)
+		assert.Equal(t, 2, countDecisionSteps(d.ExplainTrace, "delegation_ceiling_delivery_hop"), "one hop step per edge: %+v", d.ExplainTrace)
+		assert.True(t, hasDecisionStep(d.ExplainTrace, "delegation_ceiling_delivery_uat_intrinsic"), "A's hop passes through the intrinsic rule")
+		assert.True(t, hasDecisionStep(d.ExplainTrace, "delegation_ceiling_delivery_root"))
 	})
 
 	// Legacy-state seeding: A has the pre-provenance shape (ancestry [U]
@@ -1722,32 +1742,51 @@ func TestHubDelivery_AgentCreatedChain(t *testing.T) {
 		assertNoDeliveryCeilingStep(t, d)
 	})
 
-	// A authors a dispatch_agent schedule; the fire creates C. A scheduled
-	// child's ancestry stays empty, so no progeny item can match it: the
-	// request is denied before step 10. The row pins that existing
-	// property; the deliver permissions on the fire's edge are pinned by
-	// the scheduled-create tests.
+	// Under headless-identity-note.md §2–§3, a user-authored dispatch_agent
+	// schedule creates C with OwnerID == user and Ancestry == [user], so the
+	// author's user-scope secret is deliverable under the same rules as an
+	// interactive create; an agent-authored schedule without progeny
+	// eligibility (parent hop lacks deliver permissions) still denies delivery.
 	t.Run("scheduled_agent", func(t *testing.T) {
 		f := newChainFixture(t, "hd-acc-sched")
 		withDeliveryCredentialKinds(t, CredentialKindHubDelivery)
 		authz := f.srv.authzService
 		ctx := context.Background()
-		a, _ := f.sessionParent(t, "hd-acc-sched-a")
-		require.NoError(t, f.srv.dispatchAgentEventHandler()(ctx, withAgentRevision(t, f.srv, store.ScheduledEvent{
-			ID: tid("hd-acc-sched-evt"), ProjectID: f.proj.ID, EventType: "dispatch_agent",
-			Payload: `{"agentName":"hd-acc-sched-c","task":"t"}`, CreatedBy: a.ID,
-		}, a.ID)))
-		c, err := f.store.GetAgentBySlug(ctx, f.proj.ID, "hd-acc-sched-c")
+		require.NoError(t, fireScheduledActionForTest(ctx, f.srv, "dispatch_agent", withSessionRevision(store.ScheduledEvent{
+			ID: tid("hd-acc-sched-user-evt"), ProjectID: f.proj.ID, EventType: "dispatch_agent",
+			Payload: `{"agentName":"hd-acc-sched-user-c","task":"t"}`, CreatedBy: f.creator.ID,
+		}, f.creator.ID)))
+		userChild, err := f.store.GetAgentBySlug(ctx, f.proj.ID, "hd-acc-sched-user-c")
 		require.NoError(t, err)
-		require.Empty(t, c.Ancestry, "a scheduled child records no ancestry")
+		require.Equal(t, f.creator.ID, userChild.OwnerID)
+		require.Equal(t, []string{f.creator.ID}, userChild.Ancestry)
 
-		d := decidePerm(authz, hdIdentity(t, authz, c.ID), userSecret(t, f, "hd-acc-sched"), ActionDeliver, "secret.deliver", true)
-		assert.False(t, d.Allowed, "reason %q", d.Reason)
-		require.NotNil(t, d.Provenance)
-		for _, rr := range d.Provenance.Relationships {
-			assert.False(t, rr.Accepted, "no relationship candidate holds: %+v", rr)
-		}
-		assertNoDeliveryCeilingStep(t, d)
+		d := decidePerm(authz, hdIdentity(t, authz, userChild.ID), userSecret(t, f, "hd-acc-sched"), ActionDeliver, "secret.deliver", true)
+		require.True(t, d.Allowed, "reason %q", d.Reason)
+		assert.Equal(t, ScopeTypeRelationship, d.Scope)
+		assert.Equal(t, 1, countDecisionSteps(d.ExplainTrace, "delegation_ceiling_delivery_hop"))
+		assert.True(t, hasDecisionStep(d.ExplainTrace, "delegation_ceiling_delivery_root"))
+	})
+
+	t.Run("scheduled_agent_without_progeny_eligibility", func(t *testing.T) {
+		f := newChainFixture(t, "hd-acc-sched-noprog")
+		withDeliveryCredentialKinds(t, CredentialKindHubDelivery)
+		authz := f.srv.authzService
+		ctx := context.Background()
+		// A has an unrecorded parent hop, so A's row ceiling carries no deliver
+		// permissions and C's scheduled edge inherits none.
+		a := createFixtureAgent(t, f.bypassAgentsFixture, "hd-acc-sched-noprog-a", []string{f.creator.ID}, AgentRoleFull)
+		addProjectEdge(t, f.store, store.DelegationPrincipalUser, f.creator.ID, a.ID, f.proj.ID)
+		require.NoError(t, fireScheduledActionForTest(ctx, f.srv, "dispatch_agent", withAgentRevision(t, f.srv, store.ScheduledEvent{
+			ID: tid("hd-acc-sched-noprog-evt"), ProjectID: f.proj.ID, EventType: "dispatch_agent",
+			Payload: `{"agentName":"hd-acc-sched-noprog-c","task":"t"}`, CreatedBy: a.ID,
+		}, a.ID)))
+		c, err := f.store.GetAgentBySlug(ctx, f.proj.ID, "hd-acc-sched-noprog-c")
+		require.NoError(t, err)
+		require.Equal(t, []string{f.creator.ID, a.ID}, c.Ancestry)
+
+		d := decidePerm(authz, hdIdentity(t, authz, c.ID), userSecret(t, f, "hd-acc-sched-noprog"), ActionDeliver, "secret.deliver", true)
+		assertDeniedAtFirstHop(t, d)
 	})
 
 	// On the two-hop fixture of the allowed control: a non-deliver

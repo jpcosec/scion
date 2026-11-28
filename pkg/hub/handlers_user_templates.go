@@ -15,6 +15,7 @@
 package hub
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -189,6 +190,9 @@ func (s *Server) createUserTemplate(w http.ResponseWriter, r *http.Request) {
 		ValidationError(w, "name is required", nil)
 		return
 	}
+	if refuseNonComponentResourceName(w, req.Name) {
+		return
+	}
 
 	slug := req.Slug
 	if slug != "" {
@@ -237,7 +241,7 @@ func (s *Server) createUserTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.CreateTemplate(ctx, template); err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		if errors.Is(err, store.ErrAlreadyExists) {
 			writeError(w, http.StatusConflict, "conflict", "A template with this name already exists in your user scope. Choose a different name.", nil)
 			return
 		}
@@ -253,7 +257,7 @@ func (s *Server) createUserTemplate(w http.ResponseWriter, r *http.Request) {
 	// commits them.
 	if len(req.Files) > 0 && stor != nil {
 		uploadID := api.NewUUID()
-		uploadURLs, err := s.generateTemplateUploadURLs(ctx, stor, template, req.Files, uploadID, requestBaseURL(r))
+		uploadURLs, err := s.generateTemplateUploadURLs(ctx, stor, template, req.Files, uploadID, s.requestBaseURL(r))
 		if err == nil {
 			response.UploadURLs = uploadURLs
 			response.UploadID = uploadID
@@ -325,6 +329,9 @@ func (s *Server) updateUserTemplate(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 	if refuseTemplateConfigFields(w, req.Config, req.Image) {
+		return
+	}
+	if refuseNonComponentResourceName(w, req.Name) {
 		return
 	}
 

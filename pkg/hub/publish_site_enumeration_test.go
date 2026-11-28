@@ -66,9 +66,19 @@ func TestPersistedRowEffectEnumeration(t *testing.T) {
 		// before publish.
 		"notifications.go:createInboxMessage": "CreateMessage error triggers early return before publish",
 
-		// sendAgentRouted primary: CreateMessage error triggers early return
-		// before publish.
-		"handlers_chat_v2.go:sendAgentRouted:primary": "CreateMessage error triggers early return before publish",
+		// sendAgentRouted interrupted (defer fallback if a panic occurs after
+		// the pre-dispatch pending publish): registered only after
+		// CreateMessage succeeded, and gated by pendingPublished after
+		// markFailed has updated the committed row.
+		"handlers_chat_v2.go:sendAgentRouted:interrupted": "Registered after CreateMessage succeeded; gated by pendingPublished after markFailed updates committed row",
+
+		// sendAgentRouted pending (pre-dispatch copy at persist time):
+		// CreateMessage error triggers early return before publish.
+		"handlers_chat_v2.go:sendAgentRouted:pending": "CreateMessage error triggers early return before pre-dispatch pending publish",
+
+		// sendAgentRouted primary (settled state after dispatch/re-read):
+		// CreateMessage error triggers early return before publish.
+		"handlers_chat_v2.go:sendAgentRouted:primary": "CreateMessage error triggers early return before settled primary publish",
 
 		// sendAgentRouted mention fan-out: publish in else branch of
 		// CreateMessage error check.
@@ -114,16 +124,20 @@ func TestPersistedRowEffectEnumeration(t *testing.T) {
 		// processMentions: publish inside if persisted block.
 		"handlers_agent_messaging.go:processMentions": "Publish inside if persisted block",
 
-		// applyBrokerMessageFailure (ptone/scion#1866): unlike every other
-		// guarded site, this function never calls CreateMessage — it acts on
-		// a row a prior request already persisted. The row's existence is
-		// confirmed by the GetMessage lookup earlier in the function
-		// (returns false on ErrNotFound/lookup error), and the publish is
-		// reached only after s.markFailed has already written
-		// dispatch_state=failed for that row (also returns false on error).
-		// The publish mirrors that committed write onto the in-memory copy;
-		// it is not gating persistence, persistence already happened.
-		"message_delivery_failures.go:applyBrokerMessageFailure": "Acts on an already-persisted row (confirmed via GetMessage) after markFailed has already committed; publish mirrors the committed write, not a pending one",
+		// publishDecisionResponse: called by handleDecisionAnswer only after
+		// RecordAnswer stored the decision-response row in the answer's
+		// transaction; any RecordAnswer error returns before it.
+		"decisions_answer.go:publishDecisionResponse": "Called only after RecordAnswer stored the response row; a RecordAnswer error returns before it",
+
+		// publishDecisionResponseSet: called by handleDecisionSetAnswer only
+		// after RecordAnswerSet stored the set's one decision-response row in
+		// the submit's transaction; any RecordAnswerSet error returns
+		// before it, and a replay returns before it too.
+		"decisions_batch.go:publishDecisionResponseSet": "Called only after RecordAnswerSet stored the response row; a RecordAnswerSet error or a replay returns before it",
+
+		"message_delivery_failures.go:notifyStoredMessageSenderDelivered":   "Acts only on already-persisted rows after MarkMessageDelivered / FinishMessageDelivery has committed dispatch_state=delivered; publish mirrors the committed write",
+		"message_delivery_failures.go:notifyStoredMessageSenderFailed":      "Acts only on already-persisted rows after FailUndeliveredMessage / ExpireHeldMessages has committed dispatch_state=failed; publish mirrors the committed write",
+		"message_delivery_failures.go:notifyStoredMessageSenderUnconfirmed": "Acts only on already-persisted rows after ExpireAndListStuckPendingMessages / FailUndeliveredMessage has committed dispatch_state=failed; publish mirrors the committed write",
 	}
 
 	// -------------------------------------------------------------------
@@ -439,8 +453,10 @@ const (
 // classifyPublishUserMessageCall classifies every call named
 // PublishUserMessage. The event publish is a method call on an `events`
 // field or variable (s.events, p.events, nd.events, events) with the event
-// publish signature's 4 arguments (ctx, msg, attachments, artifactRefs).
-// Every other PublishUserMessage call, whatever its receiver or arity, is
+// publish signature's 4 arguments (ctx, msg, attachments, artifactRefs),
+// optionally followed by ChatEventOptions (a decision prompt's or response's
+// chat payload). Every other PublishUserMessage call, whatever its receiver
+// or arity, is
 // publishCallOther: the broker proxy's PublishUserMessage (ctx, projectID,
 // userID, msg) on bp, p or nd.brokerProxy, but equally an event publisher
 // held under another name (ep), which the scanner then reports as
@@ -456,7 +472,7 @@ func classifyPublishUserMessageCall(call *ast.CallExpr) publishCallKind {
 		if fn.Sel.Name != "PublishUserMessage" {
 			return publishCallNone
 		}
-		if len(call.Args) == 4 {
+		if len(call.Args) >= 4 {
 			switch recv := fn.X.(type) {
 			case *ast.SelectorExpr:
 				if recv.Sel.Name == "events" {
@@ -485,11 +501,17 @@ func isPublishUserMessageCall(call *ast.CallExpr) bool {
 // mapping is hard-coded for known cases.
 func persistedRowDisambiguationSuffixes(file, fn, target string, idx, total int) []string {
 	switch {
-	case file == "handlers_chat_v2.go" && fn == "sendAgentRouted" && target == "publish" && total == 2:
-		if idx == 0 {
+	case file == "handlers_chat_v2.go" && fn == "sendAgentRouted" && target == "publish" && total == 4:
+		switch idx {
+		case 0:
+			return []string{"interrupted"}
+		case 1:
+			return []string{"pending"}
+		case 2:
 			return []string{"primary"}
+		case 3:
+			return []string{"mention"}
 		}
-		return []string{"mention"}
 	case file == "handlers_agent_messaging.go" && fn == "handleGroupMessage" && target == "publish" && total == 2:
 		if idx == 0 {
 			return []string{"agent"}
@@ -513,6 +535,8 @@ func TestMemberFanoutFollowsPublish(t *testing.T) {
 		"handlers_chat_v2.go:sendHumanToHuman":                   true,
 		"handlers_agent_messaging.go:handleAgentOutboundMessage": true,
 		"messagebroker.go:deliverToUser":                         true,
+		"decisions_answer.go:publishDecisionResponse":            true,
+		"decisions_batch.go:publishDecisionResponseSet":          true,
 	}
 	isFanoutCall := func(call *ast.CallExpr) bool {
 		sel, ok := call.Fun.(*ast.SelectorExpr)
@@ -520,7 +544,7 @@ func TestMemberFanoutFollowsPublish(t *testing.T) {
 			return false
 		}
 		switch sel.Sel.Name {
-		case "fanOutThreadMessageToMembersAsync", "recordThreadMembersThenFanOutAsync", "memberFanout":
+		case "fanOutThreadMessageToMembersAsync", "recordThreadMembersThenFanOutAsync", "recordThreadMembersThenFanOutStagedAsync", "memberFanout":
 			return true
 		}
 		return false
@@ -606,6 +630,8 @@ func TestClassifyPublishUserMessageCall(t *testing.T) {
 		`s.events.PublishUserMessage(ctx, msg, attachments, refs)`:                     publishCallEvent,
 		`p.events.PublishUserMessage(ctx, msg, refs, artifactRefs)`:                    publishCallEvent,
 		`nd.events.PublishUserMessage(ctx, msg, nil, nil)`:                             publishCallEvent,
+		`s.events.PublishUserMessage(ctx, msg, nil, nil, opt)`:                         publishCallEvent,
+		`s.events.PublishUserMessage(ctx, msg, refs, artifactRefs, opts...)`:           publishCallEvent,
 		`events.PublishUserMessage(ctx, msg, nil, nil)`:                                publishCallEvent,
 		`bp.PublishUserMessage(ctx, agent.ProjectID, result.RecipientID, msg)`:         publishCallOther,
 		`p.PublishUserMessage(ctx, projectID, r.Name, &recipMsg)`:                      publishCallOther,

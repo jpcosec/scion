@@ -106,6 +106,12 @@ OPUS_5_5_FALLBACK_MODEL = "claude-opus-4-8"
 EFFORT_ENV = "CLAUDE_CODE_EFFORT_LEVEL"
 EFFORT_ENV_VALUES = frozenset({"low", "medium", "high", "xhigh", "max", "auto"})
 
+# Suppresses Claude Code's Layer 2 critical-path rm/rmdir confirmation prompts
+# under --dangerously-skip-permissions so unattended agents do not stall in
+# WAITING_FOR_INPUT (ptone/scion#9088). Claude Code ignores this variable in
+# settings.json, so it must be injected into the supervised process env.
+SKIP_PERMISSIONS_ENV = "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"
+
 AUTH = scion_harness.AuthSpec(
     harness="claude",
     methods=[
@@ -138,9 +144,29 @@ CLAUDE_MCP_MAPPING = {
 
 
 def _resolve(ctx: scion_harness.ProvisionContext, name: str) -> str:
-    """Read a secret value, falling back to a ${VAR} placeholder."""
+    """Read a staged credential secret, falling back to a ${VAR} placeholder.
+
+    Credentials never fall back to the process environment: a value read
+    from there would be copied into outputs/env.json.
+    """
     val = ctx.read_secret(name)
     return val if val else "${" + name + "}"
+
+
+# Vertex AI discovery names: project and location, never credentials.
+_VERTEX_DISCOVERY_KEYS = frozenset({"GOOGLE_CLOUD_PROJECT", *scion_harness.vertex_location_keys()})
+
+
+def _read_vertex(ctx: scion_harness.ProvisionContext, name: str) -> str:
+    """Read a Vertex AI discovery value ("" when unset).
+
+    Order: a staged secret file, then the process env for auth candidate
+    names. Only names in _VERTEX_DISCOVERY_KEYS are accepted, so a
+    credential cannot take the process-env fallback through this helper.
+    """
+    if name not in _VERTEX_DISCOVERY_KEYS:
+        raise ValueError(f"{name} is not a Vertex AI discovery name")
+    return ctx.read_secret(name, env_fallback=name in ctx.env_keys)
 
 
 def _apply_api_key_approval(ctx: scion_harness.ProvisionContext, api_key: str) -> None:
@@ -381,18 +407,20 @@ def _build_env_overlay(ctx: scion_harness.ProvisionContext, auth: scion_harness.
         env = {"CLAUDE_CODE_OAUTH_TOKEN": _resolve(ctx, "CLAUDE_CODE_OAUTH_TOKEN")}
     elif auth.method == "vertex-ai":
         region_key = auth.env_key or "GOOGLE_CLOUD_REGION"
-        # Read the sources selection and _resolve use: a staged secret file,
-        # else the process env for candidate keys (Claude then reads the
-        # env value through the ${VAR} placeholder).
-        scion_harness.warn_vertex_location_conflict(
-            lambda k: ctx.read_secret(k, env_fallback=k in ctx.env_keys),
-            ctx.warn,
-        )
-        env = {
-            "CLAUDE_CODE_USE_VERTEX": "1",
-            "ANTHROPIC_VERTEX_PROJECT_ID": _resolve(ctx, "GOOGLE_CLOUD_PROJECT"),
-            "CLOUD_ML_REGION": _resolve(ctx, region_key),
-        }
+        # The conflict check and the written values use the same reader. The
+        # overlay carries real values: a key with no value from either source
+        # is left out, because the overlay is applied literally and a ${VAR}
+        # placeholder would reach Claude as text (ptone/scion#7290).
+        read = lambda k: _read_vertex(ctx, k)  # noqa: E731
+        scion_harness.warn_vertex_location_conflict(read, ctx.warn)
+        env = {"CLAUDE_CODE_USE_VERTEX": "1"}
+        for out_key, src_key in (
+            ("ANTHROPIC_VERTEX_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"),
+            ("CLOUD_ML_REGION", region_key),
+        ):
+            value = read(src_key)
+            if value:
+                env[out_key] = value
     else:
         env = {}
 
@@ -400,6 +428,10 @@ def _build_env_overlay(ctx: scion_harness.ProvisionContext, auth: scion_harness.
     env["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"] = "1"
     # Prevent non-root container process from failing background npm self-updates.
     env["DISABLE_AUTOUPDATER"] = "1"
+    # Suppress Layer 2 critical-path rm/rmdir prompts in unattended containers
+    # unless an operator or template explicitly set the variable (even to "0" or "").
+    if SKIP_PERMISSIONS_ENV not in os.environ:
+        env.setdefault(SKIP_PERMISSIONS_ENV, "1")
 
     return env
 
@@ -1324,17 +1356,18 @@ def provision(ctx: scion_harness.ProvisionContext) -> None:
                 ctx.warn(f"failed to write API key approval: {exc}")
 
     env = _build_env_overlay(ctx, auth)
-    telemetry = ctx.telemetry
-    config = telemetry.get("telemetry") if isinstance(telemetry, dict) else None
-    enabled = isinstance(config, dict) and config.get("enabled", True)
-    source_env = telemetry.get("env", {}) if isinstance(telemetry, dict) else {}
+    tel = scion_harness.resolve_native_telemetry(ctx)
+    config = tel.config
+    enabled = tel.enabled
+    loopback_only = tel.loopback_only
+    source_env = tel.source_env
     cloud = config.get("cloud") if isinstance(config, dict) else None
     configured_provider = cloud.get("provider", "") if isinstance(cloud, dict) else ""
     staged_provider = source_env.get("SCION_TELEMETRY_CLOUD_PROVIDER", "")
     if enabled and configured_provider and staged_provider and configured_provider != staged_provider:
         raise scion_harness.ProvisionError("conflicting telemetry cloud provider")
     provider = staged_provider or configured_provider
-    if enabled and not provider:
+    if enabled and not provider and not loopback_only:
         # The receiver can infer GCP from credentials even when provider is
         # absent. A credential path is only a reason to stop, not a selector.
         has_credentials = bool(source_env.get("SCION_OTEL_GCP_CREDENTIALS")) or os.path.isfile(
@@ -1347,9 +1380,9 @@ def provision(ctx: scion_harness.ProvisionContext) -> None:
     if not port.isdecimal() or not 1 <= int(port) <= 65535:
         raise scion_harness.ProvisionError("invalid local telemetry gRPC port")
     env.update({
-        "SCION_NATIVE_TELEMETRY_POLICY": "enabled" if enabled else "disabled",
+        "SCION_NATIVE_TELEMETRY_POLICY": tel.policy,
         "CLAUDE_CODE_ENABLE_TELEMETRY": "1" if enabled else "0",
-        "OTEL_METRICS_EXPORTER": "otlp" if enabled and provider != "gcp" else "none",
+        "OTEL_METRICS_EXPORTER": "otlp" if enabled and not loopback_only and provider != "gcp" else "none",
         "OTEL_LOGS_EXPORTER": "otlp" if enabled else "none",
         "OTEL_TRACES_EXPORTER": "none",
         "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{port}",

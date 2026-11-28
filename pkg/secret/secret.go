@@ -78,8 +78,8 @@ func (e *PermissionError) Unwrap() error {
 // Secret type constants define how a secret is projected into the agent container.
 const (
 	TypeEnvironment = "environment" // Injected as environment variable (default)
-	TypeVariable    = "variable"    // Written to ~/.scion/secrets.json for programmatic access
 	TypeFile        = "file"        // Written to a file at the specified Target path
+	TypeOnDemand    = "on_demand"   // Never injected at start; read explicitly by agents via CLI/runtime API
 )
 
 // Scope constants define the visibility of a secret.
@@ -87,6 +87,7 @@ const (
 	ScopeUser          = "user"
 	ScopeProject       = "project"
 	ScopeRuntimeBroker = "runtime_broker"
+	ScopeAgent         = "agent"
 )
 
 // Filter specifies criteria for listing secrets.
@@ -142,7 +143,7 @@ type SetSecretInput struct {
 	Value         string // Plaintext secret value
 	SecretType    string // environment, variable, file
 	Target        string // Projection target
-	Scope         string // user, project, runtime_broker
+	Scope         string // user, project, runtime_broker, agent
 	ScopeID       string // ID of the scoped entity
 	Description   string // Optional description
 	InjectionMode string // "always" or "as_needed"
@@ -150,10 +151,16 @@ type SetSecretInput struct {
 	CreatedBy     string // User ID of creator (for new secrets)
 	UpdatedBy     string // User ID of updater
 	UserEmail     string // Email of the user (for labeling user-scoped secrets)
+	ProjectID     string // Project ID (for labeling agent-scoped secrets)
 }
 
 // ResolveOpts provides additional context for secret resolution.
 type ResolveOpts struct {
+	// AgentID, when non-empty, includes agent-scoped secrets for this agent
+	// at the highest scope precedence (above user). When empty, agent-scoped
+	// secrets are not queried and resolution behavior is unchanged.
+	AgentID string
+
 	// AgentAncestry is the ordered ancestor chain from the agent's token.
 	// When present, secrets marked allowProgeny whose creator appears
 	// in this chain are included in the result.
@@ -171,6 +178,12 @@ type ResolveOpts struct {
 	UserScopeCheck func(secret SecretMeta) bool
 }
 
+// ErrValueAccess matches (errors.Is) an error for a value the backend's
+// external secret store (GCP Secret Manager) could not return, other than not
+// found. GCPBackend.Resolve fails closed with an error matching ErrValueAccess;
+// a caller that selects through FetchValues sees it per item in FetchResult.Err.
+var ErrValueAccess = errors.New("secret value could not be read from the external secret store")
+
 // FetchResult holds the outcome of fetching one secret's value by its
 // recorded metadata. Value is meaningful only when Err is nil; a failed item
 // always carries an empty Value, never a partially-successful one. It is
@@ -178,7 +191,21 @@ type ResolveOpts struct {
 // doc comments for the shared contract).
 type FetchResult struct {
 	Value string
-	Err   error
+	// Ref is the external reference the value was read from, in the form
+	// Resolve reports as SecretMeta.SecretRef for the same record, so a
+	// caller that delivers fetched values hands brokers the same reference
+	// Resolve did. On the GCP backend it is the Secret Manager resource path
+	// (projects/<project>/secrets/<name>, never the stored "gcpsm:" form),
+	// including the computed name for a record with no stored gcpsm ref; on
+	// the local backend it is the record's stored ref (normally empty).
+	// Empty when Err is set.
+	Ref string
+	// Err is store.ErrNotFound for a record deleted, replaced or
+	// reclassified since its metadata was recorded; a *ResolveDecryptError
+	// (errors.Is ErrResolveDecrypt) for a stored value that cannot be
+	// decrypted; an error matching ErrValueAccess for an external secret
+	// store read failure; otherwise the store read error.
+	Err error
 }
 
 // SecretBackend defines the interface for secret storage operations.
@@ -247,10 +274,20 @@ type SecretBackend interface {
 	// The opts parameter is optional; pass nil for the current behavior.
 	// When opts.AgentAncestry is present, user-scoped secrets marked allowProgeny
 	// whose creator appears in the ancestry chain are included in the result.
+	//
+	// Resolve fails closed on value read/decrypt errors (returning
+	// *ResolveDecryptError on local decrypt failures and an error matching
+	// ErrValueAccess on external secret store access failures). Only a secret
+	// not found after listing (store.ErrNotFound on local, gRPC codes.NotFound
+	// on GCP Secret Manager) is skipped.
 	Resolve(ctx context.Context, userID, projectID, brokerID string, opts *ResolveOpts) ([]SecretWithValue, error)
 
 	// HubID returns the hub instance ID used for hub-scoped secret namespacing.
 	HubID() string
+
+	// PendingHolder holds pending secret values (HoldPending, ReadPending,
+	// DropPending).
+	PendingHolder
 }
 
 // scopePrecedence returns a numeric rank for the given scope string.
@@ -274,6 +311,8 @@ func scopePrecedence(scope string) int {
 		return 3
 	case ScopeUser:
 		return 4
+	case ScopeAgent:
+		return 5
 	default:
 		return 0
 	}
@@ -334,4 +373,34 @@ func DeduplicateByTarget(secrets []SecretWithValue) []SecretWithValue {
 		}
 	}
 	return result
+}
+
+// PendingHolder holds the values of pending secrets: user-scope secrets
+// written by an agent that wait for the owner's approval. A held value is
+// never part of Resolve, List, Get or FetchValues; it is read only when the
+// owner approves it.
+type PendingHolder interface {
+	// HoldPending stores value for the pending secret id and returns the
+	// reference to record on the pending row.
+	HoldPending(ctx context.Context, id string, value []byte) (ref string, err error)
+
+	// ReadPending returns the value held under ref.
+	ReadPending(ctx context.Context, ref string) ([]byte, error)
+
+	// DropPending releases the value held under ref. Dropping a value that
+	// is already gone is not an error.
+	DropPending(ctx context.Context, ref string) error
+
+	// ListHeldPending returns the pending values this hub holds outside
+	// the pending rows, with the pending id each was held for and when it
+	// was stored, so values no row references can be released. A backend
+	// that holds values on the rows themselves returns none.
+	ListHeldPending(ctx context.Context) ([]HeldPendingValue, error)
+}
+
+// HeldPendingValue is a pending value held by the secret backend.
+type HeldPendingValue struct {
+	Ref       string    // the reference HoldPending returned
+	PendingID string    // the pending id it was held for
+	Created   time.Time // when the backend stored it
 }

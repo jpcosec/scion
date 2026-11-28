@@ -18,6 +18,7 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 
@@ -30,12 +31,26 @@ import (
 type recordingGitHubAppMinter struct {
 	projectID string
 	called    bool
+	// allowSource makes AuthorizeGitHubTokenSourceProject authorize every
+	// token-source project. It is false by default, so a label is refused
+	// (fail closed) unless a test opts in.
+	allowSource bool
 }
 
 func (m *recordingGitHubAppMinter) MintGitHubAppTokenForProject(_ context.Context, project *store.Project) (string, string, error) {
 	m.called = true
 	m.projectID = project.ID
 	return "github-app-token", "2026-09-14T09:00:00Z", nil
+}
+
+// AuthorizeGitHubTokenSourceProject refuses every source unless allowSource
+// is set; the real gate is covered by
+// TestGitHubTokenSourceLabel_RequiresAuthorization.
+func (m *recordingGitHubAppMinter) AuthorizeGitHubTokenSourceProject(context.Context, *store.Agent, *store.Project) error {
+	if m.allowSource {
+		return nil
+	}
+	return errors.New("token source project not authorized")
 }
 
 func TestInjectLifecycleGitHubToken(t *testing.T) {
@@ -67,16 +82,31 @@ func TestInjectLifecycleGitHubToken(t *testing.T) {
 	minter := &recordingGitHubAppMinter{}
 	dispatcher := NewHTTPAgentDispatcherWithClient(st, &mockRuntimeBrokerClient{}, false, slog.Default())
 	dispatcher.SetGitHubAppMinter(minter)
-	agent := &store.Agent{
+
+	// A label naming another project's installation selects nothing: the
+	// agent's own project has none, so no token is minted.
+	labelled := &store.Agent{
 		ProjectID: targetProject.ID,
 		Labels: map[string]string{
 			"scion.dev/github-token-source-project": sourceProject.ID,
 		},
 	}
+	labelledEnv := make(map[string]string)
+	var labelledClassifications map[string]api.EnvKind
+	_, _, own := dispatcher.deliverGitHubToken(ctx, labelled, labelledEnv, &labelledClassifications, nil, nil, "DispatchAgentStart")
+	assert.False(t, minter.called, "no token may be minted for a project named by a label")
+	assert.Empty(t, own, "no own App token is returned")
+	for _, key := range []string{"GITHUB_TOKEN", "SCION_GITHUB_APP_ENABLED", "SCION_GITHUB_TOKEN_EXPIRY", "SCION_GITHUB_TOKEN_PATH"} {
+		_, has := labelledEnv[key]
+		assert.False(t, has, "%s must not be set", key)
+	}
+
+	// The agent's own project with an installation mints.
+	agent := &store.Agent{ProjectID: sourceProject.ID}
 	resolvedEnv := make(map[string]string)
 	var classifications map[string]api.EnvKind
 
-	dispatcher.injectLifecycleGitHubToken(ctx, agent, resolvedEnv, &classifications, "DispatchAgentStart")
+	dispatcher.deliverGitHubToken(ctx, agent, resolvedEnv, &classifications, nil, nil, "DispatchAgentStart")
 
 	assert.True(t, minter.called)
 	assert.Equal(t, sourceProject.ID, minter.projectID)
@@ -115,7 +145,7 @@ func TestInjectLifecycleGitHubTokenPreservesUserToken(t *testing.T) {
 	resolvedEnv := map[string]string{"GITHUB_TOKEN": "user-token"}
 	var classifications map[string]api.EnvKind
 
-	dispatcher.injectLifecycleGitHubToken(ctx, &store.Agent{ProjectID: project.ID}, resolvedEnv, &classifications, "DispatchAgentRestart")
+	dispatcher.deliverGitHubToken(ctx, &store.Agent{ProjectID: project.ID}, resolvedEnv, &classifications, nil, nil, "DispatchAgentRestart")
 
 	assert.False(t, minter.called)
 	assert.Equal(t, "user-token", resolvedEnv["GITHUB_TOKEN"])

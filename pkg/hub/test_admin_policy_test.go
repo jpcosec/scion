@@ -201,8 +201,8 @@ func TestTestSuperAdmin_IssuerTokens(t *testing.T) {
 // tsaDenyRoutes are the deny-set and default-deny routes the matrix
 // exercises: every server configuration and settings surface, the GitHub
 // app, hub environment variables, maintenance, auth reset, key rotation,
-// integrations, access constraint administration, issuance and delegation
-// adoption (a legacy role-claim admin route).
+// integrations, access constraint administration, issuance, delegation
+// adoption and server key status (legacy role-claim admin routes).
 var tsaDenyRoutes = []struct {
 	method, path string
 	body         any
@@ -217,6 +217,7 @@ var tsaDenyRoutes = []struct {
 	{http.MethodPut, "/api/v1/admin/messaging", map[string]any{}, false},
 	{http.MethodPut, "/api/v1/admin/project-defaults", map[string]any{}, false},
 	{http.MethodPut, "/api/v1/admin/profiling", map[string]any{}, false},
+	{http.MethodPut, "/api/v1/admin/chat-retention", map[string]any{}, false},
 	{http.MethodGet, "/api/v1/github-app", nil, false},
 	{http.MethodGet, "/api/v1/env?scope=hub", nil, true},
 	{http.MethodGet, "/api/v1/admin/maintenance/operations", nil, false},
@@ -226,6 +227,9 @@ var tsaDenyRoutes = []struct {
 	{http.MethodPost, "/api/v1/admin/access-constraint-previews", map[string]any{}, false},
 	{http.MethodPost, "/api/v1/test-identities", map[string]any{"role": "member"}, false},
 	{http.MethodGet, "/api/v1/admin/delegation-adoption", nil, false},
+	// Server key status: a legacy admin route (requireAdmin), denied
+	// before its experiment gate.
+	{http.MethodGet, "/api/v1/admin/keys/status", nil, false},
 }
 
 // Every deny-set route answers 403 to both admin kinds, including the
@@ -268,7 +272,7 @@ func TestTestAdminPolicy_DenySetRoutes(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"permission:hub.config.read", "permission:hub.experiments.update", "role_gate:handlers_env_secrets.go:authorizeHubEnvVarList",
-		"permission:hub.github_app.read", "legacy_route:admin.delegationAdoption"} {
+		"permission:hub.github_app.read", "legacy_route:admin.delegationAdoption", "legacy_route:admin.keys.status"} {
 		assert.True(t, subjects[want], "sink policy denial %s; got %v", want, subjects)
 	}
 }
@@ -459,7 +463,7 @@ func TestTestAdminPolicy_SettingsWriteGuard(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Equal(t, testAdminReasonPolicyDenied, taReason(t, rec))
 	rec = httptest.NewRecorder()
-	assert.True(t, srv.rejectTestAdminSettingsWrite(rec, r, nil, []string{experiments.AuthorizationDecisionAuditV2}))
+	assert.True(t, srv.rejectTestAdminSettingsWrite(rec, r, nil, []string{experiments.AgentEdit}))
 	rec = httptest.NewRecorder()
 	assert.True(t, srv.rejectTestAdminSettingsWrite(rec, r, nil, nil), "an empty write is refused")
 	rec = httptest.NewRecorder()
@@ -561,38 +565,6 @@ func TestTestAdminSink_FailClosed(t *testing.T) {
 	issuer2 := taUser(t, s, "tsa-fc-iss2", store.SystemRoleSuperAdmin)
 	rec = doRequestAsUser(t, srv, issuer2, http.MethodPost, taPath, taBody(testAdminRoleHubAdmin))
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-}
-
-// Turning the decision audit experiment off (by a human) does not reduce
-// the sink lines an admin-kind request writes.
-func TestTestAdminSink_DecisionAuditExperimentIndependent(t *testing.T) {
-	srv, s, buf := tsaServer(t)
-	issuer := taUser(t, s, "tsa-exp-iss", store.SystemRoleSuperAdmin)
-	resp := tsaIssue(t, srv, issuer, testAdminRoleSuperAdmin)
-	setExperiment := func(on bool) {
-		rec := doRequestAsUser(t, srv, issuer, http.MethodGet, "/api/v1/admin/experiments", nil)
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		var cur adminExperimentsResponse
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &cur))
-		rec = doRequestAsUser(t, srv, issuer, http.MethodPut, "/api/v1/admin/experiments", map[string]any{
-			"overrides": map[string]any{experiments.AuthorizationDecisionAuditV2: on}, "expected_revision": cur.Revision})
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		require.Equal(t, on, srv.experimentEnabled(experiments.AuthorizationDecisionAuditV2))
-	}
-	batch := func() int {
-		before := len(tsaSinkLines(buf, ""))
-		doRequestWithToken(t, srv, resp.AccessToken, http.MethodGet, "/api/v1/users/"+issuer.ID, nil)
-		doRequestWithToken(t, srv, resp.AccessToken, http.MethodGet, "/api/v1/admin/server-config", nil)
-		return len(tsaSinkLines(buf, "")) - before
-	}
-	setExperiment(true)
-	on := batch()
-	setExperiment(false)
-	off := batch()
-	assert.Equal(t, on, off, "the sink does not depend on the decision audit experiment")
-	assert.GreaterOrEqual(t, off, 5, "two request lines, two response lines and a policy denial")
-	_, err := verifyTestAdminAuditChain(strings.NewReader(buf.String()))
-	require.NoError(t, err)
 }
 
 // No token appears in any sink line or log line written while identities
@@ -1098,8 +1070,7 @@ func TestTestAdminPolicy_MaterialPrecheckRootMembershipWithHandMintedToken(t *te
 		seedSecret(t, srv.secretBackend, "TSA_SECRET", "tsa-value", "", "", projectID)
 		// A hand-minted token: the mint path no longer issues this scope to
 		// an admin-rooted agent (A3).
-		tok, err := srv.agentTokenService.GenerateAgentToken(agentID, projectID, []AgentTokenScope{ScopeProjectSecretRead}, []string{rootID})
-		require.NoError(t, err)
+		tok := srv.generateRecordedAgentToken(t, agentID, projectID, []AgentTokenScope{ScopeProjectSecretRead}, []string{rootID})
 		return doRequestWithAgentToken(t, srv, http.MethodPost, "/api/v1/agent/secrets", secretFetchRequest{Keys: []string{"TSA_SECRET"}}, tok)
 	}
 	rec = fetch(other)
@@ -1219,11 +1190,20 @@ func TestTestAdminPolicy_DispatchSecretsClamp(t *testing.T) {
 		require.NoError(t, s.CreateEnvVar(ctx, &store.EnvVar{ID: generateID(), Key: name, Value: "v-" + name, Scope: scope, ScopeID: scopeID,
 			InjectionMode: store.InjectionModeAlways}))
 	}
-	env, _, err := d.resolveEnvFromStorage(ctx, agentFor(root, otherProject))
+	// The root's own user env var is delivered only along a delegation
+	// chain recorded to the root, so record the root's principal edge.
+	rootAgent := agentFor(root, otherProject)
+	hdEdge(t, s, store.DelegationPrincipalUser, root, rootAgent.ID, otherProject, nil)
+	env, _, err := d.resolveEnvFromStorage(ctx, rootAgent)
 	require.NoError(t, err)
 	assert.Equal(t, "v-TSA_USER_ENV", env["TSA_USER_ENV"])
 	assert.NotContains(t, env, "TSA_HUB_ENV")
 	assert.NotContains(t, env, "TSA_PROJECT_ENV")
+	// Without a delegation chain recorded to the root, the root's own user
+	// env var is withheld as well.
+	env, _, err = d.resolveEnvFromStorage(ctx, agentFor(root, otherProject))
+	require.NoError(t, err)
+	assert.NotContains(t, env, "TSA_USER_ENV", "no recorded chain: the root's own user env var is withheld")
 	env, _, err = d.resolveEnvFromStorage(ctx, agentFor(issuer.ID, otherProject))
 	require.NoError(t, err)
 	assert.Equal(t, "v-TSA_HUB_ENV", env["TSA_HUB_ENV"], "a human root keeps hub env vars")

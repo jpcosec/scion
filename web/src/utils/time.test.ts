@@ -25,7 +25,19 @@
  * `parseWallClock`/`toWallClockInput`) is tz-refactor task 11's.
  */
 
-import { closeSync, existsSync, openSync, readdirSync, readSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import {
@@ -42,6 +54,7 @@ import {
   DISPLAY_TIMEZONE_CHANGED_EVENT,
   formatInstant,
   formatInstantWithZone,
+  formatUtcInstant,
   formatRelative,
   formatRelativeTime,
   parseWallClock,
@@ -180,6 +193,14 @@ describe('isValidTimeZone', () => {
 const ZONEINFO_DIR = '/usr/share/zoneinfo';
 
 /**
+ * Bulk zone-database checks walk hundreds of `/usr/share/zoneinfo` TZif files
+ * and instantiate an `Intl.DateTimeFormat` per zone name. Under heavy parallel
+ * Vitest worker contention in CI, wall-clock time can exceed Vitest's 5,000 ms
+ * default timeout even with zero assertion failures (ptone/scion#5706).
+ */
+const BULK_ZONE_SCAN_TIMEOUT_MS = 30_000;
+
+/**
  * "right" and "posix" are whole-tree duplicates of the same zone data
  * (right/ with leap seconds baked in, posix/ without) under a path prefix
  * that isn't itself part of any IANA name — not because the prefixed form
@@ -234,7 +255,7 @@ function listSystemZoneNames(dir: string, prefix = ''): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (ZONEINFO_EXCLUDED_NAMES.has(entry.name)) continue;
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    const full = `${dir}/${entry.name}`;
+    const full = join(dir, entry.name);
     if (entry.isDirectory()) {
       names.push(...listSystemZoneNames(full, rel));
     } else if (isTZifFile(full)) {
@@ -246,6 +267,32 @@ function listSystemZoneNames(dir: string, prefix = ''): string[] {
 }
 
 describe('isValidTimeZone against the system zone database', () => {
+  it('filters TZif files, skips non-TZif/short files and excluded names', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'scion-zoneinfo-test-'));
+    try {
+      const tzifPayload = Buffer.from('TZif2\0\0\0');
+      writeFileSync(join(dir, 'CET'), tzifPayload);
+      mkdirSync(join(dir, 'Asia'));
+      writeFileSync(join(dir, 'Asia', 'Tokyo'), tzifPayload);
+      // Non-TZif metadata and <4-byte files.
+      writeFileSync(join(dir, 'zone.tab'), '# metadata\n');
+      writeFileSync(join(dir, 'empty'), Buffer.alloc(0));
+      writeFileSync(join(dir, 'short'), Buffer.from('TZ'));
+      // Excluded non-portable entries and duplicate trees.
+      writeFileSync(join(dir, 'Factory'), tzifPayload);
+      writeFileSync(join(dir, 'localtime'), tzifPayload);
+      writeFileSync(join(dir, 'posixrules'), tzifPayload);
+      mkdirSync(join(dir, 'posix'));
+      writeFileSync(join(dir, 'posix', 'CET'), tzifPayload);
+      mkdirSync(join(dir, 'right'));
+      writeFileSync(join(dir, 'right', 'CET'), tzifPayload);
+
+      expect(listSystemZoneNames(dir).sort()).toEqual(['Asia/Tokyo', 'CET']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   // The regression class here is "a hand-picked list of exceptions is
   // always incomplete." A test that only checks a dozen hand-picked names
   // (the describe block above) can't catch a recurrence of that same
@@ -259,12 +306,14 @@ describe('isValidTimeZone against the system zone database', () => {
   // otherwise quietly lose this guard.
   it.skipIf(!existsSync(ZONEINFO_DIR))(
     'accepts every name in the system zone database (0 false rejects)',
-    () => {
+    ({ task }) => {
+      expect(task.timeout).toBe(BULK_ZONE_SCAN_TIMEOUT_MS);
       const names = listSystemZoneNames(ZONEINFO_DIR);
       expect(names.length).toBeGreaterThan(50);
       const falseRejects = names.filter((n) => !isValidTimeZone(n));
       expect(falseRejects).toEqual([]);
-    }
+    },
+    BULK_ZONE_SCAN_TIMEOUT_MS
   );
 });
 
@@ -290,15 +339,20 @@ describe('listTimeZones', () => {
     expect(zones).toContain('Asia/Katmandu');
   });
 
-  it('every returned name is itself valid per isValidTimeZone', () => {
-    // Cross-consistency between the two helpers: every name listTimeZones()
-    // returns (400+ of them) must itself pass isValidTimeZone, including
-    // under isValidTimeZone's stricter case/offset rules.
-    const zones = listTimeZones();
-    for (const zone of zones) {
-      expect(isValidTimeZone(zone)).toBe(true);
-    }
-  });
+  it(
+    'every returned name is itself valid per isValidTimeZone',
+    ({ task }) => {
+      // Cross-consistency between the two helpers: every name listTimeZones()
+      // returns (400+ of them) must itself pass isValidTimeZone, including
+      // under isValidTimeZone's stricter case/offset rules.
+      expect(task.timeout).toBe(BULK_ZONE_SCAN_TIMEOUT_MS);
+      const zones = listTimeZones();
+      for (const zone of zones) {
+        expect(isValidTimeZone(zone)).toBe(true);
+      }
+    },
+    BULK_ZONE_SCAN_TIMEOUT_MS
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -714,5 +768,29 @@ describe('parseWallClock / toWallClockInput', () => {
       expect(iso).toBe('2026-06-15T06:15:00.000Z');
       expect(toWallClockInput(iso, 'Asia/Kathmandu')).toBe('2026-06-15T12:00');
     });
+  });
+});
+
+describe('formatUtcInstant', () => {
+  it('formats valid ISO instants in UTC with zero-padded 24-hour time', () => {
+    expect(formatUtcInstant('2026-11-25T04:17:00Z')).toBe('Nov 25, 2026, 04:17 UTC');
+    expect(formatUtcInstant('2026-01-01T00:05:30Z')).toBe('Jan 1, 2026, 00:05 UTC');
+    expect(formatUtcInstant('2026-12-31T23:59:00Z')).toBe('Dec 31, 2026, 23:59 UTC');
+  });
+
+  it('normalizes offset timestamps to UTC regardless of preferred display zone', () => {
+    setPreferredTimeZone('America/New_York');
+    try {
+      expect(formatUtcInstant('2026-11-24T23:17:00-05:00')).toBe('Nov 25, 2026, 04:17 UTC');
+    } finally {
+      setPreferredTimeZone('');
+    }
+  });
+
+  it('returns empty string for missing or unparsable input', () => {
+    expect(formatUtcInstant('')).toBe('');
+    expect(formatUtcInstant(null)).toBe('');
+    expect(formatUtcInstant(undefined)).toBe('');
+    expect(formatUtcInstant('not-a-date')).toBe('');
   });
 });

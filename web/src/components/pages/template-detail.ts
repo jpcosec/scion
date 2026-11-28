@@ -21,21 +21,34 @@
  * Route: /projects/{projectId}/templates/{templateId}
  */
 
-import { LitElement, html, css, nothing } from 'lit';
+import { LitElement, html, css, nothing, type PropertyValues } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 
 import type { PageData, Template } from '../../shared/types.js';
 import { can } from '../../shared/types.js';
-import { describeSourceUrl, isTemplateSourceRefreshable } from '../../shared/source-url.js';
+import {
+  describeSourceUrl,
+  githubCommitTreeUrl,
+  isTemplateSourceRefreshable,
+} from '../../shared/source-url.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
+import {
+  current,
+  scopedResourceTrail,
+  type Named,
+  type ResourceScope,
+} from '../../client/crumbs.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
+import { addLeaveGuard } from '../../client/navigation.js';
+import { projectLabelNow, resolveProjectLabel } from '../../client/project-label.js';
+import type { Crumb } from '../shared/breadcrumb.js';
 import '../shared/detail-header.js';
 import '../shared/file-browser.js';
 import '../shared/file-editor.js';
 import { TemplateFileBrowserDataSource } from '../shared/file-browser.js';
 import type { FileBrowserDataSource } from '../shared/file-browser.js';
 import { TemplateFileEditorDataSource } from '../shared/file-editor.js';
-import type { FileEditorDataSource } from '../shared/file-editor.js';
+import type { FileEditorDataSource, ScionFileEditor } from '../shared/file-editor.js';
 import '../shared/hash-display.js';
 import '../shared/message-mode-badge.js';
 
@@ -62,6 +75,11 @@ export class ScionPageTemplateDetail extends LitElement {
   @state()
   private error: string | null = null;
 
+  @state()
+  private projectNamed: Named | null = null;
+
+  private resolvedProjectId = '';
+
   /**
    * Path of the file currently open in the editor (null = editor closed, '' = new file)
    */
@@ -86,6 +104,7 @@ export class ScionPageTemplateDetail extends LitElement {
 
   private fileBrowserDataSource: FileBrowserDataSource | null = null;
   private fileEditorDataSource: FileEditorDataSource | null = null;
+  private removeLeaveGuard: (() => void) | null = null;
 
   static override styles = css`
     :host {
@@ -195,21 +214,68 @@ export class ScionPageTemplateDetail extends LitElement {
         }
       }
     }
+    this.removeLeaveGuard?.();
+    this.removeLeaveGuard = addLeaveGuard(
+      () => !this.editorDirty || window.confirm('You have unsaved changes. Leave anyway?')
+    );
+    this.syncProjectLabel();
     void this.loadTemplate();
   }
 
-  /** Back-navigation links — project scope returns to project settings, user scope to profile templates, hub scope to Hub Resources. */
-  private backLinks(): Array<{ href: string; label: string }> {
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    this.removeLeaveGuard?.();
+    this.removeLeaveGuard = null;
+  }
+
+  private get editorDirty(): boolean {
+    if (this.editingFilePath === null) return false;
+    const editor = this.shadowRoot?.querySelector<ScionFileEditor>('scion-file-editor');
+    return editor?.dirty ?? false;
+  }
+
+  protected override willUpdate(changed: PropertyValues<this>): void {
+    super.willUpdate(changed);
+    if (changed.has('projectId')) {
+      this.syncProjectLabel();
+    }
+  }
+
+  private syncProjectLabel(): void {
+    const id = (this.projectId ?? '').trim();
+    if (!id) {
+      this.projectNamed = null;
+      this.resolvedProjectId = '';
+      return;
+    }
+    if (id === this.resolvedProjectId) return;
+    this.resolvedProjectId = id;
+    this.projectNamed = projectLabelNow(id);
+    void resolveProjectLabel(id).then((resolved) => {
+      if (this.isConnected && (this.projectId ?? '').trim() === id) {
+        this.projectNamed = resolved;
+      }
+    });
+  }
+
+  private parentCrumbs(allowPending: boolean) {
+    let resourceScope: ResourceScope;
     if (this.projectId) {
-      return [
-        { href: `/projects/${this.projectId}/settings?tab=templates`, label: 'Templates' },
-        { href: `/projects/${this.projectId}/settings`, label: 'Project Settings' },
-      ];
+      const id = this.projectId.trim();
+      const resolved = this.projectNamed?.id === id ? this.projectNamed : projectLabelNow(id);
+      const project: Named = allowPending ? resolved : { id: resolved.id, label: resolved.label };
+      resourceScope = { kind: 'project', project };
+    } else if (this.scope === 'user') {
+      resourceScope = { kind: 'user' };
+    } else {
+      resourceScope = { kind: 'hub' };
     }
-    if (this.scope === 'user') {
-      return [{ href: '/profile/templates', label: 'My Templates' }];
-    }
-    return [{ href: '/settings?tab=templates', label: 'Hub Resources' }];
+    return scopedResourceTrail(resourceScope, {
+      plural: 'Templates',
+      projectTab: 'templates',
+      hubTab: 'templates',
+      profilePath: '/profile/templates',
+    });
   }
 
   private async loadTemplate(): Promise<void> {
@@ -262,7 +328,19 @@ export class ScionPageTemplateDetail extends LitElement {
     this.editorInitialPreview = false;
   }
 
-  private handleFileSaved(): void {
+  private async requestCloseEditor(): Promise<void> {
+    const editor = this.shadowRoot?.querySelector<ScionFileEditor>('scion-file-editor');
+    if (editor) {
+      await editor.requestClose();
+      return;
+    }
+    this.handleEditorClosed();
+  }
+
+  private handleFileSaved(e: CustomEvent<{ path: string }>): void {
+    if (this.editingFilePath === '' && e.detail?.path) {
+      this.editingFilePath = e.detail.path;
+    }
     this.refreshFileBrowser();
   }
 
@@ -277,10 +355,14 @@ export class ScionPageTemplateDetail extends LitElement {
 
   override render() {
     if (this.loading) {
-      return html`<div class="loading-state"><sl-spinner></sl-spinner></div>`;
+      return html`
+        <scion-breadcrumb .crumbs=${this.parentCrumbs(true)}></scion-breadcrumb>
+        <div class="loading-state"><sl-spinner></sl-spinner></div>
+      `;
     }
     if (this.error) {
       return html`
+        <scion-breadcrumb .crumbs=${this.parentCrumbs(false)}></scion-breadcrumb>
         <div class="error-state">
           <sl-icon name="exclamation-triangle"></sl-icon>
           <p>${this.error}</p>
@@ -293,14 +375,42 @@ export class ScionPageTemplateDetail extends LitElement {
     return html`${this.renderHeader()} ${this.renderFilesSection()}`;
   }
 
+  private selfPath(t: Template): string {
+    const id = encodeURIComponent((this.templateId || t.id).trim());
+    if (this.projectId) {
+      return `/projects/${encodeURIComponent(this.projectId.trim())}/templates/${id}`;
+    }
+    if (this.scope === 'user') {
+      return `/profile/templates/${id}`;
+    }
+    return `/settings/templates/${id}`;
+  }
+
+  private headerCrumbs(t: Template): Crumb[] {
+    const entityLabel = t.displayName || t.name || this.templateId;
+    if (this.editingFilePath !== null) {
+      return [
+        ...this.parentCrumbs(true),
+        {
+          label: entityLabel,
+          href: this.selfPath(t),
+          truncate: true,
+          onActivate: (e: MouseEvent) => {
+            e.preventDefault();
+            void this.requestCloseEditor();
+          },
+        },
+        current(this.editingFilePath || 'New file'),
+      ];
+    }
+    return [...this.parentCrumbs(true), current(entityLabel)];
+  }
+
   private renderHeader() {
     const t = this.template!;
     return html`
       <scion-detail-header heading=${t.displayName || t.name}>
-        ${this.backLinks().map(
-          (link) =>
-            html`<scion-back-link slot="back" href=${link.href}>${link.label}</scion-back-link>`
-        )}
+        <scion-breadcrumb slot="back" .crumbs=${this.headerCrumbs(t)}></scion-breadcrumb>
         <sl-icon slot="icon" name="file-earmark-code"></sl-icon>
         ${t.harness ? html`<span class="harness-badge">${t.harness}</span>` : ''}
         ${t.description
@@ -316,6 +426,7 @@ export class ScionPageTemplateDetail extends LitElement {
               ></span>`
             : ''}
           ${this.renderSourceUrl(t.sourceUrl)}
+          ${this.renderSourceCommit(t.sourceUrl, t.sourceCommit)}
           ${t.agentConfig?.message_mode
             ? html`<span>
                 Mode:
@@ -363,6 +474,30 @@ export class ScionPageTemplateDetail extends LitElement {
       >Source:
       <a href=${shown.href} target="_blank" rel="noopener noreferrer">${shown.text}</a></span
     >`;
+  }
+
+  private renderSourceCommit(
+    sourceUrl: string | undefined,
+    sourceCommit: string | undefined
+  ): unknown {
+    if (sourceCommit) {
+      const href = githubCommitTreeUrl(sourceUrl, sourceCommit) ?? '';
+      return html`<span class="hash-meta source-commit-meta"
+        >Source commit:
+        <scion-hash-display
+          .hash=${sourceCommit}
+          .displayText=${sourceCommit.slice(0, 7)}
+          .href=${href}
+          max-width="9ch"
+        ></scion-hash-display
+      ></span>`;
+    }
+    if (isTemplateSourceRefreshable(sourceUrl)) {
+      return html`<span class="source-commit-empty"
+        >Source commit: not recorded — refresh from source to record</span
+      >`;
+    }
+    return '';
   }
 
   // ── Refresh from Source ──
@@ -415,7 +550,11 @@ export class ScionPageTemplateDetail extends LitElement {
         ${isEditorOpen
           ? html`
               <div class="editor-back-row">
-                <sl-button size="small" variant="text" @click=${this.handleEditorClosed}>
+                <sl-button
+                  size="small"
+                  variant="text"
+                  @click=${() => void this.requestCloseEditor()}
+                >
                   <sl-icon slot="prefix" name="arrow-left"></sl-icon>
                   Back to files
                 </sl-button>

@@ -29,16 +29,23 @@ import './profile-nav.js';
 import '../shared/header.js';
 import type { User } from '../../shared/types.js';
 import { performLogout } from '../../utils/auth.js';
-import { setDocumentTitle } from '../../client/page-title.js';
+import { setDocumentTitle, PAGE_TITLE_EVENT } from '../../client/page-title.js';
+import type { PageTitleDetail } from '../../client/page-title.js';
 import { enterAppFrame, exitAppFrame } from '../shared/app-frame.js';
 import {
   TestHubBannerController,
   renderTestHubBanner,
   testHubBannerStyles,
 } from '../shared/test-hub-banner.js';
+import {
+  renderViewAsMemberBanner,
+  viewAsMemberBannerStyles,
+} from '../shared/view-as-member-banner.js';
 
 const PROFILE_TITLES: Record<string, string> = {
   '/profile': 'Profile',
+  '/profile/inbox': 'Inbox',
+  '/profile/decisions': 'Decisions',
   '/profile/env': 'Environment Variables',
   '/profile/secrets': 'Secrets',
   '/profile/settings': 'Settings',
@@ -63,9 +70,11 @@ export class ScionProfileShell extends LitElement {
 
   /** The test-hub banner's status (shared/test-hub-banner.ts). */
   private _testHubBanner = new TestHubBannerController(this);
+  private _pageTitleHandler = this.handlePageTitle.bind(this);
 
   static override styles = css`
     ${testHubBannerStyles}
+    ${viewAsMemberBannerStyles}
 
     :host {
       display: flex;
@@ -175,6 +184,7 @@ export class ScionProfileShell extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     enterAppFrame();
+    this.addEventListener(PAGE_TITLE_EVENT, this._pageTitleHandler as EventListener);
     try {
       this._sidebarCollapsed = localStorage.getItem('scion-sidebar-collapsed') === 'true';
     } catch {
@@ -185,6 +195,14 @@ export class ScionProfileShell extends LitElement {
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     exitAppFrame();
+    this.removeEventListener(PAGE_TITLE_EVENT, this._pageTitleHandler as EventListener);
+  }
+
+  private handlePageTitle(event: CustomEvent<PageTitleDetail>): void {
+    const segments = event.detail?.segments;
+    if (segments && segments.length > 0) {
+      setDocumentTitle(...segments);
+    }
   }
 
   override updated(changedProperties: Map<string, unknown>): void {
@@ -216,7 +234,10 @@ export class ScionProfileShell extends LitElement {
         class="mobile-drawer"
         ?open=${this._drawerOpen}
         placement="start"
-        @sl-hide=${(): void => this.handleDrawerClose()}
+        @sl-hide=${(e: Event): void => {
+          if (e.target !== e.currentTarget) return;
+          this.handleDrawerClose();
+        }}
       >
         <scion-profile-nav
           .user=${this.user}
@@ -227,6 +248,7 @@ export class ScionProfileShell extends LitElement {
 
       <main class="main">
         ${keyed(this.currentPath, renderTestHubBanner(this._testHubBanner.status))}
+        ${renderViewAsMemberBanner(this.user)}
         <scion-header
           .user=${this.user}
           .currentPath=${this.currentPath}
@@ -246,7 +268,11 @@ export class ScionProfileShell extends LitElement {
   }
 
   private getPageTitle(): string {
-    return PROFILE_TITLES[this.currentPath] || 'Profile';
+    const pathname = this.currentPath.split(/[?#]/, 1)[0] || '';
+    if (/^\/profile\/templates\/[^/]+$/.test(pathname)) {
+      return 'Template';
+    }
+    return PROFILE_TITLES[pathname] || 'Profile';
   }
 
   private handleSidebarToggle(): void {

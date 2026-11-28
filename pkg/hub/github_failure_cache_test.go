@@ -393,6 +393,18 @@ func TestResolveGitHubSkill_PublicNotFoundNotServedToInstallation(t *testing.T) 
 
 	var repoCalls atomic.Int64
 	mux := http.NewServeMux()
+	mux.HandleFunc("/app", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"id":          1,
+			"slug":        "skill-fail-cache-app",
+			"permissions": map[string]string{"contents": "write", "pull_requests": "write", "issues": "write", "metadata": "read"},
+		})
+	})
 	mux.HandleFunc("/app/installations/", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/access_tokens") {
 			http.NotFound(w, r)
@@ -430,9 +442,7 @@ func TestResolveGitHubSkill_PublicNotFoundNotServedToInstallation(t *testing.T) 
 		AppID:          1,
 		Status:         store.GitHubInstallationStatusActive,
 	}))
-	id := instID
-	project.GitHubInstallationID = &id
-	require.NoError(t, s.UpdateProject(ctx, project))
+	bindProjectForTest(t, srv, s, project, instID, "acme", "private")
 
 	_, err = srv.resolveGitHubSkill(ctx, uri, project.ID, nil)
 	require.Error(t, err)

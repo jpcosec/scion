@@ -300,7 +300,7 @@ describe('scion-chat-thread popup menu while the thread scrolls', () => {
 });
 
 describe('scion-chat-thread message menu keyboard contract', () => {
-  it('opens as a named menu with focus on its first item; Escape restores the opener', async () => {
+  it("opens as a named menu with focus on its first item; Escape returns focus to the message's More actions button", async () => {
     const el = await mount();
     const opener = document.createElement('button');
     document.body.appendChild(opener);
@@ -320,7 +320,9 @@ describe('scion-chat-thread message menu keyboard contract', () => {
     menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await el.updateComplete;
     expect((el as unknown as Internals).contextMenuMessage).toBeNull();
-    expect(document.activeElement).toBe(opener);
+    const row = msgEl(el, 'm2') as HTMLElement & { actionsButton: HTMLButtonElement | null };
+    expect(row.actionsButton).not.toBeNull();
+    expect(row.shadowRoot!.activeElement).toBe(row.actionsButton);
   });
 
   it('a click on the overlay closes without pulling focus back', async () => {
@@ -342,16 +344,6 @@ describe('scion-chat-thread message menu keyboard contract', () => {
 
 describe('scion-chat-thread message list tab stop (More actions)', () => {
   type Msg = import('./chat-message.js').ScionChatMessage;
-
-  function setFlag(on: boolean): void {
-    (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> }).__SCION_FEATURES__ = {
-      'web.chat_starred_messages': on,
-    };
-  }
-
-  afterEach(() => {
-    delete (window as unknown as { __SCION_FEATURES__?: unknown }).__SCION_FEATURES__;
-  });
 
   function rows(el: ScionChatThread): Msg[] {
     return [...el.shadowRoot!.querySelectorAll<Msg>('scion-chat-message')];
@@ -393,15 +385,7 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
     );
   }
 
-  it('is off while the experiment is off', async () => {
-    setFlag(false);
-    const el = await mount();
-    await settled(el);
-    expect(rows(el).every((m) => m.actionsButton === null)).toBe(true);
-  });
-
   it('puts exactly one More actions button in the tab order, named for its message', async () => {
-    setFlag(true);
     const el = await mount();
     await settled(el);
     expect(tabStops(el)).toEqual(['m3']);
@@ -418,7 +402,6 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
   });
 
   it('with no stop yet, a message taller than the view takes it when no message fits inside', async () => {
-    setFlag(true);
     const el = await mount();
     await settled(el);
     placeAt(el.shadowRoot!.querySelector<HTMLElement>('.messages-scroll')!, 0, 600);
@@ -434,7 +417,6 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
   });
 
   it('Up/Down/Home/End move the stop and focus through the rendered messages', async () => {
-    setFlag(true);
     const el = await mount();
     await settled(el);
     rows(el)[2].actionsButton!.focus();
@@ -453,7 +435,6 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
   });
 
   it('activating the button opens the menu there; Escape returns focus to it', async () => {
-    setFlag(true);
     const el = await mount();
     await settled(el);
     const row = rows(el)[1];
@@ -473,7 +454,6 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
   });
 
   it('Shift+F10 and the ContextMenu key open the menu from the button', async () => {
-    setFlag(true);
     for (const [k, shift] of [
       ['F10', true],
       ['ContextMenu', false],
@@ -488,7 +468,6 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
   });
 
   it('a right-click makes that message the tab stop and its button the menu opener', async () => {
-    setFlag(true);
     const el = await mount();
     await settled(el);
     rows(el)[0].dispatchEvent(
@@ -503,7 +482,6 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
   });
 
   it('a live message does not move the stop or focus', async () => {
-    setFlag(true);
     const el = await mount();
     await settled(el);
     rows(el)[0].actionsButton!.focus();
@@ -531,7 +509,6 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
   });
 
   it('removing the focused message hands the stop and focus to the closest one; an unrelated removal moves nothing', async () => {
-    setFlag(true);
     const el = await mount();
     await settled(el);
     const internals = el as unknown as { messages: Array<{ id: string }> };
@@ -550,7 +527,6 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
   });
 
   it('a jump makes its message the stop, and Shift+F10 on the focused message opens its menu', async () => {
-    setFlag(true);
     const el = await mount();
     await settled(el);
     await el.scrollToMessageById('m1', true, true);
@@ -566,7 +542,6 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
   });
 
   it('keys from inside message content are left alone', async () => {
-    setFlag(true);
     const el = await mount();
     await settled(el);
     const host = rows(el)[1];
@@ -593,19 +568,19 @@ describe('scion-chat-thread message list tab stop (More actions)', () => {
     expect(arrow.defaultPrevented).toBe(false);
   });
 
-  it('a headerless starred row marks its bubble so the button sits past the gutter star', async () => {
-    setFlag(true);
+  it('a headerless starred row keeps its star in the gutter and the button inside the bubble', async () => {
     const el = await mount();
     await settled(el);
     const row = rows(el)[1];
     row.starred = true;
     await row.updateComplete;
     const bubble = row.shadowRoot!.querySelector('.bubble')!;
-    expect(bubble.classList.contains('has-star-meta')).toBe(true);
-    expect(bubble.querySelector('.star-meta .star-indicator')).not.toBeNull();
-    expect(bubble.querySelector('.msg-actions')).not.toBeNull();
+    const star = bubble.querySelector('.star-meta .star-indicator');
+    expect(star).not.toBeNull();
+    expect(star!.closest('.bubble-content')).toBeNull();
+    expect(row.actionsButton!.parentElement!.classList.contains('bubble-content')).toBe(true);
     row.starred = false;
     await row.updateComplete;
-    expect(bubble.classList.contains('has-star-meta')).toBe(false);
+    expect(bubble.querySelector('.star-meta')).toBeNull();
   });
 });

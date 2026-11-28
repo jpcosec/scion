@@ -16,33 +16,30 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
-# scion-base already ships node/npm (core-base is node:24-trixie-slim).
-# pi needs node >= 20.6; fail the build early on an older base.
-RUN node -e 'const [a,b]=process.versions.node.split(".").map(Number); if (a<20||(a===20&&b<6)) { console.error("pi needs node >= 20.6, found "+process.versions.node); process.exit(1) }'
+# Exact pi release; bump deliberately together with package.json and
+# package-lock.json. Never use a floating tag.
+ARG PI_VERSION=1.3.0
 
-# Install pi (pinned). Credentials are never baked in: provision.py writes
-# ~/.pi/agent/{settings,models}.json at pre-start and the key comes from
-# DEEPSEEK_API_KEY (or a scion-staged auth-file) at runtime.
-ARG PI_VERSION=0.73.1
+RUN mkdir -p /home/scion/.pi/agent/extensions /home/scion/.pi/agent/skills \
+      /home/scion/.pi/agent/sessions && \
+  chown -R scion:scion /home/scion/.pi
+
+# pi needs Node >= 22.19 (the scion base image ships a newer Node).
+# --ignore-scripts: install no lifecycle scripts from the dependency tree.
+# Default builds (matching package.json) install via `npm ci` from the committed
+# package-lock.json so every transitive dependency is pinned to a verified
+# tarball and integrity hash, avoiding npm publish-propagation 404 races and
+# transitive drift on both amd64 and arm64.
+COPY package.json package-lock.json /opt/scion-pi/
 RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
-    npm install -g @mariozechner/pi-coding-agent@${PI_VERSION} \
+    locked_ver="$(node -p "require('/opt/scion-pi/package.json').dependencies['@earendil-works/pi-coding-agent']")" \
+  && if [ "${PI_VERSION}" = "${locked_ver}" ]; then \
+       npm ci --prefix /opt/scion-pi --omit=dev --ignore-scripts --no-audit --no-fund \
+       && ln -sf /opt/scion-pi/node_modules/.bin/pi /usr/local/bin/pi; \
+     else \
+       npm install -g --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_VERSION}"; \
+     fi \
   && npm cache clean --force \
   && pi --version
-
-# Desk tooling for the SLDB_1 desks, so an executor does not build a venv in
-# /tmp: pytest/pytest-xdist pinned to the SLDB_1 venv, dagster pinned to
-# mepu's requirements.txt. scion-base has no pip, so it comes from apt.
-# --ignore-installed: apt's python3-pip pulls dpkg-managed packages without a
-# pip RECORD file (see harnesses/hermes/Dockerfile); the pip-installed set
-# lands in /usr/local/lib/python3.X/dist-packages and shadows them.
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pip \
-  && apt-get clean && rm -rf /var/lib/apt/lists/*
-RUN --mount=type=secret,id=pipconf,target=/etc/pip.conf,required=false \
-    pip install --no-cache-dir --break-system-packages --ignore-installed \
-      pytest==9.2.0 pytest-xdist==3.8.0 dagster==1.13.24 \
-  && python3 -c 'import pytest, xdist, dagster; print(pytest.__version__, dagster.__version__)'
-
-RUN mkdir -p /home/scion/.pi/agent && \
-  chown -R scion:scion /home/scion/.pi
 
 CMD ["pi"]

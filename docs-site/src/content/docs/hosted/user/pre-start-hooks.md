@@ -32,17 +32,28 @@ Because of this single-slot model, **exactly one pre-start hook can execute per 
 - **Idempotency:** Pre-start hooks execute on *every* container start or resume. Scripts must be idempotent (safe to run multiple times on persistent filesystems).
 - **Size Limit:** Hook scripts are stored directly in the Hub database and are capped at **64 KB** at the API layer.
 
+## Hook Environment
+
+In-container lifecycle hooks (`pre-start`, `post-start`, `pre-stop`, `session-end`) run with a filtered environment rather than the raw container environment:
+
+- **Harness-config variables are withheld:** Any environment variable whose effective value came from a harness-config layer (`config.yaml` `env` or `env_template`, `no-auth-env.yaml`, or settings `harness_configs.<name>.env` / `harness_overrides`) is withheld from hooks and delivered only to the workload.
+- **Static denylist:** Interpreter, loader, shell, and `git` override variables (such as `LD_*`, `DYLD_*`, `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`, `GIT_CONFIG*`, `GIT_SSH_COMMAND`, and `SCION_EXTRA_PATH`) are always withheld from hooks.
+- **Operator and Hub variables survive:** Variables supplied by the Hub, inline agent config, operator settings, or secrets (for example `GITHUB_TOKEN`) remain visible to hooks unless they appear on the static denylist.
+- **Normalized defaults:** `HOME` is set to the agent home directory, `PYTHONDONTWRITEBYTECODE=1` is set, and `PATH` falls back to the standard system search path if it was withheld or empty.
+- **Enforced runtimes (Substrate):** Root-eligible hooks run with a minimal allowlist environment (`HOME=/root`, fixed `PATH`, `LANG`, `TERM`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONNOUSERSITE=1`, `SCION_AGENT_HOME`, `SCION_HOOK_PATH`), while dropped hooks receive the filtered hook environment above.
+- **Startup `git` subprocesses:** Workspace clone and shared-workspace `git` configuration run with a from-scratch environment (`PATH`, `HOME`, `LANG=C.UTF-8`, `GIT_TERMINAL_PROMPT=0`, plus non-withheld trust-bundle and proxy variables). `GITHUB_TOKEN` is passed only to authenticating remote operations (`fetch` and `ls-remote`).
+
 ---
 
 ## Managing Hooks via CLI
 
 You can manage pre-start hooks using two command trees depending on your permission scope:
-- `scion project hook` (for project-scoped hooks; available to project owners)
+- `scion project hook` (for project-scoped hooks; listing and reading are available to project members, writing needs `project.manage_pre_start_hooks`)
 - `scion hub hook` (for hub-scoped hooks; requires hub-admin privileges)
 
 ### Project-Scoped Hooks (`scion project hook`)
 
-Project-scoped hooks let project owners attach customization scripts to a single project. The CLI infers the target project from your current directory's Hub link, or you can specify it explicitly.
+Project-scoped hooks attach customization scripts to a single project. A hook runs inside every agent of the project, with the secrets of each agent's creator, so creating, updating, activating or deleting one needs the `project.manage_pre_start_hooks` permission. No built-in project role holds it, project owners included: hub admins and super-admins hold it hub-wide, and a hub admin can grant it for one project through a custom project role. Writing a hook needs a signed-in session; a user access token cannot write hooks. The CLI infers the target project from your current directory's Hub link, or you can specify it explicitly.
 
 ```bash
 # List all pre-start hooks for the current project
@@ -99,7 +110,7 @@ Pre-start hooks are also fully supported in the Scion Web Dashboard, matching ex
 ### For Project Owners (Project Settings)
 1. Navigate to the project page on the Web UI.
 2. Go to the **Project Settings** tab.
-3. Under the **Resources** section, select the **Pre-Start Hooks** tab.
+3. Under the **Project Resources** section, select the **Pre-Start Hooks** tab.
 4. Here you can view, create, activate, or archive project-scoped hooks. You can also view the inherited Hub-scoped default hook (if any) and see whether it is currently active or overridden.
 
 ### For Hub Administrators (Hub Resources)

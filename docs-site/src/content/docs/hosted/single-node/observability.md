@@ -51,11 +51,13 @@ The Scion Hub and Runtime Broker use structured logging (`slog`) with an OpenTel
 1.  **Configure Environment Variables**: Set the following on your Hub and Broker server processes:
 
     ```bash
-    # Enable OTel log forwarding
+    # Enable OTel log forwarding to an OTLP collector (for example a local
+    # OpenTelemetry Collector that forwards to Google Cloud). For direct
+    # Google Cloud Logging without a collector, use SCION_CLOUD_LOGGING=true
+    # below — monitoring.googleapis.com does not accept OTLP.
     export SCION_OTEL_LOG_ENABLED=true
-
-    # Set the GCP OTLP endpoint (standard for Cloud Trace/Logging)
-    export SCION_OTEL_ENDPOINT="monitoring.googleapis.com:443"
+    export SCION_OTEL_ENDPOINT="localhost:4317"
+    export SCION_OTEL_INSECURE=true
 
     # Specify your GCP Project ID
     export SCION_GCP_PROJECT_ID="your-project-id"
@@ -107,30 +109,36 @@ telemetry:
   enabled: true
   cloud:
     enabled: true
+    # Use GCP-native SDKs for Cloud Monitoring, Cloud Trace, and Cloud Logging.
+    # (Do not point endpoint at monitoring.googleapis.com — it does not accept OTLP.)
+    provider: gcp
     # Required when exporting to Google Cloud — without it the metrics
     # dashboard has no project to query and stays empty.
     gcp_project_id: "my-gcp-project"
-    endpoint: "monitoring.googleapis.com:443"
-    protocol: grpc
   filter:
     events:
       exclude:
         - "agent.user.prompt"
 ```
 
-See the [Orchestrator Settings Reference](/scion/reference/orchestrator-settings/#telemetry-configuration-telemetry) for the full field reference, and [Metrics & OpenTelemetry](/scion/hosted/single-node/metrics/#configuration-hierarchy) for how settings merge across scopes.
+To forward to a generic OTLP collector (such as a local host OpenTelemetry Collector) instead of using GCP-native SDKs, omit `provider: gcp` and set `endpoint` and `protocol: grpc`. See [Local Host OpenTelemetry Collector](/scion/hosted/single-node/metrics/#5-alternative-local-host-opentelemetry-collector) for a complete setup, the [Orchestrator Settings Reference](/scion/reference/orchestrator-settings/#telemetry-configuration-telemetry) for the full field reference, and [Metrics & OpenTelemetry](/scion/hosted/single-node/metrics/#configuration-hierarchy) for how settings merge across scopes.
 
 #### Via Hub Environment Variables
 
 For hosted deployments, environment variables can be set at the Project or Broker level on the Hub. These are automatically injected into every agent container.
 
 ```bash
-SCION_OTEL_ENDPOINT="monitoring.googleapis.com:443"
+# GCP-native export
+SCION_TELEMETRY_CLOUD_PROVIDER="gcp"
 SCION_GCP_PROJECT_ID="your-project-id"
 SCION_TELEMETRY_ENABLED="true"
 ```
 
+For a generic OTLP collector instead of GCP-native export, set `SCION_OTEL_ENDPOINT="host.docker.internal:4317"` and `SCION_OTEL_INSECURE="true"` (and omit `SCION_TELEMETRY_CLOUD_PROVIDER`; omit `SCION_OTEL_INSECURE` if the collector terminates TLS).
+
 #### Harness-Specific Configuration
+
+When the `tokenomics.usage_ledger` experiment is active on the Hub, `sciontool` probes `GET /api/v1/agents/{id}/usage/capabilities` at container start and automatically enables **loopback-only native OTel** (`SCION_NATIVE_TELEMETRY_POLICY=metering`) to `127.0.0.1` for harnesses with native usage derivation (`claude`, `codex`, `gemini-cli`, `copilot`), even when no `telemetry:` block or cloud provider is configured in `settings.yaml`. No cloud export of native harness signals or prompt logging is enabled in this mode (even if `sciontool` has an active cloud exporter for its own spans and analytics), and Hub usage metering continues even if a configured cloud exporter fails to start (surfacing `delivery_state=degraded` in telemetry diagnostics). Explicit `telemetry.enabled: false` (in Hub settings, project policy, or `--disable-telemetry`) still disables both telemetry and usage metering; use `telemetry.cloud.enabled: false` to disable cloud export while keeping Hub metering active.
 
 Each harness integrates with `sciontool`'s telemetry pipeline differently depending on its native telemetry support:
 
@@ -158,7 +166,9 @@ Each `agent.log` line starts with a UTC RFC 3339 timestamp, followed by `[sciont
 
 ### Cloud Log Viewer & Hub API
 
-Scion provides a built-in Cloud Log Viewer in the Web UI to stream agent logs in real-time. This is backed by the Hub API, which retrieves logs directly from the active runtime broker or from the persisted `agent.log` file, ensuring comprehensive visibility into agent execution regardless of its current state.
+Scion provides a built-in Cloud Log Viewer in the Web UI to stream agent and system diagnostics logs in real time. It is backed by the Hub API:
+- `GET /api/v1/agents/:id/logs` (and `GET /api/v1/projects/:projectId/agents/:agentId/logs`) retrieves the persisted `agent.log` from the agent's Runtime Broker.
+- `GET /api/v1/agents/:id/cloud-logs` and `GET /api/v1/agents/:id/cloud-logs/stream` (and their project-scoped counterparts), plus `GET /api/v1/admin/diagnostics/logs` and `GET /api/v1/admin/diagnostics/logs/stream` (requires `hub.diagnostics.read`), query and tail Google Cloud Logging. On all six cloud log endpoints, the `severity` query parameter accepts only a Cloud Logging severity name (`DEFAULT`, `DEBUG`, `INFO`, `NOTICE`, `WARNING`, `ERROR`, `CRITICAL`, `ALERT`, or `EMERGENCY`, matched ASCII case-insensitively); any other non-empty value is refused before a filter is built with HTTP `400` (`validation_error`, `details.field: "severity"`).
 
 ### Log Ownership and Permissions
 
@@ -243,22 +253,11 @@ To debug an agent, set `SCION_LOG_LEVEL` for it explicitly. The value uses the s
   scion start my-agent --agent-log-level info,hubsync=debug
   ```
 
-  The value is saved in the agent's applied configuration and kept on later restarts and resumes. To remove or change it, delete and re-create the agent. When the Hub reuses an agent that already exists (for example, resuming a suspended agent), it keeps the stored configuration and does not apply `--agent-log-level`; both `scion start` and `scion resume` print a warning in that case.
+  The value is saved in the agent's applied configuration and kept on later restarts and resumes. To remove or change it, delete and re-create the agent. When the Hub reuses an agent that already exists (for example, resuming a suspended agent), it keeps the stored configuration and does not apply `--agent-log-level`; `scion resume` prints a warning in that case.
 
-- **Many agents, through the Hub**: store `SCION_LOG_LEVEL` as a Hub environment variable at the scope you want. Use `--always` so it is injected without a template requesting it.
+- **In agent configuration**: add `SCION_LOG_LEVEL` to the `env` of an inline `--config` file. If you also pass `--agent-log-level`, the flag wins.
 
-  ```bash
-  # Every agent in the current project
-  scion hub env set --project --always SCION_LOG_LEVEL=debug
-
-  # Every agent you start
-  scion hub env set --always SCION_LOG_LEVEL=debug
-
-  # Turn it off again
-  scion hub env clear --project SCION_LOG_LEVEL
-  ```
-
-- **In agent configuration**: add `SCION_LOG_LEVEL` to the `env` of an inline `--config` file (a template cannot set `SCION_*` keys). A value set this way overrides the Hub scopes; `--agent-log-level` overrides it in turn.
+You cannot set `SCION_LOG_LEVEL` for many agents at once through the Hub. Names beginning with `SCION_` are [reserved](/scion/hosted/user/secrets/#reserved-names), so `scion hub env set` refuses `SCION_LOG_LEVEL` at every scope, and a template cannot set `SCION_*` keys either. Set it on each agent you want to debug.
 
 ## Telemetry Collection
 
@@ -575,7 +574,7 @@ The Hub runs two separate checks on running agents, each every 5 minutes. They s
 
 - **Offline (no heartbeat)**: An agent whose last heartbeat is more than 2 minutes old is set to the `offline` activity. The process, or its connection to the Hub, is gone. One cause is an agent that cannot refresh its auth token, which stops its heartbeat and other updates. Stop and restart such an agent to give it a new token; an agent that keeps its connection to the Hub refreshes its token on its own. Agents whose activity is `blocked`, `completed` or `limits_exceeded` are not marked offline.
 - **Stalled (heartbeat but no activity)**: A `running` agent whose heartbeat is still arriving (within the last 2 minutes) but that has sent no activity events within `server.hub.stalled_threshold` (default `5m`) is set to the `stalled` activity. The process is alive but not making progress. Agents whose activity is `blocked`, `waiting_for_input`, `completed`, `limits_exceeded` or `offline` are excluded. With `server.hub.auto_suspend_stalled` on (default off), the Hub also suspends it; see [Auto-Suspend of Stalled Agents](/scion/local/agent-lifecycle/#auto-suspend-of-stalled-agents).
-- **Notifications**: A notification subscription can include the **Stalled** and **Error** triggers. The subscription set up during agent creation with notifications enabled, and a subscription you add from the web UI, include both by default, along with **Completed**, **Waiting on Parent**, **Limits Exceeded** and **Halted**. `scion start` sets one up unless you pass `--no-notify`, and so does the web UI's create form when **Notify me on important agent state changes** is checked. A subscription you add with `scion notifications subscribe` starts with only `COMPLETED`, `WAITING_FOR_INPUT` and `LIMITS_EXCEEDED`; pass `--triggers` to include others.
+- **Notifications**: A notification subscription can include the **Stalled** and **Error** triggers. The subscription set up during agent creation with notifications enabled, and a subscription you add from the web UI, include both by default, along with **Completed**, **Idle**, **Waiting on Parent**, **Limits Exceeded**, **Harness Error**, **Halted** and **Suspended**. `scion start` sets one up unless you pass `--no-notify`, and so does the web UI's create form when **Notify me on important agent state changes** is checked. A subscription you add with `scion notifications subscribe` starts with only `COMPLETED`, `IDLE`, `WAITING_FOR_INPUT` and `LIMITS_EXCEEDED`; pass `--triggers` to include others.
 - **Visibility**: The Web UI shows `offline` and `stalled` agents with their own status badges, so they are not lost among active workloads.
 
 ## Server Maintenance Logs
@@ -586,7 +585,7 @@ Server maintenance operations (like `rebuild-server`, `rebuild-web`, and `pull-i
 
 ### Logs Not Appearing in GCP
 
-1.  **Verify Endpoints**: Ensure `SCION_OTEL_ENDPOINT` is set to `monitoring.googleapis.com:443`.
+1.  **Verify Provider and Destination**: For Google Cloud, verify `telemetry.cloud.provider: gcp` (`SCION_TELEMETRY_CLOUD_PROVIDER=gcp`) and `gcp_project_id` (`SCION_GCP_PROJECT_ID`) are set so `sciontool` uses the GCP-native SDKs. Sending OTLP directly to `monitoring.googleapis.com:443` fails with `Unimplemented`. If forwarding through a local OpenTelemetry Collector instead, verify `SCION_OTEL_ENDPOINT` points to the collector's reachable gRPC address.
 2.  **Check Credentials**: Outside Kubernetes, an agent with no GCP identity configured runs in metadata mode `block`, where ADC gets no token. Such agents need either a service account assigned with `--service-account` (`echo $SCION_METADATA_MODE` inside the agent prints `assign`) or a GCP service account key file. For the key file, verify the `scion-telemetry-gcp-credentials` secret is registered with target `~/.scion/telemetry-gcp-credentials.json`. Inside the agent, check `echo $SCION_OTEL_GCP_CREDENTIALS` — it should point to the file. See [GCP Credentials for Agent Containers](/scion/hosted/single-node/metrics/#4-gcp-credentials-for-agent-containers-non-adc-environments) for setup.
 3.  **Check Permissions**: Verify the Workload Identity or Service Account has `roles/logging.logWriter`.
 4.  **Inspect Agent Init**: View the agent container logs (stderr) to see if `sciontool` reported a telemetry startup failure:
@@ -667,6 +666,36 @@ The response returns process uptime and real-time divergence counters, along wit
 - **mismatches**: Number of times disagreement is detected (routing-key disagreement or prior conversation consistency mismatches).
 - **comparisons**: Arithmetic sum of `matches` + `mismatches` (internally consistent but approximate).
 - **fallbacks**: Number of read-path fallback attempts to old routing configurations during the switch.
+
+## Hub Usage OTel Re-Emission
+
+When the `tokenomics.usage_ledger` experiment is enabled and the Hub has at least one constructed metrics export sink (Cloud Monitoring via Hub credentials and/or an operator-configured OTLP gRPC collector via `SCION_OTEL_ENDPOINT` + `SCION_OTEL_HEADERS`), the Hub re-emits canonical usage counters from newly committed `usage_events` rows:
+
+- `gen_ai.api.calls` (cumulative counter, unit `{call}`, labels: `harness`, `model`, `status`, plus attribution labels)
+- `scion.usage.tokens` (cumulative counter, unit `{token}`, labels: `harness`, `model`, `token_type` ∈ `{input, output, cache_read, cache_write, reasoning}`, plus attribution labels; `cache_write_1h` is excluded and unknown/NULL fields are not emitted)
+- `scion.usage.meter_stale` (observable gauge, unit `{agent}`, label: `project`): count of active running agents whose current run's latest open `meter_health` receipt is older than 3 heartbeat intervals (180s). Every Hub replica computes this gauge from the shared database and reports the same per-project value, so dashboards **must aggregate across `service.instance.id` using `max` (not `sum`)**.
+
+Each Hub replica carries a distinct `service.instance.id` resource attribute so Cloud Monitoring and OTLP collectors never see duplicate writers on the same time series; dashboards sum `gen_ai.api.calls` and `scion.usage.tokens` across `service.instance.id`. Once suppression is active, `gen_ai.api.calls` and `scion.usage.tokens` series originate from the Hub's `service.instance.id` rather than container resource attributes (operators filtering Cloud Monitoring on container resource labels should filter on `scion_project_id` / `scion_agent_id` instead).
+
+When the Hub has an active metrics sink, the capability probe (`GET /api/v1/agents/{id}/usage/capabilities`) and every ingest/heartbeat response (`POST /api/v1/agents/{id}/usage/events`) advertise `suppress_direct_otel: true` so `sciontool` suppresses duplicate direct container export of those two canonical counters while leaving traces, logs, and non-canonical metrics unchanged. If a Hub replica lacks an active sink (or an older Hub omits the field), `suppress_direct_otel` is `false` and `sciontool` resumes direct export on the next batch or 60s heartbeat.
+
+### Operator Notes & Switch-Over Semantics
+
+- **Hub OTLP endpoint scope:** Setting `SCION_OTEL_ENDPOINT` on the Hub exports **all** Hub metric groups (not only usage counters) to that OTLP gRPC collector and enables `suppress_direct_otel: true`. Do not point `SCION_OTEL_ENDPOINT` at a logs-only collector. `SCION_OTEL_PROTOCOL` must be `grpc` (or unset); non-gRPC values are rejected at startup so no broken exporter is constructed and suppression stays off.
+- **Uniform fleet configuration:** In multi-replica deployments, all Hub replicas must be uniformly configured with a working metrics sink. During config skew or a rolling upgrade with pre-P2.2 replicas in the pool, any batch stamped `direct_otel_suppressed=true` that lands on a replica without a sink is persisted to the ledger/rollups but not re-emitted (the response then flips the container back to direct export on the next batch/heartbeat).
+- **Bounded toggle windows:** Each outbox event records whether direct OTel was suppressed at write time (`direct_otel_suppressed`), so residual WAL replays across restarts or mid-run toggles are neither double-counted nor dropped. At an experiment toggle mid-run (late activation via periodic re-probe or `404` revocation), a bounded window of up to one loopback periodic reader interval (~60s) remains where in-flight metric deltas recorded immediately before the toggle may be stripped on late activation or double-counted on revocation.
+
+### Cardinality Control (`SCION_HUB_USAGE_OTEL_CARDINALITY` & `SCION_HUB_OTEL_CARDINALITY_LIMIT`)
+
+Because cumulative OTel counters retain every observed attribute set in memory until the Hub process restarts, the Hub sets a MeterProvider-wide per-instrument OTel SDK cardinality limit via `SCION_HUB_OTEL_CARDINALITY_LIMIT` (default `20000`, minimum `2000`, maximum `250000`). Because `go.opentelemetry.io/otel/sdk/metric` applies `WithCardinalityLimit` to **all** instruments on the Hub `MeterProvider` (not only usage counters), values below the SDK default of `2000` are rejected with a warning and fall back to `20000` so other Hub metrics can never be lowered below the SDK default.
+
+At ~200–400 bytes per active cumulative series, `20000` attribute sets on `gen_ai.api.calls` and `scion.usage.tokens` alone uses ~8–16 MiB per replica (~4,000 `(agent, model)` pairs × 5 `token_type`s per replica lifetime), plus memory for any other Hub instruments that grow past the old 2,000 cap. If any instrument reaches the limit, the OTel SDK folds additional attribute sets into `otel.metric.overflow=true` (dropping `scion_project_id` / `scion_agent_id` on usage counters) and the Hub logs a rate-limited warning.
+
+| Variable | Value | Behavior & Sizing |
+|---|---|---|
+| `SCION_HUB_USAGE_OTEL_CARDINALITY` | `agent` *(default)* | Stamps `scion_project_id`, `scion_agent_id`, `scion_agent_slug`. Preserves parity with per-agent Cloud Monitoring queries and `UniqueAgents`. Each `(agent, model)` creates ~7 cumulative series per replica until restart. Suitable for small-to-medium fleets (up to ~4,000 `(agent, model)` pairs per replica restart under the default 20,000 SDK limit; Cloud Monitoring allows 50k–250k active series per descriptor). |
+| `SCION_HUB_USAGE_OTEL_CARDINALITY` | `project` | **Recommended for large fleets.** Stamps `scion_project_id` only, keeping both SDK memory and Cloud Monitoring descriptor cardinality bounded by `(project, model, token_type)` while per-agent views remain available from Hub DB rollups. |
+| `SCION_HUB_OTEL_CARDINALITY_LIMIT` | `20000` *(default)* | MeterProvider-wide per-instrument OTel SDK cardinality limit applied to **all** Hub metric instruments (`2000`..`250000`; values below `2000` warn and fall back to `20000`). Raise if an `otel.metric.overflow` warning is logged on an `agent`-mode Hub, or switch to `project` mode. |
 
 ## Related Guides
 

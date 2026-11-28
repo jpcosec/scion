@@ -15,13 +15,16 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/eventstreams"
@@ -47,12 +50,17 @@ type EventPublisher interface {
 	PublishBrokerConnected(ctx context.Context, brokerID, brokerName string, projectIDs []string)
 	PublishBrokerDisconnected(ctx context.Context, brokerID string, projectIDs []string)
 	PublishBrokerStatus(ctx context.Context, brokerID, status string)
+	// PublishNotification emits a notification addressed to one user on
+	// user.<subscriberID>.notification. A notification with no SubscriberID
+	// is dropped.
 	PublishNotification(ctx context.Context, notif *store.Notification)
 	// PublishUserNotification emits a non-chat notification addressed to one
 	// user (for example SCHEDULE_BLOCKED) on user.<subscriberID>.notification
 	// and nowhere else. A notification with no SubscriberID is dropped.
 	PublishUserNotification(ctx context.Context, notif *store.Notification)
-	PublishUserMessage(ctx context.Context, msg *store.Message, attachments []AttachmentRef, artifactRefs []artifacts.MessageRef)
+	// PublishUserMessage publishes a stored message. opts add to the
+	// payload of its chat subjects only (see ChatEventOption).
+	PublishUserMessage(ctx context.Context, msg *store.Message, attachments []AttachmentRef, artifactRefs []artifacts.MessageRef, opts ...ChatEventOption)
 	PublishAgentPorts(ctx context.Context, agent *store.Agent)
 	PublishAllowListChanged(ctx context.Context, action string, email string)
 	// PublishInviteChanged emits admin.invite.changed carrying only the
@@ -96,7 +104,7 @@ type EventPublisher interface {
 	// userIDs on user.<id>.chat.message. Callers pass only current members
 	// of the thread's conversation who can read its project; see
 	// fanOutThreadMessageToMembers.
-	PublishChatMemberMessage(ctx context.Context, msg *store.Message, attachments []AttachmentRef, artifactRefs []artifacts.MessageRef, userIDs []string)
+	PublishChatMemberMessage(ctx context.Context, msg *store.Message, attachments []AttachmentRef, artifactRefs []artifacts.MessageRef, userIDs []string, opts ...ChatEventOption)
 	// PublishChatMessageEdited publishes a message-edited event so SSE
 	// subscribers can update the message content in real time.
 	PublishChatMessageEdited(ctx context.Context, projectID, conversationKey string, evt ChatMessageEditedEvent)
@@ -116,6 +124,14 @@ type EventPublisher interface {
 	// payload is a content-free invalidation ({"action":"changed"}):
 	// clients refetch current state. Only the owner is ever told.
 	PublishChatStarsChanged(ctx context.Context, userID string)
+	// PublishUserInboxHint publishes a content-free invalidation hint on
+	// user.<userID>.inbox when an inbox category changes. Only the owner is
+	// ever told.
+	PublishUserInboxHint(ctx context.Context, userID string, hint InboxHint)
+	// PublishChatSendProgress publishes a transient auto-resume progress
+	// update ("resuming" or "sending") to the sending user only, on
+	// user.<id>.send-progress.
+	PublishChatSendProgress(ctx context.Context, userID string, evt ChatSendProgressEvent)
 	// Subscribe returns a channel that receives events matching the given
 	// subject patterns, along with an unsubscribe function. Patterns use
 	// NATS-style wildcards: '*' matches a single token, '>' matches the
@@ -142,7 +158,7 @@ func (noopEventPublisher) PublishBrokerDisconnected(_ context.Context, _ string,
 func (noopEventPublisher) PublishBrokerStatus(_ context.Context, _, _ string)                  {}
 func (noopEventPublisher) PublishNotification(_ context.Context, _ *store.Notification)        {}
 func (noopEventPublisher) PublishUserNotification(_ context.Context, _ *store.Notification)    {}
-func (noopEventPublisher) PublishUserMessage(_ context.Context, _ *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef) {
+func (noopEventPublisher) PublishUserMessage(_ context.Context, _ *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ ...ChatEventOption) {
 }
 func (noopEventPublisher) PublishAgentPorts(_ context.Context, _ *store.Agent)    {}
 func (noopEventPublisher) PublishAllowListChanged(_ context.Context, _, _ string) {}
@@ -154,7 +170,7 @@ func (noopEventPublisher) PublishChatReadStateEvent(_ context.Context, _, _, _ s
 func (noopEventPublisher) PublishChatOwnReadStateEvent(_ context.Context, _, _, _ string) {}
 func (noopEventPublisher) PublishChatOwnStateChanged(_ context.Context, _, _, _ string, _ *bool) {
 }
-func (noopEventPublisher) PublishChatMemberMessage(_ context.Context, _ *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ []string) {
+func (noopEventPublisher) PublishChatMemberMessage(_ context.Context, _ *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ []string, _ ...ChatEventOption) {
 }
 func (noopEventPublisher) PublishChatMessageEdited(_ context.Context, _ string, _ string, _ ChatMessageEditedEvent) {
 }
@@ -166,7 +182,10 @@ func (noopEventPublisher) Close()                                               
 
 func (noopEventPublisher) PublishChatScheduledEvent(_ context.Context, _ string, _ ChatScheduledEvent) {
 }
-func (noopEventPublisher) PublishChatStarsChanged(_ context.Context, _ string) {}
+func (noopEventPublisher) PublishChatStarsChanged(_ context.Context, _ string)           {}
+func (noopEventPublisher) PublishUserInboxHint(_ context.Context, _ string, _ InboxHint) {}
+func (noopEventPublisher) PublishChatSendProgress(_ context.Context, _ string, _ ChatSendProgressEvent) {
+}
 
 // Subscribe on the no-op publisher returns a nil channel (which blocks forever
 // on receive) and a no-op unsubscribe. Callers that need real subscriptions
@@ -201,8 +220,9 @@ type AgentStatusEvent struct {
 	AgentID           string             `json:"agentId"`
 	ProjectID         string             `json:"projectId"`
 	Phase             string             `json:"phase,omitempty"`
-	Activity          string             `json:"activity,omitempty"`
-	Detail            *AgentDetail       `json:"detail"` // always sent, so a cleared Message reaches the web as "" (ptone/scion#4415)
+	Activity          string             `json:"activity"`      // always sent, so a cleared Activity reaches the web as ""
+	SuspendReason     string             `json:"suspendReason"` // always sent, so a resume clears a reason the web merged earlier (see state.SuspendReason)
+	Detail            *AgentDetail       `json:"detail"`        // always sent, so a cleared Message reaches the web as "" (ptone/scion#4415)
 	ContainerStatus   string             `json:"containerStatus,omitempty"`
 	LastActivityEvent string             `json:"lastActivityEvent,omitempty"`
 	Launch            *store.AgentLaunch `json:"launch,omitempty"` // design §3.2; a snapshot taken at publish time
@@ -226,6 +246,9 @@ type AgentStatusEvent struct {
 	// must reach the web to clear a merged size.
 	HarnessVendor string `json:"harnessVendor,omitempty"`
 	ModelSize     string `json:"modelSize"`
+	// Forced is true when this status event records a forced manual suspend
+	// that overrode an active never-suspend policy.
+	Forced bool `json:"forced,omitempty"`
 }
 
 // AgentCreatedEvent is published when an agent is created.
@@ -364,6 +387,18 @@ type UserMessageEvent struct {
 	// (metadata.artifacts, ptone/scion#3758) on the chat subjects only;
 	// see withChatArtifactRefs.
 	Metadata *UserMessageEventMetadata `json:"metadata,omitempty"`
+
+	// Decisions and DecisionIntro are set on a decision-prompt row, and
+	// DecisionResponse on a decision-response row, on the chat subjects only
+	// (design choices v4, 4.4); see withChatDecisionPayload. Only the
+	// handlers of the web.decisions experiment set them.
+	Decisions        []DecisionView        `json:"decisions,omitempty"`
+	DecisionIntro    string                `json:"decisionIntro,omitempty"`
+	DecisionResponse *DecisionResponseView `json:"decisionResponse,omitempty"`
+	// AnswerMode is set with Decisions, and DecisionResponseSet on the
+	// response row of a set submit (design choices v5, 5.1 and 5.2).
+	AnswerMode          string                   `json:"answerMode,omitempty"`
+	DecisionResponseSet *DecisionResponseSetView `json:"decisionResponseSet,omitempty"`
 }
 
 // UserMessageEventMetadata is the message metadata a live chat event
@@ -386,12 +421,27 @@ type NotificationCreatedEvent struct {
 	CreatedAt string `json:"createdAt"`
 }
 
-// UserNotificationEvent is the payload for a non-chat notification addressed
-// to a single user (PublishUserNotification). SubscriberID is the client's
-// second gate; the subject already scopes delivery.
+// UserNotificationEvent is the payload for a notification addressed to a
+// single user (PublishUserNotification). SubscriberID is the client's second
+// gate; the subject already scopes delivery.
+//
+// Kind, ResourceType, and ResourceID are optional fields on this event and
+// are omitted for notifications that do not set them.
 type UserNotificationEvent struct {
 	NotificationCreatedEvent
 	SubscriberID string `json:"subscriberId"`
+	Kind         string `json:"kind,omitempty"`
+	ResourceType string `json:"resourceType,omitempty"`
+	ResourceID   string `json:"resourceId,omitempty"`
+	// Excerpt is the notification's text from another principal
+	// (store.Notification.Excerpt), on this event only for the same
+	// reason; empty and omitted for every kind but the review summary.
+	Excerpt string `json:"excerpt,omitempty"`
+	// Acknowledged is true when an in-place hub notice transitions to
+	// acknowledged (for example decisions_waiting clearing at N = 0 or
+	// updating quietly after Mark read). Omitted when false so existing
+	// unacknowledged event payloads stay byte-for-byte identical.
+	Acknowledged bool `json:"acknowledged,omitempty"`
 }
 
 // AllowListChangedEvent is published when the allow list is modified.
@@ -432,6 +482,99 @@ type eventBuilder struct {
 	// published counts scion.hub.events.published; the embedding
 	// publisher calls it once per event it publishes.
 	published eventstreams.PublishCounter
+	// inboxHintEnabled, when set, gates user.<userID>.inbox waiting hints
+	// emitted by PublishAgentStatus (design §5.2). Stored atomically so
+	// SetInboxHintEnabled is race-free with concurrent publishes.
+	inboxHintEnabled atomic.Pointer[func() bool]
+	// inboxWaitingRecipients, when set, resolves the user IDs that should
+	// receive waiting inbox hints for an agent in projectID owned by ownerID
+	// (owner plus project members, ptone/scion#9300).
+	inboxWaitingRecipients atomic.Pointer[func(ctx context.Context, projectID, ownerID string) []string]
+	// waitingMu guards waitingAgents, which tracks agent IDs whose last
+	// published status had activity == waiting_for_input so PublishAgentStatus
+	// resolves project members and fans out waiting hints whenever the current
+	// or previously published status is waiting_for_input (entering, leaving,
+	// or updating while waiting), while the owner hint remains unconditional.
+	waitingMu     sync.Mutex
+	waitingAgents map[string]struct{}
+}
+
+// inboxHintEnabledSetter is implemented by event publishers backed by
+// eventBuilder so Server.SetEventPublisher can wire the inbox experiment gate.
+type inboxHintEnabledSetter interface {
+	SetInboxHintEnabled(fn func() bool)
+}
+
+// inboxWaitingRecipientsSetter is implemented by event publishers backed by
+// eventBuilder so Server.SetEventPublisher can wire project-member hint fanout.
+type inboxWaitingRecipientsSetter interface {
+	SetInboxWaitingRecipients(fn func(ctx context.Context, projectID, ownerID string) []string)
+}
+
+// SetInboxHintEnabled sets the gate checked by PublishAgentStatus before
+// emitting user.<userID>.inbox waiting hints. Passing nil disables hints.
+func (p *eventBuilder) SetInboxHintEnabled(fn func() bool) {
+	if fn == nil {
+		p.inboxHintEnabled.Store(nil)
+		return
+	}
+	p.inboxHintEnabled.Store(&fn)
+}
+
+// SetInboxWaitingRecipients sets the resolver used by PublishAgentStatus to
+// determine which users receive waiting inbox hints. Passing nil falls back to
+// owner-only delivery.
+func (p *eventBuilder) SetInboxWaitingRecipients(fn func(ctx context.Context, projectID, ownerID string) []string) {
+	if fn == nil {
+		p.inboxWaitingRecipients.Store(nil)
+		return
+	}
+	p.inboxWaitingRecipients.Store(&fn)
+}
+
+func (p *eventBuilder) shouldEmitInboxHint() bool {
+	fn := p.inboxHintEnabled.Load()
+	return fn != nil && (*fn)()
+}
+
+func (p *eventBuilder) resolveInboxWaitingRecipients(ctx context.Context, projectID, ownerID string) []string {
+	if fn := p.inboxWaitingRecipients.Load(); fn != nil {
+		return (*fn)(ctx, projectID, ownerID)
+	}
+	if ownerID == "" {
+		return nil
+	}
+	return []string{ownerID}
+}
+
+// trackAgentWaiting records whether agentID is currently waiting_for_input and
+// reports whether its previously published status was waiting_for_input.
+func (p *eventBuilder) trackAgentWaiting(agentID string, isWaiting bool) bool {
+	if agentID == "" {
+		return false
+	}
+	p.waitingMu.Lock()
+	defer p.waitingMu.Unlock()
+	_, wasWaiting := p.waitingAgents[agentID]
+	if isWaiting {
+		if p.waitingAgents == nil {
+			p.waitingAgents = make(map[string]struct{})
+		}
+		p.waitingAgents[agentID] = struct{}{}
+	} else if wasWaiting {
+		delete(p.waitingAgents, agentID)
+	}
+	return wasWaiting
+}
+
+// clearAgentWaiting drops any tracked waiting state for a deleted agent.
+func (p *eventBuilder) clearAgentWaiting(agentID string) {
+	if agentID == "" {
+		return
+	}
+	p.waitingMu.Lock()
+	delete(p.waitingAgents, agentID)
+	p.waitingMu.Unlock()
 }
 
 // SetPublishMetrics wires the scion.hub.events.published counter
@@ -602,18 +745,15 @@ func (p *ChannelEventPublisher) Close() {
 	p.logger().Info("event publisher closed", "subscriber_channels", len(seen))
 }
 
-// PublishAgentStatus publishes an agent status event to both agent-specific
-// and project-scoped subjects (dual-publish pattern).
-//
-// An agent status event published with an eventstreams.WithHeartbeatTrigger
-// context counts as trigger=heartbeat on scion.hub.events.published.
-func (p *eventBuilder) PublishAgentStatus(ctx context.Context, agent *store.Agent) {
-	now := time.Now()
+// agentStatusEvent builds the status event of agent, with the computed
+// launch and deletion views taken at now.
+func agentStatusEvent(agent *store.Agent, now time.Time) AgentStatusEvent {
 	evt := AgentStatusEvent{
 		AgentID:         agent.ID,
 		ProjectID:       agent.ProjectID,
 		Phase:           agent.Phase,
 		Activity:        agent.Activity,
+		SuspendReason:   agent.SuspendReason,
 		ContainerStatus: agent.ContainerStatus,
 		Launch:          store.ComputeAgentLaunch(agent, now),
 		// The generic view for every subscriber (ptone/scion#3122): the
@@ -642,10 +782,67 @@ func (p *eventBuilder) PublishAgentStatus(ctx context.Context, agent *store.Agen
 	// Always set, even when every field is zero (for example before
 	// StartedAt during provisioning), so a cleared message is sent as "".
 	evt.Detail = &detail
+	return evt
+}
+
+// agentStatusVisiblyChanged reports whether after's status event differs
+// from before's, both built at the same instant: whether a status write
+// changed anything a subscriber sees. LastSeen and Updated are not in the
+// event, so a write that only bumps them reports false (ptone/scion#5233).
+// A marshal failure reports true, so the event is published.
+func agentStatusVisiblyChanged(before, after *store.Agent) bool {
+	if before == nil || after == nil {
+		return true
+	}
+	now := time.Now()
+	a, errA := json.Marshal(agentStatusEvent(before, now))
+	b, errB := json.Marshal(agentStatusEvent(after, now))
+	return errA != nil || errB != nil || !bytes.Equal(a, b)
+}
+
+// PublishAgentStatus publishes an agent status event to both agent-specific
+// and project-scoped subjects (dual-publish pattern).
+//
+// An event published with an eventstreams.WithHeartbeatTrigger context
+// counts as trigger=heartbeat on scion.hub.events.published. Since
+// ptone/scion#5233 no production caller sets it (heartbeats that change
+// nothing visible publish nothing), so that series stays at zero as a
+// regression signal.
+func (p *eventBuilder) PublishAgentStatus(ctx context.Context, agent *store.Agent) {
+	evt := agentStatusEvent(agent, time.Now())
+	if lifecycleSuspendForcedFromContext(ctx) {
+		evt.Forced = true
+	}
 	sink := p.statusSink(ctx)
 	sink("agent."+agent.ID+".status", evt)
 	if agent.ProjectID != "" {
 		sink("project."+agent.ProjectID+".agent.status", evt)
+	}
+	isWaiting := agent.Activity == string(state.ActivityWaitingForInput)
+	wasWaiting := p.trackAgentWaiting(agent.ID, isWaiting)
+	if p.shouldEmitInboxHint() {
+		ownerHint := InboxHint{
+			Category: InboxCategoryWaiting,
+			AgentID:  agent.ID,
+			Activity: agent.Activity,
+		}
+		if isWaiting || wasWaiting {
+			// Project members receive a content-free invalidation hint (no
+			// agentId or activity) so a member denied read on this agent never
+			// learns agent IDs or transitions from the hint stream.
+			memberHint := InboxHint{Category: InboxCategoryWaiting}
+			for _, uid := range p.resolveInboxWaitingRecipients(ctx, agent.ProjectID, agent.OwnerID) {
+				if uid == agent.OwnerID {
+					p.PublishUserInboxHint(ctx, uid, ownerHint)
+				} else {
+					p.PublishUserInboxHint(ctx, uid, memberHint)
+				}
+			}
+		} else if agent.OwnerID != "" {
+			// Always deliver the owner hint so a hub restart or cross-replica
+			// leave transition never drops the owner's live refresh.
+			p.PublishUserInboxHint(ctx, agent.OwnerID, ownerHint)
+		}
 	}
 }
 
@@ -699,6 +896,7 @@ func (p *eventBuilder) publishAgentCreated(evt AgentCreatedEvent) {
 // PublishAgentDeleted publishes an agent deleted event to both agent-specific
 // and project-scoped subjects (dual-publish pattern).
 func (p *eventBuilder) PublishAgentDeleted(_ context.Context, agentID, projectID string) {
+	p.clearAgentWaiting(agentID)
 	evt := AgentDeletedEvent{
 		AgentID:   agentID,
 		ProjectID: projectID,
@@ -783,20 +981,10 @@ func (p *eventBuilder) PublishBrokerStatus(_ context.Context, brokerID, status s
 	p.sink("broker."+brokerID+".status", evt)
 }
 
-// PublishNotification publishes a user notification event.
-func (p *eventBuilder) PublishNotification(_ context.Context, notif *store.Notification) {
-	evt := NotificationCreatedEvent{
-		ID:        notif.ID,
-		AgentID:   notif.AgentID,
-		ProjectID: notif.ProjectID,
-		Status:    notif.Status,
-		Message:   notif.Message,
-		CreatedAt: notif.CreatedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
-	}
-	p.sink("notification.created", evt)
-	if notif.ProjectID != "" {
-		p.sink("project."+notif.ProjectID+".notification", evt)
-	}
+// PublishNotification publishes a notification on user.<subscriberID>.notification.
+// Notifications without a SubscriberID are dropped.
+func (p *eventBuilder) PublishNotification(ctx context.Context, notif *store.Notification) {
+	p.PublishUserNotification(ctx, notif)
 }
 
 // PublishUserNotification publishes a non-chat notification addressed to one
@@ -818,6 +1006,11 @@ func (p *eventBuilder) PublishUserNotification(_ context.Context, notif *store.N
 			CreatedAt: notif.CreatedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
 		},
 		SubscriberID: notif.SubscriberID,
+		Kind:         notif.Kind,
+		ResourceType: notif.ResourceType,
+		ResourceID:   notif.ResourceID,
+		Excerpt:      notif.Excerpt,
+		Acknowledged: notif.Acknowledged,
 	}
 	p.sink("user."+notif.SubscriberID+".notification", evt)
 }
@@ -861,7 +1054,7 @@ func (p *eventBuilder) PublishInviteChanged(_ context.Context, action, inviteID 
 //
 // artifactRefs are the references recorded for msg (recordMessageArtifacts);
 // they go only on the chat subjects (withChatArtifactRefs).
-func (p *eventBuilder) PublishUserMessage(_ context.Context, msg *store.Message, attachments []AttachmentRef, artifactRefs []artifacts.MessageRef) {
+func (p *eventBuilder) PublishUserMessage(ctx context.Context, msg *store.Message, attachments []AttachmentRef, artifactRefs []artifacts.MessageRef, opts ...ChatEventOption) {
 	// Attachments stored as artifacts (ptone/scion#4595) go only on the chat
 	// subjects, which reach sessions only, the same audience their history
 	// lists them to. agent.<id>.message, user.<id>.message and
@@ -869,7 +1062,7 @@ func (p *eventBuilder) PublishUserMessage(_ context.Context, msg *store.Message,
 	// the hub's agent messages stream, which a user access token may open,
 	// reads agent.<id>.message (ptone/scion#4596).
 	evt := userMessageEvent(msg, legacyAttachmentRefs(attachments))
-	chatEvt := withChatArtifactRefs(userMessageEvent(msg, attachments), artifactRefs)
+	chatEvt := withChatDecisionPayload(withChatArtifactRefs(userMessageEvent(msg, attachments), artifactRefs), chatEventOptionsOf(opts).decision)
 	// Only fan out to user-inbox and project-level subjects when the
 	// recipient is actually a human user. For user→agent messages the
 	// RecipientID is the agent UUID, so publishing to user.<agentID>
@@ -931,6 +1124,44 @@ func withChatArtifactRefs(evt UserMessageEvent, refs []artifacts.MessageRef) Use
 	return evt
 }
 
+// ChatEventOption adds to the payload a published message carries on its
+// chat subjects, explicitly, like artifactRefs: PublishUserMessage and
+// PublishChatMemberMessage take it, and the member fan-out passes it on.
+type ChatEventOption func(*chatEventOptions)
+
+type chatEventOptions struct {
+	// decision is a decision prompt's decisions or a decision response.
+	decision *decisionEventPayload
+}
+
+// chatEventOptionsOf applies opts.
+func chatEventOptionsOf(opts []ChatEventOption) chatEventOptions {
+	var o chatEventOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+// withChatDecisionPayload returns evt carrying a decision prompt's decisions and
+// intro, or a decision response, for the chat subjects (the subjects whose
+// history returns the same views to the same audience).
+func withChatDecisionPayload(evt UserMessageEvent, p *decisionEventPayload) UserMessageEvent {
+	if p == nil {
+		return evt
+	}
+	if p.Prompt != nil {
+		evt.Decisions = p.Prompt.Decisions
+		evt.DecisionIntro = p.Prompt.Intro
+		evt.AnswerMode = p.Prompt.AnswerMode
+	}
+	evt.DecisionResponse = p.Response
+	evt.DecisionResponseSet = p.ResponseSet
+	return evt
+}
+
 // userMessageEvent builds the UserMessageEvent payload for msg.
 func userMessageEvent(msg *store.Message, attachments []AttachmentRef) UserMessageEvent {
 	evt := UserMessageEvent{
@@ -971,11 +1202,11 @@ func userMessageEvent(msg *store.Message, attachments []AttachmentRef) UserMessa
 // user.<id>.chat.message, with the same payload as PublishUserMessage. It
 // adds no audience of its own: the caller has already narrowed userIDs to
 // current members of the thread who can read its project.
-func (p *eventBuilder) PublishChatMemberMessage(_ context.Context, msg *store.Message, attachments []AttachmentRef, artifactRefs []artifacts.MessageRef, userIDs []string) {
+func (p *eventBuilder) PublishChatMemberMessage(ctx context.Context, msg *store.Message, attachments []AttachmentRef, artifactRefs []artifacts.MessageRef, userIDs []string, opts ...ChatEventOption) {
 	if msg == nil || len(userIDs) == 0 {
 		return
 	}
-	evt := withChatArtifactRefs(userMessageEvent(msg, attachments), artifactRefs)
+	evt := withChatDecisionPayload(withChatArtifactRefs(userMessageEvent(msg, attachments), artifactRefs), chatEventOptionsOf(opts).decision)
 	seen := make(map[string]bool, len(userIDs))
 	for _, id := range userIDs {
 		if id == "" || seen[id] {
@@ -1122,6 +1353,48 @@ func (p *eventBuilder) PublishChatStarsChanged(_ context.Context, userID string)
 		return
 	}
 	p.sink("user."+userID+".chat.stars", ChatStarsEvent{Action: "changed"})
+}
+
+// InboxHint is a content-free invalidation hint published on
+// user.<userID>.inbox when an inbox category changes.
+type InboxHint struct {
+	Category string `json:"category"`
+	AgentID  string `json:"agentId,omitempty"`
+	Activity string `json:"activity,omitempty"`
+}
+
+// PublishUserInboxHint publishes an inbox invalidation hint to its owner only,
+// on user.<userID>.inbox.
+func (p *eventBuilder) PublishUserInboxHint(_ context.Context, userID string, hint InboxHint) {
+	if userID == "" {
+		return
+	}
+	p.sink("user."+userID+".inbox", hint)
+}
+
+// ChatSendProgressStage constants for ChatSendProgressEvent.Stage.
+const (
+	ChatSendProgressResuming = "resuming"
+	ChatSendProgressSending  = "sending"
+)
+
+// ChatSendProgressEvent is published on user.<userID>.send-progress while
+// a chat send is auto-resuming a suspended agent before broker dispatch.
+type ChatSendProgressEvent struct {
+	ConversationKey string `json:"conversationKey"`
+	IdempotencyKey  string `json:"idempotencyKey"`
+	Stage           string `json:"stage"`
+}
+
+// PublishChatSendProgress publishes a transient auto-resume progress update to
+// the sending user only, on user.<userID>.send-progress (outside user.<id>.chat.>
+// so older web bundles that subscribe only to user.<id>.chat.> ignore it without
+// triggering extra refetches).
+func (p *eventBuilder) PublishChatSendProgress(_ context.Context, userID string, evt ChatSendProgressEvent) {
+	if userID == "" || evt.IdempotencyKey == "" || evt.Stage == "" {
+		return
+	}
+	p.sink("user."+userID+".send-progress", evt)
 }
 
 // PublishDispatchDone emits a slim completion event when a broker_dispatch row

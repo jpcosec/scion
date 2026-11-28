@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
@@ -35,6 +36,11 @@ const (
 	// testModeFlag is --test-mode=<level>:<hub id>.
 	testModeFlag = "test-mode"
 
+	// testDecisionDismissMinAgeFlag overrides store.DecisionDismissMinAge on
+	// test-mode hubs only (ptone/scion#8582). Hidden and never wired to
+	// settings.yaml or environment variables.
+	testDecisionDismissMinAgeFlag = "test-decision-dismiss-min-age"
+
 	// The flags --test-mode replaced. They stay registered, hidden, only
 	// so that using one refuses startup with hub.ErrTestModeRemovedFlag
 	// naming --test-mode instead of a bare "unknown flag".
@@ -49,6 +55,8 @@ var removedTestFlags = []string{removedTestIdentitiesFlag, removedTestAdminIdent
 var (
 	// testModeValue is the raw --test-mode value.
 	testModeValue string
+	// testDecisionDismissMinAge is the raw --test-decision-dismiss-min-age value.
+	testDecisionDismissMinAge time.Duration
 	// removedTestFlagValue receives the value of any removed flag; it is
 	// never read.
 	removedTestFlagValue string
@@ -65,6 +73,9 @@ func registerTestModeFlags(c *cobra.Command) {
 		"Test identity level of a designated test hub: off, member, admin or super-admin, written <level>:<hub id> (the hub id must be this hub's resolved hub id). "+
 			"Every level but off requires an explicitly configured server.hub.hub_id (or SCION_SERVER_HUB_HUBID; set it to the hub's current resolved id, never a new one), server.hub.class: test, a test infrastructure marker for this hub id and no --production; admin also requires a non-workstation hub, no federation and hub-local signing keys. "+
 			"A level whose requirements are not all met, or an unrecognised value, refuses to start; empty means off (do not use in production)")
+	c.Flags().DurationVar(&testDecisionDismissMinAge, testDecisionDismissMinAgeFlag, 0,
+		"Override the decision dismiss minimum age for test-mode hubs only (requires --test-mode=member|admin|super-admin; do not use in production)")
+	_ = c.Flags().MarkHidden(testDecisionDismissMinAgeFlag)
 	for _, name := range removedTestFlags {
 		c.Flags().StringVar(&removedTestFlagValue, name, "", "Replaced by --"+testModeFlag)
 		// A bare --enable-test-identities still parses, so it reaches the
@@ -109,6 +120,14 @@ func validateTestModeFlagsEarly(cmd *cobra.Command) error {
 	}
 	if !recordTestModeFlags(cmd) && testModeValue != "" {
 		return hub.ErrTestModeUnrecognized
+	}
+	if f := cmd.Flags().Lookup(testDecisionDismissMinAgeFlag); f != nil && f.Changed {
+		if testDecisionDismissMinAge <= 0 {
+			return fmt.Errorf("--%s: %w", testDecisionDismissMinAgeFlag, hub.ErrTestDecisionDismissMinAgeInvalid)
+		}
+		if !testModeRequested() {
+			return fmt.Errorf("--%s: %w", testDecisionDismissMinAgeFlag, hub.ErrTestDecisionDismissMinAgeRequiresTestMode)
+		}
 	}
 	if !testModeRequested() {
 		return nil
@@ -177,6 +196,9 @@ type testModeInputs struct {
 	HubClass      string
 	Federation    config.FederationConfig
 
+	// KeyringSigning: a keyring file supplies the signing keys. It is
+	// decided first; SharedSigningSecret is read only when it is false.
+	KeyringSigning          bool
 	SharedSigningSecret     bool
 	PreconfiguredSigningKey bool
 
@@ -192,6 +214,15 @@ type testModeInputs struct {
 	// server.hub.test_identities.admin_web_sessions: the hub id the admin
 	// web session setting is bound to, or "" (off). Phase WS4.
 	AdminWebSessions string
+
+	// OfflineAdminDelegations is the value of
+	// server.hub.test_identities.offline_admin_delegations: the hub id the
+	// offline hub-admin delegation setting is bound to, or "" (off).
+	OfflineAdminDelegations string
+
+	// DecisionDismissMinAge is the test-only override from
+	// --test-decision-dismiss-min-age (0 = use production 5m default).
+	DecisionDismissMinAge time.Duration
 }
 
 // testAdminPolicyComplete is the G3 check. A variable only so tests can
@@ -204,6 +235,10 @@ type testModeResolution struct {
 	TestAdminGate        hub.TestAdminGateConfig
 	TestMode             hub.TestModeConfig
 	TestAdminWebSessions hub.TestAdminWebSessionsConfig
+	// OfflineAdminDelegations is the offline hub-admin delegation setting.
+	OfflineAdminDelegations hub.OfflineAdminDelegationsConfig
+	// DecisionDismissMinAge is the validated test-only dismiss min-age override.
+	DecisionDismissMinAge time.Duration
 }
 
 // resolveTestMode checks every precondition of the requested level and
@@ -223,6 +258,11 @@ type testModeResolution struct {
 // value is the resolved hub id; it is never ignored and never lowers the
 // level. The Helm chart renders only --test-mode=member (G9), so a Helm
 // hub with the setting refuses to start.
+//
+// The offline hub-admin delegation setting
+// (server.hub.test_identities.offline_admin_delegations) follows the same
+// rules: it refuses startup unless the level is admin or super-admin and
+// its value is the resolved hub id.
 func resolveTestMode(in testModeInputs) (testModeResolution, error) {
 	var off testModeResolution
 	level := in.Level
@@ -233,7 +273,20 @@ func resolveTestMode(in testModeInputs) (testModeResolution, error) {
 		}
 		return off, fmt.Errorf("%s with --test-mode=%s: %w", config.TestIdentityAdminWebSessionsKey, shown, hub.ErrTestAdminWebSessionsBelowAdmin)
 	}
+	if in.OfflineAdminDelegations != "" && !level.IsAdminLevel() {
+		shown := level
+		if shown == "" {
+			shown = hub.TestModeOff
+		}
+		return off, fmt.Errorf("%s with --test-mode=%s: %w", config.TestIdentityOfflineAdminDelegationsKey, shown, hub.ErrOfflineAdminDelegationsBelowAdmin)
+	}
+	if in.DecisionDismissMinAge < 0 {
+		return off, fmt.Errorf("--%s: %w", testDecisionDismissMinAgeFlag, hub.ErrTestDecisionDismissMinAgeInvalid)
+	}
 	if level == "" || level == hub.TestModeOff {
+		if in.DecisionDismissMinAge > 0 {
+			return off, fmt.Errorf("--%s: %w", testDecisionDismissMinAgeFlag, hub.ErrTestDecisionDismissMinAgeRequiresTestMode)
+		}
 		return off, nil
 	}
 	refuse := func(err error) (testModeResolution, error) {
@@ -288,7 +341,11 @@ func resolveTestMode(in testModeInputs) (testModeResolution, error) {
 		if in.Federation.Enabled || len(in.Federation.TrustedIssuers) > 0 {
 			return refuse(hub.ErrTestAdminFederationConfigured)
 		}
-		// G7: no shared or pre-configured signing key.
+		// G7: no keyring, shared or pre-configured signing key. Keyring
+		// mode refuses before the shared secret is looked at.
+		if in.KeyringSigning {
+			return refuse(hub.ErrTestAdminKeyringSigning)
+		}
 		if in.SharedSigningSecret {
 			return refuse(hub.ErrTestAdminSharedSigningSecret)
 		}
@@ -329,6 +386,7 @@ func resolveTestMode(in testModeInputs) (testModeResolution, error) {
 			MarkerClass:    marker.Class,
 			ProductionFlag: in.ProductionFlagExplicit,
 		},
+		DecisionDismissMinAge: in.DecisionDismissMinAge,
 	}
 	if in.AdminWebSessions != "" {
 		// The level is admin or super-admin (checked first). The binding is
@@ -338,6 +396,15 @@ func resolveTestMode(in testModeInputs) (testModeResolution, error) {
 				config.TestIdentityAdminWebSessionsKey, in.AdminWebSessions, in.ResolvedHubID))
 		}
 		res.TestAdminWebSessions = hub.TestAdminWebSessionsConfig{HubID: in.AdminWebSessions}
+	}
+	if in.OfflineAdminDelegations != "" {
+		// The level is admin or super-admin (checked first). The binding is
+		// this hub's resolved id (G2).
+		if in.OfflineAdminDelegations != in.ResolvedHubID {
+			return refuse(fmt.Errorf("%w: %s is %q, resolved hub id %q", hub.ErrOfflineAdminDelegationsHubIDMismatch,
+				config.TestIdentityOfflineAdminDelegationsKey, in.OfflineAdminDelegations, in.ResolvedHubID))
+		}
+		res.OfflineAdminDelegations = hub.OfflineAdminDelegationsConfig{HubID: in.OfflineAdminDelegations}
 	}
 	if level.IsAdminLevel() {
 		res.TestAdminGate = hub.TestAdminGateConfig{
@@ -355,7 +422,8 @@ func resolveTestMode(in testModeInputs) (testModeResolution, error) {
 
 // testModeInputsFor assembles the gate inputs at hub construction.
 func testModeInputsFor(ctx context.Context, cfg *config.GlobalConfig, hubCfg hub.ServerConfig, hasStore bool, entClient *ent.Client) testModeInputs {
-	return testModeInputs{
+	keyringSigning := hubCfg.KeyringConfigured || serverKeyringFromFile() != nil
+	in := testModeInputs{
 		Level:                   testModeLevel,
 		BindingHubID:            testModeHubID,
 		ProductionFlagExplicit:  productionFlagIsExplicit,
@@ -366,17 +434,27 @@ func testModeInputsFor(ctx context.Context, cfg *config.GlobalConfig, hubCfg hub
 		Workstation:             hubCfg.Workstation,
 		HubClass:                cfg.Hub.HubClass,
 		Federation:              hubCfg.Federation,
-		SharedSigningSecret:     hubCfg.SharedSigningSecret != "",
+		KeyringSigning:          keyringSigning,
 		PreconfiguredSigningKey: len(hubCfg.UserTokenConfig.SigningKey) > 0 || len(hubCfg.AgentTokenConfig.SigningKey) > 0,
 		AdminWebSessions:        cfg.Hub.TestIdentityAdminWebSessions(),
-		ReadMarker: func() (*testinfra.Marker, error) {
-			if entClient == nil {
-				return nil, testinfra.ErrMarkerAbsent
-			}
-			return testinfra.Read(ctx, entClient)
-		},
+		OfflineAdminDelegations: cfg.Hub.TestIdentityOfflineAdminDelegations(),
+		DecisionDismissMinAge:   testDecisionDismissMinAge,
+		ReadMarker:              testInfraMarkerReader(ctx, entClient),
 	}
+	if !keyringSigning {
+		in.SharedSigningSecret = testModeSharedSecretSet(hubCfg)
+	}
+	return in
 }
+
+// testModeSharedSecretSet reads whether a shared signing secret is set, for
+// G7 in legacy mode only. A variable so tests can prove the keyring-mode
+// path never reads it.
+var testModeSharedSecretSet = sharedSigningSecretSet
+
+// sharedSigningSecretSet reports whether hubCfg carries a shared signing
+// secret.
+func sharedSigningSecretSet(hubCfg hub.ServerConfig) bool { return hubCfg.SharedSigningSecret != "" }
 
 // webSessionKeySource is the signingKeySource label of the web session
 // cookie key: initWebServer passes resolveSessionSecret() to NewWebServer,
@@ -392,4 +470,53 @@ func webSessionKeySource(sessionSecret string) string {
 		return "generated"
 	}
 	return "shared_secret"
+}
+
+// validateHostedDevAuthTestHub decides dev auth on a hosted server that
+// requested a --test-mode level (validateHostedDevAuth left it here). Dev
+// auth is allowed only on a designated test hub: the member-level test mode
+// startup gate must pass for this hub (a user store, no explicit
+// --production, the --test-mode hub id binding and a pinned hub id,
+// server.hub.class: test, and the test infrastructure marker for this hub id
+// in the hub database). Otherwise startup is refused. runServerStart calls
+// it once the store is open and before the dev token is created; hub
+// construction checks the full gate of the requested level again
+// (initHubServer). The level comes only from the --test-mode flag, never
+// from settings or the environment.
+func validateHostedDevAuthTestHub(cfg *config.GlobalConfig, hosted, devAuthEnabled, hasStore bool, readMarker func() (*testinfra.Marker, error)) error {
+	if !hosted || !devAuthEnabled {
+		return nil
+	}
+	if !testModeRequested() || cfg == nil {
+		return hostedDevAuthRefusal()
+	}
+	res, err := resolveTestMode(testModeInputs{
+		Level:                  hub.TestModeMember,
+		BindingHubID:           testModeHubID,
+		ProductionFlagExplicit: productionFlagIsExplicit,
+		HubEnabled:             enableHub,
+		HasUserStore:           hasStore,
+		ResolvedHubID:          cfg.Hub.ResolveHubID(),
+		HubIDPinned:            hubIDPinned(cfg),
+		HubClass:               cfg.Hub.HubClass,
+		ReadMarker:             readMarker,
+	})
+	if err != nil {
+		return fmt.Errorf("dev auth in hosted mode is allowed only on a test hub whose --test-mode startup gate passes: %w", err)
+	}
+	if !res.EnableTestIdentities {
+		return hostedDevAuthRefusal()
+	}
+	return nil
+}
+
+// testInfraMarkerReader reads the test infrastructure marker (G6) from the
+// hub database; without one it reports the marker absent.
+func testInfraMarkerReader(ctx context.Context, entClient *ent.Client) func() (*testinfra.Marker, error) {
+	return func() (*testinfra.Marker, error) {
+		if entClient == nil {
+			return nil, testinfra.ErrMarkerAbsent
+		}
+		return testinfra.Read(ctx, entClient)
+	}
 }

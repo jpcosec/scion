@@ -60,6 +60,13 @@ import (
 // applied over the same harness_configs.<hc> base, and profileName is not
 // used.
 func (vs *VersionedSettings) ResolveHarnessConfig(profileName, harnessConfigName string) (HarnessConfigEntry, error) {
+	// The reserved built-in "shell" execution container ignores all settings
+	// and profile overlays (harness_configs.shell.*, profiles.*.harness_overrides.shell.*,
+	// and profile volumes) so nothing can shadow or inject into it
+	// (ptone/scion#8812 §3.2, §14).
+	if harnessConfigName == ShellHarnessConfigName {
+		return HarnessConfigEntry{}, fmt.Errorf("harness-config %q is reserved and ignores settings/profile overlays", ShellHarnessConfigName)
+	}
 	if vs != nil && vs.flat != nil {
 		result := vs.HarnessConfigs[harnessConfigName]
 		d := vs.flat.Defaults
@@ -171,7 +178,9 @@ func applyHarnessOverride(result HarnessConfigEntry, override V1HarnessOverride)
 // *ActiveProfileError naming the configured value and the stored profiles.
 // A named profile missing
 // from an overlaid map gives a *StoredProfileNotFoundError naming it and
-// the stored profiles.
+// the stored profiles. When the overlay supplied the profiles and the
+// resolved profile names a runtime the runtimes do not define, the error
+// is a *StoredProfileRuntimeNotFoundError (ptone/scion#4889).
 // The runtime type is V1RuntimeConfig.Type if set, otherwise the map key name.
 func (vs *VersionedSettings) ResolveRuntime(profileName string) (V1RuntimeConfig, string, error) {
 	if profileName == "" {
@@ -189,6 +198,9 @@ func (vs *VersionedSettings) ResolveRuntime(profileName string) (V1RuntimeConfig
 	}
 	rtConfig, ok := vs.Runtimes[profile.Runtime]
 	if !ok {
+		if vs.storedProfileNames != nil {
+			return V1RuntimeConfig{}, "", &StoredProfileRuntimeNotFoundError{Profile: profileName, Runtime: profile.Runtime, Available: sortedNames(vs.Runtimes)}
+		}
 		return V1RuntimeConfig{}, "", fmt.Errorf("runtime %q not found for profile %q", profile.Runtime, profileName)
 	}
 
@@ -359,9 +371,12 @@ func ValidateSharedDirSize(size string) error {
 // that need to distinguish "no mapping" from "settings error" should call
 // ResolveRuntime themselves first.
 //
-// Scion never creates, annotates, or binds the returned KSA: it must already
-// exist and already be bound to gsaEmail via Workload Identity, out of band,
-// by the operator (see docs-site/.../ha/setup-gcp.md).
+// Scion never creates, annotates, or binds a KSA returned from
+// kubernetes_service_account_mappings: an explicit mapping must already exist
+// and already be bound to gsaEmail via Workload Identity, out of band, by the
+// operator (see docs-site/.../ha/setup-gcp.md). Opt-in broker KSA creation
+// (CreateServiceAccounts) applies only to the conventional <gsa-account-id>
+// KSA when neither a mapping nor annotation discovery matches.
 //
 // This is the profileName-only convenience form: it resolves profileName's
 // own runtime entry name internally (via ResolveRuntime) before delegating
@@ -590,6 +605,33 @@ func ValidateKubernetesBlockServiceAccount(name string) error {
 	return nil
 }
 
+// WorkloadIdentityPoolSuffix ends every GKE Workload Identity pool name.
+const WorkloadIdentityPoolSuffix = ".svc.id.goog"
+
+// workloadIdentityPoolProject matches a GCP project ID: 6-30 characters,
+// lowercase letters, digits and hyphens, starting with a letter and not
+// ending with a hyphen. A domain-scoped project ("example.com:my-project")
+// has its own pool form and is not accepted.
+var workloadIdentityPoolProject = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+
+// WorkloadIdentityPoolPattern is ValidateWorkloadIdentityPool as a JSON
+// schema pattern (the empty string allowed), shared by
+// settings-v1.schema.json and the admin settings registry.
+const WorkloadIdentityPoolPattern = `^$|^[a-z][a-z0-9-]{4,28}[a-z0-9]\.svc\.id\.goog$`
+
+// ValidateWorkloadIdentityPool checks that pool is a GKE Workload Identity
+// pool name, "<project-id>.svc.id.goog". An empty pool is valid (unset).
+func ValidateWorkloadIdentityPool(pool string) error {
+	if pool == "" {
+		return nil
+	}
+	project, ok := strings.CutSuffix(pool, WorkloadIdentityPoolSuffix)
+	if !ok || !workloadIdentityPoolProject.MatchString(project) {
+		return fmt.Errorf("workload_identity_pool: %q is not a Workload Identity pool; use <cluster-project-id>%s", pool, WorkloadIdentityPoolSuffix)
+	}
+	return nil
+}
+
 // ResolveKubernetesNamespace returns the namespace configured on the
 // runtimeEntryName entry of the runtimes: map, and whether one is set.
 // Profiles carry no namespace of their own: a profile that needs a
@@ -629,33 +671,8 @@ func (vs *VersionedSettings) ResolveKubernetesNamespace(runtimeEntryName string)
 // an error — this exists only to produce an operator-facing warning, not to
 // change any dispatch outcome.
 func ProjectSettingsHasKubernetesServiceAccountMappings(projectPath, runtimeEntryName, profileName string) bool {
-	// projectPath may be a project root (not yet resolved to its .scion
-	// directory) — GetResolvedProjectDir is the same first step every other
-	// caller in this codebase takes before LoadEffectiveSettings/
-	// LoadVersionedSettings (e.g. resolveDispatchProfileSelection in
-	// pkg/runtimebroker). resolveEffectiveProjectPath on its own does not do
-	// this: called with a non-empty, non-"global"/"home" path, it only
-	// applies the external-split-storage redirect (GetProjectConfigDir) on
-	// top of whatever was passed in, assuming it already points at a .scion
-	// directory.
-	resolvedProjectDir, err := GetResolvedProjectDir(projectPath)
-	if err != nil || resolvedProjectDir == "" {
-		return false
-	}
-	globalDir, _ := GetGlobalDir()
-	if resolvedProjectDir == globalDir {
-		return false
-	}
-	effectiveProjectPath := resolveEffectiveProjectPath(resolvedProjectDir)
-	if effectiveProjectPath == "" || effectiveProjectPath == globalDir {
-		return false
-	}
-	settingsPath := GetSettingsPath(effectiveProjectPath)
-	if settingsPath == "" {
-		return false
-	}
-	raw, err := os.ReadFile(settingsPath)
-	if err != nil {
+	raw, ok := readProjectOwnSettings(projectPath)
+	if !ok {
 		return false
 	}
 	var probe struct {
@@ -680,6 +697,195 @@ func ProjectSettingsHasKubernetesServiceAccountMappings(projectPath, runtimeEntr
 		}
 	}
 	return false
+}
+
+// ProjectSettingsHasWorkloadIdentityPool reports whether a project's OWN
+// settings.yaml sets workload_identity_pool on the named runtime entry.
+// Like ProjectSettingsHasKubernetesServiceAccountMappings it exists only so
+// a caller can warn that the setting has no effect there: the pool is read
+// only from the broker's global settings. Best-effort: an unreadable file
+// returns false.
+func ProjectSettingsHasWorkloadIdentityPool(projectPath, runtimeEntryName string) bool {
+	if runtimeEntryName == "" {
+		return false
+	}
+	raw, ok := readProjectOwnSettings(projectPath)
+	if !ok {
+		return false
+	}
+	var probe struct {
+		Runtimes map[string]struct {
+			WorkloadIdentityPool string `yaml:"workload_identity_pool" json:"workload_identity_pool"`
+		} `yaml:"runtimes" json:"runtimes"`
+	}
+	if err := unmarshalSettingsYAML(raw, &probe); err != nil {
+		return false
+	}
+	return probe.Runtimes[runtimeEntryName].WorkloadIdentityPool != ""
+}
+
+// ProjectSettingsHasCreateServiceAccounts reports whether a project's OWN
+// settings.yaml sets create_service_accounts (true or false) on the named
+// runtime entry. Like ProjectSettingsHasWorkloadIdentityPool it exists only so
+// a caller can warn that the setting has no effect there: KSA creation is read
+// only from the broker's global settings (with the hub settings overlay on a
+// co-located server), never from a project's settings. Best-effort: an
+// unreadable file returns false.
+func ProjectSettingsHasCreateServiceAccounts(projectPath, runtimeEntryName string) bool {
+	if runtimeEntryName == "" {
+		return false
+	}
+	raw, ok := readProjectOwnSettings(projectPath)
+	if !ok {
+		return false
+	}
+	var probe struct {
+		Runtimes map[string]struct {
+			CreateServiceAccounts *bool `yaml:"create_service_accounts" json:"create_service_accounts"`
+		} `yaml:"runtimes" json:"runtimes"`
+	}
+	if err := unmarshalSettingsYAML(raw, &probe); err != nil {
+		return false
+	}
+	return probe.Runtimes[runtimeEntryName].CreateServiceAccounts != nil
+}
+
+// readProjectOwnSettings returns the bytes of a project's OWN settings file,
+// never merged with the global settings, or false when projectPath is the
+// global directory or the file cannot be found or read. Best-effort, for
+// the operator warnings of ProjectSettingsHasKubernetesServiceAccountMappings
+// and ProjectSettingsHasCloudRunAssignableServiceAccounts.
+func readProjectOwnSettings(projectPath string) ([]byte, bool) {
+	// projectPath may be a project root (not yet resolved to its .scion
+	// directory) — GetResolvedProjectDir is the same first step every other
+	// caller in this codebase takes before LoadEffectiveSettings/
+	// LoadVersionedSettings (e.g. resolveDispatchProfileSelection in
+	// pkg/runtimebroker). resolveEffectiveProjectPath on its own does not do
+	// this: called with a non-empty, non-"global"/"home" path, it only
+	// applies the external-split-storage redirect (GetProjectConfigDir) on
+	// top of whatever was passed in, assuming it already points at a .scion
+	// directory.
+	resolvedProjectDir, err := GetResolvedProjectDir(projectPath)
+	if err != nil || resolvedProjectDir == "" {
+		return nil, false
+	}
+	globalDir, _ := GetGlobalDir()
+	if resolvedProjectDir == globalDir {
+		return nil, false
+	}
+	effectiveProjectPath := resolveEffectiveProjectPath(resolvedProjectDir)
+	if effectiveProjectPath == "" || effectiveProjectPath == globalDir {
+		return nil, false
+	}
+	settingsPath := GetSettingsPath(effectiveProjectPath)
+	if settingsPath == "" {
+		return nil, false
+	}
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// ProjectSettingsHasCloudRunAssignableServiceAccounts reports whether a
+// project's OWN settings.yaml sets cloudrun.assignable_service_accounts on
+// the named runtime entry. Like
+// ProjectSettingsHasKubernetesServiceAccountMappings it exists only so a
+// caller can warn that the setting has no effect there: the allow-list is
+// read only from the broker's global settings. Best-effort: an unreadable
+// file returns false.
+func ProjectSettingsHasCloudRunAssignableServiceAccounts(projectPath, runtimeEntryName string) bool {
+	cr := projectOwnCloudRunBlock(projectPath, runtimeEntryName)
+	return cr != nil && len(cr.AssignableServiceAccounts) > 0
+}
+
+// ProjectSettingsHasCloudRunBlockServiceAccount reports whether a project's
+// OWN settings.yaml sets cloudrun.block_service_account on the named
+// runtime entry. Like ProjectSettingsHasCloudRunAssignableServiceAccounts it
+// exists only so a caller can warn that the setting has no effect there:
+// the block account is read only from the broker's global settings.
+// Best-effort: an unreadable file returns false.
+func ProjectSettingsHasCloudRunBlockServiceAccount(projectPath, runtimeEntryName string) bool {
+	cr := projectOwnCloudRunBlock(projectPath, runtimeEntryName)
+	return cr != nil && strings.TrimSpace(cr.BlockServiceAccount) != ""
+}
+
+// projectCloudRunProbe is the part of a runtime entry's cloudrun block that
+// the project-level probes read.
+type projectCloudRunProbe struct {
+	AssignableServiceAccounts []string `yaml:"assignable_service_accounts" json:"assignable_service_accounts"`
+	BlockServiceAccount       string   `yaml:"block_service_account" json:"block_service_account"`
+}
+
+// projectOwnCloudRunBlock returns the cloudrun block of the named runtime
+// entry in a project's OWN settings file (readProjectOwnSettings), or nil
+// when there is none or the file cannot be read or parsed.
+func projectOwnCloudRunBlock(projectPath, runtimeEntryName string) *projectCloudRunProbe {
+	if runtimeEntryName == "" {
+		return nil
+	}
+	raw, ok := readProjectOwnSettings(projectPath)
+	if !ok {
+		return nil
+	}
+	var probe struct {
+		Runtimes map[string]struct {
+			CloudRun *projectCloudRunProbe `yaml:"cloudrun" json:"cloudrun"`
+		} `yaml:"runtimes" json:"runtimes"`
+	}
+	if err := unmarshalSettingsYAML(raw, &probe); err != nil {
+		return nil
+	}
+	return probe.Runtimes[runtimeEntryName].CloudRun
+}
+
+// CloudRunAssignableServiceAccountWarnings returns a warning for each entry
+// of runtimes.<runtimeEntryName>.cloudrun.assignable_service_accounts in vs
+// that, lower-cased and trimmed, does not match gsaEmailPattern (a Cloud
+// Run instance can only run as a service account), so a typo or a pasted
+// user email is reported where the list is read. Such an entry still
+// matches an equal assigned value at the broker; the instance create then
+// fails. Each warning names the entry's position, never its value.
+// Entries are compared case-insensitively and trimmed where they are used.
+func CloudRunAssignableServiceAccountWarnings(vs *VersionedSettings, runtimeEntryName string) []string {
+	if vs == nil {
+		return nil
+	}
+	entry, ok := vs.Runtimes[runtimeEntryName]
+	if !ok || entry.CloudRun == nil {
+		return nil
+	}
+	var warnings []string
+	for i, listed := range entry.CloudRun.AssignableServiceAccounts {
+		if !gsaEmailPattern.MatchString(strings.ToLower(strings.TrimSpace(listed))) {
+			warnings = append(warnings, fmt.Sprintf(
+				"runtimes.%s.cloudrun.assignable_service_accounts[%d] is not a service account email; a Cloud Run instance cannot run as it",
+				runtimeEntryName, i))
+		}
+	}
+	return warnings
+}
+
+// CloudRunBlockServiceAccountWarnings returns a warning when
+// runtimes.<runtimeEntryName>.cloudrun.block_service_account in vs is set
+// but, lower-cased and trimmed, does not match gsaEmailPattern. The warning
+// names the setting only, never its value.
+func CloudRunBlockServiceAccountWarnings(vs *VersionedSettings, runtimeEntryName string) []string {
+	if vs == nil {
+		return nil
+	}
+	entry, ok := vs.Runtimes[runtimeEntryName]
+	if !ok || entry.CloudRun == nil {
+		return nil
+	}
+	v := strings.ToLower(strings.TrimSpace(entry.CloudRun.BlockServiceAccount))
+	if v == "" || gsaEmailPattern.MatchString(v) {
+		return nil
+	}
+	return []string{fmt.Sprintf(
+		"runtimes.%s.cloudrun.block_service_account is not a service account email; a Cloud Run instance cannot run as it",
+		runtimeEntryName)}
 }
 
 // gsaEmailPattern matches a syntactically well-formed, lowercase GCP service
@@ -915,6 +1121,39 @@ func isKubernetesRuntimeEntry(name string, rt V1RuntimeConfig) bool {
 	return t == "kubernetes" || t == "k8s" || t == "remote"
 }
 
+// HarnessHonoursSettingsArgs reports whether settings.yaml's
+// harness_configs.<name>.args field is applied for the given harness type.
+// Only the "generic" harness honours settings-level harness args; other
+// harnesses ignore the field (ptone/scion#5082, ptone/scion#8490).
+func HarnessHonoursSettingsArgs(harnessName string) bool {
+	return harnessName == "generic"
+}
+
+// HarnessArgsIgnoredWarnings returns a warning for every harness_configs entry
+// that sets args for a harness type that ignores settings-level args. Only the
+// "generic" harness honours harness_configs.<name>.args; for other harnesses
+// the field is accepted and ignored. Results are sorted.
+func HarnessArgsIgnoredWarnings(harnessConfigs map[string]HarnessConfigEntry) []string {
+	var warnings []string
+	for name, hc := range harnessConfigs {
+		if len(hc.Args) == 0 {
+			continue
+		}
+		harnessName := hc.Harness
+		if harnessName == "" {
+			harnessName = name
+		}
+		if !HarnessHonoursSettingsArgs(harnessName) {
+			warnings = append(warnings, fmt.Sprintf(
+				"harness_configs.%s.args is set but harness %q ignores settings-level args; it is ignored (only the \"generic\" harness honours harness_configs.<name>.args)",
+				name, harnessName,
+			))
+		}
+	}
+	sort.Strings(warnings)
+	return warnings
+}
+
 // GetHubEndpoint returns the Hub endpoint from settings, or empty string if not configured.
 func (vs *VersionedSettings) GetHubEndpoint() string {
 	if vs.Hub != nil {
@@ -965,7 +1204,10 @@ func (vs *VersionedSettings) TierResources(profileName, harnessConfigName string
 	}
 	if vs.flat != nil {
 		d := vs.flat.Defaults
-		resources, harnessOverrideResources = d.Resources, d.HarnessOverrides[harnessConfigName].Resources
+		resources = d.Resources
+		if harnessConfigName != ShellHarnessConfigName {
+			harnessOverrideResources = d.HarnessOverrides[harnessConfigName].Resources
+		}
 		if resources == nil && harnessOverrideResources == nil {
 			return nil, nil, ""
 		}
@@ -978,7 +1220,10 @@ func (vs *VersionedSettings) TierResources(profileName, harnessConfigName string
 	if !ok {
 		return nil, nil, ""
 	}
-	return p.Resources, p.HarnessOverrides[harnessConfigName].Resources, "profiles." + profileName
+	if harnessConfigName != ShellHarnessConfigName {
+		harnessOverrideResources = p.HarnessOverrides[harnessConfigName].Resources
+	}
+	return p.Resources, harnessOverrideResources, "profiles." + profileName
 }
 
 // TierSecrets returns the tier's secret declarations (required-env step
@@ -1011,7 +1256,7 @@ func (vs *VersionedSettings) TierSecrets(profileName string) ([]api.RequiredSecr
 // whether it is set, and its settings path. An empty profileName means the
 // active profile.
 func (vs *VersionedSettings) TierHarnessOverride(profileName, harnessConfigName string) (V1HarnessOverride, bool, string) {
-	if vs == nil {
+	if vs == nil || harnessConfigName == ShellHarnessConfigName {
 		return V1HarnessOverride{}, false, ""
 	}
 	if vs.flat != nil {
@@ -1168,6 +1413,7 @@ type VersionedSettings struct {
 	Runtimes             map[string]V1RuntimeConfig    `json:"runtimes,omitempty" yaml:"runtimes,omitempty" koanf:"runtimes"`
 	Runtime              *V1RuntimeDefaultsConfig      `json:"runtime,omitempty" yaml:"runtime,omitempty" koanf:"runtime"`
 	ImageRegistry        string                        `json:"image_registry,omitempty" yaml:"image_registry,omitempty" koanf:"image_registry"`
+	ImageTag             string                        `json:"image_tag,omitempty" yaml:"image_tag,omitempty" koanf:"image_tag"`
 	WorkspacePath        string                        `json:"workspace_path,omitempty" yaml:"workspace_path,omitempty" koanf:"workspace_path"`
 	HarnessConfigs       map[string]HarnessConfigEntry `json:"harness_configs,omitempty" yaml:"harness_configs,omitempty" koanf:"harness_configs"`
 	Profiles             map[string]V1ProfileConfig    `json:"profiles,omitempty" yaml:"profiles,omitempty" koanf:"profiles"`
@@ -1179,6 +1425,11 @@ type VersionedSettings struct {
 	// provisioning path consults take effect (hub.agent_plugins); a broker
 	// never reads it. Unknown names are logged once and ignored.
 	LocalExperiments []string `json:"local_experiments,omitempty" yaml:"local_experiments,omitempty" koanf:"local_experiments"`
+
+	// AgentPolicy is the operator's agent policy (V1AgentPolicy). Only the
+	// global settings file's value is ever used (LoadAgentPolicy); a value
+	// in a project's settings is ignored.
+	AgentPolicy *V1AgentPolicy `json:"agent_policy,omitempty" yaml:"agent_policy,omitempty" koanf:"agent_policy"`
 
 	// activeProfileErr is set by the hub settings overlay when it replaced
 	// Profiles, ActiveProfile is not one of them, and there is not exactly
@@ -1209,6 +1460,11 @@ type VersionedSettings struct {
 	// settings overlay; nil elsewhere. It is not serialized; see
 	// ImageRegistryLayers.
 	imageRegistryHub *ImageRegistryHubInputs
+	// placementErrors are the Kubernetes placement findings of the Hub's
+	// stored runtimes and profiles, copied by the settings overlay's Apply
+	// together with the maps it applied (one lock, one snapshot); nil
+	// elsewhere. It is not serialized; see PlacementErrors.
+	placementErrors []string
 
 	// Default agent limits (applied when no explicit value is set)
 	DefaultMaxTurns      int               `json:"default_max_turns,omitempty" yaml:"default_max_turns,omitempty" koanf:"default_max_turns"`
@@ -1268,6 +1524,9 @@ type VersionedSettings struct {
 	// AgentSecrets controls hub-level policy for secrets written by agents.
 	AgentSecrets *AgentSecretsSettings `json:"agent_secrets,omitempty" yaml:"agent_secrets,omitempty" koanf:"agent_secrets"`
 
+	// BrokerPolicy controls hub-level policy for Runtime Brokers.
+	BrokerPolicy *BrokerPolicySettings `json:"broker_policy,omitempty" yaml:"broker_policy,omitempty" koanf:"broker_policy"`
+
 	// ProjectID is the top-level project ID of a migrated legacy settings
 	// file, kept verbatim. hub.project_id is the canonical v1 key and takes
 	// precedence when set.
@@ -1301,6 +1560,15 @@ type AgentSecretsSettings struct {
 	// scope secrets only. Default false (nil is false): agents may write
 	// project scope as they do today.
 	UserScopeOnly *bool `json:"user_scope_only,omitempty" yaml:"user_scope_only,omitempty" koanf:"user_scope_only"`
+}
+
+// BrokerPolicySettings holds the hub-level policy for Runtime Brokers in
+// settings.yaml (ptone/scion#7829).
+type BrokerPolicySettings struct {
+	// AdminManagedOnly, when true (and experiment hub.admin_managed_brokers is
+	// enabled), restricts Runtime Broker registration, attachment, placement,
+	// and agent starts to admin-managed brokers. Default false (nil is false).
+	AdminManagedOnly *bool `json:"admin_managed_only,omitempty" yaml:"admin_managed_only,omitempty" koanf:"admin_managed_only"`
 }
 
 // ProjectDefaultsSettings holds project creation defaults in settings.yaml.
@@ -1396,6 +1664,14 @@ type V1ServerConfig struct {
 	// world-readable keyring file (server.keyring_file_allow_world_readable).
 	// See GlobalConfig.KeyringFileAllowWorldReadable.
 	KeyringFileAllowWorldReadable bool `json:"keyring_file_allow_world_readable,omitempty" yaml:"keyring_file_allow_world_readable,omitempty" koanf:"keyring_file_allow_world_readable"`
+	// TrustedProxies lists the TLS-terminating proxies whose
+	// X-Forwarded-Proto the hub trusts for its hub-broker transport check
+	// (server.trusted_proxies, TrustedProxiesKey). See GlobalConfig.TrustedProxies.
+	// A pointer, so that "not set" (nil: a proxy on this host is trusted)
+	// and an explicit empty list (trust no proxy) both survive a struct
+	// round trip: omitempty drops only nil, and a non-nil empty list is
+	// written as trusted_proxies: []. A null value decodes as nil (not set).
+	TrustedProxies *[]string `json:"trusted_proxies,omitempty" yaml:"trusted_proxies,omitempty" koanf:"trusted_proxies"`
 
 	// Maintenance holds binary auto-update and deployment tier settings.
 	Maintenance *V1MaintenanceConfig `json:"maintenance,omitempty" yaml:"maintenance,omitempty" koanf:"maintenance"`
@@ -1423,6 +1699,9 @@ type V1ServerConfig struct {
 	// Scheduler configures the Hub background task scheduler.
 	Scheduler *V1SchedulerConfig `json:"scheduler,omitempty" yaml:"scheduler,omitempty" koanf:"scheduler"`
 
+	// Reincarnate configures Hub-side reincarnation settings (including move_bundle limits).
+	Reincarnate *V1ReincarnateConfig `json:"reincarnate,omitempty" yaml:"reincarnate,omitempty" koanf:"reincarnate"`
+
 	// OIDCLogin configures an external OIDC provider for web login
 	// (the Hub as Relying Party, not as IdP).
 	OIDCLogin *V1OIDCLoginConfig `json:"oidc_login,omitempty" yaml:"oidc_login,omitempty" koanf:"oidc_login"`
@@ -1436,13 +1715,15 @@ type V1ServerConfig struct {
 
 // V1GitHubAppConfig holds the GitHub App configuration in settings.yaml format.
 type V1GitHubAppConfig struct {
-	AppID           int64  `json:"app_id,omitempty" yaml:"app_id,omitempty" koanf:"app_id"`
-	PrivateKeyPath  string `json:"private_key_path,omitempty" yaml:"private_key_path,omitempty" koanf:"private_key_path"`
-	PrivateKey      string `json:"private_key,omitempty" yaml:"private_key,omitempty" koanf:"private_key"`
-	WebhookSecret   string `json:"webhook_secret,omitempty" yaml:"webhook_secret,omitempty" koanf:"webhook_secret"`
-	APIBaseURL      string `json:"api_base_url,omitempty" yaml:"api_base_url,omitempty" koanf:"api_base_url"`
-	WebhooksEnabled bool   `json:"webhooks_enabled,omitempty" yaml:"webhooks_enabled,omitempty" koanf:"webhooks_enabled"`
-	InstallationURL string `json:"installation_url,omitempty" yaml:"installation_url,omitempty" koanf:"installation_url"`
+	AppID                 int64    `json:"app_id,omitempty" yaml:"app_id,omitempty" koanf:"app_id"`
+	PrivateKeyPath        string   `json:"private_key_path,omitempty" yaml:"private_key_path,omitempty" koanf:"private_key_path"`
+	PrivateKey            string   `json:"private_key,omitempty" yaml:"private_key,omitempty" koanf:"private_key"`
+	WebhookSecret         string   `json:"webhook_secret,omitempty" yaml:"webhook_secret,omitempty" koanf:"webhook_secret"`
+	APIBaseURL            string   `json:"api_base_url,omitempty" yaml:"api_base_url,omitempty" koanf:"api_base_url"`
+	WebhooksEnabled       bool     `json:"webhooks_enabled,omitempty" yaml:"webhooks_enabled,omitempty" koanf:"webhooks_enabled"`
+	InstallationURL       string   `json:"installation_url,omitempty" yaml:"installation_url,omitempty" koanf:"installation_url"`
+	AppSlug               string   `json:"app_slug,omitempty" yaml:"app_slug,omitempty" koanf:"app_slug"`
+	CommandMentionAliases []string `json:"command_mention_aliases,omitempty" yaml:"command_mention_aliases,omitempty" koanf:"command_mention_aliases"`
 }
 
 // V1SchedulerConfig holds configuration for the Hub background task scheduler.
@@ -1459,6 +1740,26 @@ type V1SchedulerConfig struct {
 	// pool saturation) is active out-of-the-box. Set to 0 for unlimited
 	// (pre-fix behavior), or a higher value for larger deployments.
 	MaxConcurrency *int `json:"max_concurrency,omitempty" yaml:"max_concurrency,omitempty" koanf:"max_concurrency"`
+}
+
+// V1ReincarnateConfig holds Hub-side reincarnation settings in settings.yaml format.
+type V1ReincarnateConfig struct {
+	MoveBundle *V1MoveBundleConfig `json:"move_bundle,omitempty" yaml:"move_bundle,omitempty" koanf:"move_bundle"`
+}
+
+// V1MoveBundleConfig holds Hub-configured bounds and timeouts for cross-broker
+// bundle moves (server.reincarnate.move_bundle, design §3.7).
+type V1MoveBundleConfig struct {
+	WorkspaceMaxBytes   int64  `json:"workspace_max_bytes,omitempty" yaml:"workspace_max_bytes,omitempty" koanf:"workspace_max_bytes"`
+	WorkspaceMaxEntries int64  `json:"workspace_max_entries,omitempty" yaml:"workspace_max_entries,omitempty" koanf:"workspace_max_entries"`
+	HomeMaxBytes        int64  `json:"home_max_bytes,omitempty" yaml:"home_max_bytes,omitempty" koanf:"home_max_bytes"`
+	HomeMaxEntries      int64  `json:"home_max_entries,omitempty" yaml:"home_max_entries,omitempty" koanf:"home_max_entries"`
+	MaxDepth            int    `json:"max_depth,omitempty" yaml:"max_depth,omitempty" koanf:"max_depth"`
+	MaxPathLen          int    `json:"max_path_len,omitempty" yaml:"max_path_len,omitempty" koanf:"max_path_len"`
+	PartSize            int64  `json:"part_size,omitempty" yaml:"part_size,omitempty" koanf:"part_size"`
+	ExportTimeout       string `json:"export_timeout,omitempty" yaml:"export_timeout,omitempty" koanf:"export_timeout"`
+	ImportTimeout       string `json:"import_timeout,omitempty" yaml:"import_timeout,omitempty" koanf:"import_timeout"`
+	PartStallTimeout    string `json:"part_stall_timeout,omitempty" yaml:"part_stall_timeout,omitempty" koanf:"part_stall_timeout"`
 }
 
 // V1OIDCLoginConfig holds configuration for an external OIDC login provider
@@ -1602,6 +1903,10 @@ type V1TestIdentitiesConfig struct {
 	// AdminWebSessions is server.hub.test_identities.admin_web_sessions
 	// (see TestIdentitiesConfig.AdminWebSessions).
 	AdminWebSessions string `json:"admin_web_sessions,omitempty" yaml:"admin_web_sessions,omitempty" koanf:"admin_web_sessions"`
+	// OfflineAdminDelegations is
+	// server.hub.test_identities.offline_admin_delegations (see
+	// TestIdentitiesConfig.OfflineAdminDelegations).
+	OfflineAdminDelegations string `json:"offline_admin_delegations,omitempty" yaml:"offline_admin_delegations,omitempty" koanf:"offline_admin_delegations"`
 }
 
 // V1TestIdentityWorkloadIssuer is one server.hub.test_identities.workload_issuers
@@ -1618,6 +1923,16 @@ type V1ServerHubConfig struct {
 	HubID     string `json:"hub_id,omitempty" yaml:"hub_id,omitempty" koanf:"hub_id"`
 	HubName   string `json:"hub_name,omitempty" yaml:"hub_name,omitempty" koanf:"hub_name"`
 	PublicURL string `json:"public_url,omitempty" yaml:"public_url,omitempty" koanf:"public_url"`
+	// ContentURL is server.hub.content_url (ContentURLKey), the hub's content
+	// host: a second public origin, apart from PublicURL, on which shared
+	// artifacts are served. Empty, the default, serves them on PublicURL.
+	// See ValidateContentURL.
+	ContentURL string `json:"content_url,omitempty" yaml:"content_url,omitempty" koanf:"content_url"`
+	// ContentURLAllowSameSite is server.hub.content_url_allow_same_site
+	// (ContentURLAllowSameSiteKey): the override that lets ContentURL be on
+	// PublicURL's registrable domain, which is refused without it. See
+	// ContentURLHubConflict.
+	ContentURLAllowSameSite *bool `json:"content_url_allow_same_site,omitempty" yaml:"content_url_allow_same_site,omitempty" koanf:"content_url_allow_same_site"`
 	// HubClass is server.hub.class (see HubServerConfig.HubClass). It is
 	// file/env only: the server-config API refuses it in every mode.
 	HubClass string `json:"class,omitempty" yaml:"class,omitempty" koanf:"class"`
@@ -1639,6 +1954,11 @@ type V1ServerHubConfig struct {
 	// config.ValidateAgentEndpoint for the exact rules and the normalized
 	// form this field should hold.
 	AgentEndpoint string `json:"agent_endpoint,omitempty" yaml:"agent_endpoint,omitempty" koanf:"agent_endpoint"`
+	// InternalURL optionally sets the Hub URL hub-managed broker plugins
+	// call the Hub API on (their hub_url); see HubServerConfig.InternalURL.
+	// public_url stays the public URL of record. File/env only: the
+	// server-config API refuses it in every mode (HubInternalURLKey).
+	InternalURL string `json:"internal_url,omitempty" yaml:"internal_url,omitempty" koanf:"internal_url"`
 	// MonitoringDashboardURL is an optional absolute http(s) URL of an
 	// external monitoring dashboard; the Health page links to it when set.
 	// See ValidateMonitoringDashboardURL.
@@ -1647,11 +1967,20 @@ type V1ServerHubConfig struct {
 	WriteTimeout           string        `json:"write_timeout,omitempty" yaml:"write_timeout,omitempty" koanf:"write_timeout"`
 	CORS                   *V1CORSConfig `json:"cors,omitempty" yaml:"cors,omitempty" koanf:"cors"`
 	AdminEmails            []string      `json:"admin_emails,omitempty" yaml:"admin_emails,omitempty" koanf:"admin_emails"`
+	// AllowedImportSources is server.hub.allowed_import_sources (see
+	// HubServerConfig.AllowedImportSources). It is settings-file only (no env):
+	// the server-config API refuses it in every mode (AllowedImportSourcesKey).
+	AllowedImportSources []string `json:"allowed_import_sources,omitempty" yaml:"allowed_import_sources,omitempty" koanf:"allowed_import_sources"`
 
 	// SoftDeleteRetention is how long soft-deleted agents are retained (e.g., "72h").
 	SoftDeleteRetention string `json:"soft_delete_retention,omitempty" yaml:"soft_delete_retention,omitempty" koanf:"soft_delete_retention"`
 	// SoftDeleteRetainFiles controls whether workspace files are preserved during soft-delete.
 	SoftDeleteRetainFiles *bool `json:"soft_delete_retain_files,omitempty" yaml:"soft_delete_retain_files,omitempty" koanf:"soft_delete_retain_files"`
+	// AuditRetentionDays is the number of days to retain mutation audit records
+	// in the Hub database (default 90; 0 disables cleanup; negative rejected).
+	AuditRetentionDays *int `json:"audit_retention_days,omitempty" yaml:"audit_retention_days,omitempty" koanf:"audit_retention_days"`
+	// Chat holds web chat server limits (server.hub.chat).
+	Chat *V1ServerHubChatConfig `json:"chat,omitempty" yaml:"chat,omitempty" koanf:"chat"`
 	// GCPIAMCheckMode controls whether IAM actAs permission is checked when
 	// binding a GCP service account to an agent.
 	// "off" (default) or "enforce".
@@ -1663,6 +1992,10 @@ type V1ServerHubConfig struct {
 	AutoSuspendStalled *bool `json:"auto_suspend_stalled,omitempty" yaml:"auto_suspend_stalled,omitempty" koanf:"auto_suspend_stalled"`
 	// StalledThreshold is how long before an agent is marked stalled (e.g., "5m", "10m").
 	StalledThreshold string `json:"stalled_threshold,omitempty" yaml:"stalled_threshold,omitempty" koanf:"stalled_threshold"`
+	// AutoSuspendIdle controls whether idle, completed, and harness-error agents are automatically suspended.
+	AutoSuspendIdle *bool `json:"auto_suspend_idle,omitempty" yaml:"auto_suspend_idle,omitempty" koanf:"auto_suspend_idle"`
+	// IdleSuspendAfter is how long an agent must hold a suspend-eligible activity before idle auto-suspend applies (default "15m", minimum "5m").
+	IdleSuspendAfter string `json:"idle_suspend_after,omitempty" yaml:"idle_suspend_after,omitempty" koanf:"idle_suspend_after"`
 	// MissingAgentGrace is how long a running agent must be absent from its
 	// runtime broker's complete heartbeat inventory before the Hub marks it
 	// as having no container (e.g., "3m"; minimum "1m").
@@ -1702,9 +2035,65 @@ type V1ServerHubConfig struct {
 	// PortProxy holds the agent port proxy settings. Read at startup;
 	// changes need a restart.
 	PortProxy *V1ServerHubPortProxyConfig `json:"port_proxy,omitempty" yaml:"port_proxy,omitempty" koanf:"port_proxy"`
+	// SSE holds the browser events stream settings. Read at startup;
+	// restart required to change.
+	SSE *V1ServerHubSSEConfig `json:"sse,omitempty" yaml:"sse,omitempty" koanf:"sse"`
+	// PlatformRequestTimeout is the request timeout of the platform in
+	// front of the hub (e.g. "900s"; no default, 150s-24h). When set, the
+	// events stream maximum age and the conduit session lifetime cap are
+	// clamped to 0.8 of it. Read at startup.
+	PlatformRequestTimeout string `json:"platform_request_timeout,omitempty" yaml:"platform_request_timeout,omitempty" koanf:"platform_request_timeout"`
 	// Observability holds the hub's own metrics and trace export switches
 	// (server.hub.observability). Read at startup; changes need a restart.
 	Observability *V1ServerHubObservabilityConfig `json:"observability,omitempty" yaml:"observability,omitempty" koanf:"observability"`
+	// SystemOne holds Hub-wide System One rule evaluation settings
+	// (server.hub.system_one).
+	SystemOne *V1ServerHubSystemOneConfig `json:"system_one,omitempty" yaml:"system_one,omitempty" koanf:"system_one"`
+	// Branding holds Hub-wide UI branding settings (server.hub.branding).
+	Branding *BrandingConfig `json:"branding,omitempty" yaml:"branding,omitempty" koanf:"branding"`
+	// Schedules holds the limits on recurring schedules
+	// (server.hub.schedules). Read at startup.
+	Schedules *V1ServerHubSchedulesConfig `json:"schedules,omitempty" yaml:"schedules,omitempty" koanf:"schedules"`
+	// DefaultMessageMode is the message mode of a new agent when neither the
+	// create request, its template nor its parent agent sets one ("" =
+	// "project"; one of none, lineage, branch, project). Read at startup.
+	DefaultMessageMode string `json:"default_message_mode,omitempty" yaml:"default_message_mode,omitempty" koanf:"default_message_mode"`
+	// InitFirewall configures the hub-wide operator-authoritative egress
+	// firewall policy sent on every broker dispatch and unioned with the
+	// broker's own policy when an agent opts into SCION_INIT_FIREWALL. Read
+	// at startup.
+	InitFirewall *V1InitFirewallConfig `json:"init_firewall,omitempty" yaml:"init_firewall,omitempty" koanf:"init_firewall"`
+}
+
+// V1ServerHubSchedulesConfig holds the limits on recurring schedules
+// (server.hub.schedules).
+type V1ServerHubSchedulesConfig struct {
+	// MinInterval is the shortest interval a recurring schedule may fire at
+	// (e.g. "5m"; default "5m", "0s" turns the check off, at most "24h").
+	MinInterval string `json:"min_interval,omitempty" yaml:"min_interval,omitempty" koanf:"min_interval"`
+	// MaxActivePerProject caps the active recurring schedules of one
+	// project (default 100; 0 = no cap).
+	MaxActivePerProject *int `json:"max_active_per_project,omitempty" yaml:"max_active_per_project,omitempty" koanf:"max_active_per_project"`
+}
+
+// V1ServerHubSystemOneConfig holds Hub-wide System One rule evaluation
+// settings (server.hub.system_one). Concurrency and rate limits apply per Hub
+// replica.
+type V1ServerHubSystemOneConfig struct {
+	// MaxEvalTime bounds wall-clock evaluation of System One rules on a
+	// single message (e.g. "3s"; default "3s", hard max "30s").
+	MaxEvalTime string `json:"max_eval_time,omitempty" yaml:"max_eval_time,omitempty" koanf:"max_eval_time"`
+	// MaxInFlightPerProject caps concurrent in-flight System One evaluations
+	// per project per Hub replica (default 4; 0 = unlimited).
+	MaxInFlightPerProject *int `json:"max_in_flight_per_project,omitempty" yaml:"max_in_flight_per_project,omitempty" koanf:"max_in_flight_per_project"`
+	// AdmissionWait bounds how long an evaluation waits for per-project and
+	// per-instance admission permits before returning capacity (e.g. "100ms";
+	// default "100ms", hard max "30s").
+	AdmissionWait string `json:"admission_wait,omitempty" yaml:"admission_wait,omitempty" koanf:"admission_wait"`
+	// SecretNames maps System One adapter IDs to extra permitted named-secret
+	// keys (server.hub.system_one.secret_names). Startup/operator-only: never
+	// writable or echoed through the server-config API.
+	SecretNames map[string][]string `json:"secret_names,omitempty" yaml:"secret_names,omitempty" koanf:"secret_names"`
 }
 
 // V1ServerHubObservabilityConfig holds the switches for the hub's own
@@ -1718,6 +2107,20 @@ type V1ServerHubObservabilityConfig struct {
 	TracingEnabled *bool `json:"tracing_enabled,omitempty" yaml:"tracing_enabled,omitempty" koanf:"tracing_enabled"`
 }
 
+// V1ServerHubSSEConfig holds the browser events stream settings of the hub
+// server (server.hub.sse). Validated at startup (HubSSEConfig.Validate); an
+// invalid value is a startup error.
+type V1ServerHubSSEConfig struct {
+	// MaxConnectionAge is the maximum age of an events stream before the
+	// hub sends a reconnect hint and closes it (e.g. "10m"; default "10m",
+	// 1m-24h). Jittered by +/-20% per stream; clamped to 0.8 of
+	// platform_request_timeout when that is set.
+	MaxConnectionAge string `json:"max_connection_age,omitempty" yaml:"max_connection_age,omitempty" koanf:"max_connection_age"`
+	// HeartbeatInterval is the interval between events stream heartbeats
+	// (e.g. "30s"; default "30s", 5s-1m).
+	HeartbeatInterval string `json:"heartbeat_interval,omitempty" yaml:"heartbeat_interval,omitempty" koanf:"heartbeat_interval"`
+}
+
 // V1ServerHubPortProxyConfig holds the agent port proxy settings of the
 // hub server (server.hub.port_proxy). Validated at startup
 // (HubPortProxyConfig.Validate); an invalid value is a startup error.
@@ -1726,6 +2129,9 @@ type V1ServerHubPortProxyConfig struct {
 	// headers, the WebSocket handshake included (e.g. "60s"; default
 	// "60s", between "5s" and "10m"). The body is not time-limited.
 	ResponseHeaderTimeout string `json:"response_header_timeout,omitempty" yaml:"response_header_timeout,omitempty" koanf:"response_header_timeout"`
+	// ViewTTL is how long a page view link stays valid (experiment
+	// hub.port_view; e.g. "2h"; default "2h", between "15m" and "24h").
+	ViewTTL string `json:"view_ttl,omitempty" yaml:"view_ttl,omitempty" koanf:"view_ttl"`
 }
 
 // V1ServerHubConduitConfig holds the conduit settings of the hub server
@@ -1739,6 +2145,12 @@ type V1ServerHubConduitConfig struct {
 	// grant may target besides the agent's exposed ports. The reserved
 	// ports (9810, 18380) are always refused. Empty: exposed ports only.
 	TCPAllowedPorts []int `json:"tcp_allowed_ports,omitempty" yaml:"tcp_allowed_ports,omitempty" koanf:"tcp_allowed_ports"`
+	// DisableSSH turns off the agents' SSH server; other streams still work.
+	DisableSSH bool `json:"disable_ssh,omitempty" yaml:"disable_ssh,omitempty" koanf:"disable_ssh"`
+	// DenyPorts are agent-local ports no tunnel may reach, even if allowed.
+	DenyPorts []int `json:"deny_ports,omitempty" yaml:"deny_ports,omitempty" koanf:"deny_ports"`
+	// DisableSSHSocketForwarding refuses SSH Unix socket forwarding.
+	DisableSSHSocketForwarding bool `json:"disable_ssh_socket_forwarding,omitempty" yaml:"disable_ssh_socket_forwarding,omitempty" koanf:"disable_ssh_socket_forwarding"`
 	// InternalListen is the host:port of the internal relay API listener.
 	// It must be reachable only inside the cluster/VPC. Without
 	// InternalTLSCertFile it must be a loopback address.
@@ -1824,6 +2236,60 @@ type V1ServerHubConduitConfig struct {
 	// database, returned by the server-config API or logged. Read at
 	// startup.
 	PeerSecret string `json:"peer_secret,omitempty" yaml:"peer_secret,omitempty" koanf:"peer_secret"`
+	// PeerKeyFile is this node's relay-peer private key file (PEM PKCS #8
+	// Ed25519). When set, the node signs relay-peer calls with it; its
+	// instance_id must be set and listed in peers with the matching public
+	// key. Read at startup.
+	PeerKeyFile string `json:"peer_key_file,omitempty" yaml:"peer_key_file,omitempty" koanf:"peer_key_file"`
+	// Peers lists the relay peers enrolled with their own keys. Read at
+	// startup.
+	Peers []V1ServerHubConduitPeer `json:"peers,omitempty" yaml:"peers,omitempty" koanf:"peers"`
+}
+
+// V1ServerHubConduitPeer is one enrolled relay peer
+// (server.hub.conduit.peers).
+type V1ServerHubConduitPeer struct {
+	ID   string                      `json:"id,omitempty" yaml:"id,omitempty" koanf:"id"`
+	Role string                      `json:"role,omitempty" yaml:"role,omitempty" koanf:"role"`
+	Keys []V1ServerHubConduitPeerKey `json:"keys,omitempty" yaml:"keys,omitempty" koanf:"keys"`
+}
+
+// V1ServerHubConduitPeerKey is one enrolled public key of a relay peer.
+type V1ServerHubConduitPeerKey struct {
+	KeyID     string `json:"key_id,omitempty" yaml:"key_id,omitempty" koanf:"key_id"`
+	PublicKey string `json:"public_key,omitempty" yaml:"public_key,omitempty" koanf:"public_key"`
+}
+
+// conduitPeersFromV1 converts server.hub.conduit.peers to HubConduitPeer.
+func conduitPeersFromV1(in []V1ServerHubConduitPeer) []HubConduitPeer {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]HubConduitPeer, 0, len(in))
+	for _, p := range in {
+		hp := HubConduitPeer{ID: p.ID, Role: p.Role}
+		for _, k := range p.Keys {
+			hp.Keys = append(hp.Keys, HubConduitPeerKey(k))
+		}
+		out = append(out, hp)
+	}
+	return out
+}
+
+// conduitPeersToV1 converts HubConduitPeer to server.hub.conduit.peers.
+func conduitPeersToV1(in []HubConduitPeer) []V1ServerHubConduitPeer {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]V1ServerHubConduitPeer, 0, len(in))
+	for _, p := range in {
+		vp := V1ServerHubConduitPeer{ID: p.ID, Role: p.Role}
+		for _, k := range p.Keys {
+			vp.Keys = append(vp.Keys, V1ServerHubConduitPeerKey(k))
+		}
+		out = append(out, vp)
+	}
+	return out
 }
 
 // V1ServerRelayConfig holds the settings of a separate relay process,
@@ -1874,13 +2340,25 @@ type V1BrokerConfig struct {
 	// Must be absolute or start with ~/. Flat Runtime Broker instances do
 	// not use it. Read at startup.
 	StateDir string `json:"state_dir,omitempty" yaml:"state_dir,omitempty" koanf:"state_dir"`
+	// InitFirewall configures the operator-authoritative egress firewall
+	// policy applied when an agent opts into SCION_INIT_FIREWALL.
+	InitFirewall *V1InitFirewallConfig `json:"init_firewall,omitempty" yaml:"init_firewall,omitempty" koanf:"init_firewall"`
 	// Instances declares the flat (single-target) Runtime Broker instances
 	// this process hosts (.design/flat-runtime-brokers-contract.md section 2).
-	// Empty or absent means legacy hosting. P1 accepts exactly one entry and
-	// requires the Hub in the same process (CheckRuntimeBrokerInstanceHosting).
+	// Empty or absent means legacy hosting. Each key must be unique; there is
+	// no limit on the number of entries. Without the Hub in the same process
+	// the host needs a validated remote activation
+	// (CheckRuntimeBrokerInstanceHosting).
 	// Read only through LoadGlobalConfig / LoadRuntimeBrokerInstances; project
 	// settings never configure instances.
 	Instances []V1RuntimeBrokerInstanceConfig `json:"instances,omitempty" yaml:"instances,omitempty" koanf:"instances"`
+}
+
+// V1InitFirewallConfig holds an operator-authoritative egress firewall
+// policy (server.broker.init_firewall and server.hub.init_firewall).
+type V1InitFirewallConfig struct {
+	AllowDomains []string `json:"allow_domains,omitempty" yaml:"allow_domains,omitempty" koanf:"allow_domains"`
+	AllowSSH     bool     `json:"allow_ssh,omitempty" yaml:"allow_ssh,omitempty" koanf:"allow_ssh"`
 }
 
 // V1RuntimeBrokerInstanceConfig is one flat Runtime Broker instance.
@@ -1934,6 +2412,19 @@ type V1RuntimeTargetConfig struct {
 	// descriptor or the persisted target identity. Kubernetes only.
 	KubernetesBlockServiceAccount    string            `json:"kubernetes_block_service_account,omitempty" yaml:"kubernetes_block_service_account,omitempty" koanf:"kubernetes_block_service_account"`
 	KubernetesServiceAccountMappings map[string]string `json:"kubernetes_service_account_mappings,omitempty" yaml:"kubernetes_service_account_mappings,omitempty" koanf:"kubernetes_service_account_mappings"`
+	// WorkloadIdentityPool is the flat counterpart of the runtime entry
+	// setting of the same name (V1RuntimeConfig.WorkloadIdentityPool).
+	// Local operator policy: never part of the runtime target descriptor,
+	// the persisted target identity or the presentation. Kubernetes only.
+	WorkloadIdentityPool string `json:"workload_identity_pool,omitempty" yaml:"workload_identity_pool,omitempty" koanf:"workload_identity_pool"`
+	// CreateServiceAccounts opts this flat Kubernetes instance into creating
+	// (or reusing a Scion-labeled) conventional Kubernetes ServiceAccount
+	// (<gsa-account-id>) via a single Get-by-name in the instance namespace
+	// when kubernetes_service_account_mappings misses and the Hub authorizes
+	// creation (ptone/scion#7967). Default false. Local operator policy:
+	// never part of the runtime target descriptor, the persisted target
+	// identity or the presentation. Kubernetes only.
+	CreateServiceAccounts bool `json:"create_service_accounts,omitempty" yaml:"create_service_accounts,omitempty" koanf:"create_service_accounts"`
 	// SharedDirStorageClass and SharedDirSize are this Kubernetes
 	// instance's defaults for the ReadWriteMany PVCs backing project shared
 	// dirs: the flat counterparts of the runtime entry and profile settings
@@ -1975,6 +2466,26 @@ type V1RuntimeTargetConfig struct {
 	SharedDirStorageBackends map[string]string `json:"shared_dir_storage_backends,omitempty" yaml:"shared_dir_storage_backends,omitempty" koanf:"shared_dir_storage_backends"`
 	HomeStorageBackend       string            `json:"home_storage_backend,omitempty" yaml:"home_storage_backend,omitempty" koanf:"home_storage_backend"`
 	HomeStorageLeaf          string            `json:"home_storage_leaf,omitempty" yaml:"home_storage_leaf,omitempty" koanf:"home_storage_leaf"`
+	// ProjectID, Region, ServiceAccount, BlockServiceAccount,
+	// AssignableServiceAccounts, Network, Subnetwork and CredentialsFile are a
+	// Cloud Run instance's target (contract amendment P5-CR, CR1; Identity Part
+	// B). ProjectID selects the GCP project, whose probed project number plus
+	// Region is the target's identity. ServiceAccount (the default passthrough
+	// identity), BlockServiceAccount (the required no-role identity agents with
+	// no GCP identity run as), AssignableServiceAccounts (the allow-list of
+	// user-managed service accounts agents may be assigned), Network and
+	// Subnetwork (the VPC agents reach the NFS share over) are local operator
+	// policy. CredentialsFile is the absolute path of this instance's own GCP
+	// credentials file, its only credential source. None of them (except Region)
+	// is sent to the Hub. Cloud Run only.
+	ProjectID                 string   `json:"project_id,omitempty" yaml:"project_id,omitempty" koanf:"project_id"`
+	Region                    string   `json:"region,omitempty" yaml:"region,omitempty" koanf:"region"`
+	ServiceAccount            string   `json:"service_account,omitempty" yaml:"service_account,omitempty" koanf:"service_account"`
+	BlockServiceAccount       string   `json:"block_service_account,omitempty" yaml:"block_service_account,omitempty" koanf:"block_service_account"`
+	AssignableServiceAccounts []string `json:"assignable_service_accounts,omitempty" yaml:"assignable_service_accounts,omitempty" koanf:"assignable_service_accounts"`
+	Network                   string   `json:"network,omitempty" yaml:"network,omitempty" koanf:"network"`
+	Subnetwork                string   `json:"subnetwork,omitempty" yaml:"subnetwork,omitempty" koanf:"subnetwork"`
+	CredentialsFile           string   `json:"credentials_file,omitempty" yaml:"credentials_file,omitempty" koanf:"credentials_file"`
 }
 
 // KubernetesRuntimeConfig returns the runtime entry form of a Kubernetes
@@ -1999,6 +2510,10 @@ type V1DatabaseConfig struct {
 	// create a new table set that hides existing hub tables
 	// later on the search_path. See DatabaseConfig.AllowShadowedSchema.
 	AllowShadowedSchema bool `json:"allow_shadowed_schema,omitempty" yaml:"allow_shadowed_schema,omitempty" koanf:"allow_shadowed_schema"`
+	// RelayRole is an optional PostgreSQL role granted the minimum privileges
+	// needed by `scion server --role relay` after schema migration runs. See
+	// DatabaseConfig.RelayRole.
+	RelayRole string `json:"relay_role,omitempty" yaml:"relay_role,omitempty" koanf:"relay_role"`
 	// TxDiagnostics configures transaction-hold and lock-wait diagnostics.
 	// See TxDiagnosticsConfig.
 	TxDiagnostics *TxDiagnosticsConfig `json:"tx_diagnostics,omitempty" yaml:"tx_diagnostics,omitempty" koanf:"tx_diagnostics"`
@@ -2044,7 +2559,7 @@ type V1TransportConfig struct {
 
 // V1ProxyConfig holds proxy authentication settings (consulted when auth.mode == "proxy").
 type V1ProxyConfig struct {
-	// Provider selects the proxy auth provider: "iap", "jwt", or "header".
+	// Provider selects the proxy auth provider: "iap" or "jwt".
 	Provider string `json:"provider,omitempty" yaml:"provider,omitempty" koanf:"provider"`
 	// IAP holds Google IAP-specific settings.
 	IAP *V1IAPConfig `json:"iap,omitempty" yaml:"iap,omitempty" koanf:"iap"`
@@ -2075,14 +2590,15 @@ type V1IAPConfig struct {
 // V1JWTAuthConfig holds settings for the generic JWT proxy auth provider
 // (V1/snake_case settings.yaml equivalent of JWTAuthConfig).
 type V1JWTAuthConfig struct {
-	Header        string             `json:"header,omitempty" yaml:"header,omitempty" koanf:"header"`
-	Algorithm     string             `json:"algorithm,omitempty" yaml:"algorithm,omitempty" koanf:"algorithm"`
-	Issuer        string             `json:"issuer,omitempty" yaml:"issuer,omitempty" koanf:"issuer"`
-	Audience      string             `json:"audience,omitempty" yaml:"audience,omitempty" koanf:"audience"`
-	JWKSURL       string             `json:"jwks_url,omitempty" yaml:"jwks_url,omitempty" koanf:"jwks_url"`
-	JWKSFile      string             `json:"jwks_file,omitempty" yaml:"jwks_file,omitempty" koanf:"jwks_file"`
-	PublicKeyFile string             `json:"public_key_file,omitempty" yaml:"public_key_file,omitempty" koanf:"public_key_file"`
-	Claims        *V1JWTClaimsConfig `json:"claims,omitempty" yaml:"claims,omitempty" koanf:"claims"`
+	Header          string             `json:"header,omitempty" yaml:"header,omitempty" koanf:"header"`
+	IdentityHeaders []string           `json:"identity_headers,omitempty" yaml:"identity_headers,omitempty" koanf:"identity_headers"`
+	Algorithm       string             `json:"algorithm,omitempty" yaml:"algorithm,omitempty" koanf:"algorithm"`
+	Issuer          string             `json:"issuer,omitempty" yaml:"issuer,omitempty" koanf:"issuer"`
+	Audience        string             `json:"audience,omitempty" yaml:"audience,omitempty" koanf:"audience"`
+	JWKSURL         string             `json:"jwks_url,omitempty" yaml:"jwks_url,omitempty" koanf:"jwks_url"`
+	JWKSFile        string             `json:"jwks_file,omitempty" yaml:"jwks_file,omitempty" koanf:"jwks_file"`
+	PublicKeyFile   string             `json:"public_key_file,omitempty" yaml:"public_key_file,omitempty" koanf:"public_key_file"`
+	Claims          *V1JWTClaimsConfig `json:"claims,omitempty" yaml:"claims,omitempty" koanf:"claims"`
 }
 
 // V1JWTClaimsConfig maps JWT claim names to identity fields (V1/snake_case
@@ -2579,6 +3095,23 @@ type V1SecretsConfig struct {
 	GCPReplicationLocations []string `json:"gcp_replication_locations,omitempty" yaml:"gcp_replication_locations,omitempty" koanf:"gcp_replication_locations"`
 }
 
+// V1ServerHubChatConfig holds web chat server limits (server.hub.chat).
+type V1ServerHubChatConfig struct {
+	// Search bounds web chat search (server.hub.chat.search).
+	Search *V1ServerHubChatSearchConfig `json:"search,omitempty" yaml:"search,omitempty" koanf:"search"`
+}
+
+// V1ServerHubChatSearchConfig bounds web chat search (ptone/scion#7586).
+// These are operator limits, not user settings.
+type V1ServerHubChatSearchConfig struct {
+	// Timeout bounds one search (e.g. "3s"). Empty means the hub default, 3s.
+	Timeout string `json:"timeout,omitempty" yaml:"timeout,omitempty" koanf:"timeout"`
+	// MaxConcurrent caps the searches running hub-wide at once. Zero or unset
+	// means the default, 2. On Postgres the hub clamps it to a quarter of the
+	// main pool (at least 1).
+	MaxConcurrent *int `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty" koanf:"max_concurrent"`
+}
+
 // V1CORSConfig holds CORS settings for server endpoints.
 type V1CORSConfig struct {
 	Enabled        bool     `json:"enabled,omitempty" yaml:"enabled,omitempty" koanf:"enabled"`
@@ -2715,6 +3248,26 @@ type CloudRunConfig struct {
 	Subnetwork     string `json:"subnetwork,omitempty" yaml:"subnetwork,omitempty" koanf:"subnetwork"`
 	NFSServer      string `json:"nfs_server,omitempty" yaml:"nfs_server,omitempty" koanf:"nfs_server"`
 	NFSExport      string `json:"nfs_export,omitempty" yaml:"nfs_export,omitempty" koanf:"nfs_export"`
+
+	// AssignableServiceAccounts lists the service accounts this Runtime
+	// Broker may run a Cloud Run instance as for GCP identity mode "assign"
+	// while the hub.cloudrun_native_identity experiment is on. It is read
+	// from the broker's global settings only: the same key in a project's
+	// own settings.yaml is ignored (see
+	// ProjectSettingsHasCloudRunAssignableServiceAccounts). Empty or unset
+	// means no account is attachable, so "assign" is refused.
+	AssignableServiceAccounts []string `json:"assignable_service_accounts,omitempty" yaml:"assignable_service_accounts,omitempty" koanf:"assignable_service_accounts"`
+
+	// BlockServiceAccount is the service account, holding no roles, that
+	// this Runtime Broker runs a Cloud Run instance as for GCP identity mode
+	// "block" (and for an unset mode, which is block on Cloud Run) while the
+	// hub.cloudrun_native_identity experiment is on. It is read from the
+	// broker's global settings only: the same key in a project's own
+	// settings.yaml is ignored (see
+	// ProjectSettingsHasCloudRunBlockServiceAccount). Empty or unset means
+	// such a dispatch is refused; the runtime's own service_account is never
+	// used in its place.
+	BlockServiceAccount string `json:"block_service_account,omitempty" yaml:"block_service_account,omitempty" koanf:"block_service_account"`
 }
 
 // V1CloudRunInstancesConfig holds Cloud Run Instances runtime settings.
@@ -2901,10 +3454,11 @@ type V1RuntimeConfig struct {
 	// to the Kubernetes ServiceAccount (KSA) name it is bound to via Workload
 	// Identity, when Type is "kubernetes". Used by GCP identity mode "assign"
 	// dispatches on Kubernetes (ptone/scion#2328) to set the pod's
-	// spec.serviceAccountName. Scion never creates, annotates, or binds these
-	// KSAs — the operator must pre-provision each one (KSA exists, is
+	// spec.serviceAccountName. Scion never creates or annotates KSAs listed in
+	// these mappings — the operator must pre-provision each mapped KSA (exists,
 	// annotated with iam.gke.io/gcp-service-account, and holds
-	// roles/iam.workloadIdentityUser for the named GSA) out of band. A
+	// roles/iam.workloadIdentityUser for the named GSA) out of band; for
+	// Hub-minted GSAs, see WorkloadIdentityPool and CreateServiceAccounts. A
 	// same-keyed entry in the active profile's own
 	// KubernetesServiceAccountMappings overrides this one; see
 	// VersionedSettings.ResolveKubernetesServiceAccountMapping.
@@ -2918,6 +3472,26 @@ type V1RuntimeConfig struct {
 	// ServiceAccount. A profile's own value wins over this one; see
 	// VersionedSettings.ResolveKubernetesBlockServiceAccountForSelection.
 	KubernetesBlockServiceAccount string `json:"kubernetes_block_service_account,omitempty" yaml:"kubernetes_block_service_account,omitempty" koanf:"kubernetes_block_service_account"`
+	// WorkloadIdentityPool is the GKE Workload Identity pool of the cluster
+	// this Kubernetes entry targets, "<cluster-project>.svc.id.goog"
+	// (ptone/scion#3329 phase 5). The broker reports it, with the entry's
+	// namespace, for each profile on this entry (heartbeat
+	// workloadIdentityTargets), so the hub can grant
+	// roles/iam.workloadIdentityUser on a GCP service account it mints to
+	// the conventional Kubernetes ServiceAccount in that namespace. Read
+	// only from the broker's own global settings (with the hub settings
+	// overlay on a co-located server), never from a project's settings.
+	// See ValidateWorkloadIdentityPool.
+	WorkloadIdentityPool string `json:"workload_identity_pool,omitempty" yaml:"workload_identity_pool,omitempty" koanf:"workload_identity_pool"`
+	// CreateServiceAccounts opts this Kubernetes runtime entry into creating
+	// the conventional Kubernetes ServiceAccount (<gsa-account-id>) in the
+	// agent namespace on GCP identity mode "assign" start when the Hub
+	// authorizes creation (hub.k8s_workload_identity_setup enabled and a
+	// Hub-minted GSA) and neither kubernetes_service_account_mappings nor
+	// annotation discovery matched (ptone/scion#7966). Default false. Read
+	// only from the broker's own global settings (with the hub settings
+	// overlay on a co-located server), never from a project's settings.
+	CreateServiceAccounts bool `json:"create_service_accounts,omitempty" yaml:"create_service_accounts,omitempty" koanf:"create_service_accounts"`
 }
 
 // V1RuntimeDefaultsConfig holds runtime-wide behaviour that is not specific to
@@ -2989,6 +3563,11 @@ type HarnessConfigEntry struct {
 	// bundle has none. It is not part of config.yaml. Read the effective value
 	// with AgentPluginsCapability.
 	AgentPluginsSidecar *api.CapabilityField `json:"-" yaml:"-" koanf:"-"`
+
+	// UsageSidecar is the usage metering capability read from the bundle's
+	// usage.yaml (UsageSidecarFile), nil when the bundle has none or the file
+	// could not be parsed. It is not part of config.yaml.
+	UsageSidecar *api.HarnessUsageCapabilities `json:"-" yaml:"-" koanf:"-"`
 }
 
 // HarnessThinkingConfig maps the canonical 0-100 thinking level
@@ -3045,6 +3624,9 @@ const (
 	// ReadyStrategyDelay means the harness is ready once its tmux session has
 	// existed for the settle period.
 	ReadyStrategyDelay = state.ReadyStrategyDelay
+	// ReadyStrategyIdle means the harness settles into idle rather than working
+	// (used by the built-in execution container).
+	ReadyStrategyIdle = state.ReadyStrategyIdle
 )
 
 // Ready and delivery limits and delivery defaults. The ready defaults are
@@ -3368,6 +3950,12 @@ type HarnessNoAuthConfig struct {
 	Behavior string `json:"behavior,omitempty" yaml:"behavior,omitempty" koanf:"behavior"`
 	Message  string `json:"message,omitempty" yaml:"message,omitempty" koanf:"message"`
 	Command  string `json:"command,omitempty" yaml:"command,omitempty" koanf:"command"`
+	// Env is read from the bundle's no-auth-env.yaml (NoAuthEnvSidecarFile),
+	// not from config.yaml. It is added to the container env only when the
+	// agent runs in no-auth mode; it never replaces env set by settings, the
+	// agent or the hub, and keys reserved for scion are ignored (see
+	// pkg/agent applyNoAuthEnv).
+	Env map[string]string `json:"-" yaml:"-" koanf:"-"`
 }
 
 // HarnessMCPConfig is the declarative mapping that lets a harness's
@@ -3416,6 +4004,7 @@ type V1ProfileConfig struct {
 	DefaultTemplate      string                       `json:"default_template,omitempty" yaml:"default_template,omitempty" koanf:"default_template"`
 	DefaultHarnessConfig string                       `json:"default_harness_config,omitempty" yaml:"default_harness_config,omitempty" koanf:"default_harness_config"`
 	ImageRegistry        string                       `json:"image_registry,omitempty" yaml:"image_registry,omitempty" koanf:"image_registry"`
+	ImageTag             string                       `json:"image_tag,omitempty" yaml:"image_tag,omitempty" koanf:"image_tag"`
 	Volumes              []api.VolumeMount            `json:"volumes,omitempty" yaml:"volumes,omitempty" koanf:"volumes"`
 	Resources            *api.ResourceSpec            `json:"resources,omitempty" yaml:"resources,omitempty" koanf:"resources"`
 	HarnessOverrides     map[string]V1HarnessOverride `json:"harness_overrides,omitempty" yaml:"harness_overrides,omitempty" koanf:"harness_overrides"`
@@ -3540,7 +4129,9 @@ func loadVersionedLayers(projectPath string, opts versionedLoadOptions) (*versio
 	// coming from label and the file's path.
 	fileLayer := func(label, dir string) (bool, error) {
 		touched = touched[:0]
-		migrated, err := loadSettingsFileConverting(k, dir, legacy)
+		// Only the project layer gates its settings file against a
+		// symbolic link (loadSettingsFileConverting's projectTier).
+		migrated, err := loadSettingsFileConverting(k, dir, legacy, label == "project")
 		if err == nil {
 			setSource(label+" "+GetSettingsPath(dir), touched)
 		}
@@ -3587,11 +4178,14 @@ func loadVersionedLayers(projectPath string, opts versionedLoadOptions) (*versio
 	// A hub-managed workspace root without a .scion entry has no project
 	// settings: its own settings file is workspace content.
 	noProjectLayer := isHubWorkspaceRootWithoutScion(projectPath)
-	// The storage blocks are Layer-0: a project's settings never supply
-	// them. They are taken from the layers loaded so far (defaults and the
-	// global file) and put back after the project layers.
-	storageSnapshot := snapshotLayer0StorageKeys(k)
+	// Project-tier settings files are deny-by-default: only the explicit
+	// allow-list of top-level roots survives project layers. Snapshot every
+	// non-allowed root from defaults+global now and restore them after steps
+	// 3 and 4.
+	projectGuard := guardProjectLayers(k, res.sources)
+	var projectLayerDirs []string
 	if projectPath != "" && projectPath != globalDir && !noProjectLayer {
+		projectLayerDirs = append(projectLayerDirs, projectPath)
 		migratedHub, err := fileLayer("project", projectPath)
 		if err != nil {
 			return nil, err
@@ -3609,6 +4203,7 @@ func loadVersionedLayers(projectPath string, opts versionedLoadOptions) (*versio
 	// -> FindProjectRoot): step 3 above never runs in that case, so the
 	// precedence check must run here too, not only in step 3.
 	if effectiveProjectPath != "" && effectiveProjectPath != globalDir && effectiveProjectPath != projectPath && !noProjectLayer {
+		projectLayerDirs = append(projectLayerDirs, effectiveProjectPath)
 		migratedHub, err := fileLayer("project", effectiveProjectPath)
 		if err != nil {
 			return nil, err
@@ -3618,7 +4213,7 @@ func loadVersionedLayers(projectPath string, opts versionedLoadOptions) (*versio
 		}
 	}
 
-	if err := restoreLayer0StorageKeys(k, storageSnapshot, res.sources); err != nil {
+	if err := projectGuard.restore(k, res.sources, settingsHierarchySources(projectLayerDirs...)); err != nil {
 		return nil, err
 	}
 
@@ -3902,6 +4497,8 @@ func undecodableSettingsKeys(k *koanf.Koanf) []string {
 // every settings value (ptone/scion#3916). Folded into the top-level
 // image_registry it would rank below a profile value and could be written
 // back into a settings file, so it is read only by ImageRegistryFromEnv.
+// SCION_IMAGE_TAG is the env layer of image_tag, excluded for the same
+// reason and read only by ImageTagFromEnv.
 var settingsExcludedEnvVars = []string{
 	"SCION_AUTO_EXPOSE_PORTS",
 	"SCION_AUTO_EXPOSE_PORTS_LIST",
@@ -3909,6 +4506,7 @@ var settingsExcludedEnvVars = []string{
 	"SCION_HUB_PROFILE",
 	"SCION_HUB_RUN",
 	EnvImageRegistry,
+	EnvImageTag,
 }
 
 // isSettingsExcludedEnv reports whether name is in settingsExcludedEnvVars.
@@ -4012,6 +4610,7 @@ func versionedEnvKeyMapper(s string) string {
 var conduitV1EnvListKeys = []string{
 	"server.hub.conduit.peer_service_accounts",
 	"server.hub.conduit.tcp_allowed_ports",
+	"server.hub.conduit.deny_ports",
 }
 
 // serverEnvToVersionedKey maps a SCION_SERVER_* name to its VersionedSettings
@@ -4160,6 +4759,10 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 	if v1.KeyringFileAllowWorldReadable {
 		gc.KeyringFileAllowWorldReadable = true
 	}
+	if v1.TrustedProxies != nil {
+		gc.TrustedProxies = append([]string(nil), (*v1.TrustedProxies)...)
+		gc.TrustedProxiesSet = true
+	}
 
 	// Hub server config
 	if v1.Hub != nil {
@@ -4178,8 +4781,17 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		if v1.Hub.PublicURL != "" {
 			gc.Hub.Endpoint = v1.Hub.PublicURL
 		}
+		if v1.Hub.ContentURL != "" {
+			gc.Hub.ContentURL = v1.Hub.ContentURL
+		}
+		if v1.Hub.ContentURLAllowSameSite != nil {
+			gc.Hub.ContentURLAllowSameSite = *v1.Hub.ContentURLAllowSameSite
+		}
 		if v1.Hub.AgentEndpoint != "" {
 			gc.Hub.AgentEndpoint = v1.Hub.AgentEndpoint
+		}
+		if v1.Hub.InternalURL != "" {
+			gc.Hub.InternalURL = v1.Hub.InternalURL
 		}
 		if v1.Hub.MonitoringDashboardURL != "" {
 			gc.Hub.MonitoringDashboardURL = v1.Hub.MonitoringDashboardURL
@@ -4191,7 +4803,10 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 			gc.Hub.GCPProjectID = v1.Hub.GCPProjectID
 		}
 		if v1.Hub.TestIdentities != nil {
-			ti := &TestIdentitiesConfig{AdminWebSessions: v1.Hub.TestIdentities.AdminWebSessions}
+			ti := &TestIdentitiesConfig{
+				AdminWebSessions:        v1.Hub.TestIdentities.AdminWebSessions,
+				OfflineAdminDelegations: v1.Hub.TestIdentities.OfflineAdminDelegations,
+			}
 			for _, e := range v1.Hub.TestIdentities.WorkloadIssuers {
 				ti.WorkloadIssuers = append(ti.WorkloadIssuers, TestIdentityWorkloadIssuer(e))
 			}
@@ -4225,6 +4840,9 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		if v1.Hub.AdminEmails != nil {
 			gc.Hub.AdminEmails = v1.Hub.AdminEmails
 		}
+		if v1.Hub.AllowedImportSources != nil {
+			gc.Hub.AllowedImportSources = v1.Hub.AllowedImportSources
+		}
 		if v1.Hub.SoftDeleteRetention != "" {
 			if d, err := time.ParseDuration(v1.Hub.SoftDeleteRetention); err == nil {
 				gc.Hub.SoftDeleteRetention = d
@@ -4232,6 +4850,17 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		}
 		if v1.Hub.SoftDeleteRetainFiles != nil {
 			gc.Hub.SoftDeleteRetainFiles = *v1.Hub.SoftDeleteRetainFiles
+		}
+		if v1.Hub.AuditRetentionDays != nil {
+			v := *v1.Hub.AuditRetentionDays
+			gc.Hub.AuditRetentionDays = &v
+		}
+		if v1.Hub.Chat != nil && v1.Hub.Chat.Search != nil {
+			cs := v1.Hub.Chat.Search
+			gc.Hub.Chat.Search.Timeout = cs.Timeout
+			if cs.MaxConcurrent != nil && *cs.MaxConcurrent > 0 {
+				gc.Hub.Chat.Search.MaxConcurrent = *cs.MaxConcurrent
+			}
 		}
 		if v1.Hub.GCPIAMCheckMode != "" {
 			gc.Hub.GCPIAMCheckMode = v1.Hub.GCPIAMCheckMode
@@ -4245,6 +4874,14 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		if v1.Hub.StalledThreshold != "" {
 			if d, err := time.ParseDuration(v1.Hub.StalledThreshold); err == nil {
 				gc.Hub.StalledThreshold = d
+			}
+		}
+		if v1.Hub.AutoSuspendIdle != nil {
+			gc.Hub.AutoSuspendIdle = *v1.Hub.AutoSuspendIdle
+		}
+		if v1.Hub.IdleSuspendAfter != "" {
+			if d, err := time.ParseDuration(v1.Hub.IdleSuspendAfter); err == nil {
+				gc.Hub.IdleSuspendAfter = d
 			}
 		}
 		if v1.Hub.PerfTrace != nil {
@@ -4290,39 +4927,76 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		}
 		if c := v1.Hub.Conduit; c != nil {
 			gc.Hub.Conduit = HubConduitConfig{
-				GrantKeyActivation:    c.GrantKeyActivation,
-				TCPAllowedPorts:       append([]int(nil), c.TCPAllowedPorts...),
-				InternalListen:        c.InternalListen,
-				InternalAdvertise:     c.InternalAdvertise,
-				PeerAuth:              c.PeerAuth,
-				PeerServiceAccounts:   append([]string(nil), c.PeerServiceAccounts...),
-				PeerAudience:          c.PeerAudience,
-				ReconnectWindow:       c.ReconnectWindow,
-				InstanceID:            c.InstanceID,
-				AuthzRecheckInterval:  c.AuthzRecheckInterval,
-				LifetimeCap:           c.LifetimeCap,
-				ShutdownGrace:         c.ShutdownGrace,
-				ProxySessionMaxAge:    c.ProxySessionMaxAge,
-				RelayMode:             c.RelayMode,
-				Ingress:               c.Ingress,
-				TargetStreamDeadlines: c.TargetStreamDeadlines,
-				PeerSecret:            c.PeerSecret,
-				InternalTLSCertFile:   c.InternalTLSCertFile,
-				InternalTLSKeyFile:    c.InternalTLSKeyFile,
-				InternalTLSCAFile:     c.InternalTLSCAFile,
-				InternalTLSServerName: c.InternalTLSServerName,
+				GrantKeyActivation:         c.GrantKeyActivation,
+				TCPAllowedPorts:            append([]int(nil), c.TCPAllowedPorts...),
+				DisableSSH:                 c.DisableSSH,
+				DenyPorts:                  append([]int(nil), c.DenyPorts...),
+				DisableSSHSocketForwarding: c.DisableSSHSocketForwarding,
+				InternalListen:             c.InternalListen,
+				InternalAdvertise:          c.InternalAdvertise,
+				PeerAuth:                   c.PeerAuth,
+				PeerServiceAccounts:        append([]string(nil), c.PeerServiceAccounts...),
+				PeerAudience:               c.PeerAudience,
+				ReconnectWindow:            c.ReconnectWindow,
+				InstanceID:                 c.InstanceID,
+				AuthzRecheckInterval:       c.AuthzRecheckInterval,
+				LifetimeCap:                c.LifetimeCap,
+				ShutdownGrace:              c.ShutdownGrace,
+				ProxySessionMaxAge:         c.ProxySessionMaxAge,
+				RelayMode:                  c.RelayMode,
+				Ingress:                    c.Ingress,
+				TargetStreamDeadlines:      c.TargetStreamDeadlines,
+				PeerSecret:                 c.PeerSecret,
+				InternalTLSCertFile:        c.InternalTLSCertFile,
+				InternalTLSKeyFile:         c.InternalTLSKeyFile,
+				InternalTLSCAFile:          c.InternalTLSCAFile,
+				InternalTLSServerName:      c.InternalTLSServerName,
+				PeerKeyFile:                c.PeerKeyFile,
+				Peers:                      conduitPeersFromV1(c.Peers),
 			}
 			if m := c.StreamAuthzMax; m != nil {
 				gc.Hub.Conduit.StreamAuthzMax = HubConduitStreamAuthzMax{User: m.User, Broker: m.Broker, Agent: m.Agent}
 			}
 		}
 		if p := v1.Hub.PortProxy; p != nil {
-			gc.Hub.PortProxy = HubPortProxyConfig{ResponseHeaderTimeout: p.ResponseHeaderTimeout}
+			gc.Hub.PortProxy = HubPortProxyConfig{ResponseHeaderTimeout: p.ResponseHeaderTimeout, ViewTTL: p.ViewTTL}
 		}
+		if c := v1.Hub.SSE; c != nil {
+			gc.Hub.SSE = HubSSEConfig{MaxConnectionAge: c.MaxConnectionAge, HeartbeatInterval: c.HeartbeatInterval}
+		}
+		gc.Hub.PlatformRequestTimeout = v1.Hub.PlatformRequestTimeout
 		if o := v1.Hub.Observability; o != nil {
 			gc.Hub.Observability = HubObservabilityConfig{
 				MetricsEnabled: copyBoolPtr(o.MetricsEnabled),
 				TracingEnabled: copyBoolPtr(o.TracingEnabled),
+			}
+		}
+		if so := v1.Hub.SystemOne; so != nil {
+			gc.Hub.SystemOne = HubSystemOneConfig{
+				MaxEvalTime:   so.MaxEvalTime,
+				AdmissionWait: so.AdmissionWait,
+				SecretNames:   cloneStringSliceMap(so.SecretNames),
+			}
+			if so.MaxInFlightPerProject != nil {
+				n := *so.MaxInFlightPerProject
+				gc.Hub.SystemOne.MaxInFlightPerProject = &n
+			}
+		}
+		if b := v1.Hub.Branding; b != nil {
+			gc.Hub.Branding = b.CloneValue()
+		}
+		if sc := v1.Hub.Schedules; sc != nil {
+			gc.Hub.Schedules = HubSchedulesConfig{MinInterval: sc.MinInterval}
+			if sc.MaxActivePerProject != nil {
+				n := *sc.MaxActivePerProject
+				gc.Hub.Schedules.MaxActivePerProject = &n
+			}
+		}
+		gc.Hub.DefaultMessageMode = v1.Hub.DefaultMessageMode
+		if v1.Hub.InitFirewall != nil {
+			gc.Hub.InitFirewall = &InitFirewallConfig{
+				AllowDomains: append([]string(nil), v1.Hub.InitFirewall.AllowDomains...),
+				AllowSSH:     v1.Hub.InitFirewall.AllowSSH,
 			}
 		}
 	}
@@ -4388,6 +5062,12 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		} else {
 			gc.RuntimeBroker.AllowContainerScriptHarnesses = true
 		}
+		if v1.Broker.InitFirewall != nil {
+			gc.RuntimeBroker.InitFirewall = &InitFirewallConfig{
+				AllowDomains: append([]string(nil), v1.Broker.InitFirewall.AllowDomains...),
+				AllowSSH:     v1.Broker.InitFirewall.AllowSSH,
+			}
+		}
 		gc.RuntimeBroker.Instances = v1InstancesToGlobal(v1.Broker.Instances)
 	}
 
@@ -4412,6 +5092,9 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 			gc.Database.ConnMaxIdleTime = v1.Database.ConnMaxIdleTime
 		}
 		gc.Database.AllowShadowedSchema = v1.Database.AllowShadowedSchema
+		if v1.Database.RelayRole != "" {
+			gc.Database.RelayRole = v1.Database.RelayRole
+		}
 		if v1.Database.TxDiagnostics != nil {
 			gc.Database.TxDiagnostics = *v1.Database.TxDiagnostics
 		}
@@ -4450,13 +5133,14 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 			}
 			if v1.Auth.Proxy.JWT != nil {
 				gc.Auth.Proxy.JWT = &JWTAuthConfig{
-					Header:        v1.Auth.Proxy.JWT.Header,
-					Algorithm:     v1.Auth.Proxy.JWT.Algorithm,
-					Issuer:        v1.Auth.Proxy.JWT.Issuer,
-					Audience:      v1.Auth.Proxy.JWT.Audience,
-					JWKSURL:       v1.Auth.Proxy.JWT.JWKSURL,
-					JWKSFile:      v1.Auth.Proxy.JWT.JWKSFile,
-					PublicKeyFile: v1.Auth.Proxy.JWT.PublicKeyFile,
+					Header:          v1.Auth.Proxy.JWT.Header,
+					IdentityHeaders: append([]string(nil), v1.Auth.Proxy.JWT.IdentityHeaders...),
+					Algorithm:       v1.Auth.Proxy.JWT.Algorithm,
+					Issuer:          v1.Auth.Proxy.JWT.Issuer,
+					Audience:        v1.Auth.Proxy.JWT.Audience,
+					JWKSURL:         v1.Auth.Proxy.JWT.JWKSURL,
+					JWKSFile:        v1.Auth.Proxy.JWT.JWKSFile,
+					PublicKeyFile:   v1.Auth.Proxy.JWT.PublicKeyFile,
 				}
 				if v1.Auth.Proxy.JWT.Claims != nil {
 					gc.Auth.Proxy.JWT.Claims = &JWTClaimsConfig{
@@ -4583,12 +5267,41 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		gc.GitHubApp.APIBaseURL = v1.GitHubApp.APIBaseURL
 		gc.GitHubApp.WebhooksEnabled = v1.GitHubApp.WebhooksEnabled
 		gc.GitHubApp.InstallationURL = v1.GitHubApp.InstallationURL
+		gc.GitHubApp.AppSlug = v1.GitHubApp.AppSlug
+		gc.GitHubApp.CommandMentionAliases = append([]string(nil), v1.GitHubApp.CommandMentionAliases...)
 	}
 
 	// Scheduler
 	if v1.Scheduler != nil {
 		gc.Scheduler.IntervalSeconds = v1.Scheduler.IntervalSeconds
 		gc.Scheduler.MaxConcurrency = v1.Scheduler.MaxConcurrency // both are *int; nil propagates
+	}
+
+	// Reincarnate
+	if v1.Reincarnate != nil && v1.Reincarnate.MoveBundle != nil {
+		mb := v1.Reincarnate.MoveBundle
+		gc.Reincarnate.MoveBundle.WorkspaceMaxBytes = mb.WorkspaceMaxBytes
+		gc.Reincarnate.MoveBundle.WorkspaceMaxEntries = mb.WorkspaceMaxEntries
+		gc.Reincarnate.MoveBundle.HomeMaxBytes = mb.HomeMaxBytes
+		gc.Reincarnate.MoveBundle.HomeMaxEntries = mb.HomeMaxEntries
+		gc.Reincarnate.MoveBundle.MaxDepth = mb.MaxDepth
+		gc.Reincarnate.MoveBundle.MaxPathLen = mb.MaxPathLen
+		gc.Reincarnate.MoveBundle.PartSize = mb.PartSize
+		if mb.ExportTimeout != "" {
+			if d, err := time.ParseDuration(mb.ExportTimeout); err == nil {
+				gc.Reincarnate.MoveBundle.ExportTimeout = d
+			}
+		}
+		if mb.ImportTimeout != "" {
+			if d, err := time.ParseDuration(mb.ImportTimeout); err == nil {
+				gc.Reincarnate.MoveBundle.ImportTimeout = d
+			}
+		}
+		if mb.PartStallTimeout != "" {
+			if d, err := time.ParseDuration(mb.PartStallTimeout); err == nil {
+				gc.Reincarnate.MoveBundle.PartStallTimeout = d
+			}
+		}
 	}
 
 	// OIDC Identity Provider
@@ -4648,6 +5361,11 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 
 		KeyringFileAllowWorldReadable: gc.KeyringFileAllowWorldReadable,
 	}
+	if gc.TrustedProxiesSet || len(gc.TrustedProxies) > 0 {
+		// Non-nil even when empty, so an explicit [] is written back.
+		list := append([]string{}, gc.TrustedProxies...)
+		v1.TrustedProxies = &list
+	}
 
 	// Hub server config
 	v1Hub := &V1ServerHubConfig{
@@ -4656,13 +5374,16 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 		HubID:                  gc.Hub.HubID,
 		HubName:                gc.Hub.HubName,
 		PublicURL:              gc.Hub.Endpoint,
+		ContentURL:             gc.Hub.ContentURL,
 		AgentEndpoint:          gc.Hub.AgentEndpoint,
+		InternalURL:            gc.Hub.InternalURL,
 		MonitoringDashboardURL: gc.Hub.MonitoringDashboardURL,
 		HubClass:               gc.Hub.HubClass,
 		GCPProjectID:           gc.Hub.GCPProjectID,
 		ReadTimeout:            gc.Hub.ReadTimeout.String(),
 		WriteTimeout:           gc.Hub.WriteTimeout.String(),
 		AdminEmails:            gc.Hub.AdminEmails,
+		AllowedImportSources:   gc.Hub.AllowedImportSources,
 		CORS: &V1CORSConfig{
 			Enabled:        gc.Hub.CORSEnabled,
 			AllowedOrigins: gc.Hub.CORSAllowedOrigins,
@@ -4672,7 +5393,10 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 		},
 	}
 	if gc.Hub.TestIdentities != nil {
-		ti := &V1TestIdentitiesConfig{AdminWebSessions: gc.Hub.TestIdentities.AdminWebSessions}
+		ti := &V1TestIdentitiesConfig{
+			AdminWebSessions:        gc.Hub.TestIdentities.AdminWebSessions,
+			OfflineAdminDelegations: gc.Hub.TestIdentities.OfflineAdminDelegations,
+		}
 		for _, e := range gc.Hub.TestIdentities.WorkloadIssuers {
 			ti.WorkloadIssuers = append(ti.WorkloadIssuers, V1TestIdentityWorkloadIssuer(e))
 		}
@@ -4681,47 +5405,99 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 	if gc.Hub.SoftDeleteRetention > 0 {
 		v1Hub.SoftDeleteRetention = gc.Hub.SoftDeleteRetention.String()
 	}
+	if c := gc.Hub.Chat.Search; !c.IsZero() {
+		cs := &V1ServerHubChatSearchConfig{Timeout: c.Timeout}
+		if c.MaxConcurrent > 0 {
+			n := c.MaxConcurrent
+			cs.MaxConcurrent = &n
+		}
+		v1Hub.Chat = &V1ServerHubChatConfig{Search: cs}
+	}
 	if gc.Hub.StalledThreshold > 0 {
 		v1Hub.StalledThreshold = gc.Hub.StalledThreshold.String()
+	}
+	if gc.Hub.AutoSuspendIdle {
+		autoSuspendIdle := true
+		v1Hub.AutoSuspendIdle = &autoSuspendIdle
+	}
+	if gc.Hub.IdleSuspendAfter > 0 {
+		v1Hub.IdleSuspendAfter = gc.Hub.IdleSuspendAfter.String()
 	}
 	if gc.Hub.MissingAgentGrace > 0 {
 		v1Hub.MissingAgentGrace = gc.Hub.MissingAgentGrace.String()
 	}
 	if c := gc.Hub.Conduit; !c.IsZero() {
 		v1Hub.Conduit = &V1ServerHubConduitConfig{
-			GrantKeyActivation:    c.GrantKeyActivation,
-			TCPAllowedPorts:       append([]int(nil), c.TCPAllowedPorts...),
-			InternalListen:        c.InternalListen,
-			InternalAdvertise:     c.InternalAdvertise,
-			PeerAuth:              c.PeerAuth,
-			PeerServiceAccounts:   append([]string(nil), c.PeerServiceAccounts...),
-			PeerAudience:          c.PeerAudience,
-			ReconnectWindow:       c.ReconnectWindow,
-			InstanceID:            c.InstanceID,
-			AuthzRecheckInterval:  c.AuthzRecheckInterval,
-			LifetimeCap:           c.LifetimeCap,
-			ShutdownGrace:         c.ShutdownGrace,
-			ProxySessionMaxAge:    c.ProxySessionMaxAge,
-			RelayMode:             c.RelayMode,
-			Ingress:               c.Ingress,
-			TargetStreamDeadlines: c.TargetStreamDeadlines,
-			PeerSecret:            c.PeerSecret,
-			InternalTLSCertFile:   c.InternalTLSCertFile,
-			InternalTLSKeyFile:    c.InternalTLSKeyFile,
-			InternalTLSCAFile:     c.InternalTLSCAFile,
-			InternalTLSServerName: c.InternalTLSServerName,
+			GrantKeyActivation:         c.GrantKeyActivation,
+			TCPAllowedPorts:            append([]int(nil), c.TCPAllowedPorts...),
+			DisableSSH:                 c.DisableSSH,
+			DenyPorts:                  append([]int(nil), c.DenyPorts...),
+			DisableSSHSocketForwarding: c.DisableSSHSocketForwarding,
+			InternalListen:             c.InternalListen,
+			InternalAdvertise:          c.InternalAdvertise,
+			PeerAuth:                   c.PeerAuth,
+			PeerServiceAccounts:        append([]string(nil), c.PeerServiceAccounts...),
+			PeerAudience:               c.PeerAudience,
+			ReconnectWindow:            c.ReconnectWindow,
+			InstanceID:                 c.InstanceID,
+			AuthzRecheckInterval:       c.AuthzRecheckInterval,
+			LifetimeCap:                c.LifetimeCap,
+			ShutdownGrace:              c.ShutdownGrace,
+			ProxySessionMaxAge:         c.ProxySessionMaxAge,
+			RelayMode:                  c.RelayMode,
+			Ingress:                    c.Ingress,
+			TargetStreamDeadlines:      c.TargetStreamDeadlines,
+			PeerSecret:                 c.PeerSecret,
+			InternalTLSCertFile:        c.InternalTLSCertFile,
+			InternalTLSKeyFile:         c.InternalTLSKeyFile,
+			InternalTLSCAFile:          c.InternalTLSCAFile,
+			InternalTLSServerName:      c.InternalTLSServerName,
+			PeerKeyFile:                c.PeerKeyFile,
+			Peers:                      conduitPeersToV1(c.Peers),
 		}
 		if m := c.StreamAuthzMax; !m.IsZero() {
 			v1Hub.Conduit.StreamAuthzMax = &V1ServerHubConduitStreamAuthzMax{User: m.User, Broker: m.Broker, Agent: m.Agent}
 		}
 	}
 	if p := gc.Hub.PortProxy; !p.IsZero() {
-		v1Hub.PortProxy = &V1ServerHubPortProxyConfig{ResponseHeaderTimeout: p.ResponseHeaderTimeout}
+		v1Hub.PortProxy = &V1ServerHubPortProxyConfig{ResponseHeaderTimeout: p.ResponseHeaderTimeout, ViewTTL: p.ViewTTL}
 	}
+	if c := gc.Hub.SSE; !c.IsZero() {
+		v1Hub.SSE = &V1ServerHubSSEConfig{MaxConnectionAge: c.MaxConnectionAge, HeartbeatInterval: c.HeartbeatInterval}
+	}
+	v1Hub.PlatformRequestTimeout = gc.Hub.PlatformRequestTimeout
 	if o := gc.Hub.Observability; !o.IsZero() {
 		v1Hub.Observability = &V1ServerHubObservabilityConfig{
 			MetricsEnabled: copyBoolPtr(o.MetricsEnabled),
 			TracingEnabled: copyBoolPtr(o.TracingEnabled),
+		}
+	}
+	if so := gc.Hub.SystemOne; !so.IsZero() {
+		v1Hub.SystemOne = &V1ServerHubSystemOneConfig{
+			MaxEvalTime:   so.MaxEvalTime,
+			AdmissionWait: so.AdmissionWait,
+			SecretNames:   so.CloneSecretNames(),
+		}
+		if so.MaxInFlightPerProject != nil {
+			n := *so.MaxInFlightPerProject
+			v1Hub.SystemOne.MaxInFlightPerProject = &n
+		}
+	}
+	if b := gc.Hub.Branding; !b.IsZero() {
+		v1Hub.Branding = b.Clone()
+	}
+	if sc := gc.Hub.Schedules; !sc.IsZero() {
+		v1Hub.Schedules = &V1ServerHubSchedulesConfig{MinInterval: sc.MinInterval}
+		if sc.MaxActivePerProject != nil {
+			n := *sc.MaxActivePerProject
+			v1Hub.Schedules.MaxActivePerProject = &n
+		}
+	}
+	v1Hub.DefaultMessageMode = gc.Hub.DefaultMessageMode
+	if gc.Hub.InitFirewall != nil {
+		v1Hub.InitFirewall = &V1InitFirewallConfig{
+			AllowDomains: append([]string(nil), gc.Hub.InitFirewall.AllowDomains...),
+			AllowSSH:     gc.Hub.InitFirewall.AllowSSH,
 		}
 	}
 	if gc.Hub.StartClaimLeaseTTL > 0 {
@@ -4736,9 +5512,17 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 	if gc.Hub.StartCreateUnconfirmedHold > 0 {
 		v1Hub.StartCreateUnconfirmedHold = gc.Hub.StartCreateUnconfirmedHold.String()
 	}
+	if gc.Hub.ContentURLAllowSameSite {
+		allowSameSite := true
+		v1Hub.ContentURLAllowSameSite = &allowSameSite
+	}
 	if gc.Hub.SoftDeleteRetainFiles {
 		retainFiles := true
 		v1Hub.SoftDeleteRetainFiles = &retainFiles
+	}
+	if gc.Hub.AuditRetentionDays != nil {
+		days := *gc.Hub.AuditRetentionDays
+		v1Hub.AuditRetentionDays = &days
 	}
 	if gc.Hub.DisableLegacyStorageFallback {
 		disableLegacy := true
@@ -4790,6 +5574,12 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 		},
 		Instances: globalInstancesToV1(gc.RuntimeBroker.Instances),
 	}
+	if gc.RuntimeBroker.InitFirewall != nil {
+		v1.Broker.InitFirewall = &V1InitFirewallConfig{
+			AllowDomains: append([]string(nil), gc.RuntimeBroker.InitFirewall.AllowDomains...),
+			AllowSSH:     gc.RuntimeBroker.InitFirewall.AllowSSH,
+		}
+	}
 
 	// Database config
 	v1.Database = &V1DatabaseConfig{
@@ -4801,6 +5591,7 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 		ConnMaxIdleTime: gc.Database.ConnMaxIdleTime,
 
 		AllowShadowedSchema: gc.Database.AllowShadowedSchema,
+		RelayRole:           gc.Database.RelayRole,
 	}
 	if td := gc.Database.TxDiagnostics; td != (TxDiagnosticsConfig{}) {
 		v1.Database.TxDiagnostics = &td
@@ -4835,13 +5626,14 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 		}
 		if gc.Auth.Proxy.JWT != nil {
 			v1.Auth.Proxy.JWT = &V1JWTAuthConfig{
-				Header:        gc.Auth.Proxy.JWT.Header,
-				Algorithm:     gc.Auth.Proxy.JWT.Algorithm,
-				Issuer:        gc.Auth.Proxy.JWT.Issuer,
-				Audience:      gc.Auth.Proxy.JWT.Audience,
-				JWKSURL:       gc.Auth.Proxy.JWT.JWKSURL,
-				JWKSFile:      gc.Auth.Proxy.JWT.JWKSFile,
-				PublicKeyFile: gc.Auth.Proxy.JWT.PublicKeyFile,
+				Header:          gc.Auth.Proxy.JWT.Header,
+				IdentityHeaders: append([]string(nil), gc.Auth.Proxy.JWT.IdentityHeaders...),
+				Algorithm:       gc.Auth.Proxy.JWT.Algorithm,
+				Issuer:          gc.Auth.Proxy.JWT.Issuer,
+				Audience:        gc.Auth.Proxy.JWT.Audience,
+				JWKSURL:         gc.Auth.Proxy.JWT.JWKSURL,
+				JWKSFile:        gc.Auth.Proxy.JWT.JWKSFile,
+				PublicKeyFile:   gc.Auth.Proxy.JWT.PublicKeyFile,
 			}
 			if gc.Auth.Proxy.JWT.Claims != nil {
 				v1.Auth.Proxy.JWT.Claims = &V1JWTClaimsConfig{
@@ -4895,15 +5687,17 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 	}
 
 	// GitHub App config
-	if gc.GitHubApp.AppID != 0 {
+	if gc.GitHubApp.AppID != 0 || gc.GitHubApp.AppSlug != "" || len(gc.GitHubApp.CommandMentionAliases) > 0 {
 		v1.GitHubApp = &V1GitHubAppConfig{
-			AppID:           gc.GitHubApp.AppID,
-			PrivateKeyPath:  gc.GitHubApp.PrivateKeyPath,
-			PrivateKey:      gc.GitHubApp.PrivateKey,
-			WebhookSecret:   gc.GitHubApp.WebhookSecret,
-			APIBaseURL:      gc.GitHubApp.APIBaseURL,
-			WebhooksEnabled: gc.GitHubApp.WebhooksEnabled,
-			InstallationURL: gc.GitHubApp.InstallationURL,
+			AppID:                 gc.GitHubApp.AppID,
+			PrivateKeyPath:        gc.GitHubApp.PrivateKeyPath,
+			PrivateKey:            gc.GitHubApp.PrivateKey,
+			WebhookSecret:         gc.GitHubApp.WebhookSecret,
+			APIBaseURL:            gc.GitHubApp.APIBaseURL,
+			WebhooksEnabled:       gc.GitHubApp.WebhooksEnabled,
+			InstallationURL:       gc.GitHubApp.InstallationURL,
+			AppSlug:               gc.GitHubApp.AppSlug,
+			CommandMentionAliases: append([]string(nil), gc.GitHubApp.CommandMentionAliases...),
 		}
 	}
 
@@ -4913,6 +5707,30 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 			IntervalSeconds: gc.Scheduler.IntervalSeconds,
 			MaxConcurrency:  gc.Scheduler.MaxConcurrency,
 		}
+	}
+
+	// Reincarnate config
+	if !gc.Reincarnate.MoveBundle.IsZero() {
+		mb := gc.Reincarnate.MoveBundle
+		v1mb := &V1MoveBundleConfig{
+			WorkspaceMaxBytes:   mb.WorkspaceMaxBytes,
+			WorkspaceMaxEntries: mb.WorkspaceMaxEntries,
+			HomeMaxBytes:        mb.HomeMaxBytes,
+			HomeMaxEntries:      mb.HomeMaxEntries,
+			MaxDepth:            mb.MaxDepth,
+			MaxPathLen:          mb.MaxPathLen,
+			PartSize:            mb.PartSize,
+		}
+		if mb.ExportTimeout > 0 {
+			v1mb.ExportTimeout = mb.ExportTimeout.String()
+		}
+		if mb.ImportTimeout > 0 {
+			v1mb.ImportTimeout = mb.ImportTimeout.String()
+		}
+		if mb.PartStallTimeout > 0 {
+			v1mb.PartStallTimeout = mb.PartStallTimeout.String()
+		}
+		v1.Reincarnate = &V1ReincarnateConfig{MoveBundle: v1mb}
 	}
 
 	// OIDC Login config (external OIDC provider for web login)
@@ -5328,6 +6146,7 @@ func loadEffectiveSettings(projectPath string, withGlobalOverlay bool) (*Version
 	if o := globalOverlay; o != nil && withGlobalOverlay {
 		o.Apply(vs)
 	}
+	warnings = append(warnings, HarnessArgsIgnoredWarnings(vs.HarnessConfigs)...)
 	return vs, warnings, nil
 }
 
@@ -5436,6 +6255,18 @@ func LoadGlobalSettings() (*VersionedSettings, []string, error) {
 		return nil, nil, fmt.Errorf("resolving global settings directory: %w", err)
 	}
 	return loadGlobalSettingsOnly(globalDir)
+}
+
+// PlacementErrors returns a copy of the settings paths whose Kubernetes
+// placement is malformed or invalid in the Hub-stored runtimes and profiles
+// these settings were built from (SettingsOverlay.Apply): the findings
+// always belong to the same applied maps. Nil when there are none or no
+// overlay was applied.
+func (vs *VersionedSettings) PlacementErrors() []string {
+	if vs == nil {
+		return nil
+	}
+	return slices.Clone(vs.placementErrors)
 }
 
 // LoadGlobalSettingsWithOverlay is LoadGlobalSettings plus the
@@ -5666,20 +6497,12 @@ func UpdateVersionedSetting(dir string, key string, value string) error {
 // updateVersionedSettingLocked is UpdateVersionedSetting for a caller that
 // already holds the settings lock for dir.
 func updateVersionedSettingLocked(lock *SettingsLock, dir string, key string, value string) error {
-
 	settingsPath := GetSettingsPath(dir)
 	if filepath.Ext(settingsPath) == ".json" {
 		return updateVersionedSettingStruct(lock, dir, key, value)
 	}
 	edit, err := versionedSettingEditFor(key, value)
 	if err != nil {
-		return err
-	}
-	if edit.noop {
-		// hub_connections.* is accepted and left unchanged (see
-		// versionedSettingEditFor). Loading still runs the legacy-key
-		// migration and surfaces a malformed file, as before.
-		_, err := loadSingleFileVersioned(lock, dir)
 		return err
 	}
 	err = updateVersionedSettingYAML(lock, dir, settingsPath, edit)
@@ -5693,12 +6516,10 @@ func updateVersionedSettingLocked(lock *SettingsLock, dir string, key string, va
 
 // versionedSettingEdit is the v1 YAML edit that UpdateVersionedSetting makes
 // for one key: set path to value, or delete path when value is nil (an empty
-// string for an omitempty field). noop marks hub_connections.* keys, which
-// are accepted and left unchanged.
+// string for an omitempty field).
 type versionedSettingEdit struct {
 	path  []string
 	value *yamlv3.Node
-	noop  bool
 }
 
 // versionedSettingKey describes where a settable key lives in the v1 file.
@@ -5717,6 +6538,7 @@ var versionedSettingKeys = map[string]versionedSettingKey{
 	"default_harness_config":   {path: []string{"default_harness_config"}},
 	"workspace_path":           {path: []string{"workspace_path"}},
 	"image_registry":           {path: []string{"image_registry"}},
+	"image_tag":                {path: []string{"image_tag"}},
 	"cli.autohelp":             {path: []string{"cli", "autohelp"}, isBool: true},
 	"cli.mode":                 {path: []string{"cli", "mode"}},
 	"hub.enabled":              {path: []string{"hub", "enabled"}, isBool: true},
@@ -5741,12 +6563,6 @@ func versionedSettingEditFor(key, value string) (versionedSettingEdit, error) {
 	switch {
 	case projectkeys.IsProjectIDConfigKey(key) || projectkeys.IsHubProjectIDConfigKey(key):
 		k = versionedSettingKey{path: []string{"hub", "project_id"}}
-	case strings.HasPrefix(key, "hub_connections."):
-		// Not written in v1: accepted and left unchanged. "config set"
-		// rejects these keys itself (ValidateConfigSetKey). Keys with no
-		// place in a v1 file at all are rejected before this point
-		// (ValidateSettingWrite).
-		return versionedSettingEdit{noop: true}, nil
 	default:
 		var ok bool
 		if k, ok = versionedSettingKeys[key]; !ok {
@@ -6068,6 +6884,8 @@ func updateVersionedSettingStruct(lock *SettingsLock, dir string, key string, va
 		vs.WorkspacePath = value
 	case "image_registry":
 		vs.ImageRegistry = value
+	case "image_tag":
+		vs.ImageTag = value
 	case "cli.autohelp":
 		if vs.CLI == nil {
 			vs.CLI = &V1CLIConfig{}
@@ -6161,11 +6979,6 @@ func updateVersionedSettingStruct(lock *SettingsLock, dir string, key string, va
 		vs.Server.Auth.Username = value
 
 	default:
-		// hub_connections.* keys are left unchanged, as on the YAML path
-		// (versionedSettingEditFor).
-		if strings.HasPrefix(key, "hub_connections.") {
-			return nil
-		}
 		return fmt.Errorf("unknown or complex setting key: %s (manual edit recommended for registries)", key)
 	}
 
@@ -6193,6 +7006,8 @@ func GetVersionedSettingValue(vs *VersionedSettings, key string) (string, error)
 		return vs.WorkspacePath, nil
 	case "image_registry":
 		return vs.ImageRegistry, nil
+	case "image_tag":
+		return vs.ImageTag, nil
 	case "cli.autohelp":
 		if vs.CLI != nil && vs.CLI.AutoHelp != nil {
 			if *vs.CLI.AutoHelp {
@@ -6589,6 +7404,13 @@ func writeVersionedSettingsFile(lock *SettingsLock, dir, targetPath string, vs *
 	return writeSettingsFileAtomic(lock, targetPath, data)
 }
 
+// storageFieldMigrationWarning is the migration warning for a project
+// storage field that breaks a rule: the file is still converted, but
+// `scion config validate` and a server start refuse it until it is fixed.
+func storageFieldMigrationWarning(ve ValidationError) string {
+	return fmt.Sprintf("%s; fix it before starting the server (scion config validate reports it, and a hub refuses to start)", ve.Error())
+}
+
 // MigrateSettingsFile migrates a single legacy settings file in dir to versioned format.
 // If a server.yaml exists in the same directory, it is also merged into the settings
 // under the "server" key and backed up.
@@ -6731,11 +7553,17 @@ func migrateSettingsFileLocked(lock *SettingsLock, dir string, dryRun bool) (*Mi
 	if err != nil {
 		return nil, fmt.Errorf("validation error: %w", err)
 	}
-	if len(validationErrors) > 0 {
-		var errMsgs []string
-		for _, ve := range validationErrors {
-			errMsgs = append(errMsgs, ve.Error())
+	var errMsgs []string
+	for _, ve := range validationErrors {
+		if ve.StorageField {
+			// The file is converted anyway, so the operator has the file
+			// to fix; validation and server start still refuse it.
+			result.Warnings = append(result.Warnings, storageFieldMigrationWarning(ve))
+			continue
 		}
+		errMsgs = append(errMsgs, ve.Error())
+	}
+	if len(errMsgs) > 0 {
 		return nil, fmt.Errorf("migrated settings failed validation: %s", strings.Join(errMsgs, "; "))
 	}
 
@@ -6761,6 +7589,10 @@ func migrateSettingsFileLocked(lock *SettingsLock, dir string, dryRun bool) (*Mi
 			return nil, fmt.Errorf("validation error: %w", err)
 		}
 		for _, ve := range carriedErrors {
+			if ve.StorageField {
+				result.Warnings = append(result.Warnings, storageFieldMigrationWarning(ve))
+				continue
+			}
 			result.Warnings = append(result.Warnings,
 				fmt.Sprintf("kept setting does not match the v1 schema: %s", ve.Error()))
 		}
@@ -6883,6 +7715,9 @@ func loadServerConfigOnly(path string) (*GlobalConfig, error) {
 	if err := k.Unmarshal("", &gc); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal server config: %w", err)
 	}
+	// trustedProxies: [] is an explicit choice (trust no proxy), so the
+	// migrated settings.yaml keeps it (ConvertGlobalToV1ServerConfig).
+	gc.TrustedProxiesSet = k.Exists("trustedProxies")
 	return &gc, nil
 }
 

@@ -82,6 +82,9 @@ func TestCreateMessageEnumeration(t *testing.T) {
 
 		// createInboxMessage: agent → user inbox notification (e.g. WAITING_FOR_INPUT).
 		"notifications.go:createInboxMessage": "Phase 5 dual-write: agent→user inbox notification DM conversation",
+
+		// deliverCommandRunOutcome: approved command-run outcome response to asking agent.
+		"command_run_exec.go:deliverCommandRunOutcome": "Approved command-run outcome response stamped with request ConversationID (ptone/scion#9281)",
 	}
 
 	// -------------------------------------------------------------------
@@ -92,6 +95,12 @@ func TestCreateMessageEnumeration(t *testing.T) {
 		// Both broker paths also skip conversation resolution for broadcasts.
 		// No conversation ownership applies.
 		"handlers_agent_messaging.go:broadcastDirect": "Deferred pending group-conversation model; broadcast is one-to-many with no two-party key to derive",
+
+		// persistScheduledMessageEvent (ptone/scion#7881, Q5=a): scheduler
+		// system messages are timer/cron-originated system fires with no
+		// two-party chat conversation; ScheduledEventID records evt.ID for
+		// authority re-validation on re-drive.
+		"message_hold.go:persistScheduledMessageEvent": "Scheduled system messages are timer/cron-originated with no two-party conversation key",
 	}
 
 	// Build combined set for lookup.

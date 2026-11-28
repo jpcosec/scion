@@ -274,6 +274,80 @@ func TestAcceptanceDeadlineWaiter(t *testing.T) {
 	if l.Str("outcome") != txdiag.OutcomeDeadline || l.Int("wait_ms") < 2000 || l.Str("op") != "txdiag_test.deadlineWaiter" {
 		t.Errorf("lock_wait line: %+v", l.Attrs)
 	}
+	if !strings.Contains(l.Str("holder_open_site"), "txdiag_test.TestAcceptanceDeadlineWaiter") {
+		t.Errorf("holder_open_site = %q, want it to name TestAcceptanceDeadlineWaiter", l.Str("holder_open_site"))
+	}
+}
+
+// sharedStoreOp simulates a store query/operation invoked by multiple callers.
+//
+//go:noinline
+func sharedStoreOp(ctx context.Context, c *ent.Client) (*ent.Tx, error) {
+	tx, err := c.Tx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := newSetting(ctx, tx.Client(), "shared"); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
+// callerHoldingOneSecond invokes sharedStoreOp on behalf of a specific caller.
+//
+//go:noinline
+func callerHoldingOneSecond(ctx context.Context, c *ent.Client) (*ent.Tx, error) {
+	return sharedStoreOp(ctx, c)
+}
+
+// TestAcceptanceOneSecondHolderLogsCallerOnLockWait verifies ptone/scion#7593:
+// when a shared operation holds the lock for ~1 s (at or above the 1 s
+// lock-wait threshold, below the 2 s long-hold threshold so no db_tx_long_hold
+// line fires), the db_lock_wait line itself names both the holding operation
+// and the caller that invoked it.
+func TestAcceptanceOneSecondHolderLogsCallerOnLockWait(t *testing.T) {
+	e := openEnv(t, nil)
+	ctx := context.Background()
+	base := e.db.Stats().WaitCount
+
+	holder, err := callerHoldingOneSecond(ctx, e.client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := make(chan error, 1)
+	go func() { res <- waitWriterTx(ctx, e.client) }()
+	e.waitForWaiters(t, base+1)
+
+	// 1.1 s crosses LockWaitWarnThreshold (1 s) without crossing
+	// HoldWarnThreshold (2 s).
+	e.clk.Advance(1100 * time.Millisecond)
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	e.flush(t)
+
+	if holds := e.h.Lines(txdiag.MsgHold); len(holds) != 0 {
+		t.Fatalf("expected 0 hold lines below 2s threshold, got %d: %+v", len(holds), holds)
+	}
+	waits := e.h.Lines(txdiag.MsgLockWait)
+	if len(waits) != 1 {
+		t.Fatalf("got %d lock_wait lines, want 1: %+v", len(waits), waits)
+	}
+	l := waits[0]
+	if got := l.Str("top_holder_op"); got != "txdiag_test.sharedStoreOp" {
+		t.Errorf("top_holder_op = %q, want txdiag_test.sharedStoreOp", got)
+	}
+	site := l.Str("top_holder_site")
+	if !strings.HasPrefix(site, "txdiag_test.sharedStoreOp acceptance_sqlite_test.go:") {
+		t.Errorf("top_holder_site = %q, want prefix txdiag_test.sharedStoreOp", site)
+	}
+	if !strings.Contains(site, "<- txdiag_test.callerHoldingOneSecond") {
+		t.Errorf("top_holder_site = %q, want caller txdiag_test.callerHoldingOneSecond", site)
+	}
 }
 
 // updateViaHooks makes a non-transactional ent mutation, which runs through
@@ -320,27 +394,109 @@ func TestNonTxMutationIsNamedByItsCaller(t *testing.T) {
 	}
 }
 
+// realClockSmokeOp is the op of realClockSmokeTx's transaction: the hold
+// line's stable marker, so the smoke test judges only its own transaction.
+const realClockSmokeOp = "txdiag_test.realClockSmokeTx"
+
+// realClockSmokeTx holds a write transaction for d of real time.
+func realClockSmokeTx(ctx context.Context, e *env, d time.Duration) error {
+	tx, err := e.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	// A no-op after a successful Commit: database/sql returns ErrTxDone
+	// without reaching the driver, so no second hold line is recorded.
+	defer func() { _ = tx.Rollback() }()
+	if _, err := newSetting(ctx, tx.Client(), "smoke"); err != nil {
+		return err
+	}
+	time.Sleep(d)
+	return tx.Commit()
+}
+
+// ownHoldLine returns the single hold line whose op is op, or an error when
+// there is not exactly one or it held for less than minMs. Lines from other
+// transactions are ignored: on a slow runner the fixture's own setup
+// transaction (openEnv's migration, hundreds of statements) can cross the
+// threshold too (ptone/scion#6906), and it must neither fail the test nor
+// stand in for the line under test.
+func ownHoldLine(lines []txdiag.LogLine, op string, minMs int64) (txdiag.LogLine, error) {
+	var own []txdiag.LogLine
+	for _, l := range lines {
+		if l.Str("op") == op {
+			own = append(own, l)
+		}
+	}
+	if len(own) != 1 {
+		return txdiag.LogLine{}, fmt.Errorf("got %d hold lines with op %q among %+v, want exactly one", len(own), op, lines)
+	}
+	if got := own[0].Int("hold_ms"); got < minMs {
+		return txdiag.LogLine{}, fmt.Errorf("hold line %+v has hold_ms %d, want >= %d", own[0], got, minMs)
+	}
+	return own[0], nil
+}
+
+// TestRealClockSmoke runs the hold detector on the real clock (Now nil): a
+// transaction held for 300 ms of real time against a 200 ms threshold must
+// produce one hold line for that transaction.
 func TestRealClockSmoke(t *testing.T) {
 	e := openEnv(t, func(c *txdiag.Config) {
 		c.Now = nil
 		c.HoldWarnThreshold = 200 * time.Millisecond
 	})
-	ctx := context.Background()
-	tx, err := e.client.Tx(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newSetting(ctx, tx.Client(), "smoke"); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(300 * time.Millisecond)
-	if err := tx.Commit(); err != nil {
+	if err := realClockSmokeTx(context.Background(), e, 300*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 	e.flush(t)
-	lines := e.h.Lines(txdiag.MsgHold)
-	if len(lines) != 1 || lines[0].Int("hold_ms") < 300 {
-		t.Fatalf("got %+v, want one hold line with hold_ms >= 300", lines)
+	l, err := ownHoldLine(e.h.Lines(txdiag.MsgHold), realClockSmokeOp, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Str("kind") != txdiag.KindTx || l.Str("outcome") != txdiag.OutcomeCommit {
+		t.Errorf("hold line %+v, want kind %q and outcome %q", l, txdiag.KindTx, txdiag.OutcomeCommit)
+	}
+}
+
+// TestRealClockSmokeFailsWithoutTheHold is the negative control for
+// TestRealClockSmoke, on the same real-clock path: when the transaction's
+// hold is not reported (the threshold is above it), the check must fail,
+// even though other hold lines may be present.
+func TestRealClockSmokeFailsWithoutTheHold(t *testing.T) {
+	e := openEnv(t, func(c *txdiag.Config) {
+		c.Now = nil
+		c.HoldWarnThreshold = time.Hour
+	})
+	if err := realClockSmokeTx(context.Background(), e, 300*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	e.flush(t)
+	if l, err := ownHoldLine(e.h.Lines(txdiag.MsgHold), realClockSmokeOp, 300); err == nil {
+		t.Fatalf("ownHoldLine accepted %+v although the hold was not reported", l)
+	}
+}
+
+// TestOwnHoldLineIgnoresOtherTransactions pins the #6906 case without a
+// clock: a long setup-transaction line alone must not satisfy the check,
+// and next to the line under test it must not break it.
+func TestOwnHoldLineIgnoresOtherTransactions(t *testing.T) {
+	line := func(op string, holdMs int64) txdiag.LogLine {
+		return txdiag.LogLine{Msg: txdiag.MsgHold, Attrs: map[string]slog.Value{
+			"op": slog.StringValue(op), "hold_ms": slog.Int64Value(holdMs), "stmts": slog.Int64Value(310),
+		}}
+	}
+	setup := line("entc.AutoMigrate", 394)
+	own := line(realClockSmokeOp, 374)
+	if _, err := ownHoldLine([]txdiag.LogLine{setup}, realClockSmokeOp, 300); err == nil {
+		t.Error("the fixture's setup line alone satisfied the check")
+	}
+	if l, err := ownHoldLine([]txdiag.LogLine{setup, own}, realClockSmokeOp, 300); err != nil || l.Int("hold_ms") != 374 {
+		t.Errorf("setup plus own line: got %+v, %v; want the own line", l, err)
+	}
+	if _, err := ownHoldLine([]txdiag.LogLine{line(realClockSmokeOp, 120)}, realClockSmokeOp, 300); err == nil {
+		t.Error("a short own hold satisfied the check")
+	}
+	if _, err := ownHoldLine([]txdiag.LogLine{own, own}, realClockSmokeOp, 300); err == nil {
+		t.Error("two own lines satisfied the check")
 	}
 }
 

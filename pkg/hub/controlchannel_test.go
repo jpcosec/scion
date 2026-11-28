@@ -20,7 +20,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -288,4 +292,411 @@ func TestPTYCloseCode_InputOverflowPassesThrough(t *testing.T) {
 	err := f.waitDone(t)
 	var sce *StreamClosedError
 	require.True(t, errors.As(err, &sce))
+}
+
+// --- Reconnect ordering (ptone/scion#5869) ---
+
+// upgradeResult is what one HandleUpgrade call returned.
+type upgradeResult struct {
+	sessionID string
+	err       error
+}
+
+// upgradeServer serves HandleUpgrade for brokerID on a loopback server and
+// reports each upgrade's result on the returned channel.
+func upgradeServer(t *testing.T, m *ControlChannelManager, brokerID string) (string, <-chan upgradeResult) {
+	t.Helper()
+	results := make(chan upgradeResult, 4)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sessionID, err := m.HandleUpgrade(w, r, brokerID)
+		results <- upgradeResult{sessionID: sessionID, err: err}
+	}))
+	t.Cleanup(ts.Close)
+	return "ws" + strings.TrimPrefix(ts.URL, "http"), results
+}
+
+// dialBroker dials url as a broker and returns its side of the socket.
+func dialBroker(t *testing.T, url string) *websocket.Conn {
+	t.Helper()
+	c, _, err := websocket.DefaultDialer.Dial(url, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	// The deadline only keeps a broken build from hanging; no assertion
+	// depends on it.
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(time.Minute)))
+	return c
+}
+
+// readEnvelope reads the next frame on c and returns its type and bytes.
+func readEnvelope(t *testing.T, c *websocket.Conn) (string, []byte) {
+	t.Helper()
+	_, data, err := c.ReadMessage()
+	require.NoError(t, err)
+	env, err := wsprotocol.ParseEnvelope(data)
+	require.NoError(t, err)
+	return env.Type, data
+}
+
+// requireConnectedFirst asserts that c's first frame is the connected
+// message for sessionID, which is the broker's handshake rule
+// (runtimebroker ControlChannelClient.waitForConnected).
+func requireConnectedFirst(t *testing.T, c *websocket.Conn, sessionID string) {
+	t.Helper()
+	typ, data := readEnvelope(t, c)
+	require.Equal(t, wsprotocol.TypeConnected, typ, "the first frame of a session must be connected, got %s", data)
+	var connected wsprotocol.ConnectedMessage
+	require.NoError(t, json.Unmarshal(data, &connected))
+	require.Equal(t, sessionID, connected.SessionID)
+}
+
+// connectBroker dials url, waits for HandleUpgrade to return and checks the
+// handshake. It returns the broker's socket and the session id.
+func connectBroker(t *testing.T, url string, results <-chan upgradeResult) (*websocket.Conn, string) {
+	t.Helper()
+	c := dialBroker(t, url)
+	res := <-results
+	require.NoError(t, res.err)
+	requireConnectedFirst(t, c, res.sessionID)
+	return c, res.sessionID
+}
+
+// A by-ID writer that resolves the new connection the moment it is
+// published (here OpenStream, standing in for any of them: a PTY open, a
+// tunneled request, a stale per-stream write) can only write after the
+// connected message. Otherwise the broker's handshake fails and the broker
+// is marked offline.
+func TestHandleUpgrade_ConnectedIsFirstFrame(t *testing.T) {
+	const brokerID = "order-broker"
+	m := NewControlChannelManager(DefaultControlChannelConfig(), slog.Default())
+	t.Cleanup(m.Shutdown)
+	// Hooks are installed before the server starts and armed through an
+	// atomic, so the handler goroutines read them race-free.
+	var armed atomic.Bool
+	var hookStream *StreamProxy
+	var hookErr error
+	m.afterPublish = func(id string) {
+		if armed.CompareAndSwap(true, false) {
+			hookStream, hookErr = m.OpenStream(context.Background(), id, wsprotocol.StreamTypePTY, "agent", "project", 80, 24)
+		}
+	}
+	url, results := upgradeServer(t, m, brokerID)
+	_, sessA := connectBroker(t, url, results)
+
+	armed.Store(true)
+	b := dialBroker(t, url)
+	res := <-results
+	require.NoError(t, res.err)
+	require.NotEqual(t, sessA, res.sessionID)
+	require.NoError(t, hookErr)
+	require.NotNil(t, hookStream)
+
+	requireConnectedFirst(t, b, res.sessionID)
+	typ, data := readEnvelope(t, b)
+	require.Equal(t, wsprotocol.TypeStreamOpen, typ)
+	var open wsprotocol.StreamOpenMessage
+	require.NoError(t, json.Unmarshal(data, &open))
+	require.Equal(t, hookStream.streamID, open.StreamID)
+}
+
+// Shutdown can run after the connected message was written and before the
+// connection is published. The re-check under the lock must then close
+// the new socket and publish nothing, and the registered connection is
+// left as it was (Shutdown itself would close it; here only the closed
+// flag is set, so that the old entry can be checked).
+func TestHandleUpgrade_ShutdownAfterConnectedWrite(t *testing.T) {
+	const brokerID = "shutdown-broker"
+	m := NewControlChannelManager(DefaultControlChannelConfig(), slog.Default())
+	t.Cleanup(m.Shutdown)
+	var armed atomic.Bool
+	m.beforePublish = func() {
+		if armed.CompareAndSwap(true, false) {
+			m.mu.Lock()
+			m.closed = true
+			m.mu.Unlock()
+		}
+	}
+	url, results := upgradeServer(t, m, brokerID)
+	_, sessA := connectBroker(t, url, results)
+	a := m.GetConnection(brokerID)
+	require.NotNil(t, a)
+
+	armed.Store(true)
+	b := dialBroker(t, url)
+	res := <-results
+	require.ErrorIs(t, res.err, errControlChannelClosed)
+	assert.Empty(t, res.sessionID)
+
+	require.Same(t, a, m.GetConnection(brokerID), "nothing may be published after shutdown")
+	require.Equal(t, sessA, m.GetConnection(brokerID).GetSessionID())
+	require.NoError(t, a.ctx.Err(), "the registered connection must not be closed")
+
+	// B got connected (it was written before the shutdown), then the hub
+	// closed the socket.
+	_, data, err := b.ReadMessage()
+	require.NoError(t, err)
+	env, err := wsprotocol.ParseEnvelope(data)
+	require.NoError(t, err)
+	require.Equal(t, wsprotocol.TypeConnected, env.Type)
+	_, msg, err := b.ReadMessage()
+	require.Error(t, err, "the hub must close the refused connection, got message %q", msg)
+}
+
+// A failed connected write publishes nothing: the broker's registered
+// connection stays in place and is not closed. (Displacing it would also
+// report the broker disconnected for a handshake that never completed; the
+// require.Same below is the check.)
+func TestHandleUpgrade_FailedConnectedWriteKeepsOldConnection(t *testing.T) {
+	const brokerID = "failed-write-broker"
+	m := NewControlChannelManager(DefaultControlChannelConfig(), slog.Default())
+	t.Cleanup(m.Shutdown)
+	var armed atomic.Bool
+	m.beforeConnectedWrite = func(c *wsprotocol.Connection) {
+		if armed.CompareAndSwap(true, false) {
+			// A closed connection fails WriteJSON at once.
+			_ = c.Close()
+		}
+	}
+	url, results := upgradeServer(t, m, brokerID)
+	_, sessA := connectBroker(t, url, results)
+	a := m.GetConnection(brokerID)
+	require.NotNil(t, a)
+
+	armed.Store(true)
+	_ = dialBroker(t, url)
+	res := <-results
+	require.Error(t, res.err)
+	assert.Empty(t, res.sessionID)
+
+	require.Same(t, a, m.GetConnection(brokerID), "a failed handshake must not displace the registered connection")
+	require.Equal(t, sessA, a.GetSessionID())
+	require.NoError(t, a.ctx.Err(), "the registered connection must not be closed")
+}
+
+// After a reconnect, the per-stream operations of a stream opened on the
+// old connection go to that connection (and fail, since it is closed),
+// never to the new session: nothing stale reaches the new session.
+func TestBrokerPTYUpstream_ReplacedConnectionSendsNothingToNewSession(t *testing.T) {
+	const brokerID = "replaced-broker"
+	m := NewControlChannelManager(DefaultControlChannelConfig(), slog.Default())
+	t.Cleanup(m.Shutdown)
+	url, results := upgradeServer(t, m, brokerID)
+	a, _ := connectBroker(t, url, results)
+
+	up := &brokerPTYUpstream{cc: m, brokerID: brokerID, agentSlug: "agent", projectID: "project"}
+	require.NoError(t, up.Open(context.Background(), 80, 24))
+	typ, _ := readEnvelope(t, a)
+	require.Equal(t, wsprotocol.TypeStreamOpen, typ)
+
+	// Reconnect. HandleUpgrade for B has returned, so B is published.
+	b, sessB := connectBroker(t, url, results)
+	require.Equal(t, sessB, m.GetConnection(brokerID).GetSessionID())
+
+	// The old connection was closed by the replacement, and with it the
+	// stream.
+	_, err := up.Read(context.Background())
+	var sce *StreamClosedError
+	require.ErrorAs(t, err, &sce)
+	require.Equal(t, wsprotocol.ClosePTYUpstreamUnavailable, sce.Code)
+	require.Equal(t, wsprotocol.CloseReasonBrokerDisconnected, sce.Reason)
+
+	require.Error(t, up.Resize(100, 30), "a resize goes to the closed owner")
+	var bwe *ptyBrokerWriteError
+	require.ErrorAs(t, up.Write([]byte("input")), &bwe, "input goes to the closed owner")
+	up.Close()
+
+	// The next frame B sees after connected is the sentinel, not a stale
+	// stream, stream_resize or stream_close for the old stream.
+	sentinel, err := m.OpenStream(context.Background(), brokerID, wsprotocol.StreamTypePTY, "agent", "project", 80, 24)
+	require.NoError(t, err)
+	typ, data := readEnvelope(t, b)
+	require.Equal(t, wsprotocol.TypeStreamOpen, typ, "stale frame reached the new session: %s", data)
+	var open wsprotocol.StreamOpenMessage
+	require.NoError(t, json.Unmarshal(data, &open))
+	require.Equal(t, sentinel.streamID, open.StreamID)
+}
+
+// A stream with no owning connection (built with NewStreamProxy) fails its
+// writes and closes quietly instead of panicking.
+func TestBrokerPTYUpstream_NoOwner(t *testing.T) {
+	up := &brokerPTYUpstream{brokerID: "no-owner", stream: NewStreamProxy("s", wsprotocol.StreamTypePTY, "a")}
+	var bwe *ptyBrokerWriteError
+	require.ErrorAs(t, up.Write([]byte("x")), &bwe)
+	require.ErrorIs(t, up.Write([]byte("x")), errPTYStreamNoOwner)
+	require.ErrorIs(t, up.Resize(80, 24), errPTYStreamNoOwner)
+	require.NotPanics(t, up.Close)
+}
+
+// --- Replacement lock release and concurrent stream open (ptone/scion#5873) ---
+
+// A replacement whose old-session close blocks must not hold the manager lock:
+// other manager operations complete immediately and the new session is already
+// published while the old session's socket close is still in flight.
+func TestHandleUpgrade_ReplacementDoesNotHoldLockDuringClose(t *testing.T) {
+	const brokerID = "slow-close-broker"
+	m := NewControlChannelManager(DefaultControlChannelConfig(), slog.Default())
+	t.Cleanup(m.Shutdown)
+	url, results := upgradeServer(t, m, brokerID)
+
+	_, sessA := connectBroker(t, url, results)
+	a := m.GetConnection(brokerID)
+	require.NotNil(t, a)
+	require.Equal(t, sessA, a.GetSessionID())
+
+	inClose := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var closeOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseClose) }) }
+	a.beforeConnClose = func() {
+		closeOnce.Do(func() {
+			close(inClose)
+			<-releaseClose
+		})
+	}
+	defer release()
+
+	// Reconnect broker B; its HandleUpgrade will replace A and block in A.Close().
+	b := dialBroker(t, url)
+
+	select {
+	case <-inClose:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for replacement to enter old session Close")
+	}
+
+	// While A.Close() is blocked, manager lock operations must not stall and
+	// the new session must already be published.
+	checkDone := make(chan *BrokerConnection, 1)
+	go func() {
+		_ = m.IsConnected("other-broker")
+		_ = m.ListConnectedBrokers()
+		checkDone <- m.GetConnection(brokerID)
+	}()
+
+	select {
+	case cur := <-checkDone:
+		require.NotNil(t, cur, "new session should be published while old session closes")
+		require.NotSame(t, a, cur, "published connection should be the replacement, not the closing session")
+		require.NotEqual(t, sessA, cur.GetSessionID())
+	case <-time.After(2 * time.Second):
+		t.Fatal("ControlChannelManager lock was held while closing replaced session")
+	}
+
+	// Unblock A.Close() and verify B finishes its handshake cleanly.
+	release()
+
+	var res upgradeResult
+	select {
+	case res = <-results:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for replacement HandleUpgrade to return")
+	}
+	require.NoError(t, res.err)
+	require.NotEqual(t, sessA, res.sessionID)
+	requireConnectedFirst(t, b, res.sessionID)
+}
+
+// A stream opened on an old session concurrently with Close() — specifically
+// after Close() has drained streams and released streamsMu, before conn.Close()
+// completes — must be refused rather than registered and left unclosed.
+func TestBrokerConnection_OpenStreamConcurrentWithClose(t *testing.T) {
+	hubSide, _ := lifecycleWebSocketPair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	hc := &BrokerConnection{
+		brokerID:        "race-stream-broker",
+		sessionID:       "sess-a",
+		conn:            wsprotocol.NewConnection(hubSide, wsprotocol.ConnectionConfig{WriteWait: 5 * time.Second}),
+		log:             slog.Default(),
+		pendingRequests: make(map[string]chan *wsprotocol.ResponseEnvelope),
+		streams:         make(map[string]*StreamProxy),
+		ctx:             ctx,
+		cancel:          cancel,
+	}
+
+	afterDrain := make(chan struct{})
+	releaseConnClose := make(chan struct{})
+	hc.beforeConnClose = func() {
+		close(afterDrain)
+		<-releaseConnClose
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		hc.Close()
+	}()
+
+	select {
+	case <-afterDrain:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Close to drain streams")
+	}
+
+	// Attempt to open a stream on the closing session inside the race window.
+	stream, err := hc.OpenStream(context.Background(), wsprotocol.StreamTypePTY, "agent", "project", 80, 24)
+	close(releaseConnClose)
+
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Close to finish")
+	}
+
+	require.ErrorIs(t, err, errBrokerConnectionLost, "OpenStream after Close began must fail")
+	require.Nil(t, stream)
+}
+
+// Stress concurrent OpenStream and Close calls (intended for -race): every
+// stream open either fails or produces a StreamProxy that receives 4503.
+func TestBrokerConnection_OpenStreamCloseRace(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		hubSide, _ := lifecycleWebSocketPair(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		hc := &BrokerConnection{
+			brokerID:        "race-broker",
+			sessionID:       "sess",
+			conn:            wsprotocol.NewConnection(hubSide, wsprotocol.ConnectionConfig{WriteWait: 5 * time.Second}),
+			log:             slog.Default(),
+			pendingRequests: make(map[string]chan *wsprotocol.ResponseEnvelope),
+			streams:         make(map[string]*StreamProxy),
+			ctx:             ctx,
+			cancel:          cancel,
+		}
+
+		const openers = 4
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		streams := make(chan *StreamProxy, openers)
+
+		for j := 0; j < openers; j++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				st, err := hc.OpenStream(context.Background(), wsprotocol.StreamTypePTY, "agent", "project", 80, 24)
+				if err == nil && st != nil {
+					streams <- st
+				}
+			}()
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			hc.Close()
+		}()
+
+		close(start)
+		wg.Wait()
+		close(streams)
+
+		for st := range streams {
+			readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, readErr := st.Read(readCtx)
+			readCancel()
+			var sce *StreamClosedError
+			require.ErrorAs(t, readErr, &sce, "stream opened concurrently with Close must receive 4503")
+			require.Equal(t, wsprotocol.ClosePTYUpstreamUnavailable, sce.Code)
+		}
+	}
 }

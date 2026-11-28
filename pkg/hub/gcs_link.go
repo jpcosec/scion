@@ -67,14 +67,6 @@ const (
 	gcsErrCodeTooLarge    = "too_large"
 	gcsErrCodeUpstream    = "upstream_error"
 	gcsObjectNotFoundBody = "Object not found"
-
-	// gcsLinksExperiment is the registered experiment (pkg/experiments) that
-	// gates both the web linkifier (LayerWeb) and this endpoint (LayerServer;
-	// ptone/scion#2545). The hub decides hub behaviour
-	// (docs-site/src/content/docs/reference/experiments.md): this constant
-	// is what handleGCSObject's step 1 actually checks, and the web gate
-	// only mirrors it.
-	gcsLinksExperiment = "web.gcs_links"
 )
 
 // gcsBucketPattern and gcsObjectPattern mirror the web client's
@@ -376,7 +368,9 @@ func (s *Server) resolveSenderAgent(ctx context.Context, msg *store.Message) *st
 // an account whose email no longer matches the assignment answer
 // GCSLinkReasonNoSA; an unverified account or a hub-scoped account without
 // the enforce check mode answer GCSLinkReasonSANotAdmissible; a store error
-// answers GCSLinkReasonSALookupFailed. The caller answers every one of them
+// answers GCSLinkReasonSALookupFailed. A natively assigned Cloud Run agent
+// (agentCloudRunNativelyAssigned) answers GCSLinkReasonNativeIdentity: the
+// hub mints nothing with its account. The caller answers every one of them
 // with the same not-found response.
 func (s *Server) resolveCurrentSA(ctx context.Context, agent *store.Agent) (*store.GCPServiceAccount, GCSLinkFetchReason) {
 	if agent.AppliedConfig == nil || agent.AppliedConfig.GCPIdentity == nil {
@@ -385,6 +379,15 @@ func (s *Server) resolveCurrentSA(ctx context.Context, agent *store.Agent) (*sto
 	gcpID := agent.AppliedConfig.GCPIdentity
 	if gcpID.MetadataMode != store.GCPMetadataModeAssign || gcpID.ServiceAccountID == "" || gcpID.ServiceAccountEmail == "" {
 		return nil, GCSLinkReasonNoSA
+	}
+	native, err := s.agentCloudRunNativelyAssigned(ctx, agent)
+	if err != nil {
+		slog.WarnContext(ctx, "gcs link: checking the agent's Cloud Run identity failed",
+			"agent_id", agent.ID, "error", err)
+		return nil, GCSLinkReasonSALookupFailed
+	}
+	if native {
+		return nil, GCSLinkReasonNativeIdentity
 	}
 	sa, err := s.admissibleGCPServiceAccount(ctx, gcpID, agent.ProjectID, agent.RuntimeBrokerID)
 	switch {
@@ -586,11 +589,9 @@ func (s *Server) handleGCSObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Step 1: feature availability. Both the registered experiment and a
-	// configured token generator are required; either missing denies with
-	// the same uniform not-available response, so a caller cannot tell which
-	// one is off.
-	if !s.experimentEnabled(gcsLinksExperiment) || s.gcpTokenGenerator == nil {
+	// Step 1: feature availability. A configured token generator is required;
+	// if missing, deny with the uniform not-available response.
+	if s.gcpTokenGenerator == nil {
 		deny(GCSLinkReasonFeatureOff, http.StatusNotFound)
 		return
 	}

@@ -207,6 +207,136 @@ func TestCreateConversation_GroupMessageReachesThreadHistory(t *testing.T) {
 		"AC-6: a web post to the same thread must persist with the same conversation_id as the CLI-created group")
 }
 
+// TestCreateThread_AgentOutboundConvRefAcceptsTopicID covers ptone/scion#8178:
+// POST /api/v1/chat/spaces/{projectId}/threads returns the webchat topic ID
+// (which differs from the linked conversations.id row CreateTopic mints), and
+// an agent posting via outbound conversation_ref = "conv:<topicId>" must
+// resolve to that topic's linked conversation and deliver to the thread.
+func TestCreateThread_AgentOutboundConvRefAcceptsTopicID(t *testing.T) {
+	srv, s, wcs, _ := setupGroupConvTopicTest(t)
+	ctx := context.Background()
+	project, agent, _ := setupConvTestData(t, s)
+	grantAgentProjectAccess(t, s, agent.ID, project.ID)
+
+	createRec := doRequest(t, srv, http.MethodPost, "/api/v1/chat/spaces/"+project.ID+"/threads",
+		map[string]string{"name": "qa-topic-conv-id"})
+	require.Equal(t, http.StatusCreated, createRec.Code, "body: %s", createRec.Body.String())
+
+	var createdTopic WebChatTopic
+	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &createdTopic))
+	require.NotEmpty(t, createdTopic.ID)
+
+	linkedConvID, err := wcs.GetTopicConversationIDInProject(ctx, project.ID, createdTopic.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, linkedConvID)
+	require.NotEqual(t, createdTopic.ID, linkedConvID,
+		"precondition: threads API returns the topic ID, distinct from the linked conversation ID")
+
+	// Agent posts to the newly created topic using conv:<topicId>.
+	sendRR := postConvRefNoRecipient(t, srv, project.ID, agent.ID, "hi via topic conv ref", "conv:"+createdTopic.ID)
+	require.Equal(t, http.StatusOK, sendRR.Code, "body: %s", sendRR.Body.String())
+
+	var sendResp map[string]interface{}
+	require.NoError(t, json.Unmarshal(sendRR.Body.Bytes(), &sendResp))
+	msgID, _ := sendResp["message_id"].(string)
+	require.NotEmpty(t, msgID, "expected message_id in outbound-message response")
+	require.Equal(t, linkedConvID, sendResp["conversation_id"],
+		"outbound response should report the resolved linked conversation ID")
+
+	stored, err := s.GetMessage(ctx, msgID)
+	require.NoError(t, err)
+	require.Equal(t, createdTopic.ID, stored.ThreadID)
+	require.Equal(t, "web", stored.Channel)
+	require.Equal(t, linkedConvID, stored.ConversationID)
+
+	// Verify the message appears in thread history both before and after the read switch.
+	offRec := doRequest(t, srv, http.MethodGet, "/api/v1/chat/conversations/"+createdTopic.ID+"/messages", nil)
+	require.Equal(t, http.StatusOK, offRec.Code, "body: %s", offRec.Body.String())
+	var offHist chatHistoryResponse
+	require.NoError(t, json.Unmarshal(offRec.Body.Bytes(), &offHist))
+	require.True(t, chatHistoryContains(offHist.Messages, "hi via topic conv ref"))
+
+	enableReadSwitch(t, srv)
+	onRec := doRequest(t, srv, http.MethodGet, "/api/v1/chat/conversations/"+createdTopic.ID+"/messages", nil)
+	require.Equal(t, http.StatusOK, onRec.Code, "body: %s", onRec.Body.String())
+	var onHist chatHistoryResponse
+	require.NoError(t, json.Unmarshal(onRec.Body.Bytes(), &onHist))
+	require.True(t, chatHistoryContains(onHist.Messages, "hi via topic conv ref"))
+}
+
+// TestCreateThread_AgentOutboundConvRefTopicID_EdgeCases verifies that
+// resolving conv:<topicId> enforces soft-delete, project isolation (with
+// collapsed error parity per DEF-142 AC-3), and 500 propagation on store
+// lookup faults.
+func TestCreateThread_AgentOutboundConvRefTopicID_EdgeCases(t *testing.T) {
+	t.Run("deleted topic rejected", func(t *testing.T) {
+		srv, s, wcs, _ := setupGroupConvTopicTest(t)
+		ctx := context.Background()
+		project, agent, _ := setupConvTestData(t, s)
+		grantAgentProjectAccess(t, s, agent.ID, project.ID)
+
+		// Keep a second topic so DeleteTopic's last-thread guard permits deletion.
+		keepRec := doRequest(t, srv, http.MethodPost, "/api/v1/chat/spaces/"+project.ID+"/threads",
+			map[string]string{"name": "keep-topic"})
+		require.Equal(t, http.StatusCreated, keepRec.Code)
+
+		delRec := doRequest(t, srv, http.MethodPost, "/api/v1/chat/spaces/"+project.ID+"/threads",
+			map[string]string{"name": "deleted-topic"})
+		require.Equal(t, http.StatusCreated, delRec.Code)
+		var delTopic WebChatTopic
+		require.NoError(t, json.Unmarshal(delRec.Body.Bytes(), &delTopic))
+
+		require.NoError(t, wcs.DeleteTopic(ctx, delTopic.ID))
+
+		rr := postConvRefNoRecipient(t, srv, project.ID, agent.ID, "post to deleted", "conv:"+delTopic.ID)
+		require.Equal(t, http.StatusBadRequest, rr.Code, "body: %s", rr.Body.String())
+		require.Contains(t, rr.Body.String(), "could not be resolved")
+	})
+
+	t.Run("foreign project topic rejected with collapsed body", func(t *testing.T) {
+		srv, s, _, _ := setupGroupConvTopicTest(t)
+		ctx := context.Background()
+		project, agent, _ := setupConvTestData(t, s)
+		grantAgentProjectAccess(t, s, agent.ID, project.ID)
+
+		foreignProj := &store.Project{ID: api.NewUUID(), Name: "foreign-proj", Slug: "foreign-proj"}
+		require.NoError(t, s.CreateProject(ctx, foreignProj))
+
+		foreignRec := doRequest(t, srv, http.MethodPost, "/api/v1/chat/spaces/"+foreignProj.ID+"/threads",
+			map[string]string{"name": "foreign-topic"})
+		require.Equal(t, http.StatusCreated, foreignRec.Code)
+		var foreignTopic WebChatTopic
+		require.NoError(t, json.Unmarshal(foreignRec.Body.Bytes(), &foreignTopic))
+
+		nonexistentRR := postConvRefNoRecipient(t, srv, project.ID, agent.ID, "probe missing", "conv:"+api.NewUUID())
+		require.Equal(t, http.StatusBadRequest, nonexistentRR.Code)
+
+		foreignRR := postConvRefNoRecipient(t, srv, project.ID, agent.ID, "probe foreign", "conv:"+foreignTopic.ID)
+		require.Equal(t, http.StatusBadRequest, foreignRR.Code)
+		require.Equal(t, nonexistentRR.Body.String(), foreignRR.Body.String(),
+			"foreign topic lookup must collapse to byte-identical not-found response")
+	})
+
+	t.Run("topic lookup fault returns 500 without leaking error detail", func(t *testing.T) {
+		srv, s, wcs, _ := setupGroupConvTopicTest(t)
+		project, agent, _ := setupConvTestData(t, s)
+		grantAgentProjectAccess(t, s, agent.ID, project.ID)
+		srv.SetWebChatStore(convRefTopicLookupFaultStore{WebChatStore: wcs})
+
+		rr := postConvRefNoRecipient(t, srv, project.ID, agent.ID, "lookup fault", "conv:"+api.NewUUID())
+		require.Equal(t, http.StatusInternalServerError, rr.Code, "body: %s", rr.Body.String())
+		require.NotContains(t, rr.Body.String(), "secret-detail")
+	})
+}
+
+type convRefTopicLookupFaultStore struct {
+	WebChatStore
+}
+
+func (convRefTopicLookupFaultStore) GetTopicConversationIDInProject(context.Context, string, string) (string, error) {
+	return "", errors.New("injected topic lookup failure: secret-detail")
+}
+
 // chatHistoryContains reports whether msgs contains a message with the given text.
 func chatHistoryContains(msgs []store.Message, text string) bool {
 	for _, m := range msgs {
@@ -494,21 +624,36 @@ func TestValidateThreadName(t *testing.T) {
 	tooLong := string(tooLongRunes)
 
 	tests := []struct {
-		name    string
-		raw     string
-		want    string
-		wantErr bool
+		name        string
+		raw         string
+		want        string
+		wantErr     bool
+		errContains []string
 	}{
 		{name: "trims whitespace", raw: "  hello world  ", want: "hello world"},
 		{name: "empty after trim", raw: "   ", wantErr: true},
-		{name: "invalid characters", raw: "bad/name", wantErr: true},
-		{name: "too long", raw: tooLong, wantErr: true},
+		{
+			name:        "invalid characters slash",
+			raw:         "bad/name",
+			wantErr:     true,
+			errContains: []string{"name contains invalid characters", "letters", "digits", "spaces", "underscores", "hyphens", "100"},
+		},
+		{
+			name:        "invalid characters parentheses and hash",
+			raw:         "#team (1)",
+			wantErr:     true,
+			errContains: []string{"name contains invalid characters", "letters", "digits", "spaces", "underscores", "hyphens", "100"},
+		},
+		{name: "too long", raw: tooLong, wantErr: true, errContains: []string{"100"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := validateThreadName(tt.raw)
 			if tt.wantErr {
 				require.Error(t, err)
+				for _, sub := range tt.errContains {
+					require.Contains(t, err.Error(), sub)
+				}
 				return
 			}
 			require.NoError(t, err)
@@ -784,4 +929,99 @@ func TestIsTopicNameConflict(t *testing.T) {
 		`ERROR: duplicate key value violates unique constraint "conversation_surface_external_ref" (SQLSTATE 23505)`)))
 
 	require.False(t, isTopicNameConflict(errors.New("some other failure")))
+}
+
+// TestPostConvRef_UpdatesLastActivityAtAndListOrder reproduces ptone/scion#9447:
+// posting to an existing group conversation addressed by conv:<id> must bump
+// conversations.last_activity_at and move it to the top of GET /api/v1/conversations
+// (which backs `scion conversation list`).
+func TestPostConvRef_UpdatesLastActivityAtAndListOrder(t *testing.T) {
+	srv, s, _, _ := setupGroupConvTopicTest(t)
+	ctx := context.Background()
+	project, agent, _ := setupConvTestData(t, s)
+	grantAgentProjectAccess(t, s, agent.ID, project.ID)
+
+	createGroup := func(name string) *store.Conversation {
+		t.Helper()
+		createBytes, err := json.Marshal(createConversationRequest{
+			DisplayName: name,
+			ProjectID:   project.ID,
+			Kind:        "group",
+		})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/conversations", bytes.NewReader(createBytes))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(agentContextWithScopes(agent.ID, project.ID, []AgentTokenScope{ScopeProjectRead}))
+		rr := httptest.NewRecorder()
+		srv.handleCreateConversation(rr, req)
+		require.Equal(t, http.StatusCreated, rr.Code, "body: %s", rr.Body.String())
+		var resp conversationResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+		conv, err := s.GetConversation(ctx, resp.ID)
+		require.NoError(t, err)
+		return conv
+	}
+
+	convA := createGroup("older-group")
+	convB := createGroup("newer-group")
+
+	// Backdate both conversations so convB is newer than convA.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	oldA := now.Add(-2 * time.Hour)
+	oldB := now.Add(-1 * time.Hour)
+	convA.LastActivityAt = oldA
+	require.NoError(t, s.UpdateConversation(ctx, convA))
+	convB.LastActivityAt = oldB
+	require.NoError(t, s.UpdateConversation(ctx, convB))
+
+	listConvIDs := func() []string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/conversations?projectId="+project.ID+"&kind=group", nil)
+		req = req.WithContext(agentContextWithScopes(agent.ID, project.ID, []AgentTokenScope{ScopeProjectRead}))
+		rr := httptest.NewRecorder()
+		srv.handleListConversations(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+		var listResp conversationListResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &listResp))
+		ids := make([]string, 0, len(listResp.Conversations))
+		for _, c := range listResp.Conversations {
+			ids = append(ids, c.ID)
+		}
+		return ids
+	}
+
+	// Confirm convB sorts ahead of convA before posting.
+	beforeIDs := listConvIDs()
+	require.GreaterOrEqual(t, len(beforeIDs), 2)
+	var idxA, idxB int
+	for i, id := range beforeIDs {
+		switch id {
+		case convA.ID:
+			idxA = i
+		case convB.ID:
+			idxB = i
+		}
+	}
+	require.Less(t, idxB, idxA, "convB should sort ahead of convA before posting; order=%v", beforeIDs)
+
+	// Post to convA via conv:<id> (the `scion message conv:<id>` path).
+	sendRR := postConvRefNoRecipient(t, srv, project.ID, agent.ID, "bump activity via conv ref", "conv:"+convA.ID)
+	require.Equal(t, http.StatusOK, sendRR.Code, "body: %s", sendRR.Body.String())
+
+	// convA.LastActivityAt must advance past oldB and convA must now sort ahead of convB.
+	updatedA, err := s.GetConversation(ctx, convA.ID)
+	require.NoError(t, err)
+	require.True(t, updatedA.LastActivityAt.After(oldB),
+		"posting via conv:<id> must bump conversations.last_activity_at: got %s, want > %s", updatedA.LastActivityAt, oldB)
+
+	afterIDs := listConvIDs()
+	for i, id := range afterIDs {
+		switch id {
+		case convA.ID:
+			idxA = i
+		case convB.ID:
+			idxB = i
+		}
+	}
+	require.Less(t, idxA, idxB, "convA must sort ahead of convB after posting via conv:<id>; order=%v", afterIDs)
 }

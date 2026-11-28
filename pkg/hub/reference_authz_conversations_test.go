@@ -34,18 +34,6 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
-// disableWriteDenySwitch turns the conversation envelope switch off on srv.
-func disableWriteDenySwitch(t *testing.T, srv *Server) {
-	t.Helper()
-	fakeStore := newFakeHubSettingStore()
-	ops := NewOperationalSettings(fakeStore, emptyKoanf(), emptyKoanf())
-	fakeStore.seed("messaging", json.RawMessage(`{"conversation_envelope_switch":false}`))
-	_, err := ops.Refresh(context.Background())
-	require.NoError(t, err)
-	srv.SetOperationalSettings(ops)
-	require.False(t, srv.writeDenyEnabled(), "write-deny must be off")
-}
-
 // externalRefFixture is the routed inbound fixture plus a conversation that
 // a chat thread reference already names in another project.
 type externalRefFixture struct {
@@ -198,37 +186,6 @@ func TestBrokerInbound_ExternalRefOfOtherProjectNotReused(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), `"status":"conversation_not_resolved"`)
 		assert.Equal(t, routedBodyWithoutMessageIDs(t, unresolved), routedBodyWithoutMessageIDs(t, rec),
 			"same answer as an unresolved conversation")
-		f.requireNothingDelivered(t)
-	})
-}
-
-// TestBrokerInbound_ExternalRefMismatchRefusedWithWriteDenyOff: with the
-// conversation envelope switch off, other resolution failures continue
-// without a conversation, but a reference of another project is still
-// refused with the same answer.
-func TestBrokerInbound_ExternalRefMismatchRefusedWithWriteDenyOff(t *testing.T) {
-	t.Run("inbound", func(t *testing.T) {
-		f := newExternalRefFixture(t)
-		unresolved := f.postLegacyInbound(t, f.surface, "thread:bad")
-		require.Equal(t, http.StatusConflict, unresolved.Code)
-
-		disableWriteDenySwitch(t, f.srv)
-		rec := f.postLegacyInbound(t, f.surface, f.ref)
-		require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
-		assert.Equal(t, unresolved.Body.String(), rec.Body.String())
-		f.requireNothingDelivered(t)
-	})
-
-	t.Run("routed", func(t *testing.T) {
-		f := newExternalRefFixture(t)
-		unresolved := f.postRoutedInbound(t, f.surface, "thread:bad")
-		require.Equal(t, http.StatusConflict, unresolved.Code)
-
-		disableWriteDenySwitch(t, f.srv)
-		rec := f.postRoutedInbound(t, f.surface, f.ref)
-		require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
-		assert.True(t, strings.Contains(rec.Body.String(), `"status":"conversation_not_resolved"`), "body: %s", rec.Body.String())
-		assert.Equal(t, routedBodyWithoutMessageIDs(t, unresolved), routedBodyWithoutMessageIDs(t, rec))
 		f.requireNothingDelivered(t)
 	})
 }
@@ -631,9 +588,9 @@ func responseKeys(t *testing.T, body string) []string {
 
 // TestScheduledMessageAuthoring_UnreadableTargetMatchesUnknownTarget:
 // scheduling a message to an agent the author cannot read and may not
-// message behaves exactly like scheduling to an unknown agent ID, whether or
-// not messaging between projects is enabled, and the answer does not name the
-// agent.
+// message behaves byte-identically to scheduling to an unknown agent ID (404),
+// whether or not messaging between projects is enabled, and the answer does
+// not name the agent (ptone/scion#8588).
 func TestScheduledMessageAuthoring_UnreadableTargetMatchesUnknownTarget(t *testing.T) {
 	for _, cpm := range []bool{true, false} {
 		name := "messaging between projects on"
@@ -653,28 +610,31 @@ func TestScheduledMessageAuthoring_UnreadableTargetMatchesUnknownTarget(t *testi
 				CreateScheduledEventRequest{EventType: "message", FireIn: "30m", AgentID: agentB.ID, Message: "later"})
 			unknown := doAuthoredEventRequest(t, srv, author, projectA,
 				CreateScheduledEventRequest{EventType: "message", FireIn: "30m", AgentID: tid("sched-unknown-agent"), Message: "later"})
-			require.Equal(t, http.StatusCreated, unknown.Code, unknown.Body.String())
+			require.Equal(t, http.StatusNotFound, unknown.Code, unknown.Body.String())
 			require.Equal(t, unknown.Code, got.Code, got.Body.String())
-			assert.Equal(t, responseKeys(t, unknown.Body.String()), responseKeys(t, got.Body.String()))
+			assert.Equal(t, unknown.Body.String(), got.Body.String())
 			assert.NotContains(t, got.Body.String(), agentB.Slug, "the answer does not name the agent")
 		})
 	}
 }
 
-// TestScheduledMessageFire_UnreadableTargetRefused: a schedule accepted for
-// an agent the author cannot read is refused when it fires.
+// TestScheduledMessageFire_UnreadableTargetRefused: a previously stored event
+// targeting an agent the author cannot read is still refused when it fires.
 func TestScheduledMessageFire_UnreadableTargetRefused(t *testing.T) {
 	srv, s, projectA, _, ownerA, _, _, agentB := cpmSetup(t)
 	srv.scheduler = NewScheduler(s, slog.Default())
 	ctx := context.Background()
-	rec := doAuthoredEventRequest(t, srv, authUser(ownerA), projectA,
-		CreateScheduledEventRequest{EventType: "message", FireIn: "30m", AgentID: agentB.ID, Message: "later"})
-	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
-
-	events, err := s.ListScheduledEvents(ctx, store.ScheduledEventFilter{ProjectID: projectA}, store.ListOptions{})
-	require.NoError(t, err)
-	require.Len(t, events.Items, 1)
-	assert.Error(t, authorizeScheduledMessageFireFor(srv, events.Items[0], agentB), "refused at fire time")
+	evt := withSessionRevision(store.ScheduledEvent{
+		ID:        tid("evt-unreadable-fire"),
+		ProjectID: projectA,
+		EventType: "message",
+		FireAt:    time.Now().Add(30 * time.Minute),
+		Payload:   `{"agentId":"` + agentB.ID + `","message":"later"}`,
+		Status:    store.ScheduledEventPending,
+		CreatedBy: ownerA.ID,
+	}, ownerA.ID)
+	require.NoError(t, s.CreateScheduledEvent(ctx, &evt))
+	assert.Error(t, authorizeScheduledMessageFireFor(srv, evt, agentB), "refused at fire time")
 }
 
 // TestAgentMessage_ChatIntegrationRefOfOtherProjectNotReused: on
@@ -702,17 +662,11 @@ func TestAgentMessage_ChatIntegrationRefOfOtherProjectNotReused(t *testing.T) {
 	before, err := f.st.GetConversation(ctx, owned.ID)
 	require.NoError(t, err)
 
-	enableWriteDenySwitch(t, f.srv)
 	unresolved := postAgentMessageAs(t, f.srv, withBroker, f.aa, externalRefMessage(f.aa, surface, "thread:bad", ""))
 	require.Equal(t, http.StatusConflict, unresolved.status, unresolved.body)
 
-	for _, writeDeny := range []bool{true, false} {
-		if !writeDeny {
-			disableWriteDenySwitch(t, f.srv)
-		}
-		got := postAgentMessageAs(t, f.srv, withBroker, f.aa, externalRefMessage(f.aa, surface, ref, "C0OTHERPROJ"))
-		requireSameAnswer(t, unresolved, got)
-	}
+	got := postAgentMessageAs(t, f.srv, withBroker, f.aa, externalRefMessage(f.aa, surface, ref, "C0OTHERPROJ"))
+	requireSameAnswer(t, unresolved, got)
 
 	assert.Empty(t, dispatcher.getCalls(), "nothing dispatched")
 	msgs, err := f.st.ListMessages(ctx, store.MessageFilter{AgentID: f.aa.ID}, store.ListOptions{Limit: 10})
@@ -746,9 +700,8 @@ func (grantLookupFaultStore) ListRoleBindingsForPrincipals(context.Context, []st
 
 // TestScheduledTargetReadable_LookupErrorTreatedAsUnreadable: when the read
 // decision for a scheduled-message target cannot be made, the target counts
-// as not readable, and the authoring check answers exactly as for an unknown
-// agent ID (accepted, nothing written to the response) without naming the
-// agent.
+// as not readable, and the authoring check answers byte-identically to an
+// unknown agent ID (404) without naming the agent (ptone/scion#8588).
 func TestScheduledTargetReadable_LookupErrorTreatedAsUnreadable(t *testing.T) {
 	srv, s, projectA, _, ownerA, _, agentA, _ := cpmSetup(t)
 	author := authUser(ownerA)
@@ -762,7 +715,8 @@ func TestScheduledTargetReadable_LookupErrorTreatedAsUnreadable(t *testing.T) {
 		return ok, rec
 	}
 	unknownOK, unknown := authoring(tid("sched-fault-unknown-agent"))
-	require.True(t, unknownOK, unknown.Body.String())
+	require.False(t, unknownOK, unknown.Body.String())
+	require.Equal(t, http.StatusNotFound, unknown.Code, unknown.Body.String())
 
 	srv.authzService = NewAuthzService(grantLookupFaultStore{Store: s}, srv.authzService.logger)
 	assert.False(t, srv.scheduledTargetReadable(ctx, author, agentA), "a failed decision is not readable")
@@ -840,10 +794,10 @@ func TestScheduleUpdate_NewUnreadableTargetMatchesUnknownTarget(t *testing.T) {
 					UpdateScheduleRequest{Payload: `{"agentId":"` + agentID + `","message":"later"}`})
 			}
 			unknown := update(create("sched-update-unknown"), tid("sched-update-unknown-agent"))
-			require.Equal(t, http.StatusOK, unknown.Code, unknown.Body.String())
+			require.Equal(t, http.StatusNotFound, unknown.Code, unknown.Body.String())
 			got := update(create("sched-update-unreadable"), agentB.ID)
 			require.Equal(t, unknown.Code, got.Code, got.Body.String())
-			assert.Equal(t, responseKeys(t, unknown.Body.String()), responseKeys(t, got.Body.String()))
+			assert.Equal(t, unknown.Body.String(), got.Body.String())
 			assert.NotContains(t, got.Body.String(), agentB.Slug, "the answer does not name the agent")
 		})
 	}

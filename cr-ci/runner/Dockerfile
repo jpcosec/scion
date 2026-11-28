@@ -20,8 +20,8 @@ ARG UBUNTU_IMAGE=ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5
 ARG ACTIONS_RUNNER_VERSION=2.338.0
 ARG ACTIONS_RUNNER_SHA256=af4b794c1bc41d73d40535e3fe092a39f9679cd8d965954c2aca25a05ca41d32
 # https://go.dev/dl/ (linux-amd64 archive).
-ARG GO_VERSION=1.26.1
-ARG GO_SHA256=031f088e5d955bab8657ede27ad4e3bc5b7c1ba281f05f245bcc304f327c987a
+ARG GO_VERSION=1.26.11
+ARG GO_SHA256=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
 # https://mirrors.edge.kernel.org/pub/software/scm/git/ (git-<v>.tar.xz). The sha256 is from
 # that directory's sha256sums.asc, and the tarball was checked against Junio C Hamano's
 # detached git-<v>.tar.sign (key 96E07AF25771955980DAD10020D04E5A713660A7) when pinned. The
@@ -150,17 +150,18 @@ COPY --from=golangci-lint --chmod=0755 /out/golangci-lint /usr/local/bin/golangc
 
 # GitHub Actions runner. installdependencies.sh ships in the verified tarball
 # and installs the .NET runtime libraries (libicu, libssl, ...) via apt.
-# _diag (the runner's logs and the job's step logs under _diag/pages; about 1 MB for
-# the P6 lint job, more for jobs with large output) stays a plain directory on the
-# root filesystem, NOT on /scratch: when a job fills /scratch, the runner must still be
-# able to write its logs and report the failure (P6 PoC run 2 lost the runner, and the
-# job's log, to ENOSPC on _diag).
-# The work folder is /home/runner/work (the mediator's JIT work_folder), which
-# entrypoint.sh links to /scratch/_work; the _work symlink here only covers a JIT
-# config that names the default _work. Nothing here may create /home/runner/work,
-# /home/runner/.cache, /home/runner/go or /home/runner/.npm: the entrypoint creates
-# them as links.
-WORKDIR /home/runner/actions-runner
+# The runner is installed at /opt/actions-runner, NOT under HOME: the job's
+# ephemeral-disk volume is mounted at HOME (/home/runner), which hides whatever the image
+# has there. _diag (the runner's logs and the job's step logs under _diag/pages; about
+# 1 MB for the P6 lint job, more for jobs with large output) therefore stays a plain
+# directory on the root filesystem, not on the volume: when a job fills the volume, the
+# runner must still be able to write its logs and report the failure (P6 PoC run 2 lost
+# the runner, and the job's log, to ENOSPC on _diag).
+# The work folder is /home/runner/work (the mediator's JIT work_folder), a real
+# directory the entrypoint creates on the volume; the _work symlink here only covers a
+# JIT config that names the default _work. Nothing here may create anything under
+# /home/runner: it is hidden by the mount.
+WORKDIR /opt/actions-runner
 RUN curl -fsSL -o /tmp/actions-runner.tgz \
       "https://github.com/actions/runner/releases/download/v${ACTIONS_RUNNER_VERSION}/actions-runner-linux-x64-${ACTIONS_RUNNER_VERSION}.tar.gz" \
  && echo "${ACTIONS_RUNNER_SHA256}  /tmp/actions-runner.tgz" | sha256sum -c - \
@@ -168,9 +169,9 @@ RUN curl -fsSL -o /tmp/actions-runner.tgz \
  && rm /tmp/actions-runner.tgz \
  && ./bin/installdependencies.sh \
  && rm -rf /var/lib/apt/lists/* \
- && ln -s /scratch/_work _work \
+ && ln -s /home/runner/work _work \
  && mkdir -p _diag \
- && chown -R runner:runner /home/runner
+ && chown -R runner:runner /opt/actions-runner /home/runner
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 # The job-started hook (entrypoint.sh exports ACTIONS_RUNNER_HOOK_JOB_STARTED to it):

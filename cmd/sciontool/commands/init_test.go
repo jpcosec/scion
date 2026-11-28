@@ -304,6 +304,20 @@ func TestIsWorkspaceEmpty(t *testing.T) {
 		}
 	})
 
+	// A workspace whose only entry is an exact-name ".agents" SYMLINK is
+	// not empty: a symlink is never a marker, even one that points at a
+	// directory.
+	t.Run("directory with only an exact-name .agents symlink", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		target := t.TempDir()
+		if err := os.Symlink(target, filepath.Join(tmpDir, ".agents")); err != nil {
+			t.Skipf("cannot create symlink: %v", err)
+		}
+		if isWorkspaceEmpty(tmpDir) {
+			t.Error("expected false when the workspace's only entry is a .agents symlink")
+		}
+	})
+
 	t.Run("directory with only .scion-volumes", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".scion-volumes"), 0755)
@@ -318,6 +332,23 @@ func TestIsWorkspaceEmpty(t *testing.T) {
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".scion-volumes"), 0755)
 		if !isWorkspaceEmpty(tmpDir) {
 			t.Error("expected true when workspace contains only .scion and .scion-volumes")
+		}
+	})
+
+	t.Run("cased marker name on a case-sensitive filesystem is content", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		probe := filepath.Join(tmpDir, "case-probe")
+		if err := os.Mkdir(probe, 0755); err != nil {
+			t.Fatal(err)
+		}
+		_, statErr := os.Lstat(filepath.Join(tmpDir, "CASE-PROBE"))
+		_ = os.Remove(probe)
+		if statErr == nil {
+			t.Skip("the temp filesystem is case-insensitive")
+		}
+		_ = os.MkdirAll(filepath.Join(tmpDir, ".SCION"), 0755)
+		if isWorkspaceEmpty(tmpDir) {
+			t.Error("expected false: .SCION is a different entry on a case-sensitive filesystem")
 		}
 	})
 
@@ -676,6 +707,70 @@ func TestFormatCloneError(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "fatal: disk full") {
 			t.Errorf("expected stderr in error, got: %v", err)
+		}
+	})
+
+	t.Run("ADO TF401019 not misclassified as auth or GitHub", func(t *testing.T) {
+		stderr := "remote: TF401019: The Git repository with name or identifier repo.git does not exist or you do not have permissions for the operation you are attempting.\nfatal: repository 'https://dev.azure.com/org/proj/_git/repo.git/' not found"
+		if isAuthError(stderr) {
+			t.Fatalf("isAuthError(%q) = true, want false (TF401019 must not match 401)", stderr)
+		}
+		for _, tok := range []string{"", "ado-pat-token"} {
+			err := formatCloneErrorForURL(stderr, "https://dev.azure.com/org/proj/_git/repo", tok)
+			if strings.Contains(err.Error(), "GITHUB_TOKEN") || strings.Contains(err.Error(), "GitHub") {
+				t.Errorf("token=%q: ADO not-found error must not mention GitHub/GITHUB_TOKEN, got: %v", tok, err)
+			}
+			if !strings.Contains(err.Error(), "dev.azure.com") {
+				t.Errorf("token=%q: ADO error should name dev.azure.com, got: %v", tok, err)
+			}
+		}
+	})
+
+	t.Run("ADO auth error names dev.azure.com without GitHub hint", func(t *testing.T) {
+		stderr := "fatal: Authentication failed for 'https://dev.azure.com/org/proj/_git/repo/'"
+		err := formatCloneErrorForURL(stderr, "https://dev.azure.com/org/proj/_git/repo", "ado-pat-token")
+		if strings.Contains(err.Error(), "GITHUB_TOKEN") || strings.Contains(err.Error(), "GitHub") {
+			t.Errorf("ADO auth error must not mention GitHub/GITHUB_TOKEN, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "dev.azure.com") {
+			t.Errorf("ADO auth error should name dev.azure.com, got: %v", err)
+		}
+
+		noTokErr := formatCloneErrorForURL("fatal: could not read Username for 'https://dev.azure.com'", "https://dev.azure.com/org/proj/_git/repo", "")
+		if strings.Contains(noTokErr.Error(), "GITHUB_TOKEN") || strings.Contains(noTokErr.Error(), "GitHub") {
+			t.Errorf("ADO no-token error must not mention GitHub/GITHUB_TOKEN, got: %v", noTokErr)
+		}
+		if !strings.Contains(noTokErr.Error(), "dev.azure.com") {
+			t.Errorf("ADO no-token error should name dev.azure.com, got: %v", noTokErr)
+		}
+	})
+
+	t.Run("prefers clone URL host over host in remote stderr", func(t *testing.T) {
+		stderr := "remote: See https://docs.github.com/en/authentication for help.\nfatal: Authentication failed for 'https://dev.azure.com/org/proj/_git/repo/'"
+
+		for _, tc := range []struct {
+			name  string
+			token string
+		}{
+			{name: "with token", token: "ado-pat-token"},
+			{name: "without token", token: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := formatCloneErrorForURL(stderr, "https://dev.azure.com/org/proj/_git/repo", tc.token)
+				hint, _, ok := strings.Cut(err.Error(), "): ")
+				if !ok {
+					t.Fatalf("unexpected error format: %v", err)
+				}
+				if !strings.Contains(hint, "dev.azure.com") {
+					t.Errorf("expected hint to name dev.azure.com, got: %s", hint)
+				}
+				if strings.Contains(hint, "docs.github.com") {
+					t.Errorf("hint must not name host from remote stderr, got: %s", hint)
+				}
+				if strings.Contains(hint, "GITHUB_TOKEN") || strings.Contains(hint, "GitHub") {
+					t.Errorf("hint must not mention GitHub/GITHUB_TOKEN, got: %s", hint)
+				}
+			})
 		}
 	})
 }
@@ -1060,12 +1155,8 @@ func TestConfigureGitCommand_SkipsCredentialOverrideForNonRootDifferentTarget(t 
 }
 
 // TestConfigureGitCommand_PropagatesTrustBundleEnv proves configureGitCommand
-// passes GIT_SSL_CAINFO through to the `git` subprocess it configures:
-// configureGitCommand (init.go) builds cmd.Env as
-// append(os.Environ(), "GIT_TERMINAL_PROMPT=0") — a full copy of the process
-// environment, not an allowlisted subset — so any CA-bundle var already set
-// in this process's own environment reaches the `git` subprocess unchanged,
-// with no code change needed here to carry it through.
+// passes operator-supplied GIT_SSL_CAINFO through to the `git` subprocess it
+// configures when not withheld (built via initenv.Policy.StartupChildEnv).
 func TestConfigureGitCommand_PropagatesTrustBundleEnv(t *testing.T) {
 	t.Setenv("GIT_SSL_CAINFO", "/run/ate/trust-bundle.pem")
 
@@ -1673,21 +1764,17 @@ func TestGitCloneWorkspace_LateFailureCleansUpWholeWorkspace_RetrySucceeds(t *te
 	}
 
 	// A local, offline "origin" repo with one commit on main.
-	originDir := t.TempDir()
-	runGitForTest(t, originDir, "init", "-b", "main")
-	runGitForTest(t, originDir, "config", "user.email", "test@example.com")
-	runGitForTest(t, originDir, "config", "user.name", "Test")
-	if err := os.WriteFile(filepath.Join(originDir, "README.md"), []byte("hello"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	runGitForTest(t, originDir, "add", "README.md")
-	runGitForTest(t, originDir, "commit", "-m", "init")
+	// An https origin (a public repository) whose URL names the recorded
+	// remote, so the clone reaches the credential-helper step (a clone URL
+	// that does not name it, such as file://, gets no helper at all).
+	origin := newTokenGitServer(t, tokenRemoteBareRepo(t, t.TempDir()), false)
+	t.Setenv(api.EnvGitTokenRemote, origin.remote)
 
 	workspacePath := t.TempDir()
 
-	t.Setenv("SCION_GIT_CLONE_URL", "file://"+originDir)
+	t.Setenv("SCION_GIT_CLONE_URL", origin.url)
 	t.Setenv("SCION_GIT_BRANCH", "main")
-	t.Setenv("SCION_GIT_DEPTH", "")
+	t.Setenv("SCION_GIT_DEPTH", "0") // the dumb-http fixture cannot serve a shallow fetch
 	t.Setenv("SCION_AGENT_NAME", "test-agent")
 	t.Setenv("GITHUB_TOKEN", "")
 	t.Setenv("SCION_WORKSPACE_PATH", workspacePath)
@@ -1799,15 +1886,11 @@ func TestGitCloneWorkspace_FailedCloneKeepsWorkspaceDir(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
-	originDir := t.TempDir()
-	runGitForTest(t, originDir, "init", "-b", "main")
-	runGitForTest(t, originDir, "config", "user.email", "test@example.com")
-	runGitForTest(t, originDir, "config", "user.name", "Test")
-	if err := os.WriteFile(filepath.Join(originDir, "README.md"), []byte("hello"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	runGitForTest(t, originDir, "add", "README.md")
-	runGitForTest(t, originDir, "commit", "-m", "init")
+	// An https origin (a public repository) whose URL names the recorded
+	// remote, so the clone reaches the credential-helper step (a clone URL
+	// that does not name it, such as file://, gets no helper at all).
+	origin := newTokenGitServer(t, tokenRemoteBareRepo(t, t.TempDir()), false)
+	t.Setenv(api.EnvGitTokenRemote, origin.remote)
 
 	// The workspace directory exists before the clone, with a marker
 	// directory in it, as the mount and the runtime leave it.
@@ -1827,9 +1910,9 @@ func TestGitCloneWorkspace_FailedCloneKeepsWorkspaceDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Setenv("SCION_GIT_CLONE_URL", "file://"+originDir)
+	t.Setenv("SCION_GIT_CLONE_URL", origin.url)
 	t.Setenv("SCION_GIT_BRANCH", "main")
-	t.Setenv("SCION_GIT_DEPTH", "")
+	t.Setenv("SCION_GIT_DEPTH", "0") // the dumb-http fixture cannot serve a shallow fetch
 	t.Setenv("SCION_AGENT_NAME", "test-agent")
 	t.Setenv("GITHUB_TOKEN", "")
 	t.Setenv("SCION_WORKSPACE_PATH", workspacePath)
@@ -3369,12 +3452,13 @@ func TestConfigureSharedWorkspaceGit_WithoutRunScionAvailable(t *testing.T) {
 		t.Skip("/run/scion exists in this environment; this test wants to prove it is not needed, not that it is absent")
 	}
 	agentHome := t.TempDir()
+	t.Setenv(api.EnvGitTokenRemote, "github.com/org/shared")
 	if err := configureSharedWorkspaceGit(agentHome, 0, 0, false); err != nil {
 		t.Fatalf("configureSharedWorkspaceGit: %v", err)
 	}
 	gitconfigPath := filepath.Join(agentHome, ".gitconfig")
-	if got := gitConfigGet(t, gitconfigPath, "credential.helper"); got == "" {
-		t.Error("credential.helper is empty; expected it to be configured without /run/scion available")
+	if got := gitConfigGet(t, gitconfigPath, "credential.https://github.com.helper"); got == "" {
+		t.Error("credential helper is empty; expected it to be configured without /run/scion available")
 	}
 }
 
@@ -3485,8 +3569,9 @@ func TestConfigureSharedWorkspaceGit_EnforcedRefusesWithoutUsableUID(t *testing.
 //
 // On the supervisor side, "drop" is only inferred from that expected failure
 // (EPERM or EINVAL at start as non-root, or a nonzero exit as root); any
-// other outcome fails the test. On the git side, init only logs git
-// failures, so "drop" is inferred from a missing .gitconfig. That cannot tell a dropped write from a skipped
+// other outcome fails the test. On the git side, "drop" is inferred from a
+// missing .gitconfig, with or without the fail-closed error of the first
+// (unscoped-helper removal) git call. That cannot tell a dropped write from a skipped
 // one; TestConfigureSharedWorkspaceGit_UsablePairWritesConfig and
 // TestConfigureGitCommand_RootInitSetsWorkloadCredential cover that half.
 func TestConfigureSharedWorkspaceGit_FollowsSupervisorDropDecision(t *testing.T) {
@@ -3553,6 +3638,12 @@ func TestConfigureSharedWorkspaceGit_FollowsSupervisorDropDecision(t *testing.T)
 			switch {
 			case errors.Is(gitErr, errSharedWorkspaceGitPrivilegeDropRequired):
 				gitGot = refuse
+			case gitErr != nil && strings.Contains(gitErr.Error(), "failed to remove an unscoped git credential helper") &&
+				!fileExists(filepath.Join(agentHome, ".gitconfig")):
+				// The dropped git cannot start (non-root) or cannot write
+				// (root), so the unscoped-helper removal fails and init
+				// fails closed before writing anything.
+				gitGot = drop
 			case gitErr != nil:
 				t.Fatalf("configureSharedWorkspaceGit: unexpected error %v", gitErr)
 			case !fileExists(filepath.Join(agentHome, ".gitconfig")):
@@ -3585,6 +3676,7 @@ func TestConfigureSharedWorkspaceGit_UsablePairWritesConfig(t *testing.T) {
 	if uid <= 0 || gid <= 0 {
 		t.Skipf("test process uid/gid %d/%d is not a usable pair", uid, gid)
 	}
+	t.Setenv(api.EnvGitTokenRemote, "github.com/org/shared")
 	for _, enforced := range []bool{false, true} {
 		t.Run(fmt.Sprintf("enforced=%v", enforced), func(t *testing.T) {
 			agentHome := t.TempDir()
@@ -3595,8 +3687,8 @@ func TestConfigureSharedWorkspaceGit_UsablePairWritesConfig(t *testing.T) {
 			if got := gitConfigGet(t, gitconfig, "user.email"); got != "agent@scion.dev" {
 				t.Errorf("user.email = %q, want agent@scion.dev", got)
 			}
-			if got := gitConfigGet(t, gitconfig, "credential.helper"); got == "" {
-				t.Error("credential.helper not written")
+			if got := gitConfigGet(t, gitconfig, "credential.https://github.com.helper"); got == "" {
+				t.Error("credential helper not written")
 			}
 		})
 	}
@@ -3841,6 +3933,9 @@ func TestGitCloneWorkspace_NoTokenInArgvOrConfig(t *testing.T) {
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	origResolve := resolveGitForInit
+	resolveGitForInit = func(string) (string, error) { return filepath.Join(binDir, "git"), nil }
+	t.Cleanup(func() { resolveGitForInit = origResolve })
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HOME", root)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(root, "gc"))
@@ -3910,11 +4005,16 @@ func TestGitCloneWorkspace_FetchUsesHostScopedCredential(t *testing.T) {
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	origResolve := resolveGitForInit
+	resolveGitForInit = func(string) (string, error) { return filepath.Join(binDir, "git"), nil }
+	t.Cleanup(func() { resolveGitForInit = origResolve })
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HOME", root)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(root, "gc"))
 	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
 	t.Setenv("SCION_GIT_CLONE_URL", "https://github.com/org/repo.git")
+	// The recorded remote the clone URL names: the fetch gets the helper.
+	t.Setenv(api.EnvGitTokenRemote, "github.com/org/repo")
 	t.Setenv("SCION_WORKSPACE_PATH", workspace)
 	t.Setenv("SCION_GIT_BRANCH", "main")
 	t.Setenv("SCION_GIT_DEPTH", "0")

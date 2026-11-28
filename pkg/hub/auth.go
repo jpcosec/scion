@@ -26,6 +26,9 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/authctx"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 )
@@ -40,6 +43,10 @@ type AuthConfig struct {
 	DevAuthToken string
 	// DevUserCfg holds identity overrides for the development user
 	DevUserCfg DevUserConfig
+	// DevUser, when set, is the live development identity (see
+	// devUserSource); it takes precedence over DevUserCfg so an identity
+	// change is picked up by the next request. Nil uses DevUserCfg as is.
+	DevUser *devUserSource
 	// AgentTokenSvc handles agent JWT validation
 	AgentTokenSvc *AgentTokenService
 	// UserTokenSvc handles user JWT validation
@@ -58,10 +65,7 @@ type AuthConfig struct {
 	// than passed through, because nothing further down the chain will ever
 	// establish an identity for it. See issue #591.
 	BrokerAuthSvc *BrokerAuthService
-	// TrustedProxies is a list of trusted proxy IPs/CIDRs
-	TrustedProxies []string
 	// ProxyAuthenticator is the configured proxy authenticator (for proxy auth mode).
-	// When set, it replaces the legacy IP-only extractProxyUser path.
 	ProxyAuthenticator ProxyAuthenticator
 	// ProxyUserProvisioner is a function that provisions a user from a verified
 	// proxy identity. It runs provisionUser and returns the stored user.
@@ -112,6 +116,12 @@ type AuthConfig struct {
 	// enforcement) for self-contained credentials like JWTs that do not
 	// themselves hit the database.
 	UserStore store.UserStore
+	// AccessConstraintsEnabled, when non-nil, reports whether the
+	// hub.access_constraints experiment is enabled. When it returns false,
+	// auth failures on the constraint audit route normalize to NotFound("route")
+	// so refused credentials and valid credentials hitting requireExperiment
+	// receive identical 404 responses.
+	AccessConstraintsEnabled func() bool
 	// Debug enables verbose logging
 	Debug bool
 	// Logger is the subsystem logger for auth middleware (defaults to slog.Default())
@@ -186,6 +196,9 @@ type AuthConfig struct {
 	// 401 on a port proxy route (Server.recordPortProxyNoCredentials).
 	// Nil counts nothing.
 	RecordPortProxyNoCredentials func()
+	// ResolvedBranding returns the current Hub branding snapshot for
+	// unauthenticated plain-text port proxy errors. Nil falls back to defaults.
+	ResolvedBranding func() *config.ResolvedBranding
 }
 
 // tokenType represents the type of authentication token.
@@ -235,6 +248,7 @@ type constraintAuditAuthFailureWriter struct {
 	// wrapped. A normalized response carries exactly these headers plus
 	// the not-found response's own.
 	header     http.Header
+	resource   string
 	normalized bool
 }
 
@@ -250,7 +264,11 @@ func (w *constraintAuditAuthFailureWriter) WriteHeader(statusCode int) {
 		for k, v := range w.header {
 			h[k] = v
 		}
-		NotFound(w.ResponseWriter, "Access Constraint")
+		resource := w.resource
+		if resource == "" {
+			resource = "Access Constraint"
+		}
+		NotFound(w.ResponseWriter, resource)
 		return
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
@@ -263,16 +281,27 @@ func (w *constraintAuditAuthFailureWriter) Write(body []byte) (int, error) {
 	return w.ResponseWriter.Write(body)
 }
 
-func normalizeConstraintAuditAuthFailures(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
+func normalizeConstraintAuditAuthFailures(w http.ResponseWriter, r *http.Request, accessConstraintsEnabled func() bool) http.ResponseWriter {
 	if isConstraintAuditAuthFailureRoute(r) {
-		return &constraintAuditAuthFailureWriter{ResponseWriter: w, header: w.Header().Clone()}
+		resource := "Access Constraint"
+		if accessConstraintsEnabled != nil && !accessConstraintsEnabled() {
+			resource = "route"
+		}
+		return &constraintAuditAuthFailureWriter{ResponseWriter: w, header: w.Header().Clone(), resource: resource}
 	}
 	return w
 }
 
 // serveAfterAuth unwraps the response normalizer before entering downstream
 // middleware or a handler, so only authentication failures are rewritten.
+// It also carries the request's note of authorization checks stopped by
+// the request context ending, and writes its one summary line (if any)
+// when the handler returns, including on panic.
 func serveAfterAuth(w http.ResponseWriter, next http.Handler, r *http.Request) {
+	if ctx, note := withAuthzStoppedNote(r.Context()); note != nil {
+		r = r.WithContext(ctx)
+		defer note.emit(r)
+	}
 	if normalizer, ok := w.(*constraintAuditAuthFailureWriter); ok {
 		next.ServeHTTP(normalizer.ResponseWriter, r)
 		return
@@ -294,11 +323,11 @@ func handlerAfterAuth(next http.Handler) http.Handler {
 // 3. Development tokens (scion_dev_* prefix)
 // 4. User access tokens (scion_pat_* prefix)
 // 5. User JWTs
-// 6. Trusted proxy headers
 func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
-	// Parse trusted proxy CIDRs
-	trustedNets := parseTrustedProxies(cfg.TrustedProxies)
-	devUser := NewDevUser(cfg.DevUserCfg)
+	devUsers := cfg.DevUser
+	if devUsers == nil {
+		devUsers = newDevUserSource(cfg.DevUserCfg)
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
@@ -306,7 +335,7 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w = normalizeConstraintAuditAuthFailures(w, r)
+			w = normalizeConstraintAuditAuthFailures(w, r, cfg.AccessConstraintsEnabled)
 			ctx := r.Context()
 
 			// Skip auth for unauthenticated endpoints (health checks, CLI OAuth)
@@ -513,29 +542,6 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 					// (nil, nil) = no assertion present, fall through
 				}
 
-				// Step 3b: Legacy trusted proxy headers (backward compat when no ProxyAuthenticator)
-				if cfg.ProxyAuthenticator == nil && len(trustedNets) > 0 && isTrustedProxy(r, trustedNets) {
-					if user := extractProxyUser(r); user != nil {
-						// This path builds an identity with no store row,
-						// so it never reaches the JWT row block: refuse
-						// the reserved test-identity domain outright.
-						if isReservedTestIdentityEmail(user.Email()) {
-							writeError(w, http.StatusForbidden, ErrCodeForbidden,
-								"access denied: email not authorized", nil)
-							return
-						}
-						ctx = context.WithValue(ctx, userContextKey{}, user)
-						ctx = contextWithIdentity(ctx, user)
-						ctx = contextWithCredentialContext(ctx, credentialContextForIdentity(user))
-						ctx = contextWithAuthType(ctx, AuthTypeProxy)
-						if cfg.Debug {
-							log.Debug("Proxy user authenticated (legacy)", "email", user.Email())
-						}
-						serveAfterAuth(w, next, r.WithContext(ctx))
-						return
-					}
-				}
-
 				// Step 3c: Skill file capability URL (#1792). A credential-less
 				// GET of /api/v1/skills/{id}/files/{path} carrying exp/sig
 				// parameters is passed through WITHOUT an identity. Only the
@@ -571,6 +577,30 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 					return
 				}
 
+				// Step 3f: Port page view (hub.port_view). A credential-less
+				// request of any method under /api/v1/portview/ in the
+				// route's one shape (isPortViewRequest) is passed through
+				// WITHOUT an identity: the route serves on the capability
+				// in its path alone, checked on every request, and never
+				// authorizes by an identity. It must stay above 3g.
+				if isPortViewRequest(r) {
+					ctx = contextWithAuthType(ctx, AuthTypeSignedURL)
+					serveAfterAuth(w, next, r.WithContext(ctx))
+					return
+				}
+
+				// Step 3f.5: Generic webhook ingress (Stage 2 §7.1, dual-posture).
+				// A credential-less POST to ^/api/v1/hooks/[0-9a-f-]{36}$ is passed
+				// through WITHOUT an identity so HMAC endpoints behave identically
+				// to Stage 1; requests carrying any credential were already
+				// validated above (invalid -> 401 before the handler) so hub_token
+				// endpoints can authorize via webhookEndpointAccessDecision(send).
+				if isWebhookIngressRequest(r) {
+					ctx = contextWithAuthType(ctx, AuthTypeSignedURL)
+					serveAfterAuth(w, next, r.WithContext(ctx))
+					return
+				}
+
 				// Step 3g: no credential of any kind reached a port proxy
 				// route on a request that is not a page navigation
 				// (a navigation without a web session is sent to login by
@@ -579,11 +609,15 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 				//
 				// ORDER: this step must stay the last one before the final
 				// 401. Any new step that lets a request without a
-				// credential through (as 3c to 3e do) goes ABOVE this
+				// credential through (as 3c to 3f do) goes ABOVE this
 				// one; placed below it, its port proxy requests would get
-				// this 401 instead. (3f is left free for such a step.)
+				// this 401 instead.
 				if isProxyRoute(r.URL.Path) && !isBrowserRequest(r) {
-					hinted := writePortProxyNoCredentials(w, r)
+					var b *config.ResolvedBranding
+					if cfg.ResolvedBranding != nil {
+						b = cfg.ResolvedBranding()
+					}
+					hinted := writePortProxyNoCredentialsWithBranding(w, r, b)
 					if cfg.RecordPortProxyNoCredentials != nil {
 						cfg.RecordPortProxyNoCredentials()
 					}
@@ -619,6 +653,7 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 				if !admitDevUserAccount(ctx, cfg, log, w) {
 					return
 				}
+				devUser := devUsers.Load()
 				ctx = context.WithValue(ctx, userContextKey{}, devUser)
 				ctx = contextWithIdentity(ctx, devUser)
 				ctx = contextWithCredentialContext(ctx, credentialContextForIdentity(devUser))
@@ -714,6 +749,7 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 						if !admitDevUserAccount(ctx, cfg, log, w) {
 							return
 						}
+						devUser := devUsers.Load()
 						ctx = context.WithValue(ctx, userContextKey{}, devUser)
 						ctx = contextWithIdentity(ctx, devUser)
 						ctx = contextWithCredentialContext(ctx, credentialContextForIdentity(devUser))
@@ -739,6 +775,11 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 						"invalid access token: "+err.Error(), nil)
 					return
 				}
+				if !isBearerTokenType(claims.TokenType) {
+					writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized,
+						"invalid access token: unsupported token type", nil)
+					return
+				}
 				// PRIMARY choke: see isReservedPlatformIdentity's invariant
 				// comment. This check applies to every self-contained user
 				// JWT that reaches this point, independent of which mint
@@ -762,6 +803,15 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 				}
 				// JWT tokens are self-contained; check current user status
 				// from the store to enforce suspension between token refreshes.
+				//
+				// With no UserStore the row block, and with it the session
+				// generation check below, is skipped and no generation is
+				// recorded in the request context. No store means no
+				// revocation can have been recorded. Serving hubs always have
+				// a store: enforced by TestInitHubServer_RefusesNilStore
+				// (cmd) and TestNew_WiresAuthUserStoreFromStore (pkg/hub).
+				var rowGen int64
+				haveRowGen := false
 				if cfg.UserStore != nil {
 					// The account must be active (checkUserAccount, the rule
 					// decide applies): a suspended account, an account with no
@@ -792,6 +842,18 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 						writeAccountRefusal(w, refusal)
 						return
 					}
+					// The token's session generation must equal the users
+					// row's: any difference refuses (a missing claim reads
+					// as 0). This read of the row must stay authoritative;
+					// see sessionGenerationRefusal before adding a replica
+					// or cache on the user read path.
+					if reason := sessionGenerationRefusal(claims.SessionGeneration, u.SessionGeneration); reason != "" {
+						logSessionGenerationRefusal(ctx, log, "jwt_auth", claims.UserID, claims.SessionGeneration, u.SessionGeneration, reason)
+						writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized,
+							"invalid access token: session revoked", nil)
+						return
+					}
+					rowGen, haveRowGen = u.SessionGeneration, true
 					// A federated account authenticates only with its
 					// issuer's token (the federated branch above), never
 					// with a hub-issued session or user token.
@@ -844,6 +906,13 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 						}
 					}
 				}
+				if claims.ViewAsMember && claims.ClientType != ClientTypeWeb {
+					log.Warn("JWT auth rejected: view-as-member claim on non-web token",
+						"user_id", claims.UserID, "client_type", claims.ClientType)
+					writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized,
+						"invalid access token: view-as-member claim is only valid on web tokens", nil)
+					return
+				}
 				user := NewAuthenticatedUser(
 					claims.UserID,
 					claims.Email,
@@ -851,10 +920,19 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 					claims.Role,
 					string(claims.ClientType),
 				)
+				if claims.ViewAsMember {
+					user = user.WithViewAsMember()
+					ctx = contextWithViewAsMember(ctx, claims.UserID)
+				}
 				ctx = context.WithValue(ctx, userContextKey{}, user)
 				ctx = contextWithIdentity(ctx, user)
 				ctx = contextWithCredentialContext(ctx, credentialContextForIdentity(user))
 				ctx = contextWithAuthType(ctx, AuthTypeJWT)
+				if haveRowGen {
+					// The users-row generation compared above (equal to the
+					// claim), for consumers that re-check later.
+					ctx = authctx.WithSessionGeneration(ctx, rowGen)
+				}
 				if cfg.Debug {
 					log.Debug("User authenticated", "email", user.Email())
 				}
@@ -1049,6 +1127,16 @@ func isUnauthenticatedEndpoint(path string) bool {
 	return false
 }
 
+// isWebhookIngressRequest reports whether r is a POST to /api/v1/hooks/{id}
+// matching the exact canonical lowercase UUID shape (§7.1, §8.1 step 1).
+// Checking both Path and EscapedPath rejects percent-encoded traversal or
+// subpath attempts; non-POST methods and subpaths never match and require auth.
+func isWebhookIngressRequest(r *http.Request) bool {
+	return r.Method == http.MethodPost &&
+		trigger.IsHooksRequestPath(r.URL.Path) &&
+		trigger.IsHooksRequestPath(r.URL.EscapedPath())
+}
+
 // isReservedPlatformIdentity reports whether email is the hub's configured
 // platform/transport auth service account. A reserved-platform-identity
 // credential is never minted, re-minted, accepted as valid at validation, or
@@ -1146,43 +1234,14 @@ func isTrustedProxy(r *http.Request, trustedNets []*net.IPNet) bool {
 	return false
 }
 
-// extractProxyUser extracts user information from trusted proxy headers.
-func extractProxyUser(r *http.Request) UserIdentity {
-	userID := r.Header.Get("X-Forwarded-User-Id")
-	email := r.Header.Get("X-Forwarded-User-Email")
-	name := r.Header.Get("X-Forwarded-User-Name")
-	role := r.Header.Get("X-Forwarded-User-Role")
-
-	// At minimum, we need user ID and email
-	if userID == "" || email == "" {
-		return nil
-	}
-
-	if role == "" {
-		role = "member"
-	}
-
-	return NewAuthenticatedUser(userID, email, name, role, string(ClientTypeWeb))
-}
-
 // agentCredentialIDContextKey stores the credential ID for a validated agent token.
 type agentCredentialIDContextKey struct{}
 
-// legacyTokenContextKey marks that the agent token is a legacy (pre-table) token.
-type legacyTokenContextKey struct{}
-
-// GetAgentCredentialIDFromContext returns the credential ID if the agent token
-// was found in the credential store, or "" if it's a legacy token.
+// GetAgentCredentialIDFromContext returns the credential ID for a validated
+// agent token, or "" if not set.
 func GetAgentCredentialIDFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(agentCredentialIDContextKey{}).(string)
 	return id
-}
-
-// IsLegacyTokenFromContext returns true if the agent token was not found in the
-// credential store (compatibility window for pre-table tokens).
-func IsLegacyTokenFromContext(ctx context.Context) bool {
-	v, _ := ctx.Value(legacyTokenContextKey{}).(bool)
-	return v
 }
 
 // RequireAuth is middleware that ensures a request is authenticated.

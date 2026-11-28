@@ -164,6 +164,7 @@ func TestConduitProxyErrorKeepsOnePolicy(t *testing.T) {
 	require.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, string(body))
 	assert.Equal(t, []string{untrustedContentSandboxCSP}, resp.Header.Values("Content-Security-Policy"), "conduit error policies")
 	assert.Equal(t, []string{untrustedContentPermissionsPolicy}, resp.Header.Values("Permissions-Policy"), "conduit error Permissions-Policy headers")
+	assert.Equal(t, []string{"no-referrer"}, resp.Header.Values("Referrer-Policy"), "conduit error Referrer-Policy headers")
 	assert.Equal(t, []string{"nosniff"}, resp.Header.Values("X-Content-Type-Options"), "conduit error nosniff headers")
 	select {
 	case <-closed:
@@ -364,7 +365,7 @@ func TestConduitProxyTimeoutClassification(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				s.serveConduitProxy(rec, req, agent, 3000, "/x", conn)
+				s.serveConduitProxy(rec, req, agent, 3000, "/x", conn, portProxyPolicy{surface: portProxySurfacePath, caller: identityStringFromContext(req.Context())})
 			}()
 			select {
 			case <-done:

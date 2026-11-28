@@ -18,12 +18,14 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/log"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	"go.opentelemetry.io/otel/attribute"
 	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
@@ -52,32 +54,44 @@ type Pipeline struct {
 	config *Config
 	// loopbackConfig is a copy of config whose GRPCPort/HTTPPort are the
 	// ports the receiver actually bound (they differ when config asks for
-	// port 0). Set by Start once the receiver listens; config itself is
-	// never mutated so a restart re-binds against the configured ports.
-	loopbackConfig   atomic.Pointer[Config]
-	receiver         *Receiver
-	exporter         *CloudExporter
-	policy           *receiverPolicy
-	mu               sync.Mutex
-	running          bool
-	shutdownErr      error        // preserves a completed one-shot SDK shutdown failure
-	deliveryState    atomic.Value // string; readable without taking the lifecycle mutex
-	diagnosticMu     sync.Mutex
-	diagnosticLast   time.Time
-	diagnosticCancel context.CancelFunc
-	diagnosticDone   chan struct{}
-	healthCancel     context.CancelFunc
-	exportErrors     otelmetric.Int64Counter
-	meter            otelmetric.Meter
-	retryConfig      RetryConfig
-	usageDeriver     atomic.Pointer[UsageDeriver]
-	analytics        analyticsState // agent.usage outbox + drainer (analytics_drainer.go)
-	health           healthEmitter  // telemetry.health events (health.go)
-	sessionUsageSink atomic.Pointer[SessionUsageSink]
-	intakeMu         sync.Mutex
-	intakeClosed     bool
-	intakeActive     int
-	intakeDone       chan struct{}
+	// port 0). Set by Start once the receiver listens; config's ports are
+	// never mutated so a restart re-binds against the configured ports
+	// (Start may clear config.CloudEnabled when cloud export is disabled
+	// or degraded).
+	loopbackConfig     atomic.Pointer[Config]
+	nativeMeteringOnly atomic.Bool // when true, native harness logs/metrics/spans are never forwarded to the cloud exporter
+	receiver           *Receiver
+	exporter           *CloudExporter
+	policy             *receiverPolicy
+	mu                 sync.Mutex
+	running            bool
+	cloudInitDegraded  bool         // true when cloud export failed/misconfigured at Start while Hub usage sink kept the pipeline running
+	shutdownErr        error        // preserves a completed one-shot SDK shutdown failure
+	deliveryState      atomic.Value // string; readable without taking the lifecycle mutex
+	diagnosticMu       sync.Mutex
+	diagnosticLast     time.Time
+	diagnosticCancel   context.CancelFunc
+	diagnosticDone     chan struct{}
+	healthCancel       context.CancelFunc
+	exportErrors       otelmetric.Int64Counter
+	meter              otelmetric.Meter
+	retryConfig        RetryConfig
+	usageDeriver       atomic.Pointer[UsageDeriver]
+	analytics          analyticsState // agent.usage outbox + drainer (analytics_drainer.go)
+	health             healthEmitter  // telemetry.health events (health.go)
+	sessionUsageSink   atomic.Pointer[SessionUsageSink]
+	// suppressDirectOTel is true when the Hub usage sink is active and the Hub
+	// advertised suppress_direct_otel=true (Tokenomics P2.2 D3). When true,
+	// handleMetrics strips gen_ai.api.calls and scion.usage.tokens before
+	// direct export while leaving traces, logs, non-canonical metrics, and raw
+	// native metrics policy unchanged.
+	suppressDirectOTel atomic.Bool
+	// apiOutcomeObserver receives model API outcomes (api_outcome.go).
+	apiOutcomeObserver atomic.Pointer[APIOutcomeObserver]
+	intakeMu           sync.Mutex
+	intakeClosed       bool
+	intakeActive       int
+	intakeDone         chan struct{}
 
 	metricsDropWarned        sync.Once
 	logsDropWarned           sync.Once
@@ -107,6 +121,33 @@ type Pipeline struct {
 	metricDirtyBytes, metricDirtyRecords, metricDirtyEntries       int
 	metricPendingBytes, metricPendingRecords, metricPendingEntries int
 	metricBatchSequence, metricPendingSequence                     uint64
+
+	authStandDown authStandDown
+}
+
+var canonicalUsageCounterMetrics = map[string]bool{
+	telemetrycontract.MetricAPICalls:    true,
+	telemetrycontract.MetricUsageTokens: true,
+}
+
+// SuppressDirectOTel reports whether direct container export of the two
+// canonical usage counters (gen_ai.api.calls, scion.usage.tokens) is currently
+// suppressed in favor of Hub OTel re-emission.
+func (p *Pipeline) SuppressDirectOTel() bool {
+	if p == nil {
+		return false
+	}
+	return p.suppressDirectOTel.Load()
+}
+
+func (p *Pipeline) setSuppressDirectOTel(suppress bool) {
+	if p == nil {
+		return
+	}
+	prev := p.suppressDirectOTel.Swap(suppress)
+	if prev != suppress {
+		log.Info("Direct container export of canonical usage counters suppressed=%t", suppress)
+	}
 }
 
 func (p *Pipeline) now() time.Time {
@@ -226,6 +267,7 @@ func (p *Pipeline) ActivateUsageSource(ctx context.Context, source string) (Usag
 		return "", fmt.Errorf("creating usage deriver: %w", err)
 	}
 	deriver.sessionUsage = p.forwardSessionUsage
+	deriver.apiOutcome = p.forwardAPIOutcome
 	deriver.analytics = p.analytics.native
 	if len(deriver.rules) == 0 {
 		return UsageActivationNoHarnessRule, nil
@@ -274,6 +316,7 @@ func (p *Pipeline) Start(ctx context.Context) error {
 		)
 	}
 
+	cloudInitDegraded := false
 	// Create cloud exporter if configured
 	if p.config.IsCloudConfigured() {
 		// Log credential source for diagnostics. ADC (Application Default
@@ -293,18 +336,26 @@ func (p *Pipeline) Start(ctx context.Context) error {
 
 		exporter, err := NewCloudExporter(ctx, p.config)
 		if err != nil {
-			p.deliveryState.Store("failed")
-			p.logDeliverySnapshot(true)
-			return fmt.Errorf("failed to create cloud exporter: %w", err)
+			if p.analytics.hubSinkCfg != nil {
+				// Hub usage metering must not depend on the cloud exporter starting:
+				// disable cloud export, surface degraded delivery state in telemetry
+				// health/diagnostics, and continue starting the Hub usage sink,
+				// outbox, and loopback receiver.
+				cloudInitDegraded = true
+				p.config.CloudEnabled = false
+				slog.Error("telemetry cloud exporter failed to start; continuing with Hub usage metering only",
+					"error", err,
+					"provider", p.config.CloudProvider,
+					"delivery_state", "degraded",
+				)
+			} else {
+				p.deliveryState.Store("failed")
+				p.logDeliverySnapshot(true)
+				return fmt.Errorf("failed to create cloud exporter: %w", err)
+			}
 		} else {
 			p.exporter = exporter
-			if exporter.gcpExporter != nil {
-				exporter.gcpExporter.onAsyncLogError = func(error) {
-					p.logDiagnostics.sdkErrors.Add(1)
-					p.markDeliveryDegraded()
-				}
-			}
-			p.analytics.start(ctx, exporter.gcpExporter)
+			p.attachGCPAsyncLogErrorHook(exporter.gcpExporter)
 			mode := "OTLP"
 			if p.config.IsGCP() {
 				mode = "GCP-native"
@@ -315,16 +366,75 @@ func (p *Pipeline) Start(ctx context.Context) error {
 			log.Info("Cloud exporter initialized (%s, project: %s)", mode, p.config.ProjectID)
 		}
 	} else {
-		if p.config.CloudEnabled {
-			p.deliveryState.Store("failed")
-			p.logDeliverySnapshot(true)
+		switch {
+		case p.config.CloudEnabled && p.config.isGCPBlockedWithoutCredentials():
+			// Hub-wide GCP telemetry may be enabled on an agent running in
+			// metadata mode block without an assigned service account or
+			// telemetry key file. Disable cloud export cleanly and keep the
+			// local pipeline (and hub-reported counts) running instead of
+			// failing Start or logging repeated ADC auth errors (ptone/scion#8494).
+			p.config.CloudEnabled = false
+			slog.Info("telemetry cloud export disabled: GCP metadata mode is block and no telemetry credentials file is present; assign a service account (--service-account) or configure the scion-telemetry-gcp-credentials secret (SCION_OTEL_GCP_CREDENTIALS)",
+				"metadata_mode", p.config.MetadataMode,
+				"provider", p.config.CloudProvider,
+			)
+		case p.config.CloudEnabled && p.config.CloudEnabledExplicit:
+			if p.analytics.hubSinkCfg != nil {
+				// Cloud export was asked for explicitly without a destination,
+				// but Hub usage metering is active: surface the misconfiguration
+				// via degraded delivery state and continue running the Hub sink
+				// and loopback receiver.
+				cloudInitDegraded = true
+				p.config.CloudEnabled = false
+				if p.config.IsGCP() && p.config.ProjectID == "" {
+					slog.Warn("telemetry cloud export disabled — GCP mode requires a project ID; continuing with Hub usage metering only",
+						"env_checked", EnvProjectID,
+						"delivery_state", "degraded",
+					)
+				} else {
+					slog.Warn("telemetry cloud export explicitly enabled without a configured destination; continuing with Hub usage metering only",
+						"delivery_state", "degraded",
+					)
+				}
+			} else {
+				// Cloud export was asked for explicitly but has nowhere to go:
+				// a real misconfiguration, so the pipeline refuses to start.
+				p.deliveryState.Store("failed")
+				p.logDeliverySnapshot(true)
+				if p.config.IsGCP() && p.config.ProjectID == "" {
+					slog.Warn("telemetry cloud export disabled — GCP mode requires a project ID", "env_checked", EnvProjectID)
+				}
+				return fmt.Errorf("cloud telemetry enabled but destination is not configured")
+			}
+		case p.config.CloudEnabled:
+			// Cloud export is on only by default and no destination is
+			// configured: leave it off and run the local pipeline, the
+			// same as with cloud export disabled (ptone/scion#7104).
+			// CloudEnabled is cleared so intake, delivery state and Stop
+			// all behave exactly as they do with cloud export disabled;
+			// left set, intake would reject every batch as "cloud
+			// exporter unavailable".
+			p.config.CloudEnabled = false
 			if p.config.IsGCP() && p.config.ProjectID == "" {
 				slog.Warn("telemetry cloud export disabled — GCP mode requires a project ID", "env_checked", EnvProjectID)
+			} else {
+				slog.Info("telemetry cloud export disabled: no destination configured")
 			}
-			return fmt.Errorf("cloud telemetry enabled but destination is not configured")
+		default:
+			slog.Info("telemetry cloud export disabled")
 		}
-		slog.Info("telemetry cloud export disabled")
 	}
+
+	// Start analytics outbox/drainer whenever either the Hub usage sink or a
+	// GCP exporter is active.
+	var gcpExporter *GCPExporter
+	if p.exporter != nil {
+		gcpExporter = p.exporter.gcpExporter
+	}
+	p.analytics.supportedSignals = p.supportedUsageSignals
+	p.analytics.onSuppressChanged = p.setSuppressDirectOTel
+	p.analytics.isSuppressed = p.SuppressDirectOTel
+	p.analytics.start(ctx, gcpExporter)
 
 	// Create receiver with span and metric handlers
 	p.intakeMu.Lock()
@@ -367,17 +477,19 @@ func (p *Pipeline) Start(ctx context.Context) error {
 		log.Error("Failed to create usage deriver: %v", err)
 	} else {
 		deriver.sessionUsage = p.forwardSessionUsage
+		deriver.apiOutcome = p.forwardAPIOutcome
 		deriver.analytics = p.analytics.native
 		p.usageDeriver.Store(deriver)
 	}
 
+	p.cloudInitDegraded = cloudInitDegraded
 	p.running = true
-	p.deliveryState.Store("running")
-	p.startDiagnosticSnapshots(ctx)
-	var gcpExporter *GCPExporter
-	if p.exporter != nil {
-		gcpExporter = p.exporter.gcpExporter
+	if cloudInitDegraded {
+		p.deliveryState.Store("degraded")
+	} else {
+		p.deliveryState.Store("running")
 	}
+	p.startDiagnosticSnapshots(ctx)
 	p.startHealth(ctx, gcpExporter, p.analytics.handles())
 	// After startHealth, so the first snapshot shows this run's analytics.
 	p.logDeliverySnapshot(true)
@@ -572,7 +684,7 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 	}
 
 	p.running = false
-	if len(errs) > 0 || p.shutdownErr != nil {
+	if len(errs) > 0 || p.shutdownErr != nil || p.cloudInitDegraded {
 		p.deliveryState.Store("degraded")
 	} else {
 		if p.config != nil && !p.config.CloudEnabled {
@@ -657,6 +769,69 @@ func (p *Pipeline) acceptLogs(ctx context.Context, logs []*logspb.ResourceLogs) 
 	return p.handleLogs(ctx, logs)
 }
 
+// SetNativeMeteringOnly restricts native harness signals (any OTLP resource
+// whose service.name is not "sciontool") to local usage derivation only:
+// after the usage deriver inspects them, native harness logs, metrics, and
+// spans are dropped rather than forwarded to any cloud exporter. sciontool's
+// own spans, logs, metrics, and analytics continue flowing normally.
+func (p *Pipeline) SetNativeMeteringOnly(enabled bool) {
+	if p == nil {
+		return
+	}
+	p.nativeMeteringOnly.Store(enabled)
+}
+
+// NativeMeteringOnly reports whether native harness signals are restricted
+// to local usage metering only (not forwarded to any cloud exporter).
+func (p *Pipeline) NativeMeteringOnly() bool {
+	if p == nil {
+		return false
+	}
+	return p.nativeMeteringOnly.Load()
+}
+
+func isSciontoolResource(res *resourcepb.Resource) bool {
+	if res == nil {
+		return false
+	}
+	for _, kv := range res.GetAttributes() {
+		if kv.GetKey() == "service.name" {
+			return kv.GetValue().GetStringValue() == "sciontool"
+		}
+	}
+	return false
+}
+
+func filterSciontoolSpans(spans []*tracepb.ResourceSpans) []*tracepb.ResourceSpans {
+	out := make([]*tracepb.ResourceSpans, 0, len(spans))
+	for _, rs := range spans {
+		if isSciontoolResource(rs.GetResource()) {
+			out = append(out, rs)
+		}
+	}
+	return out
+}
+
+func filterSciontoolMetrics(metrics []*metricpb.ResourceMetrics) []*metricpb.ResourceMetrics {
+	out := make([]*metricpb.ResourceMetrics, 0, len(metrics))
+	for _, rm := range metrics {
+		if isSciontoolResource(rm.GetResource()) {
+			out = append(out, rm)
+		}
+	}
+	return out
+}
+
+func filterSciontoolLogs(logs []*logspb.ResourceLogs) []*logspb.ResourceLogs {
+	out := make([]*logspb.ResourceLogs, 0, len(logs))
+	for _, rl := range logs {
+		if isSciontoolResource(rl.GetResource()) {
+			out = append(out, rl)
+		}
+	}
+	return out
+}
+
 // DeliveryState reports the local destination lifecycle without implying that
 // an intake acknowledgment proves remote delivery.
 func (p *Pipeline) DeliveryState() string {
@@ -722,6 +897,13 @@ func (p *Pipeline) handleSpans(ctx context.Context, resourceSpans []*tracepb.Res
 	}
 	filtered := decision.Data
 	p.spanDiagnostics.filtered.Add(decision.Filtered)
+	if p.nativeMeteringOnly.Load() {
+		before := countSpans(filtered)
+		filtered = filterSciontoolSpans(filtered)
+		if dropped := before - countSpans(filtered); dropped > 0 {
+			p.spanDiagnostics.filtered.Add(dropped)
+		}
+	}
 	if len(filtered) == 0 {
 		return nil
 	}
@@ -743,6 +925,11 @@ func (p *Pipeline) handleSpans(ctx context.Context, resourceSpans []*tracepb.Res
 	// and transport calls may have their own retry policy within the caller's
 	// context; this count is not a network-attempt guarantee.
 	if p.exporter != nil {
+		allow, isProbe := p.allowCloudExport("spans")
+		if !allow {
+			p.spanDiagnostics.dropped.Add(int64(spanCount))
+			return nil
+		}
 		p.spanDiagnostics.queued.Add(int64(spanCount))
 		err := retryExport(ctx, p.retryConfig, "spans", p.spanDiagnostics.countedAttempt(func() error {
 			return p.exporter.ExportProtoSpans(ctx, filtered)
@@ -755,9 +942,12 @@ func (p *Pipeline) handleSpans(ctx context.Context, resourceSpans []*tracepb.Res
 			}
 			p.spanDiagnostics.terminal(spanCount, reason, rejected)
 			p.recordExportError(ctx, "spans", err)
-			log.Error("Failed to export spans to cloud: %v", err)
+			if !p.recordCloudExportOutcome("spans", err, isProbe) {
+				log.Error("Failed to export spans to cloud: %v", err)
+			}
 			return err
 		}
+		p.recordCloudExportOutcome("spans", nil, isProbe)
 		p.spanDiagnostics.success(spanCount)
 		log.Debug("Exported %d spans to cloud", spanCount)
 	} else {
@@ -840,6 +1030,22 @@ func (p *Pipeline) handleMetrics(ctx context.Context, resourceMetrics []*metricp
 		// forwarded as-is alongside the canonical counters the deriver just
 		// emitted over loopback.
 		processed = stripMatchedUsageMetrics(processed, matchedUsageMetrics)
+	}
+	if p.nativeMeteringOnly.Load() {
+		before := countMetricPoints(processed)
+		processed = filterSciontoolMetrics(processed)
+		if dropped := before - countMetricPoints(processed); dropped > 0 {
+			p.metricDiagnostics.filtered.Add(int64(dropped))
+		}
+	}
+	if p.suppressDirectOTel.Load() {
+		// Tokenomics P2.2 (D3): when the Hub usage sink is active and the Hub
+		// re-emits canonical counters to a configured sink, suppress direct
+		// container export of gen_ai.api.calls and scion.usage.tokens while
+		// keeping traces, logs, non-canonical metrics, and raw native metrics
+		// policy unchanged. Runs after nativeMeteringOnly so sciontool-derived
+		// canonical counters remain subject to suppression in metering-only mode.
+		processed = stripMatchedUsageMetrics(processed, canonicalUsageCounterMetrics)
 	}
 	if len(processed) == 0 {
 		return nil
@@ -1011,6 +1217,28 @@ func (p *Pipeline) flushMetricsOnStop(ctx context.Context) {
 		if p.exporter == nil {
 			return
 		}
+		if p.isAuthStandingDown("metrics") {
+			p.metricStateMu.Lock()
+			dropped := p.metricPendingRecords + p.metricDirtyRecords
+			if dropped > 0 {
+				p.metricDiagnostics.dropped.Add(int64(dropped))
+			}
+			p.budget.release(p.metricPendingBytes+p.metricDirtyBytes, dropped, p.metricPendingEntries+p.metricDirtyEntries)
+			p.metricPendingBytes, p.metricPendingRecords, p.metricPendingEntries = 0, 0, 0
+			p.metricDirtyBytes, p.metricDirtyRecords, p.metricDirtyEntries = 0, 0, 0
+			p.metricPendingAdmissions, p.metricDirtyAdmissions = nil, nil
+			p.metricPendingAttempts = 0
+			p.metricPending = nil
+			p.metricPendingSequence = 0
+			if p.metricStreams != nil {
+				for _, stream := range p.metricStreams.streams {
+					stream.dirty = false
+				}
+				p.metricStreams.clearPendingMarker()
+			}
+			p.metricStateMu.Unlock()
+			return
+		}
 		if delay := time.Until(nextFlush); delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
@@ -1115,6 +1343,32 @@ func (p *Pipeline) flushMetricBuffer(ctx context.Context, force bool) bool {
 		return false
 	}
 
+	allow, isProbe := p.allowCloudExport("metrics")
+	if !allow {
+		p.metricStateMu.Lock()
+		p.metricLastFlush = p.now()
+		p.metricDiagnostics.dropped.Add(int64(p.metricPendingRecords))
+		p.budget.release(p.metricPendingBytes, p.metricPendingRecords, p.metricPendingEntries)
+		p.metricPendingBytes, p.metricPendingRecords, p.metricPendingEntries = 0, 0, 0
+		p.metricPendingAdmissions = nil
+		p.metricPendingAttempts = 0
+		p.metricPending = nil
+		p.metricPendingSequence = 0
+		if p.metricStreams != nil {
+			p.metricStreams.clearPendingMarker()
+		}
+		p.metricStateMu.Unlock()
+		return false
+	}
+	probeCompleted := false
+	if isProbe {
+		defer func() {
+			if !probeCompleted {
+				p.releaseCloudExportProbe("metrics")
+			}
+		}()
+	}
+
 	metricCount := 0
 	for _, rm := range batch {
 		for _, sm := range rm.ScopeMetrics {
@@ -1162,7 +1416,10 @@ func (p *Pipeline) flushMetricBuffer(ctx context.Context, force bool) bool {
 		if !metricBatchContains(batch, pipelineMetricScope, "scion.telemetry.export.errors") {
 			p.recordExportError(ctx, "metrics", err)
 		}
-		log.Error("Failed to export %d metric streams to cloud: %v", metricCount, err)
+		probeCompleted = true
+		if !p.recordCloudExportOutcome("metrics", err, isProbe) {
+			log.Error("Failed to export %d metric streams to cloud: %v", metricCount, err)
+		}
 		if !isRetryable(err) {
 			p.metricStateMu.Lock()
 			reason, rejected := terminalExportReason(err)
@@ -1183,6 +1440,8 @@ func (p *Pipeline) flushMetricBuffer(ctx context.Context, force bool) bool {
 		}
 		return false
 	}
+	probeCompleted = true
+	p.recordCloudExportOutcome("metrics", nil, isProbe)
 	p.metricStateMu.Lock()
 	p.metricDiagnostics.success(p.metricPendingRecords)
 	p.metricPending = nil
@@ -1277,6 +1536,13 @@ func (p *Pipeline) handleLogs(ctx context.Context, resourceLogs []*logspb.Resour
 	}
 	processed := decision.Data
 	p.logDiagnostics.filtered.Add(decision.Filtered)
+	if p.nativeMeteringOnly.Load() {
+		before := countLogs(processed)
+		processed = filterSciontoolLogs(processed)
+		if dropped := before - countLogs(processed); dropped > 0 {
+			p.logDiagnostics.filtered.Add(dropped)
+		}
+	}
 	if len(processed) == 0 {
 		return nil
 	}
@@ -1297,6 +1563,11 @@ func (p *Pipeline) handleLogs(ctx context.Context, resourceLogs []*logspb.Resour
 	// Pipeline-level retry on top of gRPC/SDK transport retry — see
 	// handleSpans for the rationale on intentional double-retry layering.
 	if p.exporter != nil {
+		allow, isProbe := p.allowCloudExport("logs")
+		if !allow {
+			p.logDiagnostics.dropped.Add(int64(logCount))
+			return nil
+		}
 		p.logDiagnostics.queued.Add(int64(logCount))
 		err := retryExport(ctx, p.retryConfig, "logs", p.logDiagnostics.countedAttempt(func() error {
 			return p.exporter.ExportProtoLogs(ctx, processed)
@@ -1306,9 +1577,12 @@ func (p *Pipeline) handleLogs(ctx context.Context, resourceLogs []*logspb.Resour
 			reason, rejected := terminalExportReason(err)
 			p.logDiagnostics.terminal(logCount, reason, rejected)
 			p.recordExportError(ctx, "logs", err)
-			log.Error("Failed to export logs to cloud: %v", err)
+			if !p.recordCloudExportOutcome("logs", err, isProbe) && !p.isAuthStandingDown("logs") {
+				log.Error("Failed to export logs to cloud: %v", err)
+			}
 			return err
 		}
+		p.recordCloudExportOutcome("logs", nil, isProbe)
 		p.logDiagnostics.success(logCount)
 		log.Debug("Exported %d log records to cloud", logCount)
 	} else {
@@ -1413,6 +1687,14 @@ func (p *Pipeline) recordExportError(ctx context.Context, signal string, err err
 func classifyError(err error) string {
 	if err == nil {
 		return "none"
+	}
+
+	var partial *partialSuccessError
+	if errors.As(err, &partial) && partial.causeClass != "" {
+		switch partial.causeClass {
+		case "auth", "quota", "timeout":
+			return partial.causeClass
+		}
 	}
 
 	if errors.Is(err, context.DeadlineExceeded) {

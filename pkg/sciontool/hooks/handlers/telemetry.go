@@ -38,6 +38,7 @@ var SpanMapping = map[string]string{
 	hooks.EventModelEnd:         "gen_ai.api.response",
 	hooks.EventAgentStart:       "agent.turn.start",
 	hooks.EventAgentEnd:         "agent.turn.end",
+	hooks.EventAgentError:       "agent.turn.end",
 	hooks.EventNotification:     "agent.notification",
 	hooks.EventResponseComplete: "agent.response.complete",
 	hooks.EventPreStart:         "agent.lifecycle.pre_start",
@@ -79,6 +80,16 @@ type TelemetryHandler struct {
 	// to the analytics outbox before the counters are updated. Set by the
 	// hook command only when the GCP exporter is configured.
 	Analytics *telemetry.UsageAnalytics
+
+	// MuseTurnUsageStatePath, if set, persists Muse Code's per-turn cumulative
+	// usage high-water marks across short-lived hook processes. When
+	// MuseTurnUsageStateRequired is true and MuseTurnUsageStatePath is empty
+	// (or the state file cannot be used), muse-code model-end tokens fail
+	// closed to not_reported instead of falling back to an empty in-memory map.
+	MuseTurnUsageStatePath     string
+	MuseTurnUsageStateRequired bool
+	turnUsageMu                sync.Mutex
+	turnUsageMem               *museTurnUsageState
 
 	// Metric instruments
 	usageTokens  metric.Int64Counter // scion.usage.tokens{token_type} (design §3.5; replaces scion.hook.tokens.*)
@@ -196,6 +207,11 @@ func (h *TelemetryHandler) Handle(event *hooks.Event) error {
 		return nil
 	}
 
+	// Normalize cumulative per-turn usage (muse-code PostLLMCall) into a
+	// per-step increment before spans, logs, aggregator, counters, or
+	// analytics read event.Data token fields.
+	event = h.normalizeMuseTurnUsage(event)
+
 	if h.metricsDebug && isMetricRelevantEvent(event.Name) {
 		log.TaggedInfo("metrics",
 			"normalized hook event=%s dialect=%s input_tokens=%d output_tokens=%d cached_tokens=%d success=%t has_error=%t",
@@ -205,6 +221,15 @@ func (h *TelemetryHandler) Handle(event *hooks.Event) error {
 	spanName, ok := SpanMapping[event.Name]
 	if !ok {
 		// Unknown event type - skip
+		return nil
+	}
+
+	// An uncounted model-end (copilot's failed-call errorOccurred) is
+	// exported as a span and log record only: the harness reports no
+	// successful calls, so counting it would make the model-call counts,
+	// the gen_ai.api.calls metric and usage records count failures only.
+	if event.Name == hooks.EventModelEnd && event.Data.Uncounted {
+		h.singleSpan(event, spanName)
 		return nil
 	}
 
@@ -223,7 +248,7 @@ func (h *TelemetryHandler) Handle(event *hooks.Event) error {
 		h.endSpan(event, spanName, hooks.EventModelStart)
 	case hooks.EventAgentStart:
 		h.startSpan(event, spanName)
-	case hooks.EventAgentEnd:
+	case hooks.EventAgentEnd, hooks.EventAgentError:
 		h.endSpan(event, spanName, hooks.EventAgentStart)
 	default:
 		// Single-shot events - create and immediately end span
@@ -296,7 +321,7 @@ func toolStatusLabel(outcome telemetry.ToolOutcome) string {
 func setEndSpanStatus(span trace.Span, event *hooks.Event) {
 	switch toolOutcome(event) {
 	case telemetry.ToolFailed:
-		desc := event.Data.Error
+		desc := telemetryErrorText(event.Data.Error)
 		if desc == "" {
 			desc = "failed"
 		}
@@ -341,6 +366,7 @@ func (h *TelemetryHandler) endSpan(event *hooks.Event, spanName, startEventType 
 func (h *TelemetryHandler) singleSpan(event *hooks.Event, spanName string) {
 	ctx := context.Background()
 	attrs := h.eventToAttributes(event)
+	attrs = append(attrs, eventTokenAttributes(event)...)
 
 	// For session-end events, record session metric counters
 	if event.Name == hooks.EventSessionEnd {
@@ -406,8 +432,8 @@ func (h *TelemetryHandler) emitLogRecord(ctx context.Context, event *hooks.Event
 	if event.Data.Success {
 		attrs = append(attrs, slog.Bool("success", true))
 	}
-	if event.Data.Error != "" {
-		attrs = append(attrs, slog.String("error", event.Data.Error))
+	if errText := telemetryErrorText(event.Data.Error); errText != "" {
+		attrs = append(attrs, slog.String("error", errText))
 	}
 	if event.Data.Interrupted {
 		attrs = append(attrs, slog.Bool("interrupted", true))
@@ -420,6 +446,12 @@ func (h *TelemetryHandler) emitLogRecord(ctx context.Context, event *hooks.Event
 	}
 	if event.Data.CachedTokens > 0 {
 		attrs = append(attrs, slog.Int64("gen_ai.usage.cached_tokens", event.Data.CachedTokens))
+	}
+	if event.Data.CacheWriteTokens > 0 {
+		attrs = append(attrs, slog.Int64("gen_ai.usage.cache_write_tokens", event.Data.CacheWriteTokens))
+	}
+	if event.Data.ReasoningTokens > 0 {
+		attrs = append(attrs, slog.Int64("gen_ai.usage.reasoning_tokens", event.Data.ReasoningTokens))
 	}
 
 	h.logger.LogAttrs(ctx, slog.LevelInfo, spanName, attrs...)
@@ -496,8 +528,8 @@ func (h *TelemetryHandler) eventToEndAttributes(event *hooks.Event, startTime ti
 		attrs = append(attrs, attribute.Bool("success", true))
 	}
 
-	if event.Data.Error != "" {
-		attrs = append(attrs, attribute.String("error", event.Data.Error))
+	if errText := telemetryErrorText(event.Data.Error); errText != "" {
+		attrs = append(attrs, attribute.String("error", errText))
 	}
 	if event.Data.Interrupted {
 		attrs = append(attrs, attribute.Bool("interrupted", true))
@@ -509,6 +541,14 @@ func (h *TelemetryHandler) eventToEndAttributes(event *hooks.Event, startTime ti
 	}
 
 	// Add token usage attributes
+	attrs = append(attrs, eventTokenAttributes(event)...)
+
+	return attrs
+}
+
+// eventTokenAttributes builds gen_ai.usage.* span attributes for positive token fields.
+func eventTokenAttributes(event *hooks.Event) []attribute.KeyValue {
+	var attrs []attribute.KeyValue
 	if event.Data.InputTokens > 0 {
 		attrs = append(attrs, attribute.Int64("gen_ai.usage.input_tokens", event.Data.InputTokens))
 	}
@@ -518,7 +558,12 @@ func (h *TelemetryHandler) eventToEndAttributes(event *hooks.Event, startTime ti
 	if event.Data.CachedTokens > 0 {
 		attrs = append(attrs, attribute.Int64("gen_ai.usage.cached_tokens", event.Data.CachedTokens))
 	}
-
+	if event.Data.CacheWriteTokens > 0 {
+		attrs = append(attrs, attribute.Int64("gen_ai.usage.cache_write_tokens", event.Data.CacheWriteTokens))
+	}
+	if event.Data.ReasoningTokens > 0 {
+		attrs = append(attrs, attribute.Int64("gen_ai.usage.reasoning_tokens", event.Data.ReasoningTokens))
+	}
 	return attrs
 }
 
@@ -545,14 +590,7 @@ func (h *TelemetryHandler) metricAttrs() []attribute.KeyValue {
 // exported point, so both usage metrics share one identity label set
 // (ptone/scion#3668). The native UsageDeriver emits the same set.
 func apiCallsAttrs(model, status string) []attribute.KeyValue {
-	var attrs []attribute.KeyValue
-	if v := os.Getenv("SCION_HARNESS"); v != "" {
-		attrs = append(attrs, attribute.String(telemetrycontract.HarnessLabel, v))
-	}
-	return append(attrs,
-		attribute.String(telemetrycontract.ModelLabel, model),
-		attribute.String(telemetrycontract.StatusLabel, status),
-	)
+	return toOTelAttrs(telemetrycontract.APICallsPointAttrs(os.Getenv("SCION_HARNESS"), model, status))
 }
 
 // usageHookRecordingEnabled reports whether this process should record

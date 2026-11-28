@@ -37,7 +37,7 @@ Human-readable times use a 24-hour clock and always include a zone. `--tz` and `
 1. The `-g` / `--project` or `--global` flag.
 2. Inside a Hub-connected agent container only: the agent's own project (`SCION_PROJECT_ID`).
 3. The project `.scion` directory found from the current directory.
-4. The project last selected with [`scion use`](#scion-project) on the effective Hub (the `--hub` flag, `SCION_HUB_ENDPOINT`/`SCION_HUB_URL`, or the current Hub), for commands that need a project and for `scion tunnel`, `ssh`, `ssh-config` and `vscode`. Not used by `scion config` or inside agent containers.
+4. The project last selected with [`scion use`](#scion-project) on the effective Hub (the `--hub` flag, `SCION_HUB_ENDPOINT`/`SCION_HUB_URL`, or the current Hub), for commands that need a project, for `scion tunnel`, `ssh`, `ssh-config` and `vscode`, and for `scion hub env` and `scion hub secret` when given a bare `--project`. Not used by `scion config` or inside agent containers.
 5. The global project (`~/.scion`).
 
 **Hub resolution order.** The `--hub` flag, then `SCION_HUB_ENDPOINT`, then `SCION_HUB_URL`.
@@ -79,8 +79,8 @@ or register this machine's Runtime Broker: `harness-config install`, `sync`, `pu
 Runtime Broker, or the server run outside a project without `--global` or `--project`:
 `scion use`, `scion hub status`, `scion hub add`, `scion hub list`, `scion hub rename`,
 `scion hub remove`, the `scion hub auth` commands,
-`scion runtime-broker register`, `deregister`, `start`, `stop`, `restart`, `status`, `hubs` and
-`join`, and the `server`, `admin` and `project` commands. Outside a project, the `scion hub`
+`scion runtime-broker register`, `deregister`, `start`, `stop`, `restart`, `status`, `hubs`,
+`join` and `convert`, and the `server`, `admin` and `project` commands. Outside a project, the `scion hub`
 connection commands read and write the global settings, as with `--global`. The hub list
 commands (`add`, `list`, `rename`, `remove`) act on `~/.scion/context.yaml`.
 `scion runtime-broker provide` and `withdraw` act on a project and still need one.
@@ -112,19 +112,22 @@ scion help global-flags
 
 ### `scion start` (or `run`)
 
-Starts a new agent or resumes an existing one. Starting a **suspended** agent
-implicitly resumes its harness session (continuing the prior conversation);
-starting a **stopped** or **error** agent runs a fresh session. See
-[`scion suspend`](#scion-suspend) and [`scion resume`](#scion-resume).
+Starts a new agent, starts an agent previously provisioned with `scion create`,
+or follows a launch already in flight.
 
-Starting an existing **stopped** agent restarts it in place
-(printed as "Restarting", with a fresh session), the same as `scion resume`.
-Starting an **error**-phase agent still fails with a conflict: use
-`scion resume --force` or delete it first. When an existing agent is reused in
-place, the Hub applies only the task and `--attach`. Other configuration flags
-you set explicitly (for example `--type`, `--image`, `--harness-config`,
-`--broker`, `--label` or `--no-auth`) are not applied, and the CLI prints a
-warning that names them.
+`scion start` does **not** implicitly resume or restart an existing agent in a
+`suspended`, `stopped`, or `halted` phase (including an `error` agent whose
+remembered resume phase is one of those, or an agent with an active
+idle-suspend claim). Instead, the Hub refuses the request with
+`409 agent_exists_resumable`, naming the existing phase and hinting to run
+[`scion resume <agent-name>`](#scion-resume), delete the agent, or use another
+name. Starting an **error**-phase agent without a resumable phase still fails
+with a `409 conflict`: use `scion resume --force` or delete it first.
+
+Agents in the `created` or `provisioning` phase (the documented
+`scion create` followed by `scion start` flow) or with a launch already in
+flight continue to be started or followed. Note that starting an existing
+`created` agent hands it the caller's task.
 
 **Usage:** `scion start <agent-name> [task] [flags]`
 
@@ -134,23 +137,24 @@ warning that names them.
 - **Flags:**
     - `-b, --branch <string>`: Target branch for the agent workspace.
     - `-t, --type <string>`: Template to use (default "gemini").
-    - `-i, --image <string>`: Override container image.
+    - `-i, --image <string>`: Override container image. Custom images must include a `sciontool` binary new enough to support the harness's ready strategy (for example, execution containers started with `--harness shell` require a `sciontool` that supports the `idle` ready strategy).
     - `-a, --attach`: Attach to the agent immediately after starting.
     - `--no-auth`: Disable authentication propagation (also sent to the Hub; applies when the agent is created).
     - `-d, --detached`: Run in detached mode (default true).
     - `--config <path>`: Path to inline agent config file (YAML/JSON) for Just-In-Time (JIT) overrides, or `-` for stdin.
     - `--task-file <path>`: Read the task from a file, or `-` for stdin, up to 96 KiB. See [Long tasks and task files](#long-tasks-and-task-files).
+    - `--secrets-file <path>`: Path to a YAML/JSON file containing agent-scoped secrets (read client-side, up to 50 secrets, 64 KiB per value; map shorthand `KEY: value` or full `secrets:` list with `value`, `valueFile`, or `fromEnv`). Requires the `hub.agent_secrets` experiment. On an existing agent, upserts the secrets at agent scope (requires `agent.update`) before starting. Warns on Unix if the file is group- or world-readable. See [Create-Time Secrets](/scion/hosted/user/secrets/#create-time-secrets).
     - `--harness-config <string>` (alias `--harness`): Named harness configuration to use.
     - `--model <model>`: Model to use: a size alias (`small`, `medium`, `large`, `extra-large`, or `S` / `M` / `L` / `XL`) or an explicit model ID. It beats the model in a `--config` file, the project default, the template and the Hub default.
     - `--thinking-level <value>`: Thinking level to inject into the agent config: an integer from 0 to 100, or a case-insensitive shorthand: `low` (25), `medium` (50), `high` (75), `max` (100). The level is stored as an integer; each harness maps it to its own tiers (see [Thinking Level Map](/scion/reference/harness-settings/#thinking-level-map-thinking)).
     - `--harness-auth <string>`: Override auth method for the harness. Universal types: `api-key`, `oauth-token`, `vertex-ai`, `auth-file` (each harness accepts a subset — see [Harness Authentication](/scion/local/agent-credentials/)).
-    - `--broker <string>`: Preferred runtime broker ID, name, or slug for execution. A broker that does not exist fails with `runtime_broker_not_found` (404), and the message lists the brokers you can use.
-    - `--agent-log-level <spec>`: Set `SCION_LOG_LEVEL` in the agent's environment, for example `debug` or `info,hubsync=debug` (same syntax as [`SCION_LOG_LEVEL`](/scion/hosted/single-node/observability/#debugging-an-agent)). An invalid value fails before anything starts. Agents never inherit `--debug` or the server's debug setting. The value is saved in the agent's applied config and kept on later restarts (remove it by deleting and re-creating the agent); when the Hub reuses an existing agent, the flag is not applied and `scion start` or `scion resume` prints a warning.
-    - `--message-mode <mode>`: Set the agent's initial message mode (`project`, `branch`, `lineage`, `none`, or `hub`). Defaults to `project`. See [Message Authorization & Modes](/scion/hosted/user/messaging/#message-authorization--modes).
+    - `--broker <string>`: Preferred runtime broker ID, name, slug, or unique prefix for execution. An ambiguous prefix fails with `runtime_broker_ambiguous` (409) and lists the matching brokers; a broker that does not exist fails with `runtime_broker_not_found` (404), and the message lists the brokers you can use.
+    - `--agent-log-level <spec>`: Set `SCION_LOG_LEVEL` in the agent's environment, for example `debug` or `info,hubsync=debug` (same syntax as [`SCION_LOG_LEVEL`](/scion/hosted/single-node/observability/#debugging-an-agent)). An invalid value fails before anything starts. Agents never inherit `--debug` or the server's debug setting. The value is saved in the agent's applied config and kept on later restarts (remove it by deleting and re-creating the agent); when `scion resume` reuses an existing agent in place, the flag is not applied and `scion resume` prints a warning.
+    - `--message-mode <mode>`: Set the agent's initial message mode (`project`, `branch`, `lineage`, `none`, or `hub`). Default: the template's mode, else the parent agent's mode, else the Hub's default message mode ([`server.hub.default_message_mode`](/scion/reference/server-config/#hub-settings-serverhub), `project` unless the operator sets it). See [Message Authorization & Modes](/scion/hosted/user/messaging/#message-authorization--modes).
     - `--notify`: Get notified via the browser or system when the spawned agent reaches a terminal state.
     - `--no-wait`: Return as soon as the Hub accepts the launch instead of waiting for the agent to reach `running`. Ignored with `--attach`.
     - `--wait-timeout <duration>`: How long to wait for the agent to start (for example `10m`); must not be negative. The default is the Hub's remaining launch budget plus 30 seconds, or 5 minutes when the Hub does not advertise one. Raise it if the Hub's launch timeout has been raised.
-    - `--wait-ready`: After the agent is running, also wait until its harness accepts input (its activity is no longer `initializing`, shown as "starting"). `--wait-timeout`, if set, bounds the whole wait; otherwise the readiness wait is limited to 2 minutes. Prints `Agent '<name>' is ready.` when it is; JSON output adds `"ready": true|false` to `details`. If the agent is not ready in time the command exits with status 3 and the agent is left running. Cannot be combined with `--no-wait`.
+    - `--wait-ready`: After the agent is running, also wait until its harness accepts input (its activity is no longer `initializing`, shown as "starting"). `--wait-timeout`, if set, bounds the whole wait; otherwise the readiness wait is limited to 2 minutes. Prints `Agent '<name>' is ready.` when it is; JSON output adds `"ready": true|false` to `details`. If the agent is not ready in time the command exits with status 3 and the agent is left running. If the agent reports a harness error (`harness_error`: the harness is up but its model calls fail) or leaves the running phase while waiting, the command exits with status 1 and prints the agent's reason. Cannot be combined with `--no-wait`.
     - `--send-env`: Allow sending values from your local environment that the Hub asks for to provision the agent (see [Environment values from the local environment](#environment-values-from-the-local-environment)). Required when no confirmation prompt can be shown.
 
 `start` waits for the agent to reach `running` when the Hub
@@ -160,15 +164,15 @@ as soon as the Hub answers, as before, possibly while the agent is still
 provisioning. A synchronous launch runs on the Hub independently of the CLI
 request: if the CLI gives up or you press Ctrl-C mid-dispatch, the Hub keeps
 going instead of rolling the agent back (`scion start` and `scion create` send
-the initial agent create request and any env-gather submission with a 3-minute
+the initial agent create request and any env-gather submission with a 4-minute
 client timeout instead of the standard 30-second client timeout so synchronous
 creates can complete). Each dispatch attempt is bounded at
-120 seconds, so a slow cold start (for example on Kubernetes) can still fail on
-a synchronous launch; enable [asynchronous agent create](/scion/reference/server-config/#asynchronous-agent-create) for those. While waiting, each launch step is printed to stderr with a readable label, for example
+180 seconds, so a slow cold start (for example on Kubernetes) can still fail on
+a synchronous launch; [asynchronous agent create](/scion/reference/server-config/#asynchronous-agent-create) and [asynchronous agent start](/scion/reference/server-config/#asynchronous-agent-start) (`hub.async_agent_launch` and `hub.async_agent_start`, both on by default) avoid that limit on Runtime Brokers that advertise `asyncLaunch` and `asyncStart` (`scion start` and `scion resume` send `"async": true` on starts of existing agents and wait for the launch). While waiting, each launch step is printed to stderr with a readable label, for example
 `my-agent: provisioning (waiting to be scheduled)` (nothing extra under `--format json`). If the
 launch fails, the error gives the failure code (with its label, unless the message already says
 it), the step and the message, for example `agent 'my-agent' create did not complete
-(image_pull_failed) while pulling the image: ...`. A create, including `scion start` of a new
+(image_pull_failed) while preparing the container (image pull, volume mounts): ...`. A create, including `scion start` of a new
 agent, reports `create did not complete`; a start or resume of an existing agent reports `did not
 start`. A launch that ended with an error ends the wait whatever phase the agent reports. If the wait times out, or you press Ctrl-C, only
 the wait stops: the launch continues on the Hub, and re-running `scion start
@@ -278,27 +282,28 @@ failed start.
     - `<agent-name>`: Unique name for the agent instance.
     - `[task]`: (Optional) The task, written to `prompt.md` for when the agent starts.
 - **Flags:**
-    - `-t, --type <string>`: Template to use.
-    - `-i, --image <string>`: Override container image.
+    - `-t, --type <string>`: Template to use (a single path component, or a template ID).
+    - `-i, --image <string>`: Override container image. Custom images must include a `sciontool` binary new enough to support the harness's ready strategy (for example, execution containers started with `--harness shell` require a `sciontool` that supports the `idle` ready strategy).
     - `-b, --branch <string>`: Git branch to use for the agent workspace.
     - `-w, --workspace <string>`: Host path or project-relative subdirectory to mount as `/workspace`.
     - `--config <path>`: Path to inline agent config file (YAML/JSON), or `-` for stdin.
     - `--task-file <path>`: Read the task from a file, or `-` for stdin, up to 96 KiB. See [Long tasks and task files](#long-tasks-and-task-files).
-    - `--harness-config <string>` (alias `--harness`): Named harness configuration to use.
+    - `--secrets-file <path>`: Path to a YAML/JSON file containing agent-scoped secrets (read client-side, up to 50 secrets, 64 KiB per value; requires `hub.agent_secrets`). Warns on Unix if the file is group- or world-readable. See [Create-Time Secrets](/scion/hosted/user/secrets/#create-time-secrets).
+    - `--harness-config <string>` (alias `--harness`): Named harness configuration to use (a single path component).
     - `--model <model>`: Model to use, as with `scion start`: a size alias (`small`, `medium`, `large`, `extra-large`, or `S` / `M` / `L` / `XL`) or an explicit model ID. It beats the model in a `--config` file, the project default, the template and the Hub default.
     - `--thinking-level <value>`: Thinking level, as with `scion start`: an integer from 0 to 100, or a case-insensitive shorthand: `low` (25), `medium` (50), `high` (75), `max` (100). It beats the thinking level in a `--config` file, the project default, the template and the Hub default. An invalid or empty value fails before contacting the Hub.
     - `--harness-auth <string>`: Override auth method for the harness (`api-key`, `oauth-token`, `auth-file`, `vertex-ai`).
     - `--broker <string>`: Preferred runtime broker ID or name.
     - `--label <key=value>`: Label for the agent (repeatable).
     - `--role <string>`: Agent role for Hub API access (`none`, `readonly`, `baseline`, `full`).
-    - `--message-mode <mode>`: Set the agent's initial message mode (`project`, `branch`, `lineage`, `none`, or `hub`). See [Message Authorization & Modes](/scion/hosted/user/messaging/#message-authorization--modes).
+    - `--message-mode <mode>`: Set the agent's initial message mode (`none`, `owner`, `direct`, `tree`, `project`, or `hub`). See [Message Authorization & Modes](/scion/hosted/user/messaging/#message-authorization--modes).
     - `--service-account <string>`: GCP service account to assign: its id, email or display name. An email matches the project's own account before a hub-wide one; a display name that matches more than one account returns `identity_ambiguous` with the candidates' ids, and you retry with an id.
     - `--upload-template`, `--no-upload`, `--template-scope <scope>`: Template upload behavior.
 
 ### `scion stop`
 
 Stops a running agent. This is a graceful shutdown (`SIGTERM`); the agent's
-phase becomes `stopped` and the next `start` runs a fresh session.
+phase becomes `stopped` and the next `scion resume` runs a fresh session.
 
 Stopping an agent whose Runtime Broker is offline queues the stop: the CLI prints
 "stop queued via Hub", and the Runtime Broker applies the stop when it reconnects, unless a newer
@@ -324,8 +329,7 @@ start or stop was recorded first. With `--rm`, a queued stop does not remove the
 
 Suspends a running agent, preserving its harness session for a later resume.
 Unlike `stop`, suspending sets the agent's phase to `suspended`, and the next
-`start` (or `resume`) **continues** the prior conversation instead of starting
-fresh.
+`scion resume` **continues** the prior conversation instead of starting fresh.
 
 Only running agents can be suspended, and the agent's harness must support
 session resume (Claude Code and Gemini CLI do; the generic harness does not —
@@ -339,10 +343,13 @@ use `stop` instead). See [Agent Lifecycle](/scion/local/agent-lifecycle/).
 
 ### `scion resume`
 
-Resumes an existing agent. For a **suspended** agent, the harness session is
-continued (Claude Code receives `--continue`, Gemini CLI `--resume`, etc.). For
-a **stopped** agent, there is no session to continue, so a fresh session is
-started.
+Resumes an existing agent in place. For a **suspended** agent, the harness
+session is continued (Claude Code receives `--continue`, Gemini CLI `--resume`,
+etc.). For a **stopped** or **halted** agent, there is no session to continue,
+so it is restarted in place with a fresh session. When an existing agent is
+reused in place, the Hub applies only the task and `--attach`; other
+configuration flags set explicitly on `scion resume` are not applied and the
+CLI prints a warning naming them.
 
 A plain `scion resume <agent-name>` (no task) simply **continues** the prior
 session — the agent's original creation task is *not* re-injected. If you pass an
@@ -403,37 +410,39 @@ Sends a message to a running agent or user.
     - `--body-file <path>`: Read the message body from a file instead of passing it inline. Useful for long messages and scripted workflows. `--body-file -` reads the body from stdin, like a `-` message argument. Mutually exclusive with the inline `<message>` argument.
     - `--attach <path>`: Attach a file as part of this message (repeatable, at most 10). Use `--artifact` instead for work product to review, version or find later. The CLI first asks the Hub where uploads go (`GET /api/v1/chat/attachments`):
         - **Stored as artifacts** (the `hub.attachment_artifacts` experiment on): the files are checked before anything is uploaded. Each must be a readable regular file at any path, no two may have the same file name (compared case-insensitively), and with an agent recipient their total must fit the Hub's delivery limit (`messaging.attachment_delivery_max_bytes`). An `.html`, `.htm` or `.svg` file, or one whose first bytes contain `<html` or `<svg`, fails with exit code `2`: publish it with `scion artifact publish` and send it with `--artifact`. A Markdown file over 64 KiB prints a hint to publish it as an artifact and is still sent. The files are uploaded in one request, once per recipient for a group send, and the send names them by id. If any file is not stored, nothing is sent. An agent recipient gets the files in `~/.scion/inbox/<message-id>/` before the message text (see [Messaging](/scion/hosted/user/messaging/#attachments-for-agents)).
-        - **Otherwise** (the Hub answers `legacy`, or a Hub from before the probe refuses it): file paths must be within allowed roots (`/workspace` or `/scion-volumes`), where relative paths resolve against `/workspace`, and the files are staged in the shared directory. A path that is not a regular file (for example a directory) or is outside allowed roots fails the command.
-        - **Constraints:** Cannot be combined with `--in` or `--at`.
+        - **Otherwise** (the Hub answers `legacy`, for example when `hub.attachment_artifacts` is off or the calling agent's token lacks `project:artifact:read`, or a Hub from before the probe refuses it): file paths must be within allowed roots (`/workspace` or `/scion-volumes`), where relative paths resolve against `/workspace`, and the files are staged in the shared directory. The CLI prints `Warning: attachments are staged on the local scratchpad instead of uploaded to the hub (<reason>); they may not reach the hub or recipients on another broker` on stderr naming why the Hub upload path was not used (for example `the hub.attachment_artifacts experiment is off on the hub`). A path that is not a regular file (for example a directory) or is outside allowed roots fails the command.
         - **Undelivered attachments (staged files):** When an agent sends the message and the Hub cannot read an attached file (for example, it was staged on a different Runtime Broker's host than the Hub's), the message is still delivered without it, and the command prints `Warning: attachment <path> was not delivered: <reason>` on stderr for each such file. With `--format json`, the warnings are in the result's `attachment_warnings` field instead. Messages sent by a human from the CLI do not report undelivered attachments yet.
     - `--artifact <ref>`: Reference a published artifact, `scion://artifact/<id>` or `scion://artifact/<id>@<seq>` (repeatable, at most 10). The reference is added to the message text, and an agent recipient's message ends with one line per artifact showing how to fetch it (`Artifact: v2 - scion artifact get <ref>`, or `current` for an unpinned reference). The Hub attaches only artifacts the sender can read and prints a warning for the rest; a recipient still needs its own access to read an artifact. See [Artifacts](/scion/reference/artifacts/#artifacts-in-messages).
-        - **Constraints:** Cannot be combined with `--in` or `--at`, or used with `group[...]` recipients.
+        - **Constraints:** Cannot be used with `group[...]` recipients.
         - **Requirements:** Requires the `hub.artifacts` experiment on.
-    - `--cc <agents>`: *(Deprecated — will be removed.)* Carbon copy additional agents. This flag is **repeatable** and also accepts a **comma-separated list** of agent names (e.g., `--cc dev-agent,qa-agent --cc test-agent`). Use `group[...]` addressing or body `@mentions` instead.
-    - `--notify`: *(Deprecated — use `scion notifications subscribe` instead.)* Get notified when the target agent(s) respond or reach a terminal state after receiving the message.
-    - `--plain`: *(Deprecated — will be removed.)*  Mark for plain-text delivery.
-    - `--channel <channel>`: *(Deprecated — address the conversation with `conv:<uuid>` instead, or use `@<name>` to message an agent.)* Target a specific message channel (e.g., `telegram`, `gchat`, `teams`, `web`).
-    - `--thread-id <id>`: *(Deprecated — address the conversation with `conv:<uuid>` instead; `scion conversation list` shows conversation IDs.)* Target a specific thread ID within the channel. For `user:` recipients on the web channel, the thread must already exist as a conversation: the Hub rejects an unknown or deleted thread ID (HTTP 422) instead of creating a new conversation, and the command exits 1. External channels (for example Slack, Teams, or Google Chat) deliver to the thread ID themselves and are not checked. On success, a `user:` send prints the conversation the message was recorded in.
+    - `--decisions <json>`, `--decisions-file <path|->`: Attach an agent-to-user decision prompt (`1` to `10` decision objects, each with `question`, `1` to `10` `choices` — string labels or `{"id", "label", "description"}` objects — and optional `id`, `default`, and `allow_other`; mutually exclusive with each other; pass `-` to `--decisions-file` to read JSON from stdin). Requires agent mode with `SCION_AGENT_NAME` set, the `web.decisions` [experiment](/scion/reference/experiments/) on the Hub, and a user or conversation recipient (`user:<email>`, `@<email>`, `conv:<uuid>`, or `#<thread>`); refused for agent or `group[...]` recipients, and cannot be combined with `--attach`, `--artifact`, or `--wake`. A decision prompt may omit the `<message>` body (the Hub renders a markdown fallback from the decisions). Questions over 200 runes or choice labels over 40 runes print a soft warning on stderr recommending that background context go in the message body, without blocking the send. See [Decisions (Experimental)](/scion/hosted/user/messaging/#decisions-experimental).
+    - `--secret-request <KEY>`, `--secret-description <text>`, `--secret-request-file <path|->`: Send an agent-to-human **secret request** asking a human to supply one to ten agent-scoped secrets without pasting values into chat. `--secret-request` is repeatable for multiple keys (`--secret-description` applies only when a single `--secret-request` is given); `--secret-request-file` reads a JSON array of objects (`{"key", "description"?, "type"?, "target"?}`, up to 32 KiB; pass `-` for stdin; `type` defaults to `on_demand` — use `environment` only when a tool must find the value in env at the next restart, or `file` with `target`) and is mutually exclusive with `--secret-request` and `--secret-description`. Requires agent mode (`SCION_AGENT_NAME` set), the `hub.agent_secrets` [experiment](/scion/reference/experiments/), and a user or conversation recipient (`user:<email>`, `@<email>`, `conv:<uuid>`, or `#<thread>`); refused for agent or `group[...]` recipients, and cannot be combined with `--decisions`/`--decisions-file`, `--attach`, `--artifact`, or `--wake`. See [Secret Requests](/scion/hosted/user/secrets/#secret-requests-agent-asks-human-supplies).
+    - `--update`: Valid only with `--decisions`/`--decisions-file` or `--secret-request`/`--secret-request-file`. For decisions, sets `decisions_update: true` so any decision key in the prompt that the calling agent already issued replaces its previous active version (`status: "replaced"` — or `status: "withdrawn"` kept with `replacedBy` when re-asking a withdrawn key — and new `version: n + 1`); without `--update`, reusing an existing decision key is refused with `409 decision_key_exists`. For secret requests, sets `secret_requests_update: true` so any key with an existing `pending` request is marked `replaced` and re-issued as `v(n+1)` (refused with `409 secret_request_submitting` if a fulfill is in flight; without `--update`, a pending key is refused with `409 secret_request_key_pending`, while a key whose latest version is terminal creates the next version without `--update`). Because `--update` replaces only the keys included in the new prompt, revising an unanswered multi-key prompt should resend all still-pending keys of that card together. To retire a decision or secret request without a replacement, use [`scion decisions withdraw`](#scion-decisions) or [`scion secret request withdraw`](#scion-secret).
+    - `--cc <agents>`: *(Removed — use `group[...]` addressing or body `@mentions` instead.)* Fails with a usage error naming the replacement.
+    - `--notify`: *(Removed — use `scion notifications subscribe` instead.)* Fails with a usage error naming the replacement.
+    - `--plain`: *(Removed — plain-text delivery is no longer supported on `scion message`; plain delivery remains available for triggers via `scion trigger create --plain`.)* Fails with a usage error naming the replacement.
+    - `--channel <channel>`: *(Removed — address the conversation with `conv:<uuid>` via `scion conversation list`, or use `@<agent-name>` to message an agent directly.)* Fails with a usage error naming the replacement.
+    - `--thread-id <id>`: *(Removed — address the conversation with `conv:<uuid>` via `scion conversation list`.)* Fails with a usage error naming the replacement.
     - `--raw`: *(Removed — use `scion keys` instead.)* Raw keystroke delivery through messages has been removed. Any use of `--raw` (with any value, target, or mode) fails before anything is sent, with an error pointing to `scion keys`. The Hub likewise rejects a message request carrying the retired `raw` field with `422 raw_input_removed`.
-    - `--in <duration>`: *(Deprecated — use `scion schedule create --in` instead.)* Schedule message delivery after a duration.
-    - `--at <time>`: *(Deprecated — use `scion schedule create --at` instead.)* Schedule message delivery at an absolute time.
+    - `--in <duration>`: *(Removed — use `scion schedule create --in` instead.)* Fails with a usage error naming the replacement.
+    - `--at <time>`: *(Removed — use `scion schedule create --at` instead.)* Fails with a usage error naming the replacement.
 
 - **Output:**
-  A successful send ends with a confirmation that names the message the Hub created, as a `(message <id>)` suffix, for example `Message accepted for agent 'reviewer' (message 0f3c…).` or `Message sent to user:alice@example.com via Hub (conversation 7b1e…, message 0f3c…).` A group send prints the ID on each recipient's line (`  Accepted: agent:a (message 0f3c…)`), because every recipient gets its own message. The ID is the one agents see as `message_id` in the delivered message. For a message recorded in a conversation, it is also the `<message-id>` that `scion conversation get-message conv:<conversation-id> <message-id>` takes; a message with no conversation (for example a broadcast) cannot be fetched that way. A Hub that does not report an ID gets the confirmation without the suffix. `scion broadcast` prints no ID. With `--format json`, a single send's result has the ID in `message_id`, and a group send's `results` entries carry `message_id` for each accepted (`delivered`), deferred or `unknown` (ambiguous) recipient; a failed recipient has none.
+  A successful send ends with a confirmation that names the conversation the message landed in and the message the Hub created, as a `(conversation <id>, message <id>)` suffix, for example `Message accepted for agent 'reviewer' (conversation 7b1e…, message 0f3c…).` or `Message sent to user:alice@example.com via Hub (conversation 7b1e…, message 0f3c…).` The conversation ID is the one to reply into. A group send prints both IDs on each recipient's line (`  Accepted: agent:a (conversation 7b1e…, message 0f3c…)`), because every recipient gets its own message. The ID is the one agents see as `message_id` in the delivered message. For a message recorded in a conversation, it is also the `<message-id>` that `scion conversation get-message conv:<conversation-id> <message-id>` takes; a message with no conversation (for example a broadcast) cannot be fetched that way. Each part of the suffix is left out when the Hub does not report it: a message the Hub did not record in a conversation has no conversation ID, and a Hub that predates this field reports none. `scion broadcast` prints no ID. With `--format json`, a single send's result has the IDs in `message_id` and `conversation_id`, and a group send's `results` entries carry `message_id` and `conversation_id` for each accepted (`delivered`), deferred or `unknown` (ambiguous) recipient; a failed recipient has neither.
 
 - **What the confirmation means:**
   The Hub reports a status for each agent send, and the CLI words its confirmation by what that status actually confirms. "Accepted" means the Hub handed the message to the agent's runtime, which buffered it as input. It does not confirm that the agent has read or acted on it. No send status currently confirms that.
 
   | Hub status | Meaning | CLI confirmation |
   |---|---|---|
-  | `dispatched`, `delivered` | The runtime accepted and buffered the message. | `Message accepted for agent 'x' (message <id>).` |
+  | `dispatched`, `delivered` | The runtime accepted and buffered the message. | `Message accepted for agent 'x' (conversation <id>, message <id>).` |
   | `delivered_not_persisted` | Accepted as above, but the Hub could not save it to history, so there is no message ID. | `Message accepted for agent 'x'.` |
-  | `ambiguous` (HTTP `202`) | The Hub could not tell whether the runtime took the message. Check before you resend. | `Message accepted for agent 'x' (delivery unconfirmed) (message <id>).` |
-  | `deduplicated` | An agent sent an `@mention` notification that repeats one the Hub sent moments earlier for the same message, so it was not sent again. The ID is the earlier message's. | `Message accepted for agent 'x' (duplicate of an earlier send) (message <id>).` |
-  | `deferred` (HTTP `202`) | The agent is reincarnating. The message was saved to history and not sent yet. The new generation sees it on catch-up. | `agent x is reincarnating; message saved to history and will be seen on catch-up (message <id>).` |
+  | `ambiguous` (HTTP `202`) | The Hub could not tell whether the runtime took the message. Check before you resend. | `Message accepted for agent 'x' (delivery unconfirmed) (conversation <id>, message <id>).` |
+  | `deduplicated` | An agent sent an `@mention` notification that repeats one the Hub sent moments earlier for the same message, so it was not sent again. The ID is the earlier message's. | `Message accepted for agent 'x' (duplicate of an earlier send) (conversation <id>, message <id>).` |
+  | `deferred` (HTTP `202`) | The agent is reincarnating. The message was saved to history and not sent yet. The new generation sees it on catch-up. | `agent x is reincarnating; message saved to history and will be seen on catch-up (conversation <id>, message <id>).` |
   | failed (an error response) | The message was not sent. | An error, and no confirmation. |
 
-  `scion broadcast` prints a `Broadcast accepted (…)` line, followed by a note when some targeted agents are still starting (the message is held until they are ready), or `No running agents …` when it reached none. With `--all` it prints `Broadcasting message to <n> agents...`, then `Message accepted for agent 'x' via Hub.` for each agent it reached, whatever the status, and a warning for each send that failed. With `--format json`, a single `scion message` send prints the Hub's response, with its raw `status` value, except a human's `@<agent-name>` send, which prints nothing on success; group sends report the statuses described below.
+  `scion broadcast` prints a `Broadcast accepted (…)` line, followed by a note when some targeted agents are still starting (the message is held until they are ready), or `No running agents …` when it reached none. With `--all` it prints `Broadcasting message to <n> agents...`, then `Message accepted for agent 'x' via Hub.` for each agent it reached, whatever the status, and a warning for each send that failed. With `--format json`, a single `scion message` send prints the Hub's response, with its raw `status` value, and any artifact warning arrives in the JSON field `artifact_warning` instead of on stderr; group sends report the statuses described below.
 
 - **Group sends and exit codes:**
   A `group[...]` send delivers to at most six recipients at a time, and reports each recipient's outcome: accepted (`delivered` in JSON), `deferred` (saved while the agent reincarnates), `failed` (with the reason), or `unknown` (no definite answer, for example a timeout, a gateway error, or the Hub reporting delivery as `ambiguous`, so the message may have been delivered). When not every recipient was reached, the output lists the accepted and failed recipients and a recipient argument naming only the failed ones: the bare recipient (for example `agent:b`) when one failed, or `group[...]` when several did, since `group[...]` needs at least two recipients. With `--format json` the output is an object:
@@ -442,7 +451,7 @@ Sends a message to a running agent or user.
     "group_id": "…",
     "total": 3, "delivered": 1, "deferred": 0, "failed": 1, "unknown": 1,
     "results": [
-      {"recipient": "agent:a", "status": "delivered", "message_id": "…"},
+      {"recipient": "agent:a", "status": "delivered", "message_id": "…", "conversation_id": "…"},
       {"recipient": "agent:b", "status": "failed", "error": "…"},
       {"recipient": "agent:c", "status": "unknown", "error": "…"}
     ],
@@ -450,7 +459,7 @@ Sends a message to a running agent or user.
   }
   ```
   Earlier versions printed only a bare array of results; that array is now the `results` field (`jq '.results[]'` instead of `jq '.[]'`).
-  `scion message` exits `0` when the message was sent (for a group, every recipient was accepted or deferred), `1` when it was not sent (for a group, no recipient received it, so the whole send can be retried), and `3` when a group send partly succeeded. On exit `3`, do not resend to the whole group: retry only `retry_recipient` (pass it back as the recipient argument), and check `unknown` recipients before you resend to them. An interrupt (Ctrl-C or `SIGTERM`) while the group sends are in progress cancels them and still prints the results: sends already in flight are `unknown`, sends not yet started are `failed` (not sent), and `@mention`/`--cc` notifications are skipped. Outside that window an interrupt exits immediately.
+  `scion message` exits `0` when the message was sent (for a group, every recipient was accepted or deferred), `1` when it was not sent (for a group, no recipient received it, so the whole send can be retried), and `3` when a group send partly succeeded. On exit `3`, do not resend to the whole group: retry only `retry_recipient` (pass it back as the recipient argument), and check `unknown` recipients before you resend to them. An interrupt (Ctrl-C or `SIGTERM`) while the group sends are in progress cancels them and still prints the results: sends already in flight are `unknown`, sends not yet started are `failed` (not sent), and `@mention` notifications are skipped. Outside that window an interrupt exits immediately.
 
 - **Message Body Formatting:**
   The command delivers the `<message>` argument **verbatim** — it performs no escape expansion, no markdown rendering, and no character substitution. Whatever bytes you pass are exactly what the recipient receives.
@@ -534,23 +543,39 @@ Sets the message mode for an agent, controlling which users and agents can send 
 
 - **Arguments:**
     - `<agent-name>`: The target agent.
-    - `<mode>`: One of `project` (default), `branch`, `lineage`, `none`, or `hub`.
+    - `<mode>`: One of `none`, `owner`, `direct`, `tree`, `project` (default), or `hub`.
 
 See [Message Authorization & Modes](/scion/hosted/user/messaging/#message-authorization--modes) for details on each mode. The `hub` mode enables [cross-project messaging](/scion/hosted/user/messaging/#cross-project-messaging).
 
-### `scion messages` (aliases: `msgs`, `inbox`)
+### `scion messages` (alias: `msgs`)
 
-Manages bidirectional communication and persistent messages sent by agents to humans.
+View and manage messages sent to you by agents. Running `scion messages` without a subcommand lists your unread messages.
 
-**Usage:** `scion messages [command] [flags]`
+**Usage:** `scion messages [flags]` or `scion messages [command] [flags]`
 
 - **Commands:**
-    - `list` (default): View unread messages.
-    - `read <message-id>`: Mark a specific message as read.
-    - `read-all`: Mark all messages as read.
-- **Flags:**
-    - `--agent <string>`: Filter messages by a specific agent.
-    - `--all`: Show all messages, including those already marked as read.
+    - `scion messages`: List your unread messages. When results are truncated by `--limit`, a notice (`Showing N of M messages; use --limit or --all to see more.`) is written to stderr in both table and `--json` modes.
+        - Flags:
+            - `--agent <string>`: Filter by agent name or ID.
+            - `--include-read`: Include read messages.
+            - `--limit <int>`: Maximum number of messages to show (default `50`). Must be a positive integer; cannot be combined with `--all`.
+            - `--all`: Return all matching messages without a limit. Cannot be combined with `--limit`.
+            - `--json`: Output in JSON format (`items`, `nextCursor`, `totalCount`, and `truncated`).
+    - `scion messages read [message-id]`: Mark one or all messages as read. Pass a message ID to mark that specific message as read, or `--all` to mark all unread messages as read (mutually exclusive).
+        - Flags:
+            - `--all`: Mark all messages as read.
+
+### `scion message-policy`
+
+Author, inspect, test, and audit project message policies (CEL and optional System One judgments) on the Hub (requires the `hub.message_policies` [experiment](/scion/reference/experiments/) on the Hub; policies with a `system_one_rule` also require `hub.system_one` and an allowlisted Hub instance; while `hub.message_policies` is off, every subcommand fails with an error saying the experiment must be enabled). Policies evaluate only outbound agent sends on the surfaces this Hub enforces, currently `agent_to_user` and `agent_to_conversation`. Other agent paths (`agent_dm`, `group_post`, `group_set`, `mention_fanout`, `mention_delivery`, `broadcast`), scheduled deliveries, user-originated sends, and inbound external bridges are not evaluated. `list` and `get` print this Hub's coverage (`enforced_surfaces` and `uncovered_agent_paths`). In agent mode only `list` and `get` are available; the other subcommands need project owner/admin or Hub admin permissions (`project.manage_message_policies`). Note that while authoring a live policy bound to an allowlisted project-secret instance requires only `project.manage_message_policies`, live `test` runs against a `project` or `project_or_hub` named-secret instance additionally require `project.read` and `project.secret_read` (so a Hub admin or manage-only UAT can create a live policy but must supply synthetic judgments to test it). Every subcommand accepts `--json`.
+
+- `scion message-policy create [name]`: Create a policy from flags, from a YAML or JSON spec file (`-f`/`--file <path|->`, at most 64 KiB, unknown fields refused), or both (flags override the file). Requires a name, at least one `--surface`, a CEL violation rule (`--rule <cel>` or `--rule-file <path|->`, mutually exclusive; a `true` result is a violation), and `--on-failed admit|reject`. Other flags: `--description`, `--mode shadow|enforce` (Hub default `shadow`), `--enabled` (default `true`; pass `--enabled=false` to create disabled), repeatable `--sender-agent <uuid>` or `--all-agents`, repeatable `--recipient-kind user|conversation`, `--system-one-rule <json>` or `--system-one-rule-file <path|->` (mutually exclusive, at most 16 KiB; makes `--on-uncertain` required), `--on-uncertain admit|reject`, repeatable `--on-failed-reason REASON=OUTCOME`, and the `--reject-reason` and `--reject-remediation` templates returned with an enforced rejection (`422`). An uncovered surface returns `400 surface_not_covered`. For CEL-only policies, messages longer than 16 KiB fail with `body_truncated` (handled by `--on-failed`); policies with a `system_one_rule` pass the full body to System One, where `on_oversize` (`reject` → `input_too_large`, or `truncate`) applies.
+- `scion message-policy update <id-or-name>`: Partially update a stored policy via `PATCH` (only flags explicitly passed are sent; pass `--system-one-rule ""` to clear a System One rule). Supports `--name`, `--description`, `--mode shadow|enforce`, `--enabled=true|false` (use `--enabled=false` to disable), `--surface`, `--sender-agent`, `--all-agents`, `--recipient-kind`, `--rule` / `--rule-file`, `--system-one-rule` / `--system-one-rule-file`, `--on-uncertain`, `--on-failed`, `--on-failed-reason`, `--reject-reason`, `--reject-remediation`, `--expected-revision`, and `-f`/`--file`.
+- `scion message-policy list`: List the project's policies (`--mode shadow|enforce`, `--enabled true|false`, `--limit 1..200`, `--cursor`).
+- `scion message-policy get <id-or-name>`: Show a policy, including its CEL rule, optional `system_one_rule` and `system_one_refs`, and fallback behavior.
+- `scion message-policy delete <id-or-name>`: Delete a policy.
+- `scion message-policy test [id-or-name]`: Test a stored policy, or an inline rule (`--rule`, `--rule-file`, or `-f`/`--file`), against a sample message. Nothing is stored, and the sample body is never echoed back. **Warning:** when the policy includes a `system_one_rule` and the sample does not supply synthetic judgments (via `-f`/`--file`), this command executes a **live** System One provider call—sending selected sample fields to the external provider, potentially incurring provider cost, with no automatic replay or retry. Live System One tests are rate-limited to 30/min (burst 30) per caller per project, per Hub replica (`429 rate_limited` with `Retry-After`); CEL-only and synthetic-judgment tests are not rate-limited. A sample body is required (`--body`, `--body-file <path|->`, or `--file`). Sample flags: `--surface` (default: the policy's first surface, else `agent_to_user`), `--type`, `--has-choices`, `--urgent`, `--attachment-count`, `--sender-id`, `--sender-slug`, `--recipient-kind`, `--recipient-id`, `--recipient-slug`, and `--conv-kind`. Inline or override policy flags: `--name`, `--mode`, repeatable `--policy-surface`, `--on-uncertain`, `--on-failed`, repeatable `--on-failed-reason`, `--reject-reason`, and `--reject-remediation`.
+- `scion message-policy decisions [policy-id-or-name]`: List content-free evaluation decisions, which never include the message body (`--policy` as an alternative to the positional argument, `--mode`, `--surface agent_to_user|agent_to_conversation`, `--class pass|violation|uncertain|failed`, `--action admitted|rejected|shadow`, `--limit 1..200`, `--cursor`).
 
 ### `scion conversation` (alias: `conv`)
 
@@ -565,37 +590,69 @@ Conversations are referenced using one of three forms:
 **Usage:** `scion conversation [command] [flags]`
 
 - **Commands:**
-    - `list` (default): List conversations you participate in. The NAME column shows `DM:<name>` for a direct conversation (the other participant), otherwise the conversation's display name or thread name.
-    - `get <conversation-ref>`: Show conversation details.
+    - `list` (default): List conversations you participate in. The NAME column shows `DM:<name>` for a direct conversation (the other participant), otherwise the conversation's display name or thread name. Conversation IDs and default-agent IDs are printed in full (never truncated), so any listed ID can be passed directly as `conv:<id>`. When results are truncated by `--limit`, a notice (`Showing N of M conversations; use --limit or --all to see more.`) is written to stderr in both table and `--json` modes.
+    - `get <conversation-ref>`: Show conversation details (prints full conversation and default-agent IDs).
     - `get-message <conversation-ref> <message-id>`: Retrieve a single message by its ID from a conversation. Authorization is participant-based — only participants of the conversation can retrieve its messages.
     - `messages <conversation-ref>`: View messages in a conversation.
     - `create <name>`: Create a new group conversation. The group appears as a thread in the project's web chat space. Names must start with a letter or digit, contain only letters, digits, spaces, `_`, or `-`, and be at most 100 characters (returns `400 Bad Request` otherwise). A name already used in the project returns `409` (name conflict).
     - `set-default <conversation-ref> <agent-id>`: Set the default agent for a conversation.
     - `participants <conversation-ref>`: List participants in a conversation.
-    - `join <conversation-ref> <principal-kind> <principal-id>`: Add a participant to a conversation.
+    - `join <conversation-ref> <principal-kind> <principal>`: Add a participant to a conversation. `<principal-kind>` is `user` or `agent`. For `user`, `<principal>` is a user ID, email, or handle (display name, hyphenated display-name slug such as `alice-smith`, or email local part); in a project conversation it must match an active member of the conversation's project, and any other value fails with `400` (a conversation without a project takes only a user ID). For `agent`, it is an agent ID, slug, or name, matched within the conversation's project (a conversation without a project takes only an agent ID); an agent outside the project, deleted, or unknown fails with `404`. A name or handle that matches more than one principal fails with `409`; pass an ID instead. When the resolved ID differs from the input, the command prints it, for example `Added agent my-agent (<agent-id>) to conversation <conversation-id>`.
     - `leave <conversation-ref>`: Leave a conversation.
     - `catch-up <conversation-ref>`: Show recent messages in a conversation.
+    - `watch <conversation-ref>`: Wait for new messages in a conversation via server-side long-polling (host-only). See [`scion conversation watch`](#scion-conversation-watch) below.
     - `group <command>`: Manage the project's thread groups. See [`scion conversation group`](#scion-conversation-group) below.
 - **Flags (on `list`):**
     - `--kind <string>`: Filter by kind (`direct`, `group`).
     - `--surface <string>`: Filter by surface (`native`, `discord`, `slack`, etc.).
     - `--project <string>`: Filter by project ID.
-    - `--limit <int>`: Maximum number of conversations to show (default 50).
-    - `--json`: Output in JSON format.
+    - `--limit <int>`: Maximum number of conversations to show (default `50`). Must be a positive integer; cannot be combined with `--all`.
+    - `--all`: Return all matching conversations without a limit. Cannot be combined with `--limit`.
+    - `--json`: Output in JSON format (`conversations`, `total`, and `truncated`).
 - **Flags (on `messages`):**
-    - `--limit <int>`: Maximum number of messages to show (default 25).
+    - `--limit <int>`: Maximum number of messages to show (default `25`). Must be a positive integer; cannot be combined with `--all`.
+    - `--all`: Return all matching messages without a limit. Cannot be combined with `--limit`.
     - `--before <time>`: Show messages before this time (RFC 3339).
     - `--after <time>`: Show messages after this time (RFC 3339).
-    - `--json`: Output in JSON format.
+    - `--json`: Output in JSON format (`items`, `nextCursor`, `totalCount`, and `truncated`).
+    - When results are truncated, a notice is written to stderr in both table and `--json` modes.
 - **Flags (on `create`):**
     - `--project <string>`: Project ID. Defaults to the Hub-linked project, then the local project. If no project resolves, the Hub falls back to the calling agent's project; a user caller with no project gets `400 projectId is required`.
     - `--group <group>`: File the new conversation into a thread group of the same project: a group ID, or a group name resolved within the project as `scion conversation group` resolves it. The group is checked before the conversation is created, so an unknown or ambiguous group creates nothing.
     - `--json`: Output in JSON format.
 - **Flags (on `catch-up`):**
     - `--since <duration>`: Show messages from this duration ago, e.g. `30m`, `2h` (default `1h`).
-    - `--json`: Output in JSON format.
+    - `--limit <int>`: Maximum number of messages to show (default `50`). Must be a positive integer; cannot be combined with `--all`.
+    - `--all`: Return all matching messages without a limit. Cannot be combined with `--limit`.
+    - `--json`: Output in JSON format (`items`, `nextCursor`, `totalCount`, and `truncated`).
+    - When results are truncated, a notice is written to stderr in both table and `--json` modes.
 - **Flags (on `get-message`):**
     - `--json`: Output in JSON format.
+
+### `scion conversation watch`
+
+Waits for new messages in a conversation using server-side long-polling (`GET /api/v1/conversations/{id}/watch`, gated by [`hub.conversation_watch`](/scion/reference/experiments/#server-experiments-with-notes)). Host-only: removed in agent mode because Scion agents receive push delivery. Available on Windows. See [Receiving Replies from Scion Agents](/scion/hosted/user/receiving-replies/) for a full third-party agent walkthrough and token recipe.
+
+**Usage:** `scion conversation watch <conversation-ref> [flags]`
+
+- **Modes:**
+    - **One-shot (`--once`):** Blocks until at least one matching message arrives (returning the available batch up to `--limit`) or `--timeout` elapses, prints the result, and exits. Under `--json`, prints a single compact JSON object matching the HTTP response (`events`, `nextCursor`, `hasMore`, `truncated`, `timedOut`, `retryAfterMs`) — including on timeout (`exit 124`). In plain output, prints `next-cursor: <cursor>` to stderr.
+    - **Stream (default, without `--once`):** Loops long-poll requests continuously, advancing the cursor in memory and retrying transient network/5xx/429 errors with jittered backoff. Plain output prints each message as `[<timestamp>] <sender> -> <recipient>` followed by its body, and writes `next-cursor: <cursor>` to stderr on exit. Under `--json`, emits NDJSON (one compact `Event` object per line, flushed per event) plus a cursor heartbeat line (`{"type":"cursor","nextCursor":"..."}`) when a poll times out empty.
+- **Flags:**
+    - `--once`: Return as soon as at least one matching message arrives, or on `--timeout`.
+    - `--timeout <duration>`: Total time budget (`0` means wait indefinitely). Reaching it exits `124` in `--once` mode and `0` in stream mode.
+    - `--cursor <cursor>`: Resume strictly after an opaque cursor returned by a previous watch call (takes precedence over `--after-message` and `--from-start`).
+    - `--after-message <id>`: Resume after a specific message ID in the conversation (for example the message you just sent).
+    - `--from-start`: With no `--cursor` or `--after-message`, replay retained history from the beginning (`start=beginning`) instead of starting from now (`start=head`).
+    - `--filter <string>`: Message filter: `others` (default; excludes caller's own sends), `all` (includes all messages), or `addressed` (for a user, matches messages not sent by you that were sent explicitly to you as `recipient`, or where you have a `message_addressees` row — no production path writes user addressee rows today; body `@`-mentions in group threads do not match, so use `others` for group threads).
+    - `--limit <int>`: Maximum number of messages per poll / one-shot result (`1`–`200`, default `50`).
+    - `--json` / `--format json`: Machine-readable output (single JSON object in `--once` mode; NDJSON in stream mode).
+- **Exit codes:**
+    - `0`: At least one message delivered (`--once`), or stream mode ended normally (timeout or `SIGINT`/`SIGTERM`).
+    - `124`: `--once` timed out with no matching messages.
+    - `3`: Cursor expired (`410 Gone`); restart with `--after-message` or no cursor.
+    - `130`: Interrupted (`SIGINT`/`SIGTERM`) in `--once` mode.
+    - `1`: Any error (authentication, authorization, invalid flags/cursor, `404` route/experiment off, or exhausted retries).
 
 ### `scion conversation group`
 
@@ -622,6 +679,82 @@ A `<group>` argument is a group ID, or a group name resolved within the project 
 
 In agent mode (inside agent containers), every subcommand except `delete` is available.
 
+### `scion decisions`
+
+Lists Decisions. In human mode, `list` shows the Decisions in the current project that are waiting on you, or searches the Decisions made. In agent mode, the subcommands list, show, and withdraw the Decisions an agent has asked with `scion message --decisions` or `--decisions-file`, and record answers the agent interpreted from a user's free-text reply. The mode comes from `SCION_CLI_MODE` or `cli.mode`; flags of the other mode are hidden from help and refused with a usage error that names the mode.
+
+Requires the `web.decisions` [experiment](/scion/reference/experiments/) (off by default); while it is off, every subcommand in both agent mode and human mode fails with `decisions need the web.decisions experiment`. The Hub refuses an agent-mode request from a caller that is not an agent with `403 agents_only`, and each agent sees only its own Decisions. See [Decisions](/scion/hosted/user/messaging/#decisions-experimental) for how Decisions are asked and answered.
+
+**Usage:** `scion decisions [command] [flags]`
+
+- **Commands:**
+    - `list` (human mode): List the Decisions of the current project from `GET /api/v1/projects/{id}/decisions`, or across every project you are a member of from `GET /api/v1/users/me/decisions` with `--all-projects` (which runs outside a local project directory too).
+        - By default (`--waiting`), lists the Decisions waiting on you, one row per open decision, with the columns `KEY`, `VER`, `QUESTION` (cut to 50 characters), `AGENT`, `CONVERSATION` and `AGE` (plus a leading `PROJECT` column with `--all-projects`), followed by `N more waiting on others (use --json for details)` when others must act on some. `--made` lists the answer log instead, newest first, with the columns `WHEN`, `KEY`, `VER`, `QUESTION`, `ANSWER`, `ANSWERED BY` (`you` for your own answers), `PROVENANCE`, `AGENT` and `CONVERSATION` (plus a leading `PROJECT` column with `--all-projects`).
+        - Flags: `-q`/`--search <query>` (Decisions [filter query](/scion/reference/filter-queries/#decisions-project-decisions-page): `agent:`, `conversation:`, `by:`, `provenance:`, plus `project:` with `--all-projects`, and free text matching the question, answer, key, asking agent's name or conversation name; up to 512 bytes and 2 to 200 characters of search text; over-limit or invalid queries are rejected before the request (usage error)), `--conversation <name|key>`, `--agent <name|id>`, `--limit <n>` (1 to 200 prompts or answers; default 50), `--all-projects`, and (with `--all-projects`) `--sort project|recent` (defaults to `project` on `--waiting` and `recent` on `--made`; `--made --sort project` shows up to 5 newest answers per project) and `--project <name|slug|id>` to narrow to one member project. With `--made` only: `--answered-by me|<user-id>`, `--provenance direct|interpreted|confirmed|overridden`, `--since` and `--until` (`YYYY-MM-DD` as a UTC day, or RFC3339; the answer time). Filters combine with AND.
+        - `--conversation`, `--agent` and (with `--all-projects`) `--project` match the names of the conversations, agents and projects that have Decisions you can read: exactly, ignoring case, with the leading `#` optional on conversations (`release` matches `#release`). A name that matches several prints the matches and exits with status 2. A key or ID is used as given; the key of a conversation you cannot read, or a non-member project ID, lists nothing.
+        - On a Hub without Decisions search, `-q`, `--conversation`, `--agent` and (with `--all-projects`) `--project` fail with `this hub does not support decision search`.
+    - `list` (agent mode): List your Decisions from `GET /api/v1/agent/decisions`, one row per version, with the columns `KEY`, `VER`, `STATUS`, `QUESTION` (cut to 50 characters), `ANSWER`, `ANSWERED BY`, `PROVENANCE`, `CONVERSATION` and `AGE`. On a `withdrawn` row, `ANSWER` shows `withdrawn <timestamp>` (plus `: <reason>` when a reason was recorded). `PROVENANCE` is `direct` (answered by the user), `interpreted` (recorded by the agent from a reply), `confirmed` or `overridden` (the user answered directly after an interpreted answer, with the same or a different choice), or `-` when there is no answer. With no Decisions to show, prints `No <state> decisions.` (or `No <state> decisions match "<query>".` when `-q`/`--search` is set).
+        - Flags: `--pending` (pending Decisions only; the default), `--decided` (answered Decisions that have not been replaced), `--withdrawn` (withdrawn Decisions only), `--all` (pending, decided, replaced and withdrawn versions; pass at most one of the four), `-q`/`--search <text>` (2 to 256 characters; case-insensitive literal substring of the question, the key, or the effective answer's choice label or Other text). On a Hub without agent decision search, `-q`/`--search` fails with `this hub does not support decision search`; on a Hub without decision withdrawal, `--withdrawn` fails with `this hub does not support withdrawing decisions; update the hub`.
+    - `show <key>` (agent mode): Show every version of a decision key: status, the version that replaced it, question, conversation, prompt message ID, when it was created, decided, or withdrawn (with who withdrew it and the optional reason), its choices (ID and label, plus `$other  <label> (free-form)` when Other is enabled), and every answer recorded on it, interpreted and direct, with the choice (and quoted Other text for `$other` answers), provenance, who answered, the surface, the time and, for an interpreted answer, the source message ID. An unknown key fails with `404 decision_not_found`.
+    - `record <key> <choice-id> --from <message-id>`: Record the answer the agent interpreted from a user's free-text reply. `<choice-id>` is the choice's `id`, as `show` lists it.
+    - `record --from <message-id> <key>=<choice-id>... [--other <key>=<text>...]`: Record 1 to 10 interpreted answers from the same reply in one batch, including free-form Other answers via repeatable `--other <key>=<text>` flags on Decisions that allow Other. The batch is atomic: if any pair is refused, nothing is recorded. Don't mix the two-argument positional form with `<key>=<choice-id>` or `--other`, and don't repeat a key.
+    - `withdraw <key>... [--set] [--reason <text>]` (agent mode): Withdraw 1 to 10 pending Decisions asked by the calling agent (`POST /api/v1/agent/decisions/withdraw`). Prints `<key> v<version> withdrawn` (or `<key> v<version> already withdrawn` when repeating a withdrawal; the original reason is kept). All-or-nothing: if any named key does not exist (`decision_not_found`) or already has an answer — direct, or interpreted awaiting confirmation (`already_answered`) — prints one failure line per failed key and exits with status 1 without withdrawing anything. On a Hub without decision withdrawal, fails with `this hub does not support withdrawing decisions; update the hub`.
+- **Flags:**
+    - `--json` (on every subcommand): Output in JSON format. The global `--format json` does the same.
+    - `--from <message-id>` (on `record`, required): The ID of the user's reply that the answer is interpreted from: the `message_id` of the inbound message envelope (see [Inbound Message Type Discrimination](/scion/hosted/user/messaging/#3-inbound-message-type-discrimination)).
+    - `--other <key>=<text>` (on `record`, repeatable): Record a free-form Other answer (single-line plain text, 1 to 200 characters) for a Decision that enabled `allow_other`. Cannot be combined with positional `<key> <choice-id>`; combine with `<key>=<choice-id>` pairs for batches.
+    - `--set` (on `withdraw`): Also withdraw every other pending Decision of the prompt each named key belongs to; answered siblings (including interpreted answers awaiting confirmation) are skipped.
+    - `--reason <text>` (on `withdraw`): Optional plain-text reason why the Decision is no longer needed (at most 500 characters).
+
+`record` resolves each key to its current version. The Hub refuses the record when:
+
+- the source message is not in the decisions' conversation, or the decisions span different conversations (`400 source_wrong_conversation`);
+- the source message was written by an agent rather than a user (`400 source_not_user`);
+- the source message is not newer than the prompt that asked the decision (`400 source_before_prompt`);
+- the reply's author may not post in the conversation, or, in a direct message, is not its participant (`403 source_author_not_allowed`);
+- a choice ID is not one of the decision's choices (`400 invalid_choice`);
+- a decision is already answered (`409 already_answered`; the error says who answered it and with which choice), has been replaced by a newer version (`409 replaced`), was withdrawn (`409 withdrawn`), or does not exist (`404 decision_not_found`).
+
+On success, `record` prints each key with its version, the recorded label and choice ID. The Hub posts one `decision-response` message in the conversation (for example "*agent* recorded *name*'s answer **Yes** to **D234**, interpreted from their reply"), which is not delivered back to the agent, and marks the decisions decided. Each `record` call is a new request: running it again after it succeeded fails with "already answered".
+
+```bash
+scion decisions list                                   # human mode: waiting on you
+scion decisions list --all-projects                    # human mode: across your projects
+scion decisions list --search release
+scion decisions list --made --conversation release --since 2026-11-01
+scion decisions list --decided --search release        # agent mode
+scion decisions list --withdrawn                       # agent mode
+scion decisions list --all --json                      # agent mode
+scion decisions show D234
+scion decisions record D234 yes --from 5d0c8a2e-7f41-4b8e-9c1a-2f6e0b3d9a17
+scion decisions record --from 5d0c8a2e-7f41-4b8e-9c1a-2f6e0b3d9a17 D234=yes 17=b
+scion decisions record --from 5d0c8a2e-7f41-4b8e-9c1a-2f6e0b3d9a17 --other region="europe-west4 canary"
+scion decisions record --from 5d0c8a2e-7f41-4b8e-9c1a-2f6e0b3d9a17 proceed=1 --other region="europe-west4 canary"
+scion decisions withdraw D234 --reason "CI found a regression"
+scion decisions withdraw D234 --set --reason "Moving release to Monday"
+```
+
+### `scion inbox`
+
+Shows a read-only summary of items waiting on you across your Hub projects: decisions, agents waiting for input, pending secrets, reviews, and unread chat conversations (`GET /api/v1/users/me/inbox/summary`). Prints one summary-of-state prose line per category (with previews beneath it when `--previews > 0`). Runs outside a local project directory and is available on Windows. Human-mode only (absent in agent mode, since the endpoint refuses agent identities and agents already have `scion decisions` and `scion notifications`).
+
+Requires the `web.inbox_dashboard` [experiment](/scion/reference/experiments/) (off by default); while it is off, `scion inbox` fails with `Inbox is not enabled on this hub (experiment web.inbox_dashboard)`. Under user access token (UAT) authentication, the token must hold the `inbox:read` scope; pending secrets remain session-only and are shown as unavailable with a link to `/profile/secrets` in the browser, and `waiting` requires `agent:list` (tokens without `agent:list` report `waiting` as unavailable rather than `0`, while tokens with `agent:list` match `GET /api/v1/agents`). Exits `0` on success, including when an individual category reports an error (`!`).
+
+**Usage:** `scion inbox [flags]`
+
+- **Flags:**
+    - `--previews <n>`: Maximum number of preview items per category (`0` to `10`, default `3`). Pass `0` for counts only.
+    - `--chat <all|dms|mentions>`: Which unread conversations populate chat previews (default `all`). Category counts and breakdown always cover all unread conversations.
+    - `--format json` (global flag): Print the Hub API response JSON verbatim.
+
+```bash
+scion inbox
+scion inbox --previews 5
+scion inbox --previews 0
+scion inbox --chat mentions
+scion inbox --format json
+```
+
 ### `scion logs`
 
 Displays the logs of an agent.
@@ -646,11 +779,17 @@ Shows an agent's current terminal output.
 
 **GCP identity header.** When the Hub has recorded a GCP identity for the agent, `scion look` first prints one line naming it: the metadata mode, the assigned service account and the agent's profile, for example `GCP identity: assign as "Build worker" (profile: gke)`. The account is shown by its registered display name, or by its email when it has no display name or you cannot read the project's service account registrations. `block` and `passthrough` show the mode only. The line goes to stderr, so stdout still carries only the terminal output for scripts that parse it. No line is printed when no identity is recorded or the agent cannot be read.
 
+**Authority notice and capture errors.** In human CLI mode, when the Hub reports the agent's authority state as `orphaned` or `revoked` (see [Orphaned and revoked agents](/scion/hosted/single-node/auth/#orphaned-and-revoked-agents)), `scion look` prints a notice naming the cause on stderr. If `tmux capture-pane` exits non-zero inside the container, `scion look` exits non-zero with the error on stderr instead of writing error text to stdout.
+
+**Suspended agents (saved screen).** When the agent is not running (`409 agent_not_running`) and the [`hub.suspend_screen`](/scion/reference/experiments/#server-experiments-with-notes) experiment is enabled, `scion look` falls back to `GET /api/v1/agents/{id}/screen` (gated on `agent.attach`, identical to live `scion look`). If a screen was captured before the agent's most recent suspend, `scion look` prints a "saved at" banner to stderr and the saved visible pane to stdout (with `--plain` stripping ANSI sequences client-side, and `--full` / `-n` printing the saved visible screen plus a stderr note that scrollback is not available). If no saved screen exists, `scion look` returns the original not-running error with a hint.
+
 ### `scion list` (or `ps`)
 
 Lists all agents and their status.
 
 **Usage:** `scion list [flags]`
+
+**Status display (`PHASE` column).** In human table output, a suspended agent shows its recorded `suspendReason` (`user`, `idle`, or `stalled`) and any retained terminal/idle activity (`completed`, `idle`, or `harness_error`) — for example `suspended (idle)` or `suspended · completed (stalled)` (see [Agent Lifecycle](/scion/local/agent-lifecycle/#suspending-an-agent)). When an agent's Hub authority state is `orphaned` or `revoked`, `scion list` requests `include=authority` and appends `(ORPHANED)` or `(REVOKED)` to its phase (for example `running (ORPHANED)`).
 
 **GCP identity.** With `--format json`, each agent carries a `gcpIdentity` object when the Hub has recorded one: `mode` (`block`, `passthrough` or `assign`) and, for `assign`, `serviceAccountId`, `serviceAccountEmail` and `displayName` (the registered display name, omitted when you cannot read the project's service account registrations). The table output has no identity column.
 
@@ -659,7 +798,7 @@ Lists all agents and their status.
 - **Flags:**
     - `-a, --all`: Show all agents (including stopped ones).
     - `-r, --running`: Filter for active (running) agents.
-    - `--phase <phase>`, `--activity <activity>`, `--template <name>`, `--label <key=value>` (repeatable): Filter by attribute. Combine with each other using AND.
+    - `--phase <phase>`, `--activity <activity>`, `--template <name>`, `--label <key=value>` (repeatable): Filter by attribute. Combine with each other using AND. Passing `--activity` without `--phase` matches active or terminal agents with that activity, not suspended rows carrying a retained activity; pass `--phase suspended` together with `--activity` to match suspended rows by retained activity.
     - `--owner <user>`: Filter by owner — a user ID, name, email, or the reserved value `me` (a user whose display name is literally "me" cannot be matched by name; use their ID or email). Owner is the direct creator (`createdBy`), which for an agent-created agent is another **agent**, not the human at the root of the tree — `--owner alice` does not include agents created by alice's agents, and `--owner me` when authenticated with an agent token means "agents I directly created."
     - `--broker <name|id>`: Filter by runtime broker name or ID.
     - `--harness <harness-config name>`: Filter by harness-config name.
@@ -756,7 +895,9 @@ env keys), and starts it again with the **same** agent ID and slug. The new gene
 is a Hub-built preamble plus the handoff you provide. Requires a Hub connection.
 
 The Hub accepts the request with `202 Accepted` and completes the migration in the background. If
-the new generation cannot be provisioned, the Hub restores the previous generation's configuration.
+the new generation cannot be provisioned, the Hub restores the previous generation's configuration,
+unless a `--harness` home reset has happened or may have happened; see
+[Switching harness-config](/scion/local/agent-lifecycle/#switching-harness-config) for recovery.
 If you supplied a handoff, the restored configuration's task is that handoff, headed by a note that
 the migration failed and the agent remains at its current generation. The next fresh start delivers
 it, so the agent is not handed the previous generation's handoff. With no handoff, the previous
@@ -778,23 +919,23 @@ the agent's status message reads "migrating to generation N".
 
 An interrupted migration is not resumed. For example, if the Hub restarts in the middle of a
 migration, the Hub marks it failed and puts the agent in the `error` phase with the reason in its
-status message. Run `scion reincarnate` again with the same flags: the Hub does not keep a failed
-migration's patch flags. A migration that had not started yet fails within about 10 minutes with
+status message. For a migration without a home reset, run `scion reincarnate` again with the same
+flags: the Hub does not keep a failed migration's patch flags. A migration that had not started yet fails within about 10 minutes with
 "reincarnation failed: did not start, so no changes were applied except that any handoff is
 carried forward for recovery; run reincarnate again". None of its patch flags are applied. A
 migration that had started fails after 30 minutes without progress. The Hub restores the previous
-configuration unless the new generation had already been provisioned.
-Until the migration fails, a new request for the agent is refused with `409`.
+configuration unless the new generation had already been provisioned or a home reset may have happened.
+Until the migration fails, a new request for the agent is refused with `409` (`already pending`; if a start or launch is in progress instead, the CLI reports `cannot reincarnate '<agent>' now: a start is in progress for this agent`).
 
 Reincarnation works for agents in clone-per-agent, shared-workspace (shared-plain), and
 Hub-managed workspaces. For a shared-workspace agent, the agent record, identity, and shared
 checkout are preserved, and sibling agents sharing the checkout are not restarted. Agents in
 worktree-per-agent projects are not yet supported; the Hub rejects the request with
 `400 Bad Request`. An agent in an empty-per-agent project can be reincarnated on its current
-Runtime Broker when it runs on a local-disk runtime (Docker, Podman, or Apple `container`): the new
+Runtime Broker when it runs on a local-disk runtime (Docker, Podman, or Apple `container`) or when the project uses shared (`nfs`) workspace storage on Kubernetes or a local container runtime: the new
 generation reuses the agent's private workspace directory in place, with its content. Reincarnation
-never creates or recreates that directory; if it is missing, or is not a real directory, the
-Runtime Broker refuses the reprovision, the reincarnation fails, and the agent stays stopped. On Kubernetes or any other runtime the Hub rejects the
+never creates or recreates that directory on an in-place reincarnation; if it is missing, or is not a real directory, the
+Runtime Broker refuses the reprovision, the reincarnation fails, and the agent stays stopped. On Kubernetes without shared (`nfs`) workspace storage, or on any other runtime without a persistent workspace directory, the Hub rejects the
 request with `400 Bad Request`, and a Runtime Broker too old to reuse the workspace gets
 `412 Precondition Failed`; in both cases the agent is not stopped, and `--dry-run` reports the same
 answer. Reincarnating another agent requires the `agent.lifecycle` permission (the same
@@ -805,23 +946,24 @@ as stop, start, and restart); an agent can always reincarnate itself.
 - **Flags:**
     - `--handoff-file <path>`: File whose content becomes the new generation's first task. Required for self-migration.
     - `--handoff-template`: Print the handoff template and exit. Ignores other flags and arguments, and does not contact the Hub.
+    - `--harness <harness-config>`: Select a named harness-config (a single path component) and delete and rebuild the agent home, even if the name is unchanged. Requires the server-layer `hub.reincarnate_harness_switch` experiment (alpha, off by default). Run `--dry-run` first to review the HOME RESET warning; the real request proceeds without a confirmation prompt, and there is no rollback. Cannot combine with `--broker`. See [Switching harness-config](/scion/local/agent-lifecycle/#switching-harness-config) for losses, retained data, dropped settings, credentials, runtime support and recovery.
     - `--dry-run`: Print the resolved plan (old → new template, image, harness config, model, env key names, and branch; for legacy agents created before `createInputs` was recorded, any remaining inline env keys other than `SCION_AUTO_EXPOSE_PORTS` and adopted `TZ` are kept as explicit with a warning in the plan) without migrating anything.
-    - `--broker <name|id>`: Move the agent to another Runtime Broker (see [Moving to another Runtime Broker](#moving-to-another-runtime-broker) below). By default both Runtime Brokers must mount the same NFS export, so the workspace moves without being copied (`transferMode: "export"`); add `--force` when the workspace is a clone-per-agent or empty-per-agent workspace that can be recreated on the target (`transferMode: "recreate"`). The CLI dry-runs the move first and stops if it is refused; add `--dry-run` to only check it.
-    - `--force`: With `--broker <name|id>`, allow a forced move that recreates a clone-per-agent or empty-per-agent workspace on the target (`transferMode: "recreate"`) when the workspace cannot travel through a shared NFS export, waiving the export checks and printing what is kept, carried, recreated, and lost. Without `--dry-run`, the CLI runs the same checks as a dry run first and sends the move only if it is eligible; it does not print the verdict or consequences of an accepted move, so preview them first with `--dry-run --force`.
+    - `--broker <name|id>`: Move the agent to another Runtime Broker (see [Moving to another Runtime Broker](#moving-to-another-runtime-broker) below). Selects the highest state-preserving transfer mode: `export` when both Runtime Brokers mount the same NFS export, `bundle` when [`hub.agent_move_bundle`](/scion/reference/experiments/#server-experiments-with-notes) is enabled and bundle preconditions hold, or `recreate` when `--force` is passed and neither preserving mode applies. The CLI dry-runs the move first and stops if it is refused; add `--dry-run` to only check it.
+    - `--force`: With `--broker <name|id>`, allow a forced move that recreates a `clone-per-agent` or `empty-per-agent` workspace on the target (`transferMode: "recreate"`) when neither a shared NFS export nor bundle transfer applies. Passing `--force` never downgrades an eligible `export` or `bundle` move. Without `--dry-run`, the CLI runs the same checks as a dry run first and sends the move only if it is eligible; it does not print the verdict or consequences of an accepted move, so preview them first with `--dry-run --force`.
     - `--service-account <id|email|name>`: Patch the GCP service account of the new generation. Accepts the same forms and gets the same access checks as `scion create`.
     - `--role <role>`: Patch the agent role of the new generation: `none`, `readonly`, `baseline`, or `full`. Gets the same access checks as `scion create`; an agent reincarnating itself can lower its own role but not raise it.
     - `--model <model>`: Patch the model of the new generation. Model aliases are accepted, as with `scion start`.
-    - `--harness-auth <method>`: Patch the harness auth method of the new generation: `api-key`, `oauth-token`, `auth-file`, or `vertex-ai`.
+    - `--harness-auth <method>`: Patch the harness auth method of the new generation: `api-key`, `oauth-token`, `auth-file`, or `vertex-ai`, validated against the target harness-config. With `--harness`, also accepts `none` to deliberately run without credentials.
     - `--image <image>`, `-i`: Patch the container image of the new generation.
     - `--thinking-level <value>`: Patch the thinking level of the new generation. Accepts the same values as `scion start`: an integer from 0 to 100, or a case-insensitive shorthand: `low` (25), `medium` (50), `high` (75), `max` (100). The Hub receives the integer. Without the flag, the thinking level is not patched. An invalid value fails before contacting the Hub.
 
-**Patch flags.** `--service-account`, `--role`, `--model`, `--thinking-level`, `--harness-auth`, and
+**Patch flags.** `--harness`, `--service-account`, `--role`, `--model`, `--thinking-level`, `--harness-auth`, and
 `--image` change that setting on the new generation, and later reincarnations keep the new value.
 `--dry-run` shows the old and new value of each patched setting. For a user, patch flags need
 permission to update the agent (`agent.update`) as well as `agent.lifecycle`, so a user access token
 needs the `agent:update` scope for them; otherwise sign in with `scion hub auth login`. An agent caller, including an agent
 patching itself, needs the agent lifecycle permission. Before a real patched reincarnation the CLI dry-runs
-the same request, and stops if the Hub does not apply the patch (upgrade the Hub). Patch flags combine
+the same request, and stops if the Hub does not apply the patch (upgrade the Hub). Patch flags other than `--harness` combine
 with `--broker`: the move's checks judge the patched configuration, for example the patched service
 account. When a reincarnation that changed the service account fails and the agent returns to its
 previous configuration, the agent's previous service-account assignment returns with it, with the
@@ -860,15 +1002,12 @@ check. It runs before the workspace and capability checks (`400`, `412`), so exp
 
 #### Moving to another Runtime Broker
 
-`scion reincarnate <agent> --broker <name|id>` moves the agent to another Runtime Broker, keeping its ID, slug, and generation chain. By default both Runtime Brokers must mount the same NFS export so the workspace moves in place (`transferMode: "export"`); with `--force`, a clone-per-agent or empty-per-agent workspace that cannot travel through a shared export is recreated on the target instead (`transferMode: "recreate"`). The full requirements,
-permissions, and operator notes are in
-[Moving an agent to another Runtime Broker](/scion/hosted/ha/multi-broker/#moving-an-agent-to-another-runtime-broker).
+`scion reincarnate <agent> --broker <name|id>` moves the agent to another Runtime Broker, keeping its ID, slug, and generation chain. The Hub chooses the highest state-preserving transfer mode: `export` when both Runtime Brokers mount the same NFS export, `bundle` when [`hub.agent_move_bundle`](/scion/reference/experiments/#server-experiments-with-notes) is enabled and bundle preconditions hold, or `recreate` with `--force` when neither preserving mode applies (passing `--force` never downgrades an eligible `export` or `bundle` move). The full requirements,
+permissions, limits, and operator notes are in
+[Moving an Agent to Another Runtime Broker](/scion/hosted/ha/multi-broker/#moving-an-agent-to-another-runtime-broker).
 
-The CLI first sends the same request as a dry run. The Hub runs eleven checks in this order:
-`runtime_target`, `workspace_mode`, `workspace_storage_reported`, `same_export`, `workspace_on_export`,
-`workspace_recreatable`, `target_profile`, `target_health`, `access`, `capability` (on both Runtime
-Brokers, with the source online), and `capacity`. The first failing check decides the answer, with `400`, `403`, `409`, `412`,
-`429`, or `503`, and the CLI prints the transfer mode of an eligible move (`export` or `recreate`), every check (`passed`, `failed`, `not_evaluated`, or `waived`), and the move's `consequences` (`kept`, `carried`, `recreated`, and `lost`). When a move without `--force` fails only because the workspace cannot travel through a shared export and a forced move onto the target would apply, the CLI also prints a hint pointing at `--dry-run --force` and `--force`. A refused move
+The CLI first sends the same request as a dry run. The Hub runs the export eligibility checks first (`runtime_target`, `workspace_mode`, `workspace_storage_reported`, `same_export`, `workspace_on_export`, `workspace_recreatable`, `target_profile`, `target_health`, `access`, `capability`, and `capacity`), then evaluates `bundle` (adding `bundle_experiment`, `workspace_bundleable`, `bundle_storage`, and `bundle_source`) if export failed on a waivable check, and finally `recreate` if `--force` was passed and `bundle` did not apply. The first failing check decides the answer, with `400`, `403`, `409`, `412`,
+`429`, or `503`, and the CLI prints the transfer mode of an eligible move (`export`, `bundle`, or `recreate`), every check (`passed`, `failed`, `not_evaluated`, or `waived`), and the move's `consequences` (`kept`, `carried`, `recreated`, and `lost`). When `bundle` did not apply on a waivable export failure, the CLI prints `bundle transfer unavailable: <reason>`, and when a forced move onto the target would apply, it prints a hint pointing at `--dry-run --force` and `--force`. A refused move
 stops there, before anything changes. With `--dry-run` (or `--dry-run --force`) the CLI only prints the verdict and plan.
 
 When the checks pass, the Hub accepts the move with `202 Accepted` and runs it in the background. It
@@ -890,17 +1029,28 @@ A self-migration with `--broker` follows the same contract as any self-migration
 the container will be stopped shortly, and does not set a status such as `blocked`. An agent can move itself
 only to a Runtime Broker that already serves its project.
 
+### `scion exec-container`
+
+Inspects, sets, or clears your default [execution container](/scion/glossary/#execution-container) on the Hub. An execution container is an agent running the reserved built-in `shell` harness (`scion start <name> --harness shell`) where you log into CLI tools manually so approved commands can run without exposing those credentials to LLM agents.
+
+Requires a Hub connection with an interactive session or dev credential (user access tokens, personal access tokens, and agent tokens are refused with `403`). Human-mode only (unavailable inside agent containers) and not enabled on Windows in v1. `show` and `set` require the [`hub.exec_containers`](/scion/reference/experiments/#server-experiments-with-notes) experiment; `clear` works even while the experiment is off.
+
+- `scion exec-container show`: Shows your registered execution container, its current state (`ready`, `starting`, `stopped`, `suspended`, or `unavailable`), and whether `$HOME` persists across restarts on its runtime (`homePersistent`), or `Not configured` when none is set.
+- `scion exec-container set <agent>`: Resolves `<agent>` locally within the current project (matching exact UUID, then slug, then unambiguous name) and registers it as your default execution container via `PUT /api/v1/users/me/exec-container`. The Hub validates that the target is a non-deleted execution container you can attach to.
+- `scion exec-container clear`: Clears your registered execution container (`DELETE /api/v1/users/me/exec-container`). Idempotent.
+
 ## Configuration & Workspace
 
 ### `scion project`
 
 Manages the Scion workspace (Project). `scion projects` is an alias of the group (as is `scion group`), so `scion projects list` and `scion projects use` work too.
 
-- `scion project init`: Initialize a new project. By default, creates a `.scion` directory in the current directory or the root of the current git repository.
+- `scion project init` (alias `scion init`): Initialize a new project. By default, creates a `.scion` directory in the root of the current git repository, or a `.scion` marker file in a non-git directory.
     - Flags:
         - `--global`: Initialize the global project in the home directory.
         - `--machine`: Perform full machine-level setup (seeds harness-configs, templates, settings).
         - `--image-registry <string>`: Configure the container image registry path (e.g., `ghcr.io/myorg`).
+    - **Container runtime & remote Hubs:** Unless the invocation Hub resolves to a validated remote `https://` Hub (`--hub`, `SCION_HUB_ENDPOINT`/`SCION_HUB_URL`, a directory link, or the current Hub from `scion use`) whose host is either a multi-label DNS name with an alphabetic final label (excluding `localhost`, `*.localhost`, `*.localdomain`, `*.local`, and container host aliases) or a globally routable IP literal, `init` and `init --machine` (or `init --global`) require a supported local container runtime on `PATH` (and `init` requires `~/.scion/` from `scion init --machine`); if none is found, the error points remote-Hub clients to `scion hub add` and `scion use`. Classification is lexical only and does not resolve DNS or `/etc/hosts` (so custom `/etc/hosts` aliases are out of scope). When targeting a remote Hub, `init` and `init --machine` (or `init --global`) skip both the local container-runtime check and the `~/.scion/` prerequisite, and `init --machine` (or `init --global`) skips the `image_registry` prompt and unconfigured note (explicit `--image-registry` and `SCION_IMAGE_REGISTRY` values are still honored).
     - **Note:** If you are in a git repository, add `.scion/agents` to your `.gitignore` to avoid issues with nested git worktrees: `echo ".scion/agents" >> .gitignore`
     - **Hub Integration:** When a hub answers, `init` links the new project to it: without a prompt on the local workstation hub, after a prompt on a remote hub. When no hub is configured or the local server is not running, `init` still succeeds and prints a note pointing at `scion server start`; the project then links on its first hub command.
 - `scion project use [project]`: Show or select the current project: a project on a Hub that commands target when they run outside a scion project directory. `scion use` is an alias with the same flags. The selection is saved per user in `~/.scion/context.yaml`; flags, environment variables and the project of the current directory take precedence over it. See [Working with Several Hubs](/scion/hosted/user/multiple-hubs/).
@@ -920,32 +1070,55 @@ Manages the Scion workspace (Project). `scion projects` is an alias of the group
     - `scion use --clear` forgets the current project; the Hub stays current.
     - Flags: `--clear`, `--refresh`, `--force` (replace an unreadable `~/.scion/context.yaml`).
     - The selection is saved per user in `~/.scion/context.yaml`. Flags, environment variables and the project of the current directory take precedence over it.
+- `scion project leave <project>` (experimental: needs the `hub.project_self_leave` [experiment](/scion/reference/experiments/)): Remove your own direct roles on a Hub project (`POST /api/v1/projects/{id}/leave`): owner, admin, member, viewer, or a custom role. `<project>` is required (a name, slug or ID); the current project is never used by default.
+    - The command first asks the Hub for a dry run (`dryRun: true`) and prints what leaving changes: the roles removed; whether you keep access through a group or your hub role; your agents in the project (by name and phase) when you keep no access; and how many of your access tokens limited to the project are revoked.
+    - When you keep no access and have agents in the project, those agents are stopped and put on hold, and stay on hold if you are added back (see [Agent Suspension When a Member Leaves a Project](/scion/reference/agent-suspension/)). On a terminal you choose: delete them first, keep them on hold, or cancel. With `-y`, or without a terminal, pass `--delete-agents` or `--keep-agents`; without one of them the command exits with a usage error and changes nothing. `--delete-agents` deletes the listed agents one by one before leaving and waits for each delete as `scion delete` does: a delete the Hub has accepted counts only once it is confirmed, and a waiting line is printed on stderr meanwhile. It stops at the first delete that fails, does not take effect, or cannot be confirmed (for example when the wait ends), so the project is not left; the error names the agents already deleted. An agent already gone counts as deleted. When the Hub cannot list all your agents, `--delete-agents` refuses and deletes nothing.
+    - With no agents to hold, a terminal asks for confirmation; without a terminal, `-y` is required.
+    - The last usable direct owner gets `last_owner` (transfer ownership first), and a member only through a group gets `membership_group_derived` with the groups you can read (leave the group). A non-member and a missing project both get `not a member of <project> (or it doesn't exist)`. A project you can read but hold no direct role on gives `cannot leave <project>: you have no direct role on it`. While `hub.project_self_leave` is off, the command says so (`cannot leave <project>: project self-leave (hub.project_self_leave) is not enabled on this Hub`), and a Hub without the leave route gets `cannot leave <project>: this Hub does not support project leave`. Argument and flag errors (a missing project, both agent flags) are printed with usage, as for other commands, also with `--json`.
+    - If the project you leave matches `~/.scion/context.yaml`'s current project on that Hub, the current project selection is cleared.
+    - Flags: `--delete-agents`, `--keep-agents` (exclusive), `--dry-run` (print what leaving would change, and change nothing), `--json` (print the Hub's leave result; on any error after the arguments are parsed, `{"error": {"code", "message", "details"}}` on stdout and a non-zero exit, with the code `not_found`, `experiment_disabled`, `unsupported` (a Hub without the leave route), `forbidden` (an access token), `last_owner`, `membership_group_derived`, `usage`, `cancelled`, `agent_delete_refused` or `agent_delete_failed` (its details name the agents deleted and the one that failed), or the Hub's code; when a prompt is shown, the consequences are printed on stderr), `-y, --yes`.
+    - Leaving needs an interactive login session: a user access token is refused. The Hub answers `403 forbidden` when the token reaches the leave route, and the command then says a login session is needed; a token that cannot read the project fails at the project lookup instead.
+    - Not available in agent mode. Available on Windows.
 - `scion project prune`: Detect and remove project configurations whose workspace directories no longer exist, or whose recorded workspace is itself a scion `.scion` directory. This stops any running containers associated with orphaned projects before cleaning up. A git project configuration with no agents and no recorded workspace path shows as `unverified` in `scion project list --local` and is never removed.
 - `scion project status [project]` (alias `health`): Show agent status for a project from the Hub: counts per lifecycle phase and per activity, a per-agent table (template, harness, phase, activity), and troubleshooting hints for blocked, stalled, or errored agents. Uses the current project when no name is given.
     - Flags: `--all` (report across all projects on the Hub), `--json` (JSON output).
 - `scion project service-accounts` (alias `sa`): Manage GCP service accounts registered for the project.
     - `add <email>`: Register an existing GCP service account.
         - Flags: `--gcp-project <id>` (required, the GCP project ID), `--name <string>` (display name).
-    - `mint`: Create a new service account in the Hub's GCP project (the account ID is prefixed with `scion-`). Flags: `--account-id`, `--name`.
+    - `mint`: Create a new service account in the Hub's GCP project (the account ID is prefixed with `scion-`). Flags: `--account-id`, `--name`, `--json`.
     - `list` (alias `ls`): List registered service accounts. The `MAPPED` column shows how many of the project's Kubernetes broker profiles map the account, out of those whose broker reported its mappings (for example `1/2`), or `-` when no profile reported. Flags: `--json`.
-    - `show <id|email|name>` (aliases `get`, `describe`, `status`): Show the account as seen from this project, in sections: identity, verification (with its age), mapping per Kubernetes broker profile (`mapped`; `not mapped`, only on a complete, current-version report under 15 minutes old; `unknown` with the reason (report stale, report incomplete, report too old a version, or no stored report); or `not reported`; followed, when the broker reports them, by the Kubernetes service account, namespace and source (`mapped` or `discovered`), an `ambiguous` marker, a `report incomplete` marker with its reason, and the report's age; mappings are owned by the broker and shown read-only), Workload Identity binding (always `unknown (not checked)`: the Hub does not read IAM policy here), the defaults that point at it (project, per-profile, Hub), the agents using it that you may see, and the next step (not verified, not mapped on a named profile, or nothing missing). The account is resolved as for `scion create --service-account`; use the id or the email for a name that contains `/`. Available in agent mode (the other `project service-accounts` subcommands are not). Flags: `--json`.
+    - `show <id|email|name>` (aliases `get`, `describe`, `status`): Show the account as seen from this project, in sections: identity, verification (with its age), mapping per Kubernetes broker profile (`mapped`; `not mapped`, only on a complete, current-version report under 15 minutes old; `unknown` with the reason (report stale, report incomplete, report too old a version, or no stored report); or `not reported`; followed, when the broker reports them, by the Kubernetes service account, namespace and source (`mapped` or `discovered`), an `ambiguous` marker, a `report incomplete` marker with its reason, and the report's age; mappings are owned by the broker and shown read-only), Workload Identity binding (`unknown (not checked)` while `hub.k8s_workload_identity_setup` is off; while it is on, `unknown (not minted by this hub)` for bring-your-own accounts, or `bound` / `not bound` per stored Runtime Broker target with the broker heartbeat age or a stale-target note and the manual `gcloud` command when not bound, cached on the Hub for 60 seconds), the defaults that point at it (project, per-profile, Hub), the agents using it that you may see, and the next step (not verified, not mapped on a named profile, Workload Identity target not bound when `hub.k8s_workload_identity_setup` is on, or nothing missing). The account is resolved as for `scion create --service-account`; use the id or the email for a name that contains `/`. Available in agent mode (the other `project service-accounts` subcommands are not). Flags: `--json`.
     - `verify <id>`: Verify that the Hub can impersonate the service account.
-    - `remove <id>` (aliases `rm`, `delete`): Remove a service account registration. The account is not deleted in GCP, and a minted account is kept there. If a project or per-profile default points at the account, the Hub refuses. The command then prints what references the account (defaults, agents, broker profiles that map it) and exits non-zero. If the hub default points at it, a hub admin must change that default first. Agents that reference the account do not block removal; they fail at their next start. On success the command prints the defaults it cleared and the cleanup the Hub cannot do: the broker mapping, the Kubernetes ServiceAccount, the IAM bindings, and for a minted account the account in GCP. The report names only agents and projects you can see; others appear as counts. A default in a project you cannot change also blocks removal until an admin of that project changes it. `--json` prints the Hub's result or report instead.
-        - Flags: `--force` (clear the project and per-profile defaults you may change that point at the account, then remove it; a cleared `assign` default becomes `block`; the hub default is never cleared).
+    - `remove <id>` (aliases `rm`, `delete`): Remove a service account registration. The account is not deleted in GCP, and a minted account is kept there. If a project, per-broker or per-profile default points at the account, the Hub refuses. The command then prints what references the account (defaults, agents, broker profiles that map it) and exits non-zero. If the hub default points at it, a hub admin must change that default first. Agents that reference the account do not block removal; they fail at their next start. On success the command prints the defaults it cleared and the cleanup the Hub cannot do: the broker mapping, the Kubernetes ServiceAccount, the IAM bindings, and for a minted account the account in GCP. The report names only agents and projects you can see; others appear as counts. A default in a project you cannot change also blocks removal until an admin of that project changes it. `--json` prints the Hub's result or report instead.
+        - Flags: `--force` (clear the project, per-broker and per-profile defaults you may change that point at the account, then remove it; a cleared `assign` default becomes `block`; the hub default is never cleared).
     - `add`, `mint`, `verify` and `list` print the Hub's warnings to stderr, for example a service account that no Kubernetes broker profile of the project maps (see [early warning for unmapped service accounts](/scion/hosted/ha/kubernetes/#gcp-identity-mode-assign-workload-identity-mapping)). Warnings never change the exit status. With `--json`, `add`, `mint` and `verify` also include the warnings in the JSON document as `warnings`; `list --json` prints only the account list.
 - `scion project identity default`: Show or change the default GCP identity the Hub gives a new agent when the create request names none. Not available in agent mode.
-    - `show`: Print the ladder the Hub walks, in order, with where each rung is set: the request (`--service-account` at create), the per-profile defaults (one line per broker profile), the project default, the hub default (`set`, `not set`, or `unknown` when the Hub cannot tell), and the broker's runtime default (`block`, or `passthrough` on Kubernetes). Accounts are shown by id, with the display name when visible. Flags: `--json`.
+    - `show`: Print the ladder the Hub walks, in order, with where each rung is set: the request (`--service-account` at create), the per-broker defaults (one line per flat Runtime Broker, by name and ID), the per-profile defaults (one line per broker profile), the project default, the hub default (`set`, `not set`, or `unknown` when the Hub cannot tell), and the broker's runtime default (`block`, or `passthrough` on Kubernetes). Accounts are shown by id, with the display name when visible. Flags: `--json`.
     - `set <id|email|name|passthrough|block>`: Set the project default. An account sets the mode to `assign`; `passthrough` or `block` sets that mode and clears the stored account. A bare `assign` is refused, because it needs an account. To name an account whose display name is `passthrough`, `block` or `assign`, use its id or email.
-        - Flags: `--profile <name>` (set the default account for agents running under that broker profile instead; the value must be an account, and other profiles' entries are kept). Per-profile writes read the stored map and write it back whole, and the Hub has no conditional write, so two people changing per-profile defaults at the same time are last-writer-wins.
+        - Flags: `--broker <name|slug|id>` (set the default account for agents on that [flat Runtime Broker](/scion/hosted/ha/permissions/#per-broker-default-service-accounts) instead; requires the `hub.flat_runtime_brokers` experiment, the value must be an account, and other brokers' entries are kept; an unknown or ambiguous broker reference is refused before anything is written), `--profile <name>` (set the default account for agents running under that broker profile instead; the value must be an account, and other profiles' entries are kept). `--broker` and `--profile` cannot be combined. Per-broker and per-profile writes read the stored map and write it back whole, and the Hub has no conditional write, so writes by two people changing the same map at the same time are subject to last-writer-wins.
     - `unset`: Clear the project default (mode and account), so new agents fall through to the hub default.
-        - Flags: `--profile <name>` (remove only that profile's default account).
+        - Flags: `--broker <name|slug|id>` (remove only that broker's default account; a stored broker ID also works for a Runtime Broker that has since been deleted), `--profile <name>` (remove only that profile's default account).
     - An account may be named by id, email or display name. The Hub resolves it as for `scion create --service-account`, and the command stores the account id, so the default keeps working after a rename. A reference that matches more than one account (the error lists the candidate ids and scopes) or none is refused before anything is written. Each write sends only the identity fields it changes, so every other project setting keeps its stored value. The Hub checks the account as for any project default: it must be available in the project and verified. Changing a default needs the `project.update` permission (the `project-owner` and `project-admin` roles); on a 403 the command prints the Hub's message and the role needed. `set` and `unset` print the stored identity defaults after the write (`--json` for JSON).
+- `scion project settings`: View and change the project's settings on the Hub (`/api/v1/projects/{id}/settings`): the defaults the Hub applies to agents created in the project (template, harness config and auth, model, thinking level, active profile, limits, resources, agent roles, telemetry, auto-expose ports, and the default GCP identity). Keys are the API names (`defaultTemplate`), matched in any letter case, or the same in snake_case or kebab-case (`default_template`, `default-template`). With a user access token, `get` needs `project:read` and `set`/`unset` need `project:read` and `project:update`, on a project or hub boundary (or a login with access to the project).
+    - `get [key]`: List every setting with its value (`-` when not set), or print one key (a key below `defaultResources`, such as `defaultResources.limits.cpu`, works too). `--resolved` shows, for each setting, the value the project stores and whether the Hub has a default for it (`present`, `absent` or `unknown`).
+    - `set <key> <value> [<key> <value> ...]`: Change settings in one save; only the keys given change. Values are read by the setting's type: text, a whole number or `true`/`false`. For `defaultMaxTurns` and `defaultMaxModelCalls`, `0` or `unlimited` means no limit. `defaultResources` takes a YAML or JSON object, or one of its keys (`defaultResources.limits.memory 8Gi`), which changes that part and saves the whole value. In text output, the Hub's warnings are printed after the save, on stderr.
+    - `unset <key> [<key> ...]`: Clear settings, so agents get the Hub's default (or the built-in one). A key below `defaultResources` removes that part and keeps the rest.
+    - The default GCP identity uses the key `defaultGCPIdentity`, with the same values, `--broker` and `--profile` flags and checks as `scion project identity default set/unset`.
+    - With `--format json` or `--format yaml`, `get` without a key (and `get --resolved`) prints the Hub's response as received, including members this version of the CLI does not know. `get <key>` prints that value as the CLI reads it, and `set` and `unset` print the Hub's save result as the CLI reads it: the stored settings, plus a `warnings` list in JSON/YAML.
+    - Keys the Hub does not store for a project (`bucket`, `runtimes`, `harnesses`, `profiles`) and unknown keys, including unknown keys below `defaultResources` or inside its object value, are refused before anything is sent; an unknown key gets a suggestion.
+    - The Hub has no compare-and-set for project settings, so a change to part of `defaultResources` reads the current value and saves it whole; a change saved by someone else in between is lost.
+    - For agents created through the Hub, the project's Hub settings decide the defaults (`scion project settings set defaultTemplate ...`). For the template, a create request with no `--template` gets the project setting, then the Hub default, then the Hub's `default` template; the `default_template` key in a local settings file is used by the Runtime Broker only when none of these resolves. Likewise a local `active_profile` applies only when neither the request nor the project names a profile.
+    - None of these commands is available in agent mode. An agent reads its project's settings with an access token against the Hub API.
 - `scion project reconnect <new-workspace-path>`: Reconnect a moved workspace to its externalized project configuration. This fixes projects that show as "orphaned" after being relocated.
 - `scion project skills`: Manage auto-injected skills for the project.
     - `list [project]` (alias `ls`): List auto-injected skills configured for the current project (or a specified project).
     - `add [project] <uri>`: Add a skill URI to the project's auto-injected list.
         - Flags: `--as <alias>` (alias under which to mount the skill), `--optional` (continue provisioning if resolution fails), `--from-directory <url>` (discover and batch-add all skills from a GitHub repository directory).
     - `remove [project] <id|uri>` (aliases `rm`, `delete`): Remove an auto-injected skill entry from the project by its ID or full URI.
+- `scion project system-one`: View and manage the Hub System One provider instances allowed for a project (`/api/v1/projects/{id}/system-one/instances[/{name}]`). Experimental: returns `404` while the `hub.system_one` [experiment](/scion/reference/experiments/) is off. Every project's allowlist is empty by default on both hosted and workstation hubs (no wildcard or implicit-allow path). Hidden in agent mode; enabled on Windows.
+    - Subcommands: `list` (alias `get`), `add <instance-name>`, `remove <instance-name>` (alias `rm`), and `set [instance-name...]` (pass `--clear` with no arguments to empty the allowlist).
+    - Flags: `--project <id>` (Project ID; defaults to the linked project ID), `--format json`.
+    - Permissions: reading (`list`) requires `project.read` (or a scoped UAT with `project:manage_system_one_instances` held by an active project owner or admin); mutating (`add`, `remove`, `set`) requires an active project owner, project administrator, or unscoped Hub administrator (or a project/hub-boundary UAT carrying `project:manage_system_one_instances` minted by an active project owner or admin). Adding or setting an unknown Hub instance returns `422 unknown_instance`; deleting a Hub instance atomically prunes it from all project allowlists.
 - `scion project hook` (alias `psh`): Manage project-scoped pre-start hooks. These shell scripts run inside the container during agent initialization, and abort agent startup on failure.
     - `list [project]` (alias `ls`): List pre-start hooks for a project.
     - `show <id-or-slug> [project]`: Show details and script content of a pre-start hook.
@@ -989,21 +1162,31 @@ Manages per-user Hub settings.
 
 ### `scion secret`
 
-Manages project-scoped secrets from the host or within an agent container. Inside an agent container, `scion secret get` and `scion secret list` are available in agent mode (replacing `sciontool secret get` and `sciontool secret list`, which now print a message pointing to the `scion` commands and exit `1`); `scion secret set` is not available in agent mode, and agents store secrets with `sciontool secret set`.
+Manages secrets from the host or within an agent container. Inside an agent container, `scion secret get`, `scion secret list`, `scion secret set`, and `scion secret request` are available in agent mode (replacing `sciontool secret get`, `sciontool secret list`, and `sciontool secret set`, which now print a message pointing to the `scion` commands and exit `1`). Agents delete agent-scoped secrets with `sciontool secret delete --scope agent`.
 
-Unlike `scion hub secret` (which supports managing secrets at any scope: user, hub, project, or broker), `scion secret` is streamlined for project-level secrets within your current project context.
+Unlike `scion hub secret` (which supports managing secrets at any scope: user, hub, project, broker, or agent), `scion secret` is streamlined for project-scoped secrets on the host and project, user (pending approval), or agent secrets inside an agent container.
 
-- `scion secret set KEY VALUE`: Store a project-scoped secret in the Hub.
+- `scion secret set KEY VALUE`: Store a secret in the Hub.
+    - If `VALUE` is `-`, the secret value is read from stdin (up to 64 KiB) so it stays out of process listings; for non-file types, a single trailing `\r\n` or `\n` is trimmed.
     - If `VALUE` starts with `@`, the remainder is treated as a file path. The file contents are read and base64-encoded, and `--type` defaults to `file`.
     - Flags:
-        - `--type <string>`: Secret type: `environment` (default), `variable`, or `file`.
-        - `--target <string>`: Injection target path (defaults to key for env, required for file-type secrets).
-- `scion secret get KEY`: Print the metadata of a project-scoped secret (key, scope, type, target, version, timestamps).
+        - `--scope <project|user|agent>`: Secret scope. Defaults to `project`. Inside an agent container, `--scope agent` stores a secret private to the calling agent (requires the `hub.agent_secrets` [experiment](/scion/reference/experiments/)), and `--scope user` creates a pending user-scope secret that awaits the originating user's approval in Scion.
+        - `--type <string>`: Secret type: `environment` (default), `file`, or `on_demand` (`on_demand` is allowed at `project` and `agent` scope only and cannot be combined with `--target`).
+        - `--target <string>`: Injection target path (defaults to key for env, required for file-type secrets; not supported for `on_demand`).
+        - `--force`: Overwrite an existing secret (ignored for `--scope user`).
+        - `--allow-progeny`: Allow progeny agents to inherit this secret (`--scope user` only; defaults to `true` when `--scope user` is specified inside an agent container).
+- `scion secret get KEY`: Print the metadata of a secret (key, scope, type, target, version, timestamps). Inside an agent container (with `hub.agent_secrets` enabled), lookups check `agent` scope first, then `project` scope.
     - Flags:
-        - `--value`: Print the decoded value instead. It is written to stdout as-is, with no added newline or labels, so `export API_KEY=$(scion secret get --value API_KEY)` works. Reading a value requires an agent's hub identity, so it works only inside an agent container; elsewhere the command fails with a message saying so. Cannot be combined with `--metadata` or `--format json`.
+        - `--value`: Print the decoded value instead. It is written to stdout as-is, with no added newline or labels, so `$(scion secret get --value API_KEY)` works inline. Reading a value requires an agent's hub identity, so it works only inside an agent container; elsewhere the command fails with a message saying so. Cannot be combined with `--metadata` or `--format json`.
         - `--metadata`: Print the metadata (the default).
+        - `--scope <agent|project>`: Look the key up only in that scope. Inside an agent container, the default (no `--scope`) checks the agent's own agent-scoped secrets first, then project scope, when the `hub.agent_secrets` [experiment](/scion/reference/experiments/) is on; with it off, only project scope is used. `--scope agent` needs an agent's hub identity.
     - With `--format json`, prints the metadata object. The value is never included in JSON output.
-- `scion secret list`: List metadata (key, type, version, updated time) for all project-scoped secrets. Secret values are never returned. With `--format json`, prints the same list shape as `scion hub secret list`.
+- `scion secret list`: List metadata (key, type, version, updated time) for all project-scoped secrets on the host, or agent and project secrets inside an agent container. Secret values are never returned. With `--format json`, prints the same list shape as `scion hub secret list` on the host or project path, and the agent secret route's shape inside an agent container when `hub.agent_secrets` is on (otherwise the project list shape).
+    - Flags:
+        - `--scope <agent|project|all>`: Inside an agent container with the `hub.agent_secrets` [experiment](/scion/reference/experiments/) on, the list (default `all`) covers the agent's own agent-scoped secrets and the project's secrets, with `KEY`, `SCOPE`, `TYPE` and `TARGET` columns. `--scope project` (or the experiment being off) prints the project-scoped list described above.
+- `scion secret request`: List or withdraw secret requests made by this agent (agent mode only; requires `hub.agent_secrets`). See [Secret Requests](/scion/hosted/user/secrets/#secret-requests-agent-asks-human-supplies).
+    - `list [--pending | --fulfilled | --withdrawn | --dismissed | --expired | --all] [--json]`: List this agent's secret requests (default: `--pending`). Values are never included.
+    - `withdraw <key>... [--set] [--reason <text>] [--json]`: Withdraw one or more pending secret requests (all-or-nothing; `--set` also withdraws every other pending key on each named key's card; `--reason` up to 500 characters; repeating on an already-withdrawn key is an idempotent no-op).
 
 ### `scion clean`
 
@@ -1023,6 +1206,7 @@ View and modify configuration settings.
 - `list`: List all effective settings and where each comes from.
 - `get <key>`: Get a specific configuration value (`--source` adds where it comes from).
 - `set <key> <value>`: Set a configuration value.
+    - In a project linked to a Hub, `default_template` and `active_profile` do not decide the defaults of agents created through the Hub; the project's Hub settings do (`scion project settings`). The local keys are only a fallback used by the Runtime Broker when the Hub provides none.
 - `unset <key>`: Remove a setting so it takes its value from the layer below.
 - `validate`: Validate settings files against the schema.
 - `migrate`: Migrate configuration to the latest versioned format.
@@ -1054,7 +1238,7 @@ use `scion harness-config` to inspect them instead.
 (`~/.scion/settings.yaml`) with `--global`. It refuses a key the settings file
 would accept but never read, and leaves the file unchanged:
 `hub.token`, `hub.apiKey`, `hub.lastSyncedAt`, `bucket.provider`, `bucket.name`,
-`bucket.prefix` and `hub_connections.<name>.<field>` at either layer, and
+`bucket.prefix`, `hub_connections` and `hub_connections.<name>.<field>` at either layer (Runtime Broker Hub connections live in `~/.scion/hub-credentials/<name>.json`, managed by `scion runtime-broker register`, `join`, and `deregister`), and
 `server.auth.display_name`, `server.auth.email` and `server.auth.username` at the
 project layer (they are read only from the global settings). The error names the key
 and does not include the value. After a successful write, the value of a
@@ -1144,15 +1328,15 @@ Manages shared directories for agents within a project.
 
 Manages agent templates. `scion template` (singular) is an accepted alias. Scope defaults to the project; add the root `--global` flag to target global templates.
 
-- `list`: List available templates from the Hub and the filesystem, grouped by scope. A failed global-scope Hub list is an error; a failed project or user list is a warning and the rest is still shown.
-    - Flags: `--local` (list filesystem templates only; makes no Hub request, so it works offline).
-- `show <name>`: Show a template's resolved configuration.
+- `list`: List available templates from the Hub and the filesystem, grouped by scope. A failed global-scope Hub list is an error; a failed project or user list is a warning and the rest is still shown. When any Hub scope is truncated, a notice is written to stderr in both table and `--format json` modes, and `--format json` includes a top-level `truncated` boolean.
+    - Flags: `--local` (list filesystem templates only; makes no Hub request, so it works offline), `--limit <int>` (maximum number of Hub templates per scope, default `50`; positive integer; cannot be combined with `--all`), `--all` (return all Hub templates without a limit).
+- `show <name>`: Show a template's resolved configuration (including its redacted `Source URL` for Hub templates when set, in both text and `--format json`).
     - Flags: `--local` (search local only), `--hub` (search Hub only). Without `--local`, a Hub error is shown rather than falling back to the filesystem; the same holds for `clone` and `delete`.
 - `create <name>`: Create a new template (seeded from the `default` template).
 - `clone <src> <dest>`: Clone an existing template (local or Hub source) to a new local one.
-    - Flags: `--local`, `--hub` (restrict where the source is searched).
-- `delete <name>` (alias `rm`): Delete a template.
-    - Flags: `--local`, `--hub`.
+    - Flags: `--local`, `--hub` (restrict where the source is searched). This `--hub` switch shadows the root `--hub <url>` flag, so select the Hub with `scion use` or `SCION_HUB_ENDPOINT`; the same holds for `delete`.
+- `delete <name>` (alias `rm`): Delete a template in the target scope (`project` by default; pass `--scope global`, the root `--global` flag, or `--scope user` to delete a global or user template).
+    - Flags: `--local`, `--hub`, `--scope <project|global|user>` (defaults to `project`, or `global` with `--global`; with `global` or `user`, it links and looks up no project, so it works with a token outside a project; `--global` with a different `--scope` is rejected, and `--local` cannot be used with `--scope user`).
 - `import <source>`: Import agent definitions (Claude/Gemini sub-agents or Scion templates) into your templates directory.
     - Flags: `--all` (import every discovered agent), `-H, --harness <type>` (force `claude`/`gemini`), `--name <name>` (rename a single import), `--force` (overwrite), `--dry-run` (preview).
 - `update-default`: Update the global default template with the latest from the binary.
@@ -1161,9 +1345,13 @@ Manages agent templates. `scion template` (singular) is an accepted alias. Scope
 
 Hub-only commands (require an enabled Hub):
 
-- `sync [template]` (alias `push`): Create or update a template in the Hub; only changed files are uploaded. Use `--all` to sync every local template, or `--name <name>` to sync under a different Hub name.
+- `sync [template]` (alias `push`): Create or update a template in the Hub; only changed files are uploaded. Use `--all` to sync every local template (reads project-local templates inside a project, or global templates with `--global` or with `--scope global` outside a project), `--name <name>` to sync under a different Hub name, or `--scope <project|global|user>` to select the target Hub scope (defaults to `project`, or `global` with `--global`; with `global` or `user`, it links and looks up no project, so it works outside a project; `--global` with a different `--scope` is rejected, and `--all` cannot be used with `--scope user`).
     - The template may also be a directory path: `.` or `..`, an absolute path, or one that contains a path separator (such as `./name` or `../name`). That directory is synced as is, and the Hub name defaults to its base name (`--name` overrides it). Such an argument is read relative to the current directory, not looked up in the templates directories. If the base name cannot be a template name (for example a content-hash cache directory), sync stops and asks for `--name`.
 - `pull <name>`: Download a template from the Hub to the local filesystem. Use `--to <path>` for a custom destination.
+- `import-url <github-url>`: Import one or more templates from a GitHub folder URL directly through the Hub (credentials resolved from the target scope's Hub secrets; overwrites same-named templates for humans; create-only and own-project-only for agents).
+    - Flags: `--scope <project|global|user>` (defaults to `project` in agent mode or inside a project context; root `--global` selects `global`), `--name <name>` (repeatable; limit to named templates), `--dry-run` (discover and list without importing), `--format json`.
+- `update [name]`: Refresh a Hub template from its stored GitHub source URL.
+    - Flags: `--all` (every template with a GitHub source URL), `--scope <global|project|user>` (only templates in this scope; defaults to `project` in agent mode; with `global`, `user`, or the root `--global` flag, it links and looks up no project, so it works with `--hub <url>` and a token outside a project; `--global` with a different `--scope` is rejected), `--url <url>` (override and store the source URL; refused in agent mode).
 - `status`: Show the sync status of templates relative to the Hub.
 
 See [Templates & Roles](/scion/local/templates/) for the full guide.
@@ -1175,11 +1363,11 @@ See [Templates & Roles](/scion/local/templates/) for the full guide.
 Manages skills in the Hub skill bank — reusable, versioned instruction snippets referenced by URI (`scion skill`, singular, is an alias). See [Skills — Authoring & Publishing](/scion/local/skills/) for the full guide. All subcommands except `create` require a Hub connection.
 
 - `list`: List available skills.
-    - Flags: `--scope <core|global|project|user>`, `--search <text>`, `--tags <a,b>` (repeatable or comma-separated, AND semantics).
+    - Flags: `--scope <global|project|user>`, `--search <text>`, `--tags <a,b>` (repeatable or comma-separated, AND semantics). The retired `core` scope is rejected.
 - `show <name-or-id>`: Show a skill's details and versions.
 - `create <name>`: Scaffold a new local skill directory with a starter `SKILL.md` (local-only; does not publish).
 - `publish <path>`: Publish a local skill directory to the Hub. Limits: 50 files, 10 MB/file, 50 MB total.
-    - Flags: `--version <semver>` (required), `--scope <core|global|project|user>` (default `global` for new skills), `--skill-id <id>`.
+    - Flags: `--version <semver>` (required), `--scope <global|project|user>` (when set and `--skill-id` is not, only a same-named skill in that scope is reused: the current project's for `project`, your own for `user`; otherwise one is created there, and a failed lookup stops the command with an error. Without `--scope`, any same-named skill is reused and a new skill is created in `global`. `--scope global` links and looks up no project), `--skill-id <id>`. Global skills need the `global-catalog-author` or `hub-admin` role (see [Global catalog authoring](/scion/hosted/ha/permissions/#global-catalog-authoring)).
 - `versions <name-or-id>`: List all versions of a skill.
 - `resolve <uri>`: Resolve a skill URI to a concrete version, content hash, and file manifest.
 - `deprecate <name-or-id>`: Mark a published version as deprecated.
@@ -1211,7 +1399,7 @@ full lifecycle.
 - `show <name>`: Show config details (local path/image, or Hub ID, image status, and source URL).
 - `install <source>`: Install a config from a GitHub URL, local path, rclone URI, or archive. The name is `--name`, else the config's `name` field, else its `harness` field, else the source directory name. Flags: `--name` (override derived name), `--force` (overwrite an existing config with the same name in the target scope, locally or on the Hub; without it install refuses), `--global` (install globally / register at global scope on the Hub; default is the current project).
 - `update [name]`: Re-import (refresh) a config from its stored source URL. Flags: `--url <url>` (override/set the stored source URL for one config), `--all` (re-import every config that has a stored source URL). `--url` and `--all` are mutually exclusive; requires a Hub connection.
-- `sync <name>` (alias `push`): Upload a local config to the Hub (changed files only), creating it or updating the same-named config in the target scope. Scope is the current project by default, or global with `--global`; the output shows the scope used. Flags: `--name` (publish under a different Hub name).
+- `sync <name>` (alias `push`): Upload a local config to the Hub (changed files only), creating it or updating the same-named config in the target scope. Target scope is the current project by default, or global with `--scope global` or the root `--global` flag; the output shows the scope used. Flags: `--name` (publish under a different Hub name), `--scope <project|global>` (target Hub scope; with `global`, it links and looks up no project, so it works outside a project, and inside a project it can publish a project-local config to the global Hub scope; `--global` with `--scope project` is rejected).
 - `pull <name>`: Download a config from the Hub. Flags: `--to <path>` (destination; defaults to the global dir).
 - `reset <name>`: Restore a config to the binary's embedded defaults.
 - `upgrade [name]`: Add missing support files and metadata to the local copy without clobbering user values. Flags: `--dry-run`, `--activate-script`, `--force` (overwrite every file that ships in the embedded defaults, discarding local edits to them; files you added are kept). With no name, upgrades all configs in the global directory. It does not change the Hub's copy or existing agents; see [Changing a harness config affects new agents only](/scion/reference/harness-settings/#changing-a-harness-config-affects-new-agents-only).
@@ -1228,22 +1416,26 @@ Manages connection to and interaction with a Scion Hub. Authentication lives und
         - **Hub URL.** Taken from, in order: the root `--hub` flag (a hub nickname or URL), the `SCION_HUB_ENDPOINT` environment variable, then `SCION_HUB_URL`, then the directory's link entry, then the current Hub. This is the order every Hub command uses (see [Hub resolution order](#global-flags)). `--hub-url` is a hidden, deprecated alias of `--hub` that wins over it; it prints a deprecation notice.
         - **Hub list.** A hub URL given with `--hub` or `--hub-url` that is not in the hub list yet is added to it after a successful login, with a nickname derived from its host. When no Hub is current, the Hub logged in to becomes the current Hub after a successful login (`Hub '<name>' (<url>) is now the current hub.`): one given with `--hub` or `--hub-url` (a URL or a nickname), or the directory's link entry Hub, but never one taken from an environment variable. A login never switches a Hub that is already current; when the Hub is not the current Hub, the command prints how to select it (`scion use --hub <name>`).
         - **Settings are never written.** When the Hub came from the current context or from the directory's link entry, the command prints `Logged in to <url> (current hub, selected with 'scion use').` or `Logged in to <url> (the hub this directory is linked to).` A Hub taken from an environment variable is not added to the hub list.
+        - **Hubs behind Identity-Aware Proxy (IAP).** Interactive browser and device-code login cannot traverse an IAP-protected Hub. When `login` detects an IAP challenge, it fails with instructions to set `SCION_TRANSPORT_MODE=iap` and `SCION_TRANSPORT_TOKEN` (or `SCION_TRANSPORT_TOKEN_FILE`) along with a user access token in `SCION_HUB_TOKEN`; see [Workstation CLI access (a person)](/scion/hosted/ha/auth-proxy-iap/#workstation-cli-access-a-person).
     - `logout`: Clear stored credentials. Uses the same Hub URL order. The hub list is not changed.
     - `federation-token`: Obtain a short-lived user access credential that names you to a peer hub, signed with the Hub's OIDC key, and print it. Requires the `federation.project_visitors` [experiment](/scion/reference/experiments/) on the Hub (the Hub answers 404 while it is off or while its OIDC provider is not enabled). Human mode only. A user access token used for this command needs the `federation_token:mint` scope on a hub boundary.
         - Flags:
             - `--audience <url>`: Issuer URL of the peer hub the credential is for (required). It must be listed in the Hub's `server.oidc.user_token_audiences` setting; the credential expires after `server.oidc.user_token_lifetime` (15 minutes by default). See [Server Configuration](/scion/reference/server-config/).
             - `--json`: Print the credential and its expiry as JSON instead of the credential alone.
-- `scion hub token`: Manage user access tokens (scoped, revocable bearer tokens for CI/CD and automation).
-    - `create`: Create a new token.
+- `scion hub token`: Manage user access tokens (scoped, revocable bearer tokens for CI/CD and automation). When a CLI command looks up a project by name, slug, or git remote with a user access token in `SCION_HUB_TOKEN` and finds no match, the error adds a hint naming the scopes those lookups need (`project:read` on a token scoped to that project, or `project:list` on a hub-bound token; `project:manage` includes neither) or passing `--project <project-id>`.
+    - `create`: Create a new token. Sends an explicit `boundary` (`project` with `projectId`, or `hub`) in the request body.
         - Flags:
-            - `--project <string>`: Project ID or name to scope the token to (required).
+            - `--project <string>`: Project ID or name to scope the token to (required unless `--boundary hub`).
+            - `--boundary <project|hub>`: Token boundary (`project` by default, or `hub` for a hub-bound token; cannot be combined with `--project` when `hub`).
             - `--name <string>`: Token name/label (required).
             - `--scopes <scopes>`: Scopes to grant (required). This flag is **repeatable** and also accepts a **comma-separated list** of scopes (e.g., `--scopes agent:read,agent:create --scopes agent:lifecycle`). Strict empty-value validation is enforced.
             - `--expires <duration>`: Expiry: a positive duration in minutes (90m), hours (2h), days (30d) or years (1y, always 365 days), or an RFC 3339 date (2026-12-31T00:00:00Z) (default: 90d). `m` means minutes; there is no month unit (use 30d or 1y for longer).
             - `--purpose <text>`: Optional bounded description of what the token is for (≤128 bytes, single line, no control characters). Immutable after issuance — there is no update command.
             - `--label <key=value>`: Optional bounded label (repeatable). Keys are lowercase `[a-z][a-z0-9_.-]*` (≤32 bytes); values are ≤64 bytes from a restricted charset. A set of attribution-shaped keys (e.g. `user_id`, `agent`, `actor_binding`) are reserved and rejected. Immutable after issuance.
-    - `scopes`: List every scope accepted by `create --scopes`. With `--project <string>`, also report which scopes you may currently select for a token scoped to that project and, for each one you cannot, why. Supports `--json`.
-    - `list`: List your access tokens.
+            - `--json`: Print the created token response as JSON.
+    - `scopes`: List every scope accepted by `create --scopes`. With `--project <string>` (project boundary) or `--boundary hub` (no `--project`), also report which scopes you may currently select for that boundary and, for each one you cannot, why. Supports `--json`.
+    - `list`: List your access tokens. Columns: `ID`, `NAME`, `PREFIX`, `BOUNDARY` (`hub`, `project:<project-id>`, `project` when the project ID is absent, or `unknown` when no boundary is reported), `SCOPES`, `STATUS`, `EXPIRES`, `LAST USED` (`--wide` adds `PURPOSE`).
+        - Flags: `--boundary <project|hub>` (filter by boundary; cannot be combined with `--project` when `hub`), `--project <string>` (filter to tokens scoped to that project), `--wide`, `--json`.
     - `revoke <token-id>`: Revoke a token (remains visible in listings as revoked).
     - `delete <token-id>`: Permanently delete a token.
 - `scion hub status`: Show the current Hub connection status: the Hub's nickname from the hub list (`-` when it has none), the endpoint and where it comes from (the same labels as `scion use`, for example `current context` or `directory link`), the project (the current project when the context supplied it), whether it answers, authentication and where the bearer comes from (`Source`: `OAuth`, `agent-token`, `env`, `dev`, `transport` or `none`; `bearerSource` in `--json`), whether it is the local workstation hub (`Local workstation: yes/no`), and the project's link state (linked, never linked, or unlinked). When a settings file still sets the deprecated `hub.enabled` or `hub.local_only` keys, it prints a note that they are ignored. With a hub profile selected it shows the profile instead: endpoint, bearer source (`profile:issuer` or `profile:<alias>`), the identity (email, kind, tier, expiry) and the transport principal and audience, all decoded locally (no token is printed). It probes the target with the profile credential and exits non-zero when the request sent did not carry the profile's bearer (or carried another credential), when the transport principal is not the profile's IAP service account, or when the target refuses the credential. In agent mode it runs only with a target-hub profile.
@@ -1256,7 +1448,8 @@ Manages connection to and interaction with a Scion Hub. Authentication lives und
     - A background workstation `scion server start` (with the web server on) adds the local Hub to the hub list as `local` (`local-2` and so on if that name is taken; `--foreground` does not add it), and makes it the current Hub when no Hub is current and the global settings name no other Hub. A successful `scion hub auth login` to a Hub URL given with `--hub-url` or `--hub` adds that Hub with a nickname derived from its host (`local` for the local workstation Hub).
 - `scion hub link`: Link the current local project to the Hub that applies in that directory (for example the current Hub selected with `scion use`). The project is created on the Hub if it does not exist, or, after a prompt, linked to an existing project with the same name (the repository name from the git remote, or the directory name). With no Hub configured, the command fails with `No hub selected. Add one with 'scion hub add <name> <url>', start a local hub with 'scion server start', or pick one with 'scion use --hub <name>'.` On the local workstation Hub the link confirmation is skipped; a remote Hub still asks (or needs `--yes`). On the local workstation Hub a newly registered git project gets the `worktree-per-agent` mode, so its agents get worktrees of this checkout (see [Linked git projects](/scion/local/workspace/#linked-git-projects)). In a git repository without its own `.scion`, when the project would otherwise fall back to the global project (no `--global` or `--project`), the command refuses: run `scion init` there first, or pass `--global` to link the global project. A `.scion`-less repository inside another scion project links that parent project instead. The prompt to pick among matching projects appears on both. When the project has agents left from before the hub was required that the Hub does not know, `hub link` offers to import them; see [what the import does with each agent](/scion/reference/local-mode-removal/#what-the-import-does-with-each-agent). After linking, the command records a link entry (the hub, the hub project and the directory) in the hub list, so the directory keeps resolving to that Hub whichever Hub is current, and the project appears in `scion project list` with its local path. A Hub that was not in the hub list is added. No `hub.endpoint` is written to the project's settings.
 - `scion hub unlink`: Unlink the current project from the Hub locally. It marks the project unlinked (`hub.linked: false`) and clears its Hub project ID; it does not remove the project or its agents from the Hub. Agent commands in an unlinked project refuse with a pointer to `scion hub link`. It also removes the directory's link entry from the hub list; the current context is not changed. Agents that already exist keep running on their broker; manage them with `--project <hub-slug>`, or re-link with `scion hub link`.
-- `scion hub projects` (alias `project`): List all projects registered on the Hub. For the projects on all your hubs, use `scion project list`.
+- `scion hub projects` (alias `project`): List projects registered on the Hub (or show details for a single project when given a positional `<project-name-or-id>`). For the projects on all your hubs, use `scion project list`. When results are truncated, a notice is written to stderr in both table and `--json` modes.
+    - Flags: `--limit <int>` (default `500`; positive integer; cannot be combined with `--all` or a positional project argument), `--all` (return all projects without a limit), `--json` (outputs `{"projects": [...], "total": N, "truncated": bool}`).
     - `create [git-url]`: Create a project on the Hub. With a git URL, the project is anchored to that repository. Without one, a Hub-managed project without git is created; `--name` is then required and `--branch` is not allowed.
         - Flags: `--slug`, `--name`, `--branch`, `--workspace-mode`, `--json`
         - `--workspace-mode <shared|per-agent|worktree-per-agent>`: The [workspace sharing mode](/scion/local/workspaces-and-sharing/#setting-the-mode-on-a-hub-project). On a project without git, `per-agent` gives each agent an empty private directory (empty-per-agent). The mode is set at create time only and cannot be changed later. The Hub validates the value: unknown values, and `worktree-per-agent` without a git URL, fail with the Hub's `400` message.
@@ -1264,17 +1457,28 @@ Manages connection to and interaction with a Scion Hub. Authentication lives und
     - `delete [project-name-or-id]`: Delete a project from the Hub, given by name or project ID (UUID), with its broker provider associations. The Hub refuses while the project still has agents that are not deleted (including agents whose delete failed) and lists them; delete those agents first. `--force` deletes the project anyway: its agent records are removed and the Runtime Brokers are asked to delete the agents best-effort. With `--format json` a refusal is reported as `{status: "error", details: {projectId, projectName, agents, truncated}}`. Asks for confirmation unless `--yes` or `--non-interactive` is set. The project is resolved the same way as for `info`, so `info` shows the project that `delete` would remove.
         - Flags: `--yes`, `--non-interactive`, `--force`
 - `scion hub shadow` and `scion hub unshadow` have been removed. `scion hub shadow` fails with `'scion hub shadow' was removed; run 'scion use <project>' to work with a hub project from any directory`. Directories it created keep working and print a cleanup notice; see [Moving from `scion hub shadow`](/scion/hosted/user/multiple-hubs/#moving-from-scion-hub-shadow).
-- `scion hub brokers`: List all runtime brokers registered on the Hub.
+- `scion hub brokers`: List runtime brokers registered on the Hub. When results are truncated, a notice is written to stderr in both table and `--json` modes.
+    - Flags: `--limit <int>` (default `50`; positive integer; cannot be combined with `--all`), `--all` (return all runtime brokers without a limit), `--json` (outputs `{"brokers": [...], "total": N, "truncated": bool}`).
     - `info [broker-name-or-id]`: Show details for a Runtime Broker, given by name or ID (default: this host's registered Runtime Broker), including its status, capacity, profiles (for a legacy broker), or `Runtime target` and reported defaults (`runtimeTargetPresentation` in `--json`) for a flat Runtime Broker.
     - `join-token create <broker-name>`: Create the broker if it does not exist, and a single-use join token for it, to redeem on the broker host with `scion runtime-broker join` (see [Headless Registration with a Join Token](/scion/hosted/ha/runtime-broker/#headless-registration-with-a-join-token)). The token is printed on stdout; the instructions go to stderr. For an existing broker, only its owner or a super-admin can create a token, and the new token replaces any unused earlier one. The broker's settings are not changed. Requires the `broker.create` permission, with a sign-in or a hub-boundary user access token carrying `broker:create`; a token issues a token only for a broker its user created.
+        - `--admin-managed`: Register the new Runtime Broker as admin-managed (requires `broker.manage` with an interactive sign-in or dev credential — not a user access token — and experiment `hub.admin_managed_brokers`; required for new Runtime Brokers when `broker_policy.admin_managed_only` is active).
         - `--ttl <duration>`: How long the token is valid, from `5m` to `24h`. Default: the Hub's default, `1h`.
         - `--json`: Print `brokerId`, `brokerName`, `joinToken`, `expiresAt`, `hubEndpoint` and `reissued` as JSON.
-- `scion hub secret`: Manage write-only secrets on the Hub.
-    - `set <key> <value>`: Set a secret (supports `--allow-progeny` for user-scoped secrets).
+- `scion hub secret`: Manage write-only secrets on the Hub. Scope defaults to your user (`scope=user`); pass `--project [<name|id>]` for project scope (a bare `--project` with no value infers the current directory's linked Hub project, or else the project selected with `scion use`, and fails if the current directory's project is not linked to a Hub), `--broker <name|id>` for Runtime Broker scope, `--scope hub` for Hub scope, or `--agent <name|id>` for agent scope. These scope flags are mutually exclusive.
+    - `--agent <name|id>`: Select one agent's secrets (requires the `hub.agent_secrets` [experiment](/scion/reference/experiments/); the Hub answers `400 invalid scope: agent` while it is off). A name or slug is resolved within the inferred project when there is one, otherwise across the agents you can access; an ambiguous name fails. Listing and reading metadata need `agent.read`; `set`, `update`, and `clear`/`delete` need `agent.update`. Only the bound agent's token can read the values. See [Agent-Scoped Secrets](/scion/hosted/user/secrets/#agent-scoped-secrets).
+    - `set <key> <value>`: Set a secret (`--type environment|file|on_demand`, `--target`, `--allow-progeny` for user scope only; `on_demand` is allowed at `--project` and `--agent` scope only and cannot be combined with `--target`; pass `-` as `<value>` to read from stdin up to 64 KiB — trailing CR/LF is trimmed for non-`file` types — or `@<path>` for a file).
     - `get [key]`: Get secret metadata. Honors `--format json` (as well as `--json`).
-    - `clear <key>`: Remove a secret.
-    - `migrate`: Move existing secrets from the Hub database to GCP Secret Manager.
-        - Flags: `--gcp-project <id>` (required, the GCP project ID), `--credentials <path>` (GCP credentials JSON), `--dry-run`, `--force` (re-migrate secrets that already reference Secret Manager), `--hub-id <id>` (Hub instance ID used to namespace secrets). Works from any directory; no project is required.
+    - `list`: List secrets in the selected scope. At user scope (`scope=user`), calls `GET /api/v1/secrets?scope=user&includePending=true` and prints a `STATE` column (`approved` or `pending`) alongside `NAME`, `TYPE`, `PROGENY`, `VERSION`, and `UPDATED`, so agent-written user secrets awaiting approval appear alongside active user secrets. Honors `--format json` (as well as `--json`).
+    - `update <key>`: Update secret metadata (`--type environment|file|on_demand`, `--target`, `--injection-mode`, `--description`, `--allow-progeny`) without re-entering the value (`--type on_demand` is allowed at `--project` and `--agent` scope only and cannot be combined with `--target` or `--injection-mode`).
+    - `clear <key>` (alias `delete`): Remove a secret.
+    - `pending`: Review and resolve user-scoped secrets written by your agents (`scion secret set --scope user`), which wait in pending state until you approve or reject them. User-only (not available in agent mode); see [Approving User Secrets Saved by Your Agents](/scion/hosted/user/secrets/#approving-user-secrets-saved-by-your-agents).
+        - `list`: List your pending user secrets (`id`, `key`, `type`, `target`, `agentSlug`, `agentId`, `projectName`, `projectId`, `created`, `updated`, `expiresAt`, `allowProgeny`, `replacesExisting`). Honors `--json` / `--format json`.
+        - `show <ID>`: Show metadata for a pending user secret from `GET /api/v1/secrets?scope=user&includePending=true`, including its `id`, `key`, `type`, `target`, `valueLen`, `agentSlug`, `agentId`, `projectName`, `projectId`, `created`, `updated`, `expiresAt`, `allowProgeny`, `replacesExisting`, `replacesSecretId`, `replacesVersion`, `description`, and `overridesProjectSecrets` (project secrets of the same key that approving it would override). Honors `--json` / `--format json`.
+        - `reveal <ID> [--raw]`: Fetch (`POST /api/v1/pending-secrets/{id}/reveal`, audited as `secret_pending_reveal`) and print the plaintext value of a pending user secret so you can inspect what the agent wrote before approving it. When stdout is a terminal and `--raw` is not set, non-printable and control characters are escaped (`\x1b`, etc.) so terminal control sequences cannot execute; pass `--raw` (or redirect stdout) for the exact bytes.
+        - `approve <ID> [--no-progeny]`: Promote the pending secret to your active user secret (`POST /api/v1/pending-secrets/{id}/approve`) and delete the pending record. By default the promoted secret keeps the pending secret's `allowProgeny` setting (`true`); pass `--no-progeny` to send `{"allowProgeny": false}` so only agents you create directly receive it. Fails with `409 secret_pending_existing_changed` if the active secret was updated after the agent captured the pending row.
+        - `reject <ID>`: Discard the pending user secret (`POST /api/v1/pending-secrets/{id}/reject`) without modifying any active user secret.
+    - `migrate`: Disabled. It copied each secret's stored form into GCP Secret Manager without decoding it, which left migrated secrets unusable, so it now refuses to run and points at the Hub's `secret-hub-id-migration` maintenance migration, which decodes and verifies each value (see [Hub server: Migrations](/scion/hosted/single-node/hub-server/#migrations)). Its flags are still accepted, and none is required.
+        - Flags: `--gcp-project <id>` (the GCP project ID), `--credentials <path>` (GCP credentials JSON), `--dry-run`, `--force` (re-migrate secrets that already reference Secret Manager), `--hub-id <id>` (Hub instance ID used to namespace secrets). Works from any directory; no project is required.
     - `migrate-names`: Rename legacy (pre hub-prefix) GCP Secret Manager secrets to the hub-prefixed `scion-<12-hex hub hash>-…` scheme. Idempotent; run a plain pass (or `--dry-run`) first, then a separate `--delete-legacy` pass. Does not require a project directory. See [Secrets](/scion/hosted/user/secrets/) for the IAM and rollout ordering.
         - Flags: `--gcp-project <id>` (required), `--credentials <path>`, `--dry-run`, `--delete-legacy` (delete each legacy secret after verifying its hub-prefixed copy), `--hub-id <id>` (defaults to the resolved server hub ID), `--timeout <duration>` (default `5m`), `-c, --config <path>` (server config file; must match the running hub's so hub ID resolution agrees).
 - `scion hub users`: Administer hub users. Not available in agent mode.
@@ -1330,7 +1534,7 @@ FIXTURE_ID=$(jq -r .identity.id fixture.json)
 ./run-e2e.sh --token-file ./fixture.token   # your test runner reads the token from the file
 scion hub test-identity delete "$FIXTURE_ID" --purge
 ```
-- `scion hub env`: Manage environment variables on the Hub.
+- `scion hub env`: Manage environment variables on the Hub. Scope defaults to your user (`scope=user`); pass `--project [<name|id>]` for project scope (a bare `--project` with no value infers the current directory's linked Hub project, or else the project selected with `scion use`, and fails if the current directory's project is not linked to a Hub), `--broker <name|id>` for Runtime Broker scope, or `--scope hub` for Hub scope.
     - `set <key>=<value>`: Set a variable.
     - `get [key]`: Get variable values. `get` and `list` honor `--format json` (as well as `--json`).
     - `clear <key>`: Remove a variable.
@@ -1347,6 +1551,19 @@ scion hub test-identity delete "$FIXTURE_ID" --purge
     - `set`: Set hub-wide messaging settings.
         - Flags: `--cross-project-enabled <bool>` (enable or disable cross-project messaging), `--revision <int>` (required, optimistic concurrency revision).
     - `get`: Show the current hub-wide messaging settings and revision.
+- `scion hub settings`: View and change the Hub's server configuration (operational settings, agent defaults, runtimes, profiles, harness configs, telemetry, federation) over `/api/v1/admin/server-config`. Keys are the dotted paths `scion hub settings schema` lists (for example `server.hub.public_url`, `default_max_turns`, `runtimes`); a key below a listed key (`runtimes.k8s.namespace`) changes that part of the current value and saves the whole value, so other entries are kept. Every change is compare-and-set: it sends the revision of each section it changes as read just before (`expected_revisions`), so a change made in between is reported as a conflict instead of being overwritten. Field errors are printed one per line with the key, and a conflict lists each section's expected and current revision and what was already saved. Needs a Hub admin login, or an access token on a hub boundary with `hub_config:read` (`get`, `schema`), plus `hub_config:update` for `set` and `unset`, which read the current value before saving; `unset --section NAME --reset` needs only `hub_config:update`.
+    - `get [KEY]`: With no argument, list the sections with their source (`db`, `file` or `default`), revision and last change. With `KEY`, print its value; `--section NAME` prints every key of a section. Secret values are shown masked.
+    - `set KEY VALUE [KEY VALUE ...]`: Change keys in one save. `VALUE` is read as YAML (`true`, `42`, `"text"`, `[a, b]`, `{k: v}`); `--string` sends values as text. `--file <path|->` reads a YAML or JSON document of keys instead; a null in it unsets the key.
+    - `unset KEY [KEY ...]`: Clear keys, so the Hub uses its default. A key below a listed key (`runtimes.old`) is removed from the current value. The GCP permission-check keys and the agent role defaults cannot be cleared this way. `--section NAME --reset` deletes the section's saved values instead, so the Hub uses its startup configuration for the section (asks for confirmation; `--yes` answers it).
+    - `schema [SECTION]`: List the sections and their keys (keys that apply only after a Hub restart are marked); with `SECTION`, print its JSON schema.
+    - Flags on `set` and `unset`: `--revision SECTION=N` (repeatable; pin a section's expected revision), `--dry-run` (print the request body without sending it; values of secret keys are masked), `--no-validate` (send keys the schema does not list and let the Hub decide).
+- `scion hub project-defaults`: View and change the Hub's defaults for new projects (for example `default_scratchpad`) over `/api/v1/admin/project-defaults`: `get [KEY]`, `set KEY VALUE ...`, `unset KEY ...`. Unknown keys are refused, since the Hub would ignore them. Needs a Hub admin login, or a hub-boundary access token with `hub_project_defaults:read` (`get`), plus `hub_project_defaults:update` for `set` and `unset`, which read the current value before saving.
+- `scion hub experiments`: View and override the Hub's [experiments](/scion/reference/experiments/) over `/api/v1/admin/experiments`. Needs a Hub admin login, or a hub-boundary access token with `hub_experiments:update` (also needed to list them).
+    - `list` (alias `ls`): Show each experiment's stage, default, override and whether it is on, with the settings revision.
+    - `enable NAME ...` / `disable NAME ...`: Override experiments on or off hub-wide.
+    - `reset NAME ...`: Remove overrides, returning experiments to their defaults. `--all` removes every override, including those of experiments the Hub no longer knows (asks for confirmation; `--yes` answers it); when the stored overrides are unreadable it also needs `--confirm-malformed`.
+    - `--revision N` on `enable`, `disable` and `reset` pins the expected settings revision (default: the revision just read).
+- None of `scion hub settings`, `scion hub project-defaults` or `scion hub experiments` is available in agent mode.
 
 ### `scion service-accounts`
 
@@ -1477,38 +1694,97 @@ Publishes files as artifacts and fetches them by reference (`scion://artifact/<i
 - `scion artifact get <ref>`: Write an artifact's entry file to stdout, or with `--out` the file or the whole bundle.
     - Flags: `--out`, `-o <path>` (a file, an existing directory for a single file, or the directory a bundle is written into), `--force` (replace files that already exist under `--out`).
 - `scion artifact versions <ref>`: List an artifact's versions, newest first; the current one is marked `*`. Discarded versions (a rejected or stale review, or an upload not finished in time) are listed among them by number with their reason, so gaps in the numbering are explained.
-- `scion artifact list`: List the artifacts you can read, newest first: those you own, those shared with you, and those homed in projects whose artifacts you may read. Each line shows the reference, title, current version, why you see it (`owned`, `project` or `shared`) and when it last changed; one page is printed unless `--all` is given.
-    - Flags: `--mine` (only artifacts you own), `--project-id <id>` (only artifacts homed in, or shared with, that project), `--shared` (only those shared with you, or with `--project-id` with that project, from elsewhere), `--review-pending`, `--query <text>` (title or key), `--limit <n>` (page size), `--all` (follow every page), `--cursor <c>` (start at the page a previous `--format json` list returned as `nextCursor`).
+- `scion artifact comments <ref>`: List the comments, suggested changes and highlights of a review as entries: kind, file, line and column, the text it is about, the comment or suggested text, and the review's author and time, after the review's note. A bare `<id>` or `scion://artifact/<id>` lists the newest review (and prints `Using <ref>@<seq> (review)` on stderr); `<id>@<seq>` or `scion://artifact/<id>@<seq>` must name a review version. `--format json` prints one object with `schemaVersion` `1`. The same access rules apply as for `get`. See [Listing review comments](/scion/reference/artifacts/#scion-artifact-comments-ref).
+- `scion artifact list`: List the artifacts you can read, newest first: those you own, those shared with you, and those homed in projects whose artifacts you may read. Each line shows the reference, title, current version, why you see it (`owned`, `project` or `shared`), its review state (`STATE` column: `review on latest`, `review requested`, `review in draft`, comma-joined when multiple apply, or `-` when none), and when it last changed; one page is printed unless `--all` is given.
+    - Flags: `--mine` (only artifacts you own), `--project-id <id>` (only artifacts homed in, or shared with, that project), `--shared` (only those shared with you, or with `--project-id` with that project, from elsewhere), `--reviewed` (only artifacts whose current version is a review), `--requested` (only artifacts where your review has been requested), `--drafts` (only artifacts where you have a saved review draft), `--query <query>` (unified [filter query](/scion/reference/filter-queries/) such as `is:reviewed project:my-proj` or plain title/key text; max 512 bytes, 200 runes text, 20 distinct `project:` values; invalid queries return `400 invalid_filter_query`), `--limit <n>` (page size), `--all` (follow every page), `--cursor <c>` (start at the page a previous `--format json` list returned as `nextCursor`).
 - `scion artifact view <ref>`: Print a short-lived link that shows a version whose entry is HTML, the way the web UI shows it, and when it expires (30 minutes unless the Hub says otherwise). It never opens a browser. A version whose entry is not HTML has no view. In agent mode it prints the version and the expiry but not the link; `--show-link` prints the link too. In human mode the link is always printed.
     - Flags: `--show-link` (print the link in agent mode too), `--check` (also read the version's HTML files and report every `href` or `src` that names no file of the version, including links that start with `/` or climb above the bundle's top folder, and exit non-zero if there is one; links with a scheme, to another host or to a fragment of the same page are not checked, and a link that cannot be parsed is reported; a `<base href>` is not taken into account).
-- `scion artifact share <ref>`: Create a share link and print it, with its expiry and the command that revokes it. The link is shown only once. Only the artifact's owner or a user with an admin grant can share it; not available in agent mode, and the Hub refuses agents. See [Share links](/scion/reference/artifacts/#share-links).
+- `scion artifact share <ref>`: Create a share link and print it, with its expiry and the command that revokes it. The link is shown only once. Only the artifact's owner, a user with an admin grant, or, on an agent-owned artifact, a steward (the recorded delegating user while active and holding a role that reads in the home project, a home-project owner, or a super-admin) can share it; not available in agent mode, and the Hub refuses agents. See [Share links](/scion/reference/artifacts/#share-links).
     - Flags: `--ttl <n>h|<n>d` (link lifetime; default: the Hub's, 7 days unless changed; a lifetime above the Hub's maximum, 30 days unless changed, is rejected, not shortened), `--list` (list the active links instead), `--revoke <link-id>` (revoke one instead).
-- `scion artifact grants <ref>`: List an artifact's grants (id, subject, permission, created), or add, change or remove one. Only the artifact's owner or a user with an admin grant can see or change its grants. On an artifact owned by an agent, the user who delegated to the agent and anyone holding `project.manage` in its home project (the project owners and admins, and super-admins) may also add a review grant for a user who can already read it, and nothing else; they cannot list the grants. Not available in agent mode, and the Hub refuses agents. See [Grants](/scion/reference/artifacts/#grants).
-    - Flags: `--add <subject>` with `--permission read|review|write|admin` (subjects `user:<id>`, `agent:<id>` or `project:<id>`; review is for users only; a subject that already has a grant gets the new permission), `--remove <grant-id>`.
-- `scion artifact delete <ref>`: Delete an artifact after confirming (`--yes` skips the prompt; required when stdin is not a terminal). Its grants and share links end with it and its files are removed after the hub's grace period; there is no undelete. The artifact's owner, a user with an admin grant on it, or an admin of its home project can delete it; not available in agent mode, and the Hub refuses agents. See [Deletion](/scion/reference/artifacts/#deletion).
+- `scion artifact grants <ref>`: List an artifact's grants (id, subject, permission, created), or add, change or remove one. The artifact's owner or a user with an admin grant can see or change its grants. On an artifact owned by an agent, its stewards (the recorded delegating user while active and holding a role that reads in the home project, home-project owners, and super-admins) can also list grants, add or change `read`, `write` and `review` grants (not `admin`), and remove grants. Not available in agent mode, and the Hub refuses agents. See [Grants](/scion/reference/artifacts/#grants).
+    - Flags: `--add <subject>` with `--permission read|review|write|admin` (subjects `user:<id>`, `agent:<id>` or `project:<id>`; review is for users only; a subject that already has a grant gets the new permission), `--notify` (with `--add` for a `user:<id>` subject: tell the user about a new or raised grant via an in-app `artifact_grant` notification; prints a second line, `notified` or `not notified (<reason>)` where `<reason>` is the `notifySkipped` value, or includes `notified` and `notifySkipped` in JSON output), `--remove <grant-id>`.
+- `scion artifact delete <ref>`: Delete an artifact after confirming (`--yes` skips the prompt; required when stdin is not a terminal). Its grants and share links end with it and its files are removed after the hub's grace period; there is no undelete. The artifact's owner, a user with an admin grant on it, an admin of its home project, or, on an agent-owned artifact, its recorded delegating user (while active and holding a role that reads in the home project) can delete it; not available in agent mode, and the Hub refuses agents. See [Deletion](/scion/reference/artifacts/#deletion).
 
 ## Notification Management
 
 ### `scion notifications`
 
-Manages notifications and notification subscriptions.
+Manages notifications and notification subscriptions (aliases: `notification`, `notif`).
 
 - `scion notifications`: List your recent unacknowledged notifications.
     - Flags: `--all` (include acknowledged notifications), `--json` (format output as JSON).
+    - A notification about an artifact is followed by a line with its `scion://artifact/` reference. A review of your artifact (kind `artifact_review_summary`, status `ARTIFACT_REVIEW_SUBMITTED`) also shows the start of the reviewer's note, in quotes, on its own line (see [Reviews](/scion/reference/artifacts/#reviews)). A notification for an artifact grant with `--notify` has kind `artifact_grant` and status `ARTIFACT_REVIEW_REQUESTED` (`review`) or `ARTIFACT_SHARED` (`read`, `write`, or `admin`; see [Grants](/scion/reference/artifacts/#grants)).
 - `scion notifications ack [id]`: Acknowledge one or all notifications.
     - Flags: `--all` (acknowledge all unacknowledged notifications).
 - `scion notifications subscribe`: Subscribe to notifications for a specific agent or all agents in a project.
     - Flags:
         - `--agent <name-or-id>`: Subscribe to specific agent.
         - `--project <name>`: Specify project (inferred from context if omitted).
-        - `--triggers <triggers>`: Trigger activities to subscribe to. This flag is **repeatable** and also accepts a **comma-separated list** of triggers (e.g., `--triggers COMPLETED,WAITING_FOR_INPUT --triggers LIMITS_EXCEEDED`). Default: `COMPLETED,WAITING_FOR_INPUT,LIMITS_EXCEEDED`. Strict empty-value validation is enforced.
-- `scion notifications unsubscribe <id>`: Remove a subscription.
+        - `--triggers <triggers>`: Trigger activities to subscribe to. This flag is **repeatable** and also accepts a **comma-separated list** of triggers (e.g., `--triggers COMPLETED,WAITING_FOR_INPUT --triggers LIMITS_EXCEEDED`). Default: `COMPLETED,IDLE,WAITING_FOR_INPUT,LIMITS_EXCEEDED`. Strict empty-value validation is enforced.
+- `scion notifications unsubscribe [id]`: Remove a subscription by ID, or pass `--all` (with `--project`) to remove all subscriptions in a project.
     - Flags: `--all` (remove all subscriptions in the project), `--project <name>`.
 - `scion notifications update <id>`: Update a subscription's trigger activities.
     - Flags:
         - `--triggers <triggers>`: Trigger activities to update (required). This flag is **repeatable** and also accepts a **comma-separated list** of triggers (e.g., `--triggers COMPLETED,WAITING_FOR_INPUT --triggers LIMITS_EXCEEDED`). Strict empty-value validation is enforced.
-- `scion notifications subscriptions`: List your active notification subscriptions.
-    - Flags: `--project <name>` (filter by project), `--json` (format output as JSON).
+- `scion notifications subscriptions` (alias `subs`): List your active notification subscriptions. Runs inside or outside a local `.scion` directory. By default, filters to the active Hub project resolved in standard CLI order: `--project`/`-g` (a linked local project path, or a Hub project ID, slug, name, or git URL) or `--global`, then the agent container environment (`SCION_PROJECT_ID`), then a linked directory project's Hub project ID, then the `scion use` context project (outside a local project directory), then `~/.scion` if linked to a Hub project. An unlinked directory checkout is never sent as a Hub project filter; instead, all accessible subscriptions are listed with a note on stderr in text mode. When a project filter returns no subscriptions, the output names the filtered project and suggests `--all`.
+    - Flags: `--all`, `-a` (list subscriptions across all projects; cannot be combined with `--project`/`-g` or `--global`), `--project`, `-g <project>` (filter by project), `--json` (format output as JSON).
+
+## Scheduling
+
+### `scion schedule`
+
+Manage one-shot scheduled events and recurring cron schedules on the Hub for the active project (requires Hub mode; available in both human and agent mode). See [Scheduling](/scion/hosted/user/scheduling/) for event types, time zones, exec prerequisites, and authority rules.
+
+- `scion schedule create [-- <argv...>]`: Schedule a one-shot event. Requires timing (`--in <duration>` or `--at <ISO-8601>`) and `--agent <name>`.
+    - Flags:
+        - `--in <duration>`, `--at <ISO-8601>`: Relative delay (for example `30m`, `1h`) or absolute fire timestamp (mutually exclusive; one required).
+        - `--type <message|exec>`: Event type (default: `message`; `exec` requires the `hub.conduit` and `hub.exec_schedules` experiments on the Hub).
+        - `--agent <name>` (required): Target agent name.
+        - `--message <text>`: Message body (`message` events only; required for `message`, rejected with `--type exec`).
+        - `--interrupt`: Interrupt the target agent (`message` events only; rejected with `--type exec`).
+        - `--wake`: Resume the target agent if it is suspended when a `message` event fires (`message` events only; requires permission to start it; stopped agents are not resumed; rejected with `--type exec`).
+        - `--timeout <duration>`: Command timeout as a whole-second duration from `1s` to `60m` / `3600s` (default `60s`; `exec` events only, rejected with `--type message`).
+        - `--capture-output <none|json|tail>`: Opt-in bounded output capture (`none` default, `json` stdout-only up to 64 KiB, or `tail` merged stdout/stderr last 64 KiB; `exec` events only, rejected with `--type message`). Captured output is stored as written without secret redaction.
+        - `-- <argv...>`: Command arguments executed directly without a shell (`exec` events only; `1`–`64` non-NUL arguments, non-empty `argv[0]`, at most `4,096` bytes per argument and `16,384` bytes total; rejected with `--type message`).
+- `scion schedule create-recurring [-- <argv...>]`: Create a recurring cron schedule. Requires `--name`, `--cron`, and `--agent`.
+    - Flags:
+        - `--name <name>` (required): Unique schedule name within the project.
+        - `--cron "<min> <hour> <dom> <mon> <dow>"` (required): Standard 5-field cron expression (zone prefixes `CRON_TZ=` and `TZ=` are rejected).
+        - `--time-zone <IANA-zone>`: IANA time zone in which `--cron` is evaluated (for example `America/Los_Angeles`; defaults to `UTC` when omitted; displayed next-run times follow `--tz` / display zone).
+        - `--type <message|exec>`, `--agent <name>`, `--message <text>`, `--interrupt`, `--wake`, `--timeout <duration>`, `--capture-output <none|json|tail>`, `-- <argv...>`: Same event parameters and validation rules as `create`.
+- `scion schedule list`: List recurring schedules and one-shot events in the project. When caller-scoped (`scope: "caller"` or authenticated with an agent token), the Hub returns only schedules and events whose recorded authority is that agent, and text mode prints `Note: showing only schedules and events held by this agent (other project schedules are hidden).` on stdout. When either section is truncated, a notice is written to stderr in both table and `--format json` modes, and `--format json` includes `truncated` on each returned section (`events` / `schedules`).
+    - Flags:
+        - `--show <all|events|recurring>`: Filter by resource type (default: `all`).
+        - `--status <status>`: Filter by status (`pending`, `firing`, `fired`, `skipped`, `cancelled`, `expired`, `failed`, `active`, `paused`).
+        - `--type <message|dispatch_agent|exec>`: Filter one-shot scheduled events by event type.
+        - `--limit <int>`: Maximum number of events and schedules to show per section (default `50`). Must be a positive integer; cannot be combined with `--all`.
+        - `--all`: Return all events and schedules without a limit. Cannot be combined with `--limit`.
+- `scion schedule get <id>`: Inspect a one-shot event or recurring schedule by full UUID or unique UUID prefix. For `exec` events and schedules, displays `Command` (or `<redacted, N args, sha256:...>` when redacted), `Timeout`, `Capture` (when set), and `execSummary` fields (`Outcome`, `Exit Code`, `Duration`, `Output`, `Capture`, `Out Status` on events; `Last Outcome` and `Last Exit Code` from the latest history entry on recurring schedules).
+- `scion schedule events output <event-id>`: Fetch the captured output of an `exec` scheduled event (requires live `agent.attach` on the target agent; available in both human and agent mode). Prints pretty-printed JSON for `json` mode or raw text for `tail` mode; pass `--json` for the full response envelope.
+- `scion schedule cancel <id>`: Cancel a `pending` one-shot event (accepts full UUID or unique UUID prefix).
+- `scion schedule pause <id>`, `scion schedule resume <id>`, `scion schedule delete <id>`: Pause, resume, or delete a recurring schedule by full UUID or unique UUID prefix. Resuming a schedule records the caller's authority (and for `exec` schedules, requires live `agent.attach` on the stored target).
+- `scion schedule run <id>`: Trigger a recurring schedule once immediately by full UUID or unique UUID prefix without changing its cron timing (`nextRunAt`) or status (paused schedules stay paused). Records a manual run (`"manual": true`) under the caller's live authority (requires `scheduled_event.update` plus live target authorization for the event type). For `exec` schedules, polls the run to completion and prints its status and, when output capture is enabled and the caller has live `agent.attach`, the captured output. Available in both human and agent mode; pass `--json` for the event and optional `execOutput` JSON envelope.
+- `scion schedule history <id>`: Show recent execution history for a recurring schedule by full UUID or unique UUID prefix (adds `OUTCOME`, `EXIT`, `DURATION`, and `OUTPUT` columns when any entry is an `exec` run).
+
+When an agent caller looks up an unknown ID prefix or receives `409`, `404`, or `403` from a Hub without a caller-scope hint, the CLI appends a caller-scope hint explaining that schedules and events held by another principal are hidden from agent lists and return `403` by ID (and that `get`, `pause`, `resume`, `run`, `delete`, and `history` take an ID or ID prefix rather than a schedule name).
+
+### `scion trigger`
+
+Manage project event triggers, received trigger events, signed webhook ingress endpoints, and trigger rule presets on the Hub (requires the `hub.triggers` [experiment](/scion/reference/experiments/) on the Hub; GitHub triggers and `scion trigger preset` also require `hub.github_triggers`; available in both human and agent mode, and every subcommand accepts `--json` / `--format json`).
+
+- `scion trigger create`: Create an event trigger attached to a webhook endpoint (`--webhook <id|name>`) or to the project's GitHub App source (`--github`, which requires at least one `--type`, such as `github.issue_comment.created`; the two are mutually exclusive). Flags: `--name`, `--description`, `--action <message|dispatch-agent|github.comment>`, `--agent <name|id>`, `--message <text>`, `--interrupt`, `--wake`, `--plain`, `--offline <skip|queue>`, `--queue-ttl <duration>`, `--template <name>`, `--task <text>`, `--task-file <path>`, `--agent-name <template>`, `--on-name-conflict <suffix|skip>`, `--branch <template>`, repeatable `--label key=value`, `--ephemeral`, `--reuse-message <template>`, `--ack-comment <body>` (for `dispatch-agent` rules; requires `--github`), `--github-token <installation|user_preferred>`, `--agent-role <role>`, `--comment <body>` (shorthand for `--action github.comment`; requires `--github`), `--reply-in-thread` (requires `--comment`), repeatable `--allow <path>`, repeatable `--type`, repeatable `--where [<dialect>:]<expr>` or `--where-file <path>`, `--subject <cel>`, `--on-subject <new|skip|reuse>`, `--coalesce <duration>`.
+- `scion trigger update <id|name>`: Partially update an existing event trigger (`PATCH`). Updates trigger fields (`--name`, `--description`, `--webhook`/`--github`, `--type`, `--where`/`--where-file`, `--subject <cel>`, `--on-subject <new|skip|reuse>`, `--coalesce <duration>` where `0` or `0s` clears the window, `--max-per-minute`, `--max-concurrent`, `--revision`, and action flags); only flags explicitly passed are updated. Not available in agent mode.
+- `scion trigger get <id|name>`: Display configuration and numbered match rules (`1/N .. N/N`) for a trigger.
+- `scion trigger list`: List triggers in the project (`--source webhook|github`, `--webhook`, `--status active|paused`).
+- `scion trigger pause <id|name>`, `scion trigger resume <id|name>`, `scion trigger delete <id|name>`: Pause, resume, or delete a trigger.
+- `scion trigger history <id|name>`: List fire history records for a trigger (`--limit`, `--cursor`, and `--verbose` for a content-free per-rule evaluation trace).
+- `scion trigger event list`: List received trigger events, newest first (`--source`, `--webhook`, `--status`, `--since <RFC3339>`, `--limit`, `--cursor`).
+- `scion trigger event get <id> [--payload]`: Inspect a received trigger event's metadata, extracted `attributes`, `lists`, `headers`, and JSON `payload` (or `--payload` for the JSON payload alone). Terminal output escapes C0/DEL/C1 control characters and Unicode `Cf` format characters.
+- `scion trigger webhook create`: Create a signed (`scion_v1`) webhook endpoint and print its one-time HMAC signing secret (`--name`, `--description`). Optionally pass `--agent <name|id> --message <text>` or `--to-self --message <text>` (with optional `--interrupt`, `--wake`) to create the endpoint and a default `webhook.received` message trigger together in one transaction (`--to-self` resolves the target strictly from the calling agent's authenticated Hub identity).
+- `scion trigger webhook get <id|name>`, `scion trigger webhook list [--status]`, `scion trigger webhook delete <id|name>`: Inspect, list, or delete webhook endpoints (never returning the signing secret).
+- `scion trigger preset list [--source <kind>]`: List the trigger rule presets defined on the Hub (currently the GitHub presets `github.command`, `github.pr_opened`, `github.pr_updated`, `github.issue_opened`, `github.label_added`, and `github.review_submitted`).
+- `scion trigger preset show <id>`: Show a preset's description, supported action kinds, and field schema.
+- `scion trigger preset apply <id>`: Compile a preset on the Hub from repeatable `--field key=value` inputs and create a trigger with the compiled event types, match rules, and subject policy (`--name`, `--description`, `--action <message|dispatch-agent|github.comment>`, `--agent <name|id>`, `--message <text>`, `--interrupt`, `--wake`, `--plain`, `--dispatch` shorthand for `--action dispatch-agent` with `dispatch-agent` flags including `--ack-comment <body>` for GitHub presets, or `--comment <body>` shorthand for `--action github.comment` with optional `--reply-in-thread` for GitHub presets). Prints a warning to stderr if the compiled preset widens eligibility (`allowed_associations` beyond `OWNER`, `MEMBER`, `COLLABORATOR`, or `include_forks`/`allow_bots` with `dispatch-agent`); pass `--strict` to fail instead of applying. `--dry-run` prints the compiled rule without creating a trigger and does not need `--name` or action flags; a `--dry-run` without an action flag evaluates as a `message` action, so pass `--dispatch` to preview the `include_forks`/`allow_bots` warning.
 
 ## Infrastructure
 
@@ -1520,10 +1796,10 @@ Manages the local host as a Runtime Broker. The old name `scion broker` still wo
 
 **Broker name.** A broker registers on the Hub under its hostname unless `register --broker-name` gives another name. The Hub reuses an existing broker with the same name, so when you run several brokers on one host, give each its own `--broker-name` (and its own `HOME`, so each has its own settings, broker ID and credentials). The name is saved in the global settings as `server.broker.broker_nickname`, where `register`, `join`, `provide`, `withdraw`, `status`, project registration and the broker server itself read it instead of the hostname. An existing `server.broker.broker_name` or `server.broker.broker_nickname` setting is used the same way, so `register`, `join` and project registration send that name rather than the hostname, matching the name `scion server start` already gives the broker. If such a host was registered under its hostname, a `register --force`, or a register after its credentials and broker ID are lost, no longer matches the hostname-named broker on the Hub and creates a new one.
 
-- `scion runtime-broker status`: Show status of the local broker server, including the projects it provides for. Providers added with `--auto-provide` are listed right away. Right after a broker start or restart (a daemon started under 30 seconds ago, or a broker uptime under 30 seconds), `status` waits for the broker to serve and for its Hub connections to report. All of this waiting shares one 5-second budget. A connection the running broker has not reported yet is shown as `pending` (it connects on its first heartbeat). `unknown` means no broker answered on the port.
+- `scion runtime-broker status`: Show status of the local Runtime Broker server, including the projects it provides for. Providers added with `--auto-provide` are listed right away. Right after a Runtime Broker start or restart (a daemon started under 30 seconds ago, or a Runtime Broker uptime under 30 seconds), `status` waits for the Runtime Broker to serve and for its Hub connections to report. All of this waiting shares one 5-second budget. A connection the running Runtime Broker has not reported yet is shown as `pending` (it connects on its first heartbeat), and a connection whose control-channel handshake has not yet completed is shown as `connecting`. `unknown` means no Runtime Broker answered on the port. Each Hub connection (when it runs a control channel) and each online Runtime Broker status block also prints a `Commands:` line showing whether the Hub can send commands to the Runtime Broker over the control channel (`yes (control channel connected)`, `no (the broker reports its control channel to the Hub is not connected; it is online but cannot receive commands)`, `no (the Hub refused the control channel under its transport policy; check server.trusted_proxies on the Hub)` on a live Hub connection, `pending (control channel connecting)` on a live Hub connection, or `not reported`), and the Hub status block prints `Hub API: reachable (<status>)` or `Hub API: unreachable`.
     - `--json`: Output in JSON format.
-    - `--broker <id>`: Show the status of another broker as the Hub sees it, instead of the local one.
-    - `--port <port>`: Port of the local broker.
+    - `--broker <id>`: Show the status of another Runtime Broker as the Hub sees it, instead of the local one.
+    - `--port <port>`: Port of the local Runtime Broker.
 - `scion runtime-broker start`: Start the broker server as a background daemon.
     - `--foreground`: Run in the current process instead of daemonizing. Use this as the `ExecStart` of a systemd `Type=simple` unit.
     - `--port <port>`: Listen on a custom port (default: `server.broker.port` from settings, else 9800).
@@ -1533,21 +1809,22 @@ Manages the local host as a Runtime Broker. The old name `scion broker` still wo
     - `--port <port>`: Port of the local broker (used to detect a foreground broker).
 - `scion runtime-broker restart`: Stop the broker daemon and start it again with the current `scion` binary, for example after an upgrade. It does not restart a foreground broker. The new daemon keeps the `--port`, `--auto-provide` and `--debug` values the running daemon was started with, unless you pass them again.
     - `--port <port>`, `--auto-provide`, `--debug`: Override the values the daemon was started with.
-- `scion runtime-broker register`: Register this host as a Runtime Broker with the Hub. The local broker server must be running. Registering from the global context (`--global`, or outside any project) never offers to link the `global` pseudo-project or add the broker as its provider, so no `global` project is created on the Hub; use `provide --project <name>` to provide for a Hub project. Requires the `broker.create` permission (see [Broker Registration Permission](/scion/hosted/ha/runtime-broker/#broker-registration-permission)). Credentials are saved to `~/.scion/hub-credentials/<name>.json`.
+- `scion runtime-broker register`: Register this host as a Runtime Broker with the Hub. The local broker server must be running. Registering from the global context (`--global`, or outside any project) never offers to link the `global` pseudo-project or add the broker as its provider, so no `global` project is created on the Hub; use `provide --project <name>` to provide for a Hub project. Requires the `broker.create` permission (see [Broker Registration Permission](/scion/hosted/ha/runtime-broker/#broker-registration-permission)). Each Hub connection is saved to `~/.scion/hub-credentials/<name>.json` (`hub_connections` is not written into settings files).
     - `--name <name>`: Name for this Hub connection. Default: derived from the Hub endpoint.
     - `--broker-name <name>`: Name this broker registers under on the Hub, saved to global settings. Default: the saved name, else the hostname. The Hub keeps the name of a broker that is already registered; to change it, deregister first. Restart the broker afterwards so it uses the new name locally.
-    - `--force`: Register again even if already registered. This also issues a new broker secret.
+    - `--force`: Register again even if already registered locally, or while the broker is online on the Hub. This also issues a new broker secret. Without it, re-registering a broker that is online on the Hub (`409 broker_online`) asks for confirmation on a terminal and fails without one, even with `--yes` (see [Re-registering a broker that is online](/scion/hosted/ha/runtime-broker/#re-registering-a-broker-that-is-online)).
     - `--auto-provide`: Automatically add this broker as a provider for new projects.
+    - `--admin-managed`: Register this Runtime Broker as admin-managed (works for both host registration and `--instance` flat Runtime Broker registration; requires `broker.manage` with an interactive sign-in or dev credential — not a user access token — and experiment `hub.admin_managed_brokers`; required for new Runtime Brokers when `broker_policy.admin_managed_only` is active).
     - `--transport-mode <iap|cloudrun_invoker>`, `--transport-audience <audience>`: Transport auth for a Hub behind IAP or Cloud Run, saved to the credentials file (see [Transport Auth for IAP-Protected Hubs](/scion/hosted/ha/runtime-broker/#transport-auth-for-iap-protected-hubs)).
     - `--port <port>`: Port of the local broker.
     - `--instance <key>`: Register the configured [flat Runtime Broker](/scion/hosted/ha/multi-broker/#flat-runtime-brokers-experimental) instance with this key (from `server.broker.instances` in the global `settings.yaml`) instead of this host. Uses your Hub login, does not need the instance to be running, and saves the instance's own credentials only after the Hub accepts the registration; the host checks them at its next start.
-- `scion runtime-broker join`: Join this host to the Hub as an existing broker, using a join token from `scion hub brokers join-token create`. Sends no Hub user credential. Saves credentials to `~/.scion/hub-credentials/<name>.json` and the broker ID to global settings. Does not provide the broker to any project.
+- `scion runtime-broker join`: Join this host to the Hub as an existing broker, using a join token from `scion hub brokers join-token create`. Sends no Hub user credential. Saves the Hub connection to `~/.scion/hub-credentials/<name>.json` and the broker ID (plus `server.broker.hub_endpoint` when unset on a host that does not run a workstation Hub) to global settings; `hub_connections` is not written into settings files. Does not provide the broker to any project.
     - `--broker-id <id>`: The broker to join as. Default: `SCION_BROKER_ID`.
     - `--token-file <path|->`: Read the token from a file, or from stdin with `-`. Without it, the token is read from `SCION_BROKER_JOIN_TOKEN`. There is no flag that takes the token itself. A file with any group or other permissions is still used, with a warning.
     - `--force`: Replace existing credentials for this Hub connection, or a different broker ID in global settings. Without it, `join` stops in either case.
     - `--name <name>`, `--transport-mode`, `--transport-audience`: As for `register`.
     - `--port <port>`: Port of the local broker. If no broker is running there, `join` warns and continues.
-- `scion runtime-broker deregister`: Remove this broker's registration from the Hub, which also removes it from every project it provides for. Deletes the local credentials for that Hub connection. Once no Hub connection remains, it also clears this broker's ID and token from global settings and removes the empty `~/.scion/hub-credentials/` directory; other settings are kept.
+- `scion runtime-broker deregister`: Remove this broker's registration from the Hub, which also removes it from every project it provides for. Deletes the local credentials for that Hub connection and removes any legacy `hub_connections.<name>` entry left in global settings. Once no Hub connection remains, it also clears this broker's ID and token from global settings and removes the empty `~/.scion/hub-credentials/` directory; other settings are kept.
     - **Local state left behind.** Without `--purge-local`, deregister lists the broker-local state it leaves in place: the broker daemon log (`~/.scion/broker.log`), the broker's state directory (`<server.broker.state_dir>/<broker-id>/`, by default `~/.scion/runtime-broker-state/<broker-id>/`) and the broker template cache (`~/.scion/cache/templates/`). The `~/.scion/hub-id` file belongs to a local Hub, not to the broker, and is always kept.
     - `--purge-local`: Also remove that broker-local state. It runs only once the last Hub connection is gone, the connections could be listed, and no broker is running (stop it with `scion runtime-broker stop` first). Otherwise the purge is skipped: the command lists the paths left in place and exits non-zero with the reason, even when the deregistration itself succeeded. A credentials file without a broker ID cannot be deregistered: when it is the connection you selected, it does not block the purge and its path is printed; any other such file is named in the error, to be removed by hand. The state directory follows `server.broker.state_dir` as read from the global settings and environment of the shell that runs `deregister`. If that setting cannot be read or is invalid, the purge removes nothing and exits non-zero; without `--purge-local`, deregister warns and lists the default state directory instead. A broker run with a custom template cache directory keeps that cache. Before it removes anything, it checks every entry against its expected location: the daemon log path, `<state root>/<broker-id>` and `<scion home>/cache/templates`. An entry is refused when it is not exactly that path, when a symlinked parent directory resolves outside its root, when the daemon log path is a directory, when its root (the state root, or the scion home for the template cache) is relative, the filesystem root or the home directory, or when the state root is the scion home or a parent of the home directory or the scion home. If any entry is refused, the command prints `Not an expected broker state location, not removed:` with each path and reason, removes nothing and exits non-zero. A symlink at the entry itself is removed as a link; its target is kept. The purge never removes settings files, the `hub-id` file, another broker ID's state or other Hubs' credentials. On a host that is no longer registered, `deregister --purge-local` removes the local state only.
     - `--name <name>`: The Hub connection to deregister. Required when there is more than one (see `hubs`).
@@ -1556,6 +1833,8 @@ Manages the local host as a Runtime Broker. The old name `scion broker` still wo
 - `scion runtime-broker hubs`: List this broker's Hub connections, with live connection status when the broker is running.
     - `--json`: Output in JSON format.
     - `--port <port>`: Port of the local broker.
+- `scion runtime-broker update <broker>`: Update a Runtime Broker's administrative attributes on the Hub (by name or ID). Human-mode only (not available inside agents). Supports `--json` / `--format json`.
+    - `--admin-managed=<true|false>`: Approve (`true`) or revoke (`false`) the Runtime Broker's admin-managed status (`PATCH /api/v1/runtime-brokers/{id}`). Requires `broker.manage` (`hub-admin` or `super-admin`) with an interactive sign-in or dev credential (user access tokens are refused) and experiment `hub.admin_managed_brokers` (`412` while off). See [Admin-Managed Runtime Brokers](/scion/reference/security/#7-admin-managed-runtime-brokers).
 - `scion runtime-broker provide`: Add this broker as a provider for a project.
     - `--project <name|id>`: The project to provide for. Without it, the project is resolved from the current directory.
     - `--path <path>`: The project path to register for this broker, resolved on this host. When `--broker` names another host's broker, give the absolute path to the project root (the directory containing `.scion`) on that host; it is sent as given, without checking this host's filesystem. For a remote broker, a path whose last element is `.scion` is refused; pass the directory that contains it. With `--project`, no path is sent unless `--path` is given: an existing provider path is kept, and otherwise the broker uses its Hub-managed project directory. The broker's global directory (`~/.scion`) is refused as the path of any project other than the global project.
@@ -1563,6 +1842,19 @@ Manages the local host as a Runtime Broker. The old name `scion broker` still wo
     - `--broker <name|id>`, `--hub <name>`: Operate on another broker or Hub connection.
     - Confirmation: `provide` asks before adding the provider. Without a terminal on stdin (a script, `ssh` without a TTY, a systemd unit), or at end of input, it fails with a message to re-run with `--yes` instead of waiting for an answer.
 - `scion runtime-broker withdraw`: Remove this broker as a provider from a project.
+- `scion runtime-broker convert (--plan | --apply | --status | --rollback)` (experimental): Plan, apply, check, or roll back a move from this host's legacy, profile-based Runtime Broker to [flat Runtime Broker](/scion/hosted/ha/multi-broker/#flat-runtime-brokers-experimental) instances (give exactly one of `--plan`, `--apply`, `--status`, or `--rollback`). Available in human mode on Linux and macOS; not inside agents and not on Windows.
+    - `--plan`: Print the plan without changing anything. It is read-only: it writes no file (it does not even migrate legacy settings keys or the legacy `~/.scion` layout, as other commands do), registers nothing, and sends only `GET` requests to the Hub. It prints five sections: the proposed `server.broker.instances` entries as YAML to paste into the global `settings.yaml` (keys and names are proposals you may edit); the profile -> instance map, with `(no mapping: <code>)` for a profile a blocking finding leaves out; the conversion findings, blocking and notice (including `flat_target_field_required` when a flat-target setting with a legacy source is missing or invalid—such as `project_id`, `region`, or on legacy `cloudrun` entries `service_account`, `block_service_account`, `assignable_service_accounts`, and `network`/`subnetwork`—and `flat_target_operator_input_required` when a required flat-target setting has no legacy source—such as `runtime_target.credentials_file` on Cloud Run, plus `runtime_target.service_account`, `runtime_target.block_service_account`, and `runtime_target.network` on legacy `cloudrun-instances` entries—and must be supplied in `settings.yaml`); the proposed per-instance `maxAgents` split of the legacy Runtime Broker's limit, or the decision it needs; and the agents and projects on the Hub still bound to this Runtime Broker. Agents cannot be moved onto a flat Runtime Broker: finish or recreate them before the host switches. The Hub sections use your Hub login and this host's registered Runtime Broker ID; a section you cannot read is noted, not an error. **Values in the output.** Harness env values are redacted: shown as `<redacted>` in the human output and omitted from the JSON output, which lists their keys only. The human output's settings block otherwise keeps the values you need to paste (image registries, contexts, namespaces, and Cloud Run target settings, including folded `block_service_account` and `assignable_service_accounts`). The JSON output carries the proposed instances only in their publishable form, the shape a Runtime Broker reports to the Hub: for Cloud Run targets it publishes `region`, while omitting env values, kubeconfig paths and contexts, Cloud Run `project_id`, `service_account`, `block_service_account`, `assignable_service_accounts`, `network`, `subnetwork`, and `credentials_file`, and secret targets. Findings are printed from their code, settings key path and profiles with a fixed text, never with a settings value. Exit status: `0` when the plan has no blocking finding and needs no decision, `3` when it has a blocking finding or needs an operator decision (including `flat_target_operator_input_required`, such as `runtime_target.credentials_file`, or `runtime_target.service_account`, `runtime_target.block_service_account`, and `runtime_target.network` for `cloudrun-instances`, which the summary names so you can fill them in before activating the instance), `1` on an error (including a host that already declares `server.broker.instances`, or is registered as a flat Runtime Broker). A capacity plan the Hub could not supply (no Hub, or the Runtime Broker's settings not visible to you) does not change the exit status; the summary says so.
+    - `--apply`: Convert this drained legacy host to the plan's flat instances: register them on the Hub, write `server.broker.instances` to `settings.yaml`, and link the instances to every project this Runtime Broker provides, re-pointing defaults. Plans with blocking findings or pending operator input (such as Cloud Run `runtime_target.credentials_file`, or `runtime_target.service_account`, `runtime_target.block_service_account`, and `runtime_target.network` for `cloudrun-instances`) are refused. No non-terminal agent may be bound to this Runtime Broker. On a standalone Runtime Broker host (`--host-mode=remote`), the local server must be stopped before `--apply` runs. On a host that runs the Hub and the Runtime Broker together in one `scion server start` process (`--host-mode=colocated`, detected automatically when the local Hub is enabled and points at this host's loopback/local endpoint), the Hub must be running first so `--apply` can register the flat instances and update project links on the Hub; `--apply` then pauses before writing `settings.yaml` and prints instructions to stop `scion server` and re-run `scion runtime-broker convert --apply` to write `settings.yaml` and finish. When a co-located host runs its Hub on Postgres (`postgresql://`), pass `--single-hub-replica` to confirm no other Hub replica is serving that database during the conversion. The switch takes effect at the next `scion server start`. Re-running resumes an interrupted apply of the same plan; a changed plan is refused. Asks for confirmation unless `--yes` is given.
+    - `--status`: Show the recorded convert run (`applying`, `applied`, `rolling-back`, or `rolled-back`): step states, IDs, and fixed texts only (read-only; works without a Hub connection).
+    - `--rollback`: Undo the recorded apply: restore defaults, remove the instance links, deregister the instances, remove `server.broker.instances`, and move the instance identities aside. On a standalone Runtime Broker host (`--host-mode=remote`), the local server must be stopped. On a co-located host (`--host-mode=colocated`), run `--rollback` while the Hub is running (starting `scion server start --enable-hub` without `--enable-broker` if needed) so the Hub steps can restore project defaults and deregister the flat instances; `--rollback` then pauses before restoring `settings.yaml` and moving the instance identities aside, and instructs you to stop `scion server` and re-run `scion runtime-broker convert --rollback` to complete the local file restore. Asks for confirmation unless `--yes` is given.
+    - `--apply`, `--status`, and `--rollback` print only step states, IDs, and fixed texts; no settings value is printed. A copy of the settings file as it was before `--apply`, and of what `--apply` wrote, is kept owner-only (`0600`) in `<global>/runtime-brokers/.convert/` alongside `journal.json`; both copies hold settings values, so do not share them.
+    - `--host-mode <colocated|remote>`: Override automatic detection of whether this host runs the Hub and Runtime Broker together in one process (`colocated`) or runs a standalone Runtime Broker talking to a separate Hub (`remote`). Applies to `--apply` and `--rollback`, and is recorded in `journal.json` so resumed runs and rollbacks use the same host mode.
+    - `--single-hub-replica`: On a `colocated` host whose Hub database is Postgres (`postgresql://`), confirm that this host is the only Hub replica serving that database (`--apply` and `--rollback`).
+    - `--profiles <a,b>`: Limit the conversion to these profiles (`--plan` and `--apply` only). Default: all profiles in the effective global settings, including those from the built-in defaults.
+    - `--choices <file>`: A YAML or JSON list of reviewed operator choices (`--plan` and `--apply` only), each with `target_group` and either `split` (profiles kept on their own instance) or `field` and `chosen_profile` (consolidate a differing field on one profile's value, or `template:<name>` to leave it unset). A choice that cannot be applied is a blocking finding at `choices[<i>]`, not an error.
+    - `--skip-hub`: Plan from the local settings only, with no Hub requests (`--plan` only). Also the behavior when no Hub is configured.
+    - `--show-env-values`: Print harness env values in the human output (`--plan` only). The output then contains secrets and must not be shared. Refused with `--format json`.
+    - `--format json`: One JSON object with `schemaVersion: 1`. On `--plan`, its `instances` use the publishable presentation shape (camelCase, with its own `schemaVersion`).
 
 ### `scion server`
 
@@ -1575,9 +1867,10 @@ Manages Scion server components (Hub and Broker).
         - `--port <int>`: Port to listen on.
         - `--host <addr>`: Listen address of the Hub API and web server (default `127.0.0.1` in workstation mode; in hosted mode, `server.hub.host`, which defaults to `0.0.0.0`). The Runtime Broker listener is set by `server.broker.host` instead; in workstation mode it defaults to `127.0.0.1`, and `0.0.0.0` counts as unset. In hosted mode, a server that runs only the Runtime Broker listens on `127.0.0.1`, even when `server.broker.host` is set, unless `--host` is given; it then uses `server.broker.host` (the `--host` value itself does not apply to the Runtime Broker).
         - `--db <string>`: Database driver/connection.
-        - `--dev-auth`: Enable dev-auth authentication. Requires a loopback listen host (`127.0.0.1`, `::1`, or `localhost`), both when the web server is enabled and when the Hub API runs standalone with the web server disabled.
+        - `--dev-auth`: Enable dev-auth authentication. Requires a loopback listen host (`127.0.0.1`, `::1`, or `localhost`), both when the web server is enabled and when the Hub API runs standalone with the web server disabled. Workstation mode only: the server refuses to start in hosted mode when dev auth is enabled by this flag, `server.auth.dev_mode` or `SCION_SERVER_AUTH_DEVMODE`, except on a designated test hub started with `--test-mode` whose startup requirements are all met.
         - `--debug`: Set the server's default log level to `debug`. It changes logging only; see [Controlling the Log Level](/scion/hosted/single-node/observability/#controlling-the-log-level).
         - `--enable-debug-endpoints`: Serve diagnostic endpoints for local development. Off by default and independent of `--debug`. Not for hosted deployments: the server refuses to start in hosted mode (`--hosted`, `--production`, or server mode `hosted` or `production` from `settings.yaml` or `SCION_SERVER_MODE`) when this flag is set.
+        - `--enable-test-login`: Serve `POST /api/v1/auth/test-login`, which signs a test user in without authentication, for integration tests and benchmarks. Off by default. The server refuses to start in hosted mode with this flag unless `server.hub.class` is `test` (settings file or `SCION_SERVER_HUB_CLASS`).
         - `--test-mode <level>:<hub id>`: Test identity level of a designated test hub: `off` (default), `member`, `admin` or `super-admin` (only on a binary whose test-admin policy classification is complete). Every level except `off` requires the hub id binding, an explicitly configured `server.hub.hub_id` (or `SCION_SERVER_HUB_HUBID`; on a hub that ran with a derived id, set it to its current id, see "Test mode (operators)" in the API reference), `server.hub.class: test`, a test infrastructure marker for this hub id (written offline with `scion server test-infra mark`) and no `--production`; `admin` adds further requirements. A level whose requirements are not all met refuses to start, and so does an unrecognised value (an empty value means `off`). Replaces `--enable-test-identities`, `--enable-test-admin-identities` and `--enable-test-super-admin-identities`, which now fail at startup. See "Test mode (operators)" in the [API reference](/scion/reference/api/).
         - `--admin-emails <emails>`: Email addresses to auto-promote to the administrator role. This flag is **repeatable** and also accepts a **comma-separated list** (e.g. `--admin-emails admin1@example.com,admin2@example.com --admin-emails admin3@example.com`). Strict empty-value validation is enforced.
 - `scion server start` with no flags runs the **workstation server** (Hub, Runtime Broker and Web on 127.0.0.1, SQLite, dev auth) as a daemon. While the Hub's onboarding is not complete, it prints and opens the [onboarding wizard](/scion/getting-started/onboarding/). It opens the web UI through a single-use sign-in link, which it also prints when stdout is a terminal (otherwise it prints the `scion server open` hint). Without an `image_registry`, a workstation server starts the Hub and the web UI but not the Runtime Broker, and prints the fix; run `scion server restart` after setting the registry (a registry saved in the setup wizard counts).
@@ -1602,18 +1895,24 @@ Manages Scion server components (Hub and Broker).
         - `--batch-size <int>`: Number of messages to process per batch (default: 100).
         - `--checkpoint <string>`: Resume from this pagination cursor (project-scoped).
         - `--db <string>`: Database DSN (overrides configuration/environment DSN).
+- `scion server keys status`: Inspect the server's keyring file (`server.keyring_file`), database encryption policy and migration, and run a fresh encryption audit (`audit.scope: "fresh"`) against the local database (read-only), printing the same report as `GET /api/v1/admin/keys/status` without starting services or requiring the `server.secret_rotation` experiment. Exits `0` whenever it produces a report (including a `NOT READY` report), `1` (`keysExitFailure`) when the operation fails (for example the database could not be opened or read, or the audit failed), and `2` (`keysExitInvalid`) on invalid configuration or an unmet precondition.
+    - Flags: `--config <path>` (server settings file), `--keyring-file <path>`, `--keyring-file-allow-world-readable`, `--db <dsn>`, `--no-store` (report the keyring only; do not open the database), `--format json`.
+- `scion server keys check`: Validate the keyring file and configuration (`server.keyring_file`) without starting services or opening the database. Exits `0` when valid and `2` (`keysExitInvalid`) when invalid.
+    - Flags: `--config <path>`, `--keyring-file <path>`, `--keyring-file-allow-world-readable`.
+- `scion server keys verify`: Read-only verification of every stored secret payload in the database configured on this host (`VerifyEncryption`). Opens the database read-only without a lock and checks that every row holding a local payload authenticates in `enc:v2:` under an allowed writer key ID (`allowed_write_kids` from the database encryption policy, or, when no policy exists and the keyring file's `write_format` is `v2`, the encryption ring's `active_id`), and that Hub-scoped infrastructure backups validate structurally after decryption. A row's format and key ID come from the key that actually authenticated it, never its envelope label (the same authenticating classification used by `audit.by_format` and `audit.by_kid` on `scion server keys status`). Reference-only rows (`reference_only`) pass without decryption; rows with an empty value and no reference (`empty_no_ref`), `plaintext`, `v1`, a `v2` key outside the allowed set (`v2_kid_not_allowed`), an unreadable value, or an invalid infrastructure backup (`invalid_payload`) fail. Prints aggregate counts only (`ok`, `allowed_write_kids`, `allowed_source`, `scanned`, `reference_only`, `empty_no_ref`, `passed`, `failed`, `failed_by_reason` with `--format json`); failing record identifiers (`id`, `key`, `scope`, `scope_id`, `reason` — never payloads) are written only to `--report-file <path>`, a new owner-only file (an existing path or symlink is refused with exit `2`). Exits `0` when every row passes, `1` (`keysExitFailure`) when any row fails or the database cannot be opened or read, and `2` (`keysExitInvalid`) on invalid configuration or an unusable `--report-file` path.
+    - Flags: `--config <path>`, `--keyring-file <path>`, `--keyring-file-allow-world-readable`, `--db <dsn>`, `--report-file <path>`, `--format json`.
 
 ## Administration
 
 ### `scion admin`
 
-Administrative operations for emergency recovery scenarios. These commands connect directly to the database, bypassing the running server. They are intended for break-glass situations where normal admin access has been lost.
+Administrative operations for managing a Scion Hub and emergency recovery. Subcommands either call the running Hub's administrative API with a session-authenticated Hub admin identity (for example `scion admin system-one`) or, for break-glass recovery (`scion admin promote`), connect directly to the database when normal admin access is unavailable. Not available in agent mode.
 
 ### `scion admin promote`
 
 Promotes an existing user to the admin role by connecting directly to the database, bypassing the running Hub server. This is a break-glass recovery command for situations where all admin users have been removed or an organization has lost admin access.
 
-The target user must already exist in the database — this command does not create new users.
+The target user must already exist in the database as a signed-in user — this command does not create new users, and it refuses pre-sign-in `invited` users (whose Hub role is assigned at first sign-in) as well as Hub test identities.
 
 **Usage:** `scion admin promote [flags]`
 
@@ -1639,6 +1938,67 @@ scion admin promote --email user@example.com --config /path/to/server.yaml
 This command modifies the database directly. Use it only when normal admin access through the Hub API or Web Dashboard is unavailable. Under normal operation, manage admin roles via the Web Dashboard Users list or the `admin_emails` server setting.
 :::
 
+### `scion admin system-one instance`
+
+Manage Hub-scoped System One provider instances through the running Hub's administrative API (`/api/v1/admin/system-one/instances`). Experimental: requires the `hub.system_one` [experiment](/scion/reference/experiments/) (`404` while it is off) and a session-authenticated Hub admin or super-admin identity (user access tokens and agent credentials are refused). Not available in agent mode; supported on Windows as a client-only Hub command.
+
+- **Subcommands:**
+    - `create <name>`: Register a System One provider instance (`POST /api/v1/admin/system-one/instances`). For security, the provider API key is read **only** from standard input (piped or `--key-stdin`) or from `--key-file <path|->`; passing the key via positional arguments, value-bearing command-line flags, or environment variables is refused. The key is stored in the Hub's internal secret backend (`systemone.instance.<id>`) and is never returned in output or API responses.
+        - `--adapter <name>`: Provider adapter name (for example `typesafe` or `gemini_decisions`; default `typesafe`).
+        - `--model <id>`: Provider model identifier (required for `typesafe` and `gemini_decisions`, for example `jev-1.14.0` or `gemini-decision-1`).
+        - `--endpoint <https-url>`: Provider base HTTPS URL (defaults to the adapter's default when supported — `https://api.typesafe.ai` for `typesafe`, `https://generativelanguage.googleapis.com` for `gemini_decisions` — and required with `400 validation_error` when omitted on an adapter without a default; loopback, private, link-local, metadata, and unspecified IP addresses are refused).
+        - `--location <string>`: Optional provider location or region.
+        - `--key-file <path|->`: Path to a file containing the provider API key, or `-` for standard input.
+        - `--key-stdin`: Read the provider API key from standard input.
+        - `--option <key=value>`: Non-secret adapter option (repeatable).
+        - `--max-in-flight <int>`: Maximum concurrent evaluations on this instance.
+        - `--rate-per-sec <float>`: Sustained evaluation rate limit per second.
+        - `--max-input-tokens <int>`: Maximum input token ceiling.
+        - `--call-timeout <duration>`: Per-call timeout ceiling as a Go duration (for example `5s`).
+        - `--enabled=<true|false>`: Enable the instance immediately upon creation (default `true`).
+    - `list`: List configured System One provider instances (`GET /api/v1/admin/system-one/instances`), printing credential-free metadata (`name`, `adapter`, `model`, `endpoint`, `auth.kind`, `auth.secretName`, `enabled`, `updatedAt`).
+        - `--adapter <name>`: Filter by provider adapter name.
+        - `--enabled=<true|false>`: Filter by enabled state.
+        - `--limit <1..500>`: Maximum instances to return.
+        - `--cursor <string>`: Pagination cursor from a previous list response.
+    - `delete <name>`: Delete a System One provider instance, atomically prune it from all project allowlists, and remove its managed internal secret (`DELETE /api/v1/admin/system-one/instances/{name}`).
+    - `probe <name>`: Run an administrative diagnostic probe against an instance (`POST /api/v1/admin/system-one/instances/{name}/probe`), either listing models supported by the provider (`--models`) or evaluating an inline System One spec (JSON or YAML) against synthetic text (`--spec-file` with `--text` or `--text-file`), bounded by `server.hub.system_one.max_eval_time`. When `--project <id|slug>` is supplied, the caller must hold both `project.read` and `project.secret_read` on that project (even when `project_or_hub` would fall back to the Hub secret), **and** the instance must be on that project's System One allowlist (`scion project system-one add <name>`); probing an unlisted instance with `--project` fails closed with `failed` (`no_eligible_instance`) before any credential lookup or provider request. Probing without `--project` remains hub-admin-only and does not consult a project allowlist. Model listing (`--models`) requires an adapter that implements model discovery (such as `typesafe`); adapters without model listing (such as `gemini_decisions`) return `400 validation_error` (`"adapter does not support model listing"`). In human output, when a provider omits a response model identifier (such as `gemini_decisions`), `Resolved Model:` prints `unreported (model_unreported)`; `Usage:` prints `input_tokens=<n>, output_tokens=<n>` (plus `, truncated=<bool>` when present) when measured usage is reported, or `usage unavailable (usage_unreported)` / `usage unavailable` when usage is absent, unparseable, or unmeasured (`usage` is omitted from `--format json` output rather than presenting zero tokens as measured). Exits `0` when the evaluated outcome `class` is `success`, and exits non-zero (`1`) when `class` is not `success` (for example `failed` or `uncertain`) or the request fails; the probe report is still written to stdout before exiting.
+        - `--models`: Query models supported by the provider instance (requires adapter model-listing support, such as `typesafe`; cannot be combined with spec/text flags).
+        - `--project <id|slug>`: Optional project ID or slug providing evaluation project context (requires `project.read` and `project.secret_read` on that project, and the instance must be on the project's allowlist via `scion project system-one add`).
+        - `--spec-file <path|->`: Path to an inline System One spec or rule envelope in JSON or YAML, or `-` for standard input.
+        - `--text <string>`: Synthetic text bound to `probe.text`.
+        - `--text-file <path|->`: Path to a file containing synthetic text bound to `probe.text`, or `-` for standard input (`--spec-file` and `--text-file` cannot both use `-`).
+        - `--kind <kind>`: Optional consumer projection kind (`filter`, `route`, `judgment_bool`, `judgment_choice`, or `judgments`).
+        - `--rule-id <string>`: Optional rule identifier recorded in evaluation provenance.
+        - `--param <key=value>`: Optional rule parameter binding (repeatable).
+
+All four subcommands honor `--format json`.
+
+**Examples:**
+
+```bash
+# Register a TypeSafe instance reading the API key from a file
+scion admin system-one instance create typesafe-main --adapter typesafe --model jev-1.14.0 --key-file /path/to/typesafe.key
+
+# Register a Gemini Decision 1 instance reading the API key from standard input
+scion admin system-one instance create gemini-main --adapter gemini_decisions --model gemini-decision-1 --key-stdin < /path/to/gemini-key.txt
+
+# List configured instances
+scion admin system-one instance list
+
+# List models reported by a TypeSafe provider instance
+scion admin system-one instance probe typesafe-main --models
+
+# Evaluate an inline spec against synthetic text on TypeSafe
+scion admin system-one instance probe typesafe-main --spec-file ./probe-spec.json --text "Synthetic test sample."
+
+# Evaluate an inline spec against synthetic text on Gemini Decision 1
+scion admin system-one instance probe gemini-main --spec-file ./probe-spec.json --text "Synthetic test sample."
+
+# Delete an instance and its managed internal secret
+scion admin system-one instance delete typesafe-main
+```
+
 ## Miscellaneous
 
 ### `scion doctor`
@@ -1663,13 +2023,32 @@ available inside agent containers.
 - **Hub Health**: Hub reachability (`/healthz`), authentication, where the Hub credential came
   from (`hub-credential`, see the credential sources below), unmapped GCP service accounts of
   the linked project, and checks of this machine's settings (NFS mounts, Kubernetes profiles,
-  the deprecated server hub endpoint source on hosts configured as a server, telemetry, container
-  images, broker credentials).
+  `flat-placement-preflight` for existing agents pinned to flat Kubernetes Runtime Brokers in
+  `server.broker.instances` whose stored pod placement disagrees with their instance's
+  `runtime_target`, `legacy-placement-preflight` on hosts without flat instances for `runtimes`
+  and `profiles` placement settings and existing agents whose stored pod placement disagrees
+  with the resolved operator policy, the deprecated server hub endpoint source on hosts
+  configured as a server, telemetry, container images, broker credentials).
+  - Container images: on Docker or Podman (not Kubernetes, Cloud Run or the Apple container
+    runtime), doctor also inspects each local image that matches a configured harness image
+    (from the harness-config directories and the `harness_configs` and harness override settings,
+    with `image_registry` and `image_tag` applied; the registry prefix is ignored when matching).
+    `container-image-capabilities[<image>]` warns when the image's `scion.sciontool.capabilities`
+    label does not list `netns-setup`: with GCP metadata mode `block` or `assign` on Docker or rootful
+    Podman, the Runtime Broker cannot confirm support before start, and the start fails if the
+    image's sciontool lacks it. `container-image-version[<image>]` is an informational result when
+    the image's `org.opencontainers.image.version` or `org.opencontainers.image.revision` label
+    differs from this `scion` binary's version or commit; it is skipped for development builds.
+    Rebuild or pull an agent image that matches the binary to clear either.
 - **Platform Health**: The Hub's health summary (`GET /api/v1/admin/health/summary`), the same
   data as the [health dashboard](/scion/workstation/dashboard/). It shows the overall status, then
   every "Needs attention" item in the Hub's order (critical items as failures, warnings as
-  warnings), then one line each for the Hub fleet, runtime brokers, agents, dispatch and
-  integrations, the service account check when it cannot run, and the test identity settings when
+  warnings — including `"Integration <name> is degraded"` while a supervised message-broker plugin
+  is restarting after a lost session and `"Integration <name> is unhealthy"` after 5 consecutive
+  failed restart attempts; see [Message-Bus Plugin Supervision](/scion/hosted/user/external-channels/#message-bus-plugin-supervision)),
+  then one line each for the Hub fleet, runtime brokers, agents, dispatch and integrations
+  (`N total: H healthy, D degraded, U unhealthy, K unknown`, plus per-integration lines under
+  `--verbose`), the service account check when it cannot run, and the test identity settings when
   any is on. Doctor shows the summary as the Hub computed it and does not recompute the status.
   - Reading the summary needs the `hub.health.read` permission (hub admins). Without it, the
     section shows `requires hub.health.read`, and Hub Health checks runtime brokers and agents
@@ -1683,7 +2062,11 @@ available inside agent containers.
     (database unreachable from this hub instance)" and the list-based checks run.
 - **Runtime**: The active container runtime: the Docker or Podman daemon, the Apple container CLI,
   or for Kubernetes and Cloud Run the runtime's own diagnostics (cluster connectivity, namespace
-  access, RBAC permissions, CSI drivers).
+  access, RBAC permissions, CSI drivers, the `shared_dir_storage_class` StorageClass and existing
+  shared-dir PersistentVolumeClaims in the namespace on Kubernetes, and on Cloud Run the
+  `Cloud Run Instance Service Account (actAs)` check testing `iam.serviceAccounts.actAs` on
+  `cloudrun.service_account` plus a warning when `project_storage.homes` is not `shared` on the
+  Cloud Run profile).
 
 **Exit status:** doctor reports check results and does not turn them into an exit status. It
 exits zero whenever it ran, including when the Hub is unreachable or `/healthz` reports it
@@ -1831,7 +2214,7 @@ uses it with no stored login and no agent token file (either one takes precedenc
 `SCION_HUB_TOKEN`; check `hub.auth.source` in the output):
 
 ```bash
-scion hub token create --boundary hub --name health-check \
+scion --global hub token create --boundary hub --name health-check \
   --scopes hub_health:read,broker:read,agent:list --expires 30d
 SCION_HUB_TOKEN=scion_pat_... scion doctor --format json
 ```
@@ -1887,7 +2270,7 @@ The command populates a structured JSON schema divided into two latency tiers:
 - `annotations`: System key-value pairs attached to the agent.
 - `ancestry`: A lineage array representing the agent's parent/child spawn relationships.
 - `taskSummary`: A brief summary of active task execution.
-- `messageMode`: The agent's effective [message mode](/scion/hosted/user/messaging/#message-authorization--modes) (`none`, `lineage`, `branch`, `project` or `hub`), shown as `Msg Mode:` in plain text.
+- `messageMode`: The agent's effective [message mode](/scion/hosted/user/messaging/#message-authorization--modes) (`none`, `owner`, `direct`, `tree`, `project` or `hub`), shown as `Msg Mode:` in plain text.
 - `experiments`: The hub experiments that are on now, read live from `GET /api/v1/experiments` (shown as `Experiments:` in plain text, `(none)` when none is on). It includes server-checked experiments that also have a web layer, such as `hub.artifacts`, so an agent can tell whether artifacts are available. The key is absent when the Hub could not be asked. The agent environment variable `SCION_HUB_EXPERIMENTS` lists only the experiments dispatched to agents, fixed when the agent starts, so it is not the full list.
 
 ##### Token scopes (requires `--full`; read locally, no Hub connectivity needed)

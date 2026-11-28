@@ -206,6 +206,13 @@ func (s *AgentStore) ClaimAgentStart(ctx context.Context, agentID, owner string,
 		if !claimEligible(row) {
 			return false, store.ErrClaimPredicate
 		}
+		// System start claims (auto-wake, automatic recovery) yield to an
+		// active idle-suspend claim rather than racing its in-flight container
+		// stop; user start/restart/create/reincarnate claims preempt.
+		if (kind == store.StartClaimWake || kind == store.StartClaimRecovery) &&
+			row.IdleSuspendClaimUntil != nil && now.Before(*row.IdleSuspendClaimUntil) {
+			return false, store.ErrClaimPredicate
+		}
 		intentAt := nextRunIntentAt(now, row.RunIntentAt)
 		claim = store.StartClaim{
 			ID:          uuid.NewString(),
@@ -237,6 +244,7 @@ func (s *AgentStore) ClaimAgentStart(ctx context.Context, agentID, owner string,
 			SetRunIntent(string(store.RunIntentRunning)).
 			SetRunIntentAt(intentAt).
 			SetRunIntentMarkedAt(intentAt).
+			ClearIdleSuspendClaimUntil().
 			Save(ctx); err != nil {
 			return false, mapError(err)
 		}
@@ -262,6 +270,12 @@ func (s *AgentStore) ClaimAgentStop(ctx context.Context, agentID, owner string, 
 			return false, held
 		}
 		if !entAgentToStore(row).RunIntentMatches(store.RunIntentStopped, intentAt) {
+			return false, store.ErrClaimPredicate
+		}
+		// System stop claims (intent-stop backstop, queued-stop drain,
+		// lost-start compensating stop) yield while an active idle-suspend
+		// claim owns the container stop and never clear idle_suspend_claim_until.
+		if row.IdleSuspendClaimUntil != nil && now.Before(*row.IdleSuspendClaimUntil) {
 			return false, store.ErrClaimPredicate
 		}
 		claim = store.StartClaim{
@@ -435,7 +449,8 @@ func (s *AgentStore) ConvertUnconfirmedToStop(ctx context.Context, agentID, clai
 	var claim store.StartClaim
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
 		if !holdsClaim(row, claimID) || launchActive(row) ||
-			row.StartClaimState != string(store.StartClaimUnconfirmed) {
+			row.StartClaimState != string(store.StartClaimUnconfirmed) ||
+			(row.IdleSuspendClaimUntil != nil && now.Before(*row.IdleSuspendClaimUntil)) {
 			return false, store.ErrClaimPredicate
 		}
 		claim = store.StartClaim{
@@ -591,20 +606,33 @@ func (s *AgentStore) ClaimAgentReincarnation(ctx context.Context, agentID string
 	// One conditional update, so the claim is atomic on its own and also
 	// inside a caller's transaction (it opens none of its own).
 	newVersion := expectedVersion + 1
-	n, err := s.client.Agent.Update().
-		Where(
-			agent.IDEQ(uid),
-			agent.StateVersionEQ(expectedVersion),
-			agent.StartClaimIDIsNil(),
-			agent.ReincarnationStateIn(store.ReincarnationStateNone, store.ReincarnationStateFailed),
-		).
-		SetReincarnationState(store.ReincarnationStatePending).
-		SetReincarnationUpdatedAt(at).
-		SetStateVersion(newVersion).
-		SetUpdated(time.Now()).
-		Save(ctx)
+	claim := func(ac *ent.AgentClient) (int, error) {
+		n, err := ac.Update().
+			Where(
+				agent.IDEQ(uid),
+				agent.StateVersionEQ(expectedVersion),
+				agent.StartClaimIDIsNil(),
+				agent.ReincarnationStateIn(store.ReincarnationStateNone, store.ReincarnationStateFailed),
+			).
+			SetReincarnationState(store.ReincarnationStatePending).
+			SetReincarnationUpdatedAt(at).
+			ClearIdleSuspendClaimUntil().
+			SetStateVersion(newVersion).
+			SetUpdated(time.Now()).
+			Save(ctx)
+		return n, mapError(err)
+	}
+	var n int
+	if obs := s.lifecycle.load(); obs != nil {
+		// Observed (design 2.7, r2 N2): derives nothing, records the
+		// reincarnation base run in the cursor.
+		n, err = s.observedAgentWrite(ctx, obs, uid, store.AgentWriteReincarnationClaim, store.AgentWriteHints{},
+			func(c *ent.Client) (int, error) { return claim(c.Agent) })
+	} else {
+		n, err = claim(s.client.Agent)
+	}
 	if err != nil {
-		return 0, mapError(err)
+		return 0, err
 	}
 	if n == 1 {
 		return newVersion, nil

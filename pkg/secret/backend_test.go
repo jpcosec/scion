@@ -829,7 +829,7 @@ func TestMaterialSelection_BackendParity(t *testing.T) {
 		ownMeta := seed("OWN_KEY", ScopeProject, "project-1", "own-value", TypeEnvironment, false, "")
 		seed("PROGENY_KEY", ScopeUser, "alice-1", "progeny-value", TypeEnvironment, true, "alice-1")
 		seed("FILE_KEY", ScopeProject, "project-1", "file-value", TypeFile, false, "")
-		seed("VAR_KEY", ScopeProject, "project-1", "var-value", TypeVariable, false, "")
+		seed("VAR_KEY", ScopeProject, "project-1", "var-value", TypeOnDemand, false, "")
 
 		opts := &ResolveOpts{
 			AgentAncestry: []string{"alice-1", "agent-a"},
@@ -847,7 +847,6 @@ func TestMaterialSelection_BackendParity(t *testing.T) {
 			{"OWN_KEY", "own-value", TypeEnvironment},
 			{"PROGENY_KEY", "progeny-value", TypeEnvironment},
 			{"FILE_KEY", "file-value", TypeFile},
-			{"VAR_KEY", "var-value", TypeVariable},
 		} {
 			sv, ok := byName[want.name]
 			if !ok {
@@ -860,6 +859,9 @@ func TestMaterialSelection_BackendParity(t *testing.T) {
 			if sv.SecretType != want.typ {
 				t.Errorf("%s: expected type %q, got %q", want.name, want.typ, sv.SecretType)
 			}
+		}
+		if _, ok := byName["VAR_KEY"]; ok {
+			t.Errorf("expected on_demand secret VAR_KEY to be excluded from resolved secrets")
 		}
 
 		missing := SecretMeta{ID: tid("parity-missing"), Name: "GHOST", Scope: ScopeProject, ScopeID: "project-1", Version: 1}
@@ -942,16 +944,18 @@ var getCallerPattern = regexp.MustCompile(`\b(?:secretBackend|sb|Backend)\.Get\(
 // in one of these files, requires a deliberate update here so the change is
 // surfaced rather than silently inherited.
 var hubInternalGetCallers = map[string]int{
-	filepath.Join("pkg", "hub", "server.go"):                      2, // hub signing keys (current + legacy)
-	filepath.Join("pkg", "hub", "oidckeys.go"):                    1, // OIDC signing key material
-	filepath.Join("pkg", "hub", "handlers_chat_secrets.go"):       1, // hub-scoped chat integration secret
-	filepath.Join("pkg", "hub", "handlers_github_app.go"):         1, // hub-scoped GitHub App credential
-	filepath.Join("pkg", "hub", "handlers_projects_core.go"):      2, // resolveCloneToken: hub-side git clone credential, never delivered
-	filepath.Join("pkg", "hub", "resource_import.go"):             1, // resource import: hub-side git clone credential, never delivered
-	filepath.Join("pkg", "hub", "material_runtime.go"):            1, // pending FetchValues migration: agent runtime material read (fetchAuthorizedValue)
-	filepath.Join("pkg", "hub", "httpdispatcher.go"):              3, // pending FetchValues migration: provision credentials + NoAuth GITHUB_TOKEN (own and owner scope)
-	filepath.Join("pkg", "secretmigration", "secretmigration.go"): 1, // hub secret migration helper
-	filepath.Join("cmd", "server_foreground.go"):                  3, // hub startup: signing keys + telemetry credentials
+	filepath.Join("pkg", "hub", "server.go"):                       2, // hub signing keys (current + legacy)
+	filepath.Join("pkg", "hub", "oidckeys", "oidckeys.go"):         1, // OIDC signing key material
+	filepath.Join("pkg", "hub", "handlers_chat_secrets.go"):        1, // hub-scoped chat integration secret
+	filepath.Join("pkg", "hub", "handlers_github_app.go"):          1, // hub-scoped GitHub App credential
+	filepath.Join("pkg", "hub", "system_one_wiring.go"):            1, // hub-scoped System One provider credential, never delivered to agents
+	filepath.Join("pkg", "hub", "github_app_association_authz.go"): 1, // project creator's own user-scope GITHUB_TOKEN, used only as proof to GitHub for the association check; never delivered or logged
+	filepath.Join("pkg", "hub", "handlers_projects_core.go"):       2, // resolveCloneToken: hub-side git clone credential, never delivered
+	filepath.Join("pkg", "hub", "resource_import.go"):              1, // resource import: hub-side git clone credential, never delivered
+	filepath.Join("pkg", "hub", "material_runtime.go"):             1, // pending FetchValues migration: agent runtime material read (fetchAuthorizedValue)
+	filepath.Join("pkg", "hub", "noauth_delivery.go"):              1, // pending FetchValues migration: NoAuth create GITHUB_TOKEN (noAuthCreateGitToken, project and owner scope)
+	filepath.Join("pkg", "secretmigration", "secretmigration.go"):  1, // hub secret migration helper
+	filepath.Join("cmd", "server_foreground.go"):                   3, // hub startup: signing keys + telemetry credentials
 }
 
 // repoRootFromWD walks up from the current working directory (the package

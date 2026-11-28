@@ -42,7 +42,7 @@ type APIError struct {
 
 // Error implements the error interface.
 func (e *APIError) Error() string {
-	msg := e.Message + e.messageDeniedSuffix()
+	msg := e.Message + e.messageDeniedSuffix() + e.messagePolicyRejectedSuffix()
 	if e.RequestID != "" {
 		return fmt.Sprintf("%s: %s (status: %d, request: %s)",
 			e.Code, msg, e.StatusCode, e.RequestID)
@@ -52,8 +52,8 @@ func (e *APIError) Error() string {
 
 // messageDeniedSuffix returns the server's denial reason and the two
 // message modes for a message_denied error, e.g.
-// " [reason: mode_branch_no_edge, sender mode: branch, recipient mode:
-// branch]". The reason is the Hub's API-safe denial code. The Hub sends these as details on every message_denied
+// " [reason: mode_direct_no_edge, sender mode: direct, recipient mode:
+// direct]". The reason is the Hub's API-safe denial code. The Hub sends these as details on every message_denied
 // response; without them the CLI could only say "Message delivery denied"
 // (ptone/scion#4411). It returns "" for any other error, or when the
 // details carry none of the fields.
@@ -75,6 +75,27 @@ func (e *APIError) messageDeniedSuffix() string {
 		return ""
 	}
 	return " [" + strings.Join(parts, ", ") + "]"
+}
+
+// messagePolicyRejectedSuffix returns the rejecting policy name and advisory
+// remediation for a 422 message_policy_rejected response (ptone/scion#8047), so
+// an agent or CLI caller reading err.Error() sees which policy rejected the
+// outbound message and how to revise it rather than retrying verbatim.
+func (e *APIError) messagePolicyRejectedSuffix() string {
+	if e.Code != ErrCodeMessagePolicyRejected || len(e.Details) == 0 {
+		return ""
+	}
+	var parts []string
+	if v, ok := e.Details["policy"].(string); ok && v != "" {
+		parts = append(parts, "policy: "+v)
+	}
+	if v, ok := e.Details["remediation"].(string); ok && v != "" {
+		parts = append(parts, "remediation: "+v)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " [" + strings.Join(parts, "; ") + "]"
 }
 
 // IsNotFound returns true if the error is a 404 Not Found.
@@ -149,6 +170,30 @@ const (
 	// ErrCodeMessageDenied is returned when message-send authorization
 	// denies a delivery. Details carry reason, senderMode and recipientMode.
 	ErrCodeMessageDenied = "message_denied"
+	// ErrCodeMessagePolicyRejected is returned (HTTP 422) when an enforced
+	// project message policy rejects an outbound agent send (ptone/scion#8047).
+	// Details carry policy, policy_revision, class, and optional remediation.
+	ErrCodeMessagePolicyRejected = "message_policy_rejected"
+	// ErrCodeBrokerDeregistered is returned (HTTP 401) when a broker presents a
+	// broker ID that has no active registration on the Hub (e.g. after the
+	// broker was deregistered). Brokers treat this as a terminal response and
+	// stop retrying until re-registered.
+	ErrCodeBrokerDeregistered = "broker_deregistered"
+	// ErrCodeBrokerOnline is returned (HTTP 409) when a broker re-registration
+	// matches an existing broker that is currently online and force was not
+	// set. Details carry brokerId, brokerName, and status.
+	ErrCodeBrokerOnline = "broker_online"
+	// ErrCodeMissingScope is the hub's 403 code when an agent credential
+	// lacks one or more ceiling-optional scopes required for an operation.
+	// Details carry every missing scope under "scopes" (and the first under
+	// "scope").
+	ErrCodeMissingScope = "missing_scope"
+	// ErrCodeAgentNeverSuspend is the hub's 409 code when a manual suspend
+	// targets an agent with an active never-suspend policy without force=true.
+	ErrCodeAgentNeverSuspend = "agent_never_suspend"
+	// ErrCodeForceSuspendForbidden is the hub's 403 code when an agent
+	// principal attempts a forced suspend of a never-suspend agent.
+	ErrCodeForceSuspendForbidden = "force_suspend_forbidden"
 )
 
 // errorResponse matches the API error response format.
@@ -161,8 +206,19 @@ type errorResponse struct {
 	} `json:"error"`
 }
 
+// maxErrorResponseBodyBytes bounds how much of an error response body
+// ParseErrorResponse reads to avoid unbounded memory allocation.
+const maxErrorResponseBodyBytes = 64 * 1024
+
 // ParseErrorResponse parses an API error response body.
 func ParseErrorResponse(resp *http.Response) *APIError {
+	if resp == nil {
+		return &APIError{
+			Code:    ErrCodeInternalError,
+			Message: "nil response",
+		}
+	}
+
 	apiErr := &APIError{
 		StatusCode: resp.StatusCode,
 		Code:       statusToCode(resp.StatusCode),
@@ -170,19 +226,25 @@ func ParseErrorResponse(resp *http.Response) *APIError {
 	}
 
 	// Try to get the request ID from the header
-	apiErr.RequestID = resp.Header.Get("X-Request-ID")
+	if resp.Header != nil {
+		apiErr.RequestID = resp.Header.Get("X-Request-ID")
 
-	// Retry-After (RFC 7231 §7.1.3): the Hub only ever sends the
-	// delta-seconds form on 429/503 keys responses, never the HTTP-date
-	// form, so a plain non-negative integer is the only shape parsed here.
-	if ra := resp.Header.Get("Retry-After"); ra != "" {
-		if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
-			apiErr.RetryAfterSeconds = secs
+		// Retry-After (RFC 7231 §7.1.3): the Hub only ever sends the
+		// delta-seconds form on 429/503 keys responses, never the HTTP-date
+		// form, so a plain non-negative integer is the only shape parsed here.
+		if ra := resp.Header.Get("Retry-After"); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
+				apiErr.RetryAfterSeconds = secs
+			}
 		}
 	}
 
+	if resp.Body == nil {
+		return apiErr
+	}
+
 	// Try to parse the response body
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorResponseBodyBytes))
 	if err != nil {
 		return apiErr
 	}
@@ -268,11 +330,41 @@ func IsForbiddenError(err error) bool {
 	return false
 }
 
+// IsBrokerDeregisteredError reports whether err is a Hub refusal stating that
+// the broker is deregistered and must stop retrying.
+func IsBrokerDeregisteredError(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == ErrCodeBrokerDeregistered
+	}
+	return false
+}
+
 // IsConflictError checks if an error is a conflict API error.
 func IsConflictError(err error) bool {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.IsConflict()
+	}
+	return false
+}
+
+// IsAgentNeverSuspendError reports whether err is a Hub 409 refusal stating
+// that the agent has an active never-suspend policy and requires force=true.
+func IsAgentNeverSuspendError(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusConflict && apiErr.Code == ErrCodeAgentNeverSuspend
+	}
+	return false
+}
+
+// IsForceSuspendForbiddenError reports whether err is a Hub 403 refusal stating
+// that only human principals may force-suspend a never-suspend agent.
+func IsForceSuspendForbiddenError(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusForbidden && apiErr.Code == ErrCodeForceSuspendForbidden
 	}
 	return false
 }

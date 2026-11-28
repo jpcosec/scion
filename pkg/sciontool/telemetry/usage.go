@@ -587,6 +587,113 @@ func copilotPointModel(pointAttrs, resourceAttrs []*commonpb.KeyValue) string {
 	return ""
 }
 
+// grokBuildAPIRequestEvent and grokBuildAPIErrorEvent are Grok Build's
+// per-model-call native OTLP log events (scope "ai.xai.grok_code", carried in
+// LogRecord.EventName). Verified against a live capture of grok 1.0.92
+// (b06756fd6256) talking to real Vertex AI Model Garden (xai/grok-4.6,
+// chat_completions backend) and exporting over OTLP/gRPC to a local receiver
+// (see loadGrokBuildUsageFixture in usage_grok_test.go).
+//
+// Like codex and gemini-cli, this rule does not gate on instrumentation scope:
+// it is already filtered to SCION_HARNESS=grok-build at construction and both
+// event names are namespaced. Per-turn records (grok_code.turn_completed,
+// including outcome="error" emitted alongside grok_code.api_error) and
+// internal/synthetic CLI errors (grok_code.internal_error) are deliberately
+// not matched, so per-turn records never inflate calls and non-provider errors
+// are not counted as failed API calls.
+//
+// Capture note on failed calls (terminal failures only; internal retries not
+// observable): an HTTP 500 that grok retries internally to a 200 emits only
+// the successful grok_code.api_request (with the combined duration_ms);
+// terminal failures (e.g. HTTP 400/404) emit one grok_code.api_error.
+//
+// Token mapping (design §3.1, §4.5): real Vertex AI xai/grok-4.6 responses
+// satisfy prompt_tokens + completion_tokens + reasoning_tokens = total_tokens
+// (e.g. call 1: 7378 + 29 + 30 = 7437; call 2: 7454 + 6 + 26 = 7486 with
+// cached_tokens=7296), and grok 1.0.92 forwards prompt_tokens as input_tokens,
+// completion_tokens as output_tokens, reasoning_tokens as reasoning_tokens,
+// and cached_tokens as cache_read_tokens. Thus input_tokens is inclusive of
+// cache_read_tokens, while output_tokens is *exclusive* of reasoning_tokens.
+// The §3.1 canonical contract defines output as inclusive of reasoning, so:
+//
+//   - input = input_tokens − cache_read_tokens − cache_creation_tokens
+//     (Note: cache_creation_tokens inclusivity in input_tokens is unverified
+//     live; only 0 was observed on Vertex AI xai/grok-4.6.)
+//   - output = output_tokens + reasoning_tokens
+//   - cache_read = cache_read_tokens
+//   - cache_write = cache_creation_tokens
+//   - reasoning = reasoning_tokens (informational subset of output)
+const (
+	grokBuildAPIRequestEvent = "grok_code.api_request"
+	grokBuildAPIErrorEvent   = "grok_code.api_error"
+)
+
+type grokBuildUsageRule struct{}
+
+func (grokBuildUsageRule) Harness() string { return "grok-build" }
+
+func (grokBuildUsageRule) MatchLog(_, eventName string, record *logspb.LogRecord) (usageIncrement, bool, error) {
+	if record == nil {
+		return usageIncrement{}, false, nil
+	}
+	switch eventName {
+	case grokBuildAPIErrorEvent:
+		return usageIncrement{
+			Model:  logAttrString(record.Attributes, "model"),
+			Status: telemetrycontract.StatusError,
+			Calls:  1,
+		}, true, nil
+	case grokBuildAPIRequestEvent:
+	default:
+		return usageIncrement{}, false, nil
+	}
+
+	input, inputErr := logAttrInt(record.Attributes, "input_tokens")
+	output, outputErr := logAttrInt(record.Attributes, "output_tokens")
+	cached, cachedErr := logAttrInt(record.Attributes, "cache_read_tokens")
+	cacheWrite, cacheWriteErr := logAttrInt(record.Attributes, "cache_creation_tokens")
+	reasoning, reasoningErr := logAttrInt(record.Attributes, "reasoning_tokens")
+
+	var malformed error
+	for _, err := range []error{inputErr, outputErr, cachedErr, cacheWriteErr, reasoningErr} {
+		if err != nil && malformed == nil {
+			malformed = fmt.Errorf("grok_code.api_request: %w", err)
+		}
+	}
+	if malformed == nil && (cached > input || cacheWrite > input-cached) {
+		malformed = fmt.Errorf("grok_code.api_request: cache_read_tokens %d + cache_creation_tokens %d exceeds input_tokens %d", cached, cacheWrite, input)
+	}
+	if malformed == nil && reasoning > math.MaxInt64-output {
+		malformed = errors.New("grok_code.api_request: output_tokens + reasoning_tokens overflows int64")
+	}
+
+	increment := usageIncrement{
+		Model:  logAttrString(record.Attributes, "model"),
+		Status: telemetrycontract.StatusSuccess,
+		Calls:  1,
+	}
+	if malformed == nil {
+		tokens := make(map[string]int64, 5)
+		if remaining := input - cached - cacheWrite; remaining > 0 {
+			tokens[telemetrycontract.TokenTypeInput] = remaining
+		}
+		if totalOutput := output + reasoning; totalOutput > 0 {
+			tokens[telemetrycontract.TokenTypeOutput] = totalOutput
+		}
+		if cached > 0 {
+			tokens[telemetrycontract.TokenTypeCacheRead] = cached
+		}
+		if cacheWrite > 0 {
+			tokens[telemetrycontract.TokenTypeCacheWrite] = cacheWrite
+		}
+		if reasoning > 0 {
+			tokens[telemetrycontract.TokenTypeReasoning] = reasoning
+		}
+		increment.Tokens = tokens
+	}
+	return increment, true, malformed
+}
+
 // usageRuleFactories lists a constructor for every rule this build knows
 // about. rulesForHarness calls each factory fresh and filters to the active
 // harness, so an unrelated harness (or none) gets an empty, no-op deriver.
@@ -600,6 +707,7 @@ var usageRuleFactories = []func() usageRule{
 	func() usageRule { return codexUsageRule{} },
 	func() usageRule { return geminiCLIUsageRule{} },
 	func() usageRule { return newCopilotUsageRule() },
+	func() usageRule { return grokBuildUsageRule{} },
 }
 
 func rulesForHarness(harness string) []usageRule {
@@ -647,6 +755,12 @@ type UsageDeriver struct {
 	// session metrics aggregator (see SessionUsageSink). Set by the
 	// Pipeline before the deriver is published.
 	sessionUsage func(SessionUsage)
+
+	// apiOutcome, if set, receives the APIOutcome of each recorded log
+	// increment (not a duplicate), for sciontool init's API-error watchdog
+	// (ptone/scion#7858). Set by the Pipeline before the deriver is
+	// published.
+	apiOutcome func(APIOutcome)
 
 	// analytics, if set, receives one agent.usage event per accepted
 	// increment, appended to the outbox BEFORE the counters are updated
@@ -775,7 +889,9 @@ func resourceIdentityFingerprint() string {
 // ProcessResourceLogs derives usage from raw, pre-filter log records. It
 // must run before the event filter drops records (design §3.3: derivation
 // must not depend on Filter.Include), and reads only the event name, model,
-// status and numeric token attributes — nothing else leaves this function.
+// status and numeric token attributes — nothing else leaves this function,
+// except a failed call's HTTP status and error text, which go only to the
+// in-process APIOutcomeObserver (see APIOutcome), never to an exporter.
 // Called from Pipeline.handleLogs before the policy's event filter.
 func (d *UsageDeriver) ProcessResourceLogs(ctx context.Context, resourceLogs []*logspb.ResourceLogs) {
 	if d == nil || len(d.rules) == 0 {
@@ -1004,6 +1120,9 @@ func (d *UsageDeriver) observeRecord(ctx context.Context, scopeName string, reso
 		d.recordAnalytics(obs)
 		d.record(ctx, increment)
 		d.derived.Add(1)
+		if d.apiOutcome != nil && increment.Calls != 0 {
+			d.apiOutcome(apiOutcomeFromRecord(record, increment, time.Now()))
+		}
 		return true
 	}
 	return false
@@ -1057,10 +1176,11 @@ func (d *UsageDeriver) recordAnalytics(obs UsageObservation) {
 
 // record emits the canonical increments. Point labels are exactly the
 // producer set from design §3.2: gen_ai.api.calls gets harness, model,
-// status (matching the hook path, apiCallsAttrs); scion.usage.tokens gets
-// harness, model, token_type only. Neither carries the unprefixed
-// agent_id/project_id: the pipeline stamps the canonical scion_* identity
-// labels on every exported point (ptone/scion#3668).
+// status (harness omitted when SCION_HARNESS is unset, matching the hook
+// path, apiCallsAttrs); scion.usage.tokens gets harness, model, token_type
+// only. Neither carries the unprefixed agent_id/project_id: the pipeline
+// stamps the canonical scion_* identity labels on every exported point
+// (ptone/scion#3668).
 func (d *UsageDeriver) record(ctx context.Context, increment usageIncrement) {
 	if d.sessionUsage != nil {
 		if u := sessionUsageFromIncrement(increment); !u.IsZero() {
@@ -1072,26 +1192,30 @@ func (d *UsageDeriver) record(ctx context.Context, increment usageIncrement) {
 	harness := os.Getenv("SCION_HARNESS")
 
 	if increment.Calls != 0 && d.calls != nil {
-		attrs := []attribute.KeyValue{
-			attribute.String(telemetrycontract.HarnessLabel, harness),
-			attribute.String(telemetrycontract.ModelLabel, model),
-			attribute.String(telemetrycontract.StatusLabel, increment.Status),
-		}
+		attrs := contractLabelAttrs(telemetrycontract.APICallsPointAttrs(harness, model, increment.Status))
 		d.calls.Add(ctx, increment.Calls, otelmetric.WithAttributes(attrs...))
 	}
 	if d.tokens == nil {
 		return
 	}
+	baseTokenAttrs := contractLabelAttrs(telemetrycontract.UsageTokenPointAttrs(harness, model))
 	for tokenType, n := range increment.Tokens {
 		if n <= 0 {
 			continue
 		}
-		d.tokens.Add(ctx, n, otelmetric.WithAttributes(
-			attribute.String(telemetrycontract.HarnessLabel, harness),
-			attribute.String(telemetrycontract.ModelLabel, model),
-			attribute.String(telemetrycontract.TokenTypeLabel, tokenType),
-		))
+		pointAttrs := make([]attribute.KeyValue, len(baseTokenAttrs), len(baseTokenAttrs)+1)
+		copy(pointAttrs, baseTokenAttrs)
+		pointAttrs = append(pointAttrs, attribute.String(telemetrycontract.TokenTypeLabel, tokenType))
+		d.tokens.Add(ctx, n, otelmetric.WithAttributes(pointAttrs...))
 	}
+}
+
+func contractLabelAttrs(kvs []telemetrycontract.LabelKV) []attribute.KeyValue {
+	attrs := make([]attribute.KeyValue, len(kvs))
+	for i, kv := range kvs {
+		attrs[i] = attribute.String(kv.Key, kv.Value)
+	}
+	return attrs
 }
 
 // Diagnostics returns the deriver's fixed-cardinality counters. Safe on a

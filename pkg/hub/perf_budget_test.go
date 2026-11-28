@@ -118,38 +118,38 @@ var perfBudgets = []perfBudget{
 		path: func(f *perfBudgetFixture) string {
 			return "/api/v1/projects/" + f.project.ID + "/agents?sort=updated&dir=desc&limit=25&fit=50&stats=1"
 		},
-		baseline: perfBudgetCounts{authzStoreCalls: 74, decisions: 280, dbReads: 4, bytes: 49895}, // was 49199: +696 for harnessVendor (ptone/scion#5502), about 28 bytes per row
+		baseline: perfBudgetCounts{authzStoreCalls: 74, decisions: 280, dbReads: 4, bytes: 50476}, // was 49895: +581 for suspendPolicy (ptone/scion#9181), 23 bytes per row
 	},
 	{
 		name: "project list, page by ids (25)",
 		path: func(f *perfBudgetFixture) string {
 			return "/api/v1/projects/" + f.project.ID + "/agents?sort=updated&dir=desc&limit=25&ids=" + strings.Join(f.agentIDs[25:50], ",")
 		},
-		baseline: perfBudgetCounts{authzStoreCalls: 102, decisions: 205, dbReads: 4, bytes: 44272}, // was 43574: +698 for harnessVendor (ptone/scion#5502), about 28 bytes per row
+		baseline: perfBudgetCounts{authzStoreCalls: 102, decisions: 205, dbReads: 4, bytes: 44843}, // was 44272: +571 for suspendPolicy (ptone/scion#9181), 23 bytes per row
 	},
 	{
 		name: "project list, graph (limit=500)",
 		path: func(f *perfBudgetFixture) string {
 			return "/api/v1/projects/" + f.project.ID + "/agents?limit=500"
 		},
-		baseline: perfBudgetCounts{authzStoreCalls: 312, decisions: 1005, dbReads: 4, bytes: 190385}, // was 187593: +2792 for harnessVendor (ptone/scion#5502), about 28 bytes per row
+		baseline: perfBudgetCounts{authzStoreCalls: 312, decisions: 1005, dbReads: 4, bytes: 192691}, // was 190385: +2306 for suspendPolicy (ptone/scion#9181), 23 bytes per row
 	},
 	{
 		name: "global list, first page (fit, stats)",
 		path: func(f *perfBudgetFixture) string {
 			return "/api/v1/agents?sort=updated&dir=desc&limit=25&fit=50&stats=1"
 		},
-		baseline: perfBudgetCounts{authzStoreCalls: 84, decisions: 474, dbReads: 5, bytes: 51853}, // was 51157: +696 for harnessVendor (ptone/scion#5502), about 28 bytes per row
+		baseline: perfBudgetCounts{authzStoreCalls: 84, decisions: 474, dbReads: 5, bytes: 52434}, // was 51853: +581 for suspendPolicy (ptone/scion#9181), 23 bytes per row
 	},
 	{
 		name:     "global list, legacy full",
 		path:     func(f *perfBudgetFixture) string { return "/api/v1/agents" },
-		baseline: perfBudgetCounts{authzStoreCalls: 356, decisions: 1080, dbReads: 4, bytes: 198114}, // was 195322: +2792 for harnessVendor (ptone/scion#5502), about 28 bytes per row
+		baseline: perfBudgetCounts{authzStoreCalls: 356, decisions: 1080, dbReads: 4, bytes: 200420}, // was 198114: +2306 for suspendPolicy (ptone/scion#9181), 23 bytes per row
 	},
 	{
 		name:     "global list, legacy compact",
 		path:     func(f *perfBudgetFixture) string { return "/api/v1/agents?view=compact" },
-		baseline: perfBudgetCounts{authzStoreCalls: 356, decisions: 1080, dbReads: 4, bytes: 80430}, // was 77638: +2792 for harnessVendor (ptone/scion#5502), about 28 bytes per row
+		baseline: perfBudgetCounts{authzStoreCalls: 356, decisions: 1080, dbReads: 4, bytes: 83734}, // was 80430: +3304 for harnessConfig (ptone/scion#9037), ~33 bytes per row
 	},
 	{
 		// Store calls: per-request sender standing (upstream #3101).
@@ -162,9 +162,13 @@ var perfBudgets = []perfBudget{
 		// with main fb721f16f merged (its #3536 edit rows) plus the TX
 		// config.agent_plugins editability row (ptone/scion#4933). 14680: CI's
 		// measurement with the claude harness's agent_plugins capability row
-		// added (default-claude, ptone/scion#4933 U4).
+		// added (default-claude, ptone/scion#4933 U4). 14871: measured with
+		// main 8c666466 (14817) plus the "unlimitedUnsupported":true flags on
+		// config.max_turns and config.max_model_calls (+54 bytes measured,
+		// ptone/scion#5605). 15068: measured with the TX config.persistence
+		// editability row (ptone/scion#7953).
 		// Store calls: the invited-user account-status check reads the user record per decision; this route has no request-local authz memo (ptone/scion#3684).
-		baseline: perfBudgetCounts{authzStoreCalls: 20, decisions: 10, dbReads: 0, bytes: 14680},
+		baseline: perfBudgetCounts{authzStoreCalls: 20, decisions: 10, dbReads: 0, bytes: 15068},
 	},
 	{
 		// Store calls: per-request sender standing (upstream #3101).
@@ -179,9 +183,13 @@ var perfBudgets = []perfBudget{
 		// with main fb721f16f merged (its #3536 edit rows) plus the TX
 		// config.agent_plugins editability row (ptone/scion#4933). 14680: CI's
 		// measurement with the claude harness's agent_plugins capability row
-		// added (default-claude, ptone/scion#4933 U4).
+		// added (default-claude, ptone/scion#4933 U4). 14871: measured with
+		// main 8c666466 (14817) plus the "unlimitedUnsupported":true flags on
+		// config.max_turns and config.max_model_calls (+54 bytes measured,
+		// ptone/scion#5605). 15068: measured with the TX config.persistence
+		// editability row (ptone/scion#7953).
 		// Store calls: the invited-user account-status check reads the user record per decision; this route has no request-local authz memo (ptone/scion#3684).
-		baseline: perfBudgetCounts{authzStoreCalls: 19, decisions: 10, dbReads: 0, bytes: 14680},
+		baseline: perfBudgetCounts{authzStoreCalls: 19, decisions: 10, dbReads: 0, bytes: 15068},
 	},
 }
 
@@ -456,8 +464,8 @@ var perfBudgetWebRequests = []string{
 	"/api/v1/projects/{project}/metrics-summary",
 	"/api/v1/projects/{project}/metrics/summary",
 	"/api/v1/projects/{project}/workspace/files?limit=500",
-	"/api/v1/projects/{project}/agents?sort=updated&dir=desc&limit=25&fit=50&stats=1",
-	"/api/v1/projects/{project}/agents?limit=500",
+	"/api/v1/projects/{project}/agents?sort=updated&dir=desc&limit=25&fit=50&stats=1&include=authority",
+	"/api/v1/projects/{project}/agents?include=authority&limit=500",
 }
 
 // perfBudgetWebSchema is the file format; fixture.mjs computes the same

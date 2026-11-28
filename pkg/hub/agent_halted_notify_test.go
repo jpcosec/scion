@@ -139,7 +139,7 @@ func TestDispatchHalted_MessageAndDedupAcrossScopes(t *testing.T) {
 	notifs, err := e.store.GetNotifications(ctx, store.SubscriberTypeUser, "u1", false)
 	require.NoError(t, err)
 	require.Len(t, notifs, 1, "one notification per subscriber across scopes")
-	assert.Equal(t, "watched-agent was halted by the platform (preempted). Workspace may be re-cloned. Resume: scion start watched-agent.", notifs[0].Message)
+	assert.Equal(t, "watched-agent was halted by the platform (preempted). Workspace may be re-cloned. Resume: scion resume watched-agent.", notifs[0].Message)
 }
 
 func TestDispatchHalted_AgentSubscriber(t *testing.T) {
@@ -168,6 +168,7 @@ func TestDispatchHalted_CreatorFallback(t *testing.T) {
 		require.Len(t, notifs, 1)
 		assert.Equal(t, "HALTED", notifs[0].Status)
 		assert.Equal(t, store.CreatorFallbackSubscriptionID, notifs[0].SubscriptionID)
+		assertHaltedFallbackNamesAgent(t, notifs[0], e.watched.ID)
 	})
 
 	t.Run("agent creator", func(t *testing.T) {
@@ -178,6 +179,10 @@ func TestDispatchHalted_CreatorFallback(t *testing.T) {
 		require.Len(t, calls, 1, "the creating agent gets one message")
 		assert.Equal(t, e.subscriber.ID, calls[0].Agent.ID)
 		assert.Equal(t, []string{"HALTED"}, e.statuses(t, store.SubscriberTypeAgent, e.subscriber.Slug))
+		notifs, err := e.store.GetNotifications(ctx, store.SubscriberTypeAgent, e.subscriber.Slug, false)
+		require.NoError(t, err)
+		require.Len(t, notifs, 1)
+		assertHaltedFallbackNamesAgent(t, notifs[0], e.watched.ID)
 	})
 
 	t.Run("creator with a HALTED subscription gets exactly one", func(t *testing.T) {
@@ -337,7 +342,7 @@ func TestHaltedNotificationMessage_ReasonLabels(t *testing.T) {
 		a := &store.Agent{Slug: "a", Runtime: "docker", ExitReason: reason,
 			Message: "free text that must not appear"}
 		msg := haltedNotificationMessage(a)
-		assert.Equal(t, "a was halted by the platform ("+label+"). Workspace kept. Resume: scion start a.", msg, "reason %q", reason)
+		assert.Equal(t, "a was halted by the platform ("+label+"). Workspace kept. Resume: scion resume a.", msg, "reason %q", reason)
 		assert.NotContains(t, msg, "free text")
 	}
 }
@@ -348,7 +353,7 @@ func TestHaltedWorkspaceWording(t *testing.T) {
 	assert.Equal(t, "Workspace may be re-cloned", haltedWorkspaceWording(&store.Agent{Runtime: "kubernetes"}))
 	assert.Equal(t, "Workspace may be re-cloned", haltedWorkspaceWording(&store.Agent{}))
 	assert.Equal(t, "Workspace kept", haltedWorkspaceWording(&store.Agent{Runtime: "docker"}))
-	assert.Equal(t, "a was halted by the platform (unknown). Workspace kept. Resume: scion start a.",
+	assert.Equal(t, "a was halted by the platform (unknown). Workspace kept. Resume: scion resume a.",
 		haltedNotificationMessage(&store.Agent{Slug: "a", Runtime: "docker"}))
 }
 
@@ -436,4 +441,17 @@ func TestLifecycleHook_CreateHaltedTriggerAndFire(t *testing.T) {
 	calls := exec.getCalls()
 	require.Len(t, calls, 1, "the halted hook fires once")
 	assert.Equal(t, hook.ID, calls[0].HookID)
+}
+
+// assertHaltedFallbackNamesAgent checks that a HALTED creator-fallback
+// notification, which carries the nil SubscriptionID, still names the real
+// halted agent and sets no kind or resource (ptone/scion#5145): a
+// notification GC selects rows by AgentID, never by Kind.
+func assertHaltedFallbackNamesAgent(t *testing.T, n store.Notification, agentID string) {
+	t.Helper()
+	assert.Equal(t, agentID, n.AgentID)
+	assert.NotEqual(t, store.CreatorFallbackSubscriptionID, n.AgentID, "the halted agent's id, never the nil UUID")
+	assert.Empty(t, n.Kind)
+	assert.Empty(t, n.ResourceType)
+	assert.Empty(t, n.ResourceID)
 }

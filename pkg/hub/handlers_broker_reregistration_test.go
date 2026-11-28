@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -88,7 +89,7 @@ func TestBrokerReregistration_NonOwnerByNameDenied(t *testing.T) {
 	nonOwner := newPlainUser(t, s, "reregistration-nonowner-a")
 	broker := createReregistrationTestBroker(t, s, "reregistration-broker-name-a", owner.ID)
 
-	rec := doRequestAsUser(t, srv, nonOwner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+	rec := doRequestAsUserLoopback(t, srv, nonOwner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 		Name:        broker.Name,
 		AutoProvide: true,
 		Labels:      map[string]string{"env": "requested"},
@@ -107,7 +108,7 @@ func TestBrokerReregistration_NonOwnerByIDDenied(t *testing.T) {
 	nonOwner := newPlainUser(t, s, "reregistration-nonowner-b")
 	broker := createReregistrationTestBroker(t, s, "reregistration-broker-id-b", owner.ID)
 
-	rec := doRequestAsUser(t, srv, nonOwner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+	rec := doRequestAsUserLoopback(t, srv, nonOwner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 		BrokerID:    broker.ID,
 		Name:        "a different requested name",
 		AutoProvide: true,
@@ -130,7 +131,7 @@ func TestBrokerReregistration_BrokerReadOnlyMemberDenied(t *testing.T) {
 	grantSystemBrokerReadPermission(t, s, reader.ID)
 	broker := createReregistrationTestBroker(t, s, "reregistration-broker-readonly", owner.ID)
 
-	rec := doRequestAsUser(t, srv, reader, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+	rec := doRequestAsUserLoopback(t, srv, reader, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 		Name:        broker.Name,
 		AutoProvide: true,
 	})
@@ -153,7 +154,7 @@ func TestBrokerReregistration_OrdinaryHubMemberDenied(t *testing.T) {
 
 	// No auto-provide in the body, so the denial comes from the
 	// re-registration target check alone.
-	rec := doRequestAsUser(t, srv, member, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+	rec := doRequestAsUserLoopback(t, srv, member, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 		Name:   broker.Name,
 		Labels: map[string]string{"env": "requested"},
 	})
@@ -174,7 +175,7 @@ func TestBrokerReregistration_OwnerAllowed(t *testing.T) {
 	owner := newHubMemberUser(t, s, "reregistration-owner-c")
 	broker := createReregistrationTestBroker(t, s, "reregistration-broker-owner-c", owner.ID)
 
-	rec := doRequestAsUser(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+	rec := doRequestAsUserLoopback(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 		Name:   broker.Name,
 		Labels: map[string]string{"zone": "added"},
 	})
@@ -205,7 +206,7 @@ func TestBrokerReregistration_OwnerWithoutBrokerCreateDenied(t *testing.T) {
 		owner := newPlainUser(t, s, "reregistration-owner-nogrant-name")
 		broker := createReregistrationTestBroker(t, s, "reregistration-broker-nogrant-name", owner.ID)
 
-		rec := doRequestAsUser(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+		rec := doRequestAsUserLoopback(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 			Name:        broker.Name,
 			AutoProvide: true,
 		})
@@ -220,7 +221,7 @@ func TestBrokerReregistration_OwnerWithoutBrokerCreateDenied(t *testing.T) {
 		owner := newPlainUser(t, s, "reregistration-owner-nogrant-id")
 		broker := createReregistrationTestBroker(t, s, "reregistration-broker-nogrant-id", owner.ID)
 
-		rec := doRequestAsUser(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+		rec := doRequestAsUserLoopback(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 			BrokerID:    broker.ID,
 			Name:        "a different requested name",
 			AutoProvide: true,
@@ -239,7 +240,7 @@ func TestBrokerReregistration_SuperAdminAllowed(t *testing.T) {
 	admin := newSuperAdminUser(t, s, "reregistration-admin-d")
 	broker := createReregistrationTestBroker(t, s, "reregistration-broker-admin-d", owner.ID)
 
-	rec := doRequestAsUser(t, srv, admin, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+	rec := doRequestAsUserLoopback(t, srv, admin, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 		Name:        broker.Name,
 		AutoProvide: true,
 	})
@@ -265,7 +266,7 @@ func TestBrokerRegistration_NewRegistrationRequiresBrokerCreate(t *testing.T) {
 	srv, s := testServer(t)
 	requester := newHubMemberUser(t, s, "reregistration-newuser-e")
 
-	rec := doRequestAsUser(t, srv, requester, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+	rec := doRequestAsUserLoopback(t, srv, requester, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 		Name: "a brand new broker name never seen before",
 	})
 
@@ -291,7 +292,7 @@ func TestBrokerRegistration_NewRegistrationWithoutBrokerCreateDenied(t *testing.
 	srv, s := testServer(t)
 	requester := newPlainUser(t, s, "reregistration-newuser-nogrant")
 
-	rec := doRequestAsUser(t, srv, requester, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+	rec := doRequestAsUserLoopback(t, srv, requester, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 		Name: "a brand new broker name that must not be created",
 	})
 
@@ -319,7 +320,7 @@ func TestBrokerReregistration_OwnerlessBrokerDenied(t *testing.T) {
 	nonOwner := newPlainUser(t, s, "reregistration-nonowner-f")
 	broker := createReregistrationTestBroker(t, s, "reregistration-broker-ownerless-f", "" /* CreatedBy unset, as for an embedded broker */)
 
-	rec := doRequestAsUser(t, srv, nonOwner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+	rec := doRequestAsUserLoopback(t, srv, nonOwner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
 		Name:        broker.Name,
 		AutoProvide: true,
 	})
@@ -471,6 +472,7 @@ func TestBrokerRotateSecret_SelfAllowed(t *testing.T) {
 	// signer real brokers use) and dispatched through srv.Handler().ServeHTTP,
 	// the same as a real broker's outbound call.
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/brokers/"+broker.ID+"/rotate-secret", nil)
+	req.RemoteAddr = tpLoopbackPeer // the transport policy admits a client on the hub host
 	require.NoError(t, (&apiclient.HMACAuth{BrokerID: broker.ID, SecretKey: originalKey}).ApplyAuth(req))
 	rec := httptest.NewRecorder()
 
@@ -532,4 +534,165 @@ func TestBrokerRotateSecret_NonOwnerNoGrantDenied(t *testing.T) {
 	stored, err := s.GetBrokerSecret(ctx, broker.ID)
 	require.NoError(t, err)
 	assert.True(t, bytes.Equal(originalKey, stored.SecretKey), "the stored secret must not change on a denied rotation")
+}
+
+// ----------------------------------------------------------------------------
+// Online broker re-registration guard (ptone/scion#2563)
+// ----------------------------------------------------------------------------
+
+func TestBrokerReregistration_OnlineBrokerRefusedWithoutForce(t *testing.T) {
+	t.Parallel()
+	srv, s := testServer(t)
+	ctx := context.Background()
+	owner := newHubMemberUser(t, s, "rereg-online-owner-a")
+	broker := createReregistrationTestBroker(t, s, "rereg-online-broker-a", owner.ID)
+	broker.Status = store.BrokerStatusOnline
+	broker.LastHeartbeat = time.Now()
+	require.NoError(t, s.UpdateRuntimeBroker(ctx, broker))
+
+	t.Run("by name", func(t *testing.T) {
+		rec := doRequestAsUserLoopback(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+			Name:   broker.Name,
+			Labels: map[string]string{"zone": "requested"},
+		})
+
+		require.Equal(t, http.StatusConflict, rec.Code,
+			"re-registering an online broker without force must return 409 Conflict; got: %s", rec.Body.String())
+		assert.NotContains(t, rec.Body.String(), "joinToken", "refused response must not carry a join token")
+
+		var errResp ErrorResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&errResp))
+		assert.Equal(t, ErrCodeBrokerOnline, errResp.Error.Code)
+		assert.Contains(t, errResp.Error.Message, broker.Name)
+		assert.Contains(t, errResp.Error.Message, broker.ID)
+		assert.Equal(t, broker.ID, errResp.Error.Details["brokerId"])
+		assert.Equal(t, broker.Name, errResp.Error.Details["brokerName"])
+		assert.Equal(t, store.BrokerStatusOnline, errResp.Error.Details["status"])
+		assertBrokerUnchanged(t, s, broker.ID)
+	})
+
+	t.Run("by ID", func(t *testing.T) {
+		rec := doRequestAsUserLoopback(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+			BrokerID: broker.ID,
+			Name:     "different-requested-name",
+		})
+
+		require.Equal(t, http.StatusConflict, rec.Code,
+			"re-registering an online broker by ID without force must return 409 Conflict; got: %s", rec.Body.String())
+		var errResp ErrorResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&errResp))
+		assert.Equal(t, ErrCodeBrokerOnline, errResp.Error.Code)
+		assert.Equal(t, broker.ID, errResp.Error.Details["brokerId"])
+		assert.Equal(t, broker.Name, errResp.Error.Details["brokerName"])
+	})
+}
+
+func TestBrokerReregistration_OnlineBrokerAllowedWithForce(t *testing.T) {
+	t.Parallel()
+	srv, s := testServer(t)
+	ctx := context.Background()
+	owner := newHubMemberUser(t, s, "rereg-online-owner-force")
+	broker := createReregistrationTestBroker(t, s, "rereg-online-broker-force", owner.ID)
+	broker.Status = store.BrokerStatusOnline
+	broker.LastHeartbeat = time.Now()
+	require.NoError(t, s.UpdateRuntimeBroker(ctx, broker))
+
+	rec := doRequestAsUserLoopback(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+		Name:  broker.Name,
+		Force: true,
+	})
+
+	require.Equal(t, http.StatusCreated, rec.Code,
+		"re-registering an online broker with force=true must succeed; got: %s", rec.Body.String())
+	var resp CreateBrokerRegistrationResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	assert.Equal(t, broker.ID, resp.BrokerID)
+	assert.True(t, resp.Reregistered)
+	assert.NotEmpty(t, resp.JoinToken)
+}
+
+func TestBrokerReregistration_StaleHeartbeatBrokerAllowedWithoutForce(t *testing.T) {
+	t.Parallel()
+	srv, s := testServer(t)
+	ctx := context.Background()
+	owner := newHubMemberUser(t, s, "rereg-stale-owner")
+	broker := createReregistrationTestBroker(t, s, "rereg-stale-broker", owner.ID)
+	broker.Status = store.BrokerStatusOnline
+	broker.LastHeartbeat = time.Now().Add(-10 * time.Minute)
+	require.NoError(t, s.UpdateRuntimeBroker(ctx, broker))
+
+	rec := doRequestAsUserLoopback(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+		Name: broker.Name,
+	})
+
+	require.Equal(t, http.StatusCreated, rec.Code,
+		"a broker whose last heartbeat is stale should allow re-registration without force; got: %s", rec.Body.String())
+}
+
+func TestBrokerReregistration_OnlineBrokerNonOwnerStillGets403(t *testing.T) {
+	t.Parallel()
+	srv, s := testServer(t)
+	ctx := context.Background()
+	owner := newPlainUser(t, s, "rereg-online-owner-sec")
+	nonOwner := newHubMemberUser(t, s, "rereg-online-nonowner-sec")
+	broker := createReregistrationTestBroker(t, s, "rereg-online-broker-sec", owner.ID)
+	broker.Status = store.BrokerStatusOnline
+	broker.LastHeartbeat = time.Now()
+	require.NoError(t, s.UpdateRuntimeBroker(ctx, broker))
+
+	rec := doRequestAsUserLoopback(t, srv, nonOwner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+		Name: broker.Name,
+	})
+
+	assert.Equal(t, http.StatusForbidden, rec.Code,
+		"non-owner must receive 403 Forbidden before any online-broker 409 check; got: %s", rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), broker.ID, "403 must not leak matched broker ID")
+}
+
+// TestBrokerReregistration_OnlineBrokerPreserveSettingsAllowedWithoutForce
+// confirms that explicit join-token re-mints (PreserveSettings=true, as sent
+// by 'scion hub brokers join-token create') are exempt from the online-broker
+// 409 guard so the documented HA join-token takeover workflow works without
+// --force, while non-owners are still refused with 403.
+func TestBrokerReregistration_OnlineBrokerPreserveSettingsAllowedWithoutForce(t *testing.T) {
+	t.Parallel()
+	srv, s := testServer(t)
+	ctx := context.Background()
+	owner := newHubMemberUser(t, s, "rereg-online-owner-preserve")
+	nonOwner := newHubMemberUser(t, s, "rereg-online-nonowner-preserve")
+	broker := createReregistrationTestBroker(t, s, "rereg-online-broker-preserve", owner.ID)
+	broker.Status = store.BrokerStatusOnline
+	broker.LastHeartbeat = time.Now()
+	require.NoError(t, s.UpdateRuntimeBroker(ctx, broker))
+
+	// Non-owner is still denied with 403 even with PreserveSettings=true.
+	denied := doRequestAsUserLoopback(t, srv, nonOwner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+		Name:             broker.Name,
+		PreserveSettings: true,
+	})
+	assert.Equal(t, http.StatusForbidden, denied.Code,
+		"non-owner PreserveSettings re-mint on an online broker must still return 403; got: %s", denied.Body.String())
+	assertBrokerUnchanged(t, s, broker.ID)
+
+	// Owner can re-mint a join token for an online broker without Force,
+	// leaving the broker's existing settings unchanged.
+	rec := doRequestAsUserLoopback(t, srv, owner, http.MethodPost, "/api/v1/brokers", CreateBrokerRegistrationRequest{
+		Name:             broker.Name,
+		PreserveSettings: true,
+		AutoProvide:      true,
+		Labels:           map[string]string{"env": "requested"},
+	})
+	require.Equal(t, http.StatusCreated, rec.Code,
+		"PreserveSettings join-token re-mint for an online broker must succeed without force; got: %s", rec.Body.String())
+
+	var resp CreateBrokerRegistrationResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	assert.Equal(t, broker.ID, resp.BrokerID)
+	assert.True(t, resp.Reregistered)
+	assert.NotEmpty(t, resp.JoinToken)
+
+	got, err := s.GetRuntimeBroker(ctx, broker.ID)
+	require.NoError(t, err)
+	assert.False(t, got.AutoProvide, "PreserveSettings must not change AutoProvide")
+	assert.Equal(t, map[string]string{"env": "baseline"}, got.Labels, "PreserveSettings must not change labels")
 }

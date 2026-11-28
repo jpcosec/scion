@@ -35,6 +35,12 @@ export interface UserPreferences {
    * browser's zone). See `web/src/utils/time.ts`'s `effectiveTimeZone`.
    */
   timezone?: string | undefined;
+  /**
+   * Whether multi-decision cards start with each recommended choice
+   * selected (ptone/scion#7842). Absent means off: recommended choices are
+   * only outlined. See `web/src/client/decision-preferences.ts`.
+   */
+  preselectRecommendedChoices?: boolean | undefined;
 }
 
 /**
@@ -49,6 +55,8 @@ export interface User {
   preferences?: UserPreferences | undefined;
   /** Set only for a test identity web session (GET /auth/me). */
   testIdentity?: TestIdentitySessionInfo | undefined;
+  /** True while a hub admin's browser session is in "View as member" mode (ptone/scion#8648). */
+  viewAsMember?: boolean | undefined;
 }
 
 /** The testIdentity member of GET /auth/me for a test identity web session. */
@@ -72,6 +80,7 @@ export interface AuthMeResponse {
   role?: UserRole;
   preferences?: UserPreferences;
   testIdentity?: TestIdentitySessionInfo;
+  viewAsMember?: boolean;
 }
 
 /**
@@ -150,6 +159,52 @@ export interface PageData {
    * the session user (ptone/scion#2489); present only for a signed-in shell
    */
   experiments?: Record<string, boolean> | undefined;
+  /**
+   * Hub-wide UI branding payload; present on both authenticated and anonymous
+   * (/login, /invite) shells when server.hub.branding is customized.
+   */
+  branding?: PublicBranding | undefined;
+}
+
+/**
+ * Resolved semantic color tokens (#RRGGBB) for one theme mode.
+ */
+export interface BrandingSemanticMode {
+  bg?: string;
+  bg_subtle?: string;
+  surface?: string;
+  surface_raised?: string;
+  text?: string;
+  text_secondary?: string;
+  text_muted?: string;
+  border?: string;
+  primary?: string;
+  primary_hover?: string;
+  primary_active?: string;
+  primary_text?: string;
+}
+
+/**
+ * Public Hub branding payload delivered via __SCION_DATA__.branding and
+ * GET /api/v1/settings/public. Contains zero boolean fields.
+ */
+export interface PublicBranding {
+  name: string;
+  shortName: string;
+  subtitle?: string;
+  attribution: 'shown' | 'hidden';
+  corners?: 'default' | 'square' | 'rounded';
+  fontSans?: string;
+  logoLight?: string;
+  logoDark?: string;
+  faviconUrl?: string;
+  appleTouchIconUrl?: string;
+  notificationIconUrl?: string;
+  themeColor: string;
+  cssText?: string;
+  light?: BrandingSemanticMode;
+  dark?: BrandingSemanticMode;
+  scales?: Record<string, Record<string, string>>;
 }
 
 /**
@@ -320,7 +375,7 @@ export type AgentPhase =
 /**
  * Message mode controlling an agent's messaging authorization scope
  */
-export type MessageMode = 'none' | 'lineage' | 'branch' | 'project' | 'hub';
+export type MessageMode = 'none' | 'owner' | 'direct' | 'tree' | 'project' | 'hub';
 
 // ---------------------------------------------------------------------------
 // Cascade mode change types
@@ -355,9 +410,10 @@ export interface AgentMessageability {
   /** Reason code when canMessage is false */
   reason?:
     | 'mode_none'
-    | 'mode_lineage_no_ancestry'
-    | 'mode_branch_no_edge'
-    | 'mode_lineage_agent_to_agent'
+    | 'mode_owner_only'
+    | 'mode_direct_no_edge'
+    | 'mode_tree_outside'
+    | 'mode_incompatible'
     | 'mode_none_sender'
     | 'missing_permission'
     | 'cross_project_disabled'
@@ -400,7 +456,6 @@ export interface ProjectMessagingPolicy {
  * Hub-level messaging settings (GET /api/v1/admin/messaging).
  */
 export interface HubMessagingSettings {
-  conversation_envelope_switch: boolean;
   cross_project_messaging_enabled: boolean;
   revision: number;
 }
@@ -423,10 +478,26 @@ export type AgentActivity =
   | 'executing'
   | 'waiting_for_input'
   | 'blocked'
+  | 'idle'
   | 'completed'
   | 'limits_exceeded'
+  | 'harness_error'
   | 'stalled'
   | 'offline';
+
+/**
+ * Why a suspended agent was suspended (Go `state.SuspendReason`): `user` (a
+ * user or caller suspended it; only an explicit resume brings it back),
+ * `idle` (the hub's idle policy) or `stalled` (the hub's
+ * auto_suspend_stalled policy). The hub may wake an agent it suspended
+ * (idle or stalled) when new work arrives for it.
+ */
+export type AgentSuspendReason = 'user' | 'idle' | 'stalled';
+
+/** Whether `reason` is a suspend reason this client knows. */
+export function isKnownSuspendReason(reason: string | undefined): reason is AgentSuspendReason {
+  return reason === 'user' || reason === 'idle' || reason === 'stalled';
+}
 
 /**
  * Contextual metadata for the current agent state
@@ -451,6 +522,25 @@ export function isTerminalAvailable(agent: {
 }): boolean {
   if (agent.activity === 'offline') return false;
   return agent.phase === 'running' || agent.phase === 'stopping';
+}
+
+/**
+ * Whether an activity is retained across a transition to `phase === 'suspended'`
+ * so UI surfaces can display e.g. `"suspended · completed"`. Mirrors Go
+ * `state.Activity.IsRetainedOnSuspend`.
+ */
+export function isRetainedSuspendActivity(activity: string | undefined): boolean {
+  const lower = activity?.toLowerCase();
+  return lower === 'idle' || lower === 'completed' || lower === 'harness_error';
+}
+
+/**
+ * Whether an activity represents a terminal stop outcome that remains valid on
+ * `phase === 'stopped'`. Mirrors Go `state.Activity.IsTerminal`.
+ */
+export function isTerminalActivity(activity: string | undefined): boolean {
+  const lower = activity?.toLowerCase();
+  return lower === 'crashed' || lower === 'limits_exceeded';
 }
 
 /**
@@ -698,6 +788,17 @@ export interface TelemetryConfig {
 }
 
 /**
+ * Broker-reported effective run limits projected onto single-agent GET
+ * responses from store.AgentEffectiveConfig.
+ */
+export interface AgentEffectiveConfig {
+  maxTurns?: number;
+  maxModelCalls?: number;
+  maxDuration?: string;
+  limitsClampedBy?: string[];
+}
+
+/**
  * The agent's inline config: every key of api.ScionConfig
  * (pkg/api/types.go), as the hub returns it in appliedConfig.inlineConfig
  * and accepts it in the agent PATCH body's `config` object.
@@ -835,6 +936,8 @@ export interface AgentAppliedConfig {
   gitClone?: Record<string, unknown>;
   templateId?: string;
   templateHash?: string;
+  templateSourceUrl?: string;
+  templateSourceCommit?: string;
   harnessConfigId?: string;
   harnessConfigHash?: string;
   harnessConfigSource?: string;
@@ -879,8 +982,19 @@ export interface AgentFieldEditState {
   sessionSensitive?: boolean;
   /** "session" for a session-sensitive field of a suspended agent. */
   note?: string;
-  /** Clearing or zeroing the field takes effect only at the next reincarnation. */
+  /** Clearing the field takes effect only at the next reincarnation. */
   clearNeedsReincarnate?: boolean;
+  /**
+   * On a count limit: the agent's broker cannot apply Unlimited (0), so the
+   * hub refuses a change to it (unlimitedCountLimits capability).
+   */
+  unlimitedUnsupported?: boolean;
+  /**
+   * On config.resources: the agent's broker does not apply a removed
+   * resources sub-field at a start (clearedResourceSubfields capability), so
+   * the removal takes effect only at the next reincarnation.
+   */
+  subfieldClearUnsupported?: boolean;
   /** Why a locked field is locked. */
   reason?: string;
 }
@@ -929,6 +1043,27 @@ export interface AgentUpdateDisposition {
 /** A model size alias (pkg/config KnownModelAliases). */
 export type AgentModelSize = 'small' | 'medium' | 'large' | 'extra-large';
 
+/** The principal an {@link AgentAuthority} cause names. */
+export interface AgentAuthorityPrincipal {
+  /** "user" or "agent". */
+  kind: string;
+  /** Set only for a reader who may read that principal. */
+  id?: string;
+  deleted: boolean;
+}
+
+/**
+ * An agent's authority state (ptone/scion#2143). `orphaned` and `revoked`
+ * agents are denied every request that needs their delegation.
+ */
+export interface AgentAuthority {
+  /** "live", "orphaned", "revoked" or "unrecorded". */
+  state: string;
+  cause?: string;
+  principal?: AgentAuthorityPrincipal;
+  since?: string;
+}
+
 /**
  * Agent information from the Hub API
  */
@@ -942,6 +1077,12 @@ export interface Agent {
   template: string;
   phase: AgentPhase;
   activity?: AgentActivity;
+  /**
+   * Why a suspended agent was suspended; absent when none is recorded (an
+   * agent that is not suspended, or one suspended before reasons were
+   * recorded). Unknown future values are possible.
+   */
+  suspendReason?: string;
   detail?: AgentDetail;
   taskSummary?: string;
   message?: string;
@@ -993,10 +1134,12 @@ export interface Agent {
   image?: string;
   runtime?: string;
   createdBy?: string;
+  ownerId?: string;
   // The creator's display name. Set on compact list items, which carry no
   // appliedConfig; full items carry it as appliedConfig.creatorName.
   creatorName?: string;
   appliedConfig?: AgentAppliedConfig;
+  effectiveConfig?: AgentEffectiveConfig;
 
   // Ordered ancestor chain [root, ..., parent]; last entry is the direct
   // parent (user or spawning agent). Drives the lineage graph view.
@@ -1026,6 +1169,11 @@ export interface Agent {
   // means no delete is active and must clear any earlier value.
   deletion?: DeletionInfo | null;
 
+  // The agent's authority state, computed by the hub at read
+  // (ptone/scion#2143): always on the single-agent GET, and on list items
+  // when the request carries include=authority. Absent means unknown.
+  authority?: AgentAuthority | null;
+
   // Computed by the hub: provisioned but never asked to run
   // (ptone/scion#2929). Absent means false.
   provisionedOnly?: boolean;
@@ -1049,6 +1197,7 @@ export type DeletionState = 'deleting' | 'failed';
 export type DeletionCode =
   | 'runtime_error'
   | 'conflict'
+  | 'placement_conflict'
   | 'in_doubt'
   | 'abandoned'
   | 'revoke_failed'
@@ -1116,6 +1265,8 @@ export interface Template {
   contentHash?: string;
   /** URL the template was imported from, when it was imported. */
   sourceUrl?: string;
+  /** Full 40-char git commit SHA the template files were imported from. */
+  sourceCommit?: string;
   files?: TemplateFileInfo[];
   /** Read-only snapshot of the template's own scion-agent.yaml; see TemplateAgentConfig. */
   agentConfig?: TemplateAgentConfig;
@@ -1177,7 +1328,7 @@ export interface HarnessConfig {
 /**
  * Scope for environment variables and secrets
  */
-export type ResourceScope = 'user' | 'project' | 'runtime_broker' | 'hub';
+export type ResourceScope = 'user' | 'project' | 'runtime_broker' | 'hub' | 'agent';
 
 /**
  * Injection mode for environment variables
@@ -1206,7 +1357,7 @@ export interface EnvVar {
 /**
  * Secret type enumeration
  */
-export type SecretType = 'environment' | 'variable' | 'file';
+export type SecretType = 'environment' | 'file' | 'on_demand';
 
 /**
  * Secret metadata from the Hub API (GET /api/v1/secrets)
@@ -1220,7 +1371,7 @@ export interface Secret {
   scope: ResourceScope;
   scopeId: string;
   description?: string;
-  injectionMode: InjectionMode;
+  injectionMode?: InjectionMode;
   allowProgeny?: boolean;
   version: number;
   secretRef?: string;
@@ -1228,6 +1379,20 @@ export interface Secret {
   updated: string;
   createdBy?: string;
   updatedBy?: string;
+}
+
+/**
+ * Agent-scoped secret supplied at agent creation time (behind hub.agent_secrets).
+ * Mirrors hub.AgentSecretInput in pkg/hub/agent_create_secrets.go.
+ */
+export interface AgentSecretInput {
+  key: string;
+  value: string;
+  encoding?: 'raw' | 'base64';
+  type?: SecretType;
+  target?: string;
+  injectionMode?: InjectionMode;
+  description?: string;
 }
 
 /**
@@ -1293,6 +1458,7 @@ export interface PresentedTarget {
   type: string;
   displayName?: string;
   namespace?: string;
+  region?: string;
   gke?: boolean;
   priorityClassName?: string;
   sharedDirStorageClass?: string;
@@ -1413,6 +1579,10 @@ export interface RuntimeBroker {
    */
   versionStatus?: 'match' | 'mismatch' | 'unknown';
   autoProvide: boolean;
+  /** Whether a hub administrator explicitly registered or approved this broker as admin-managed (ptone/scion#7829). */
+  adminManaged?: boolean;
+  /** Whether this broker is eligible for placement and attachment under broker_policy.admin_managed_only (true when the policy is off). */
+  policyEligible?: boolean;
   endpoint?: string;
   labels?: Record<string, string>;
   createdBy?: string;
@@ -1604,6 +1774,8 @@ export interface Message {
   recipient: string;
   recipientId: string;
   msg: string;
+  /** True when `msg` is a server-truncated preview (e.g. `/interagent` list mode). */
+  msgTruncated?: boolean;
   type: string;
   urgent?: boolean;
   broadcasted?: boolean;
@@ -1644,6 +1816,178 @@ export interface Message {
   authorizingUserId?: string;
   /** The delegation grant of a message sent with an agent delegated credential. */
   delegationGrantId?: string;
+  /**
+   * Decision prompt decisions (messageType "decision-prompt"). Present only while
+   * the web.decisions experiment is on: from the history side map
+   * messageDecisions or inline on the live chat.message event.
+   */
+  decisions?: DecisionView[];
+  /** The prompt's intro without the hub's markdown fallback. */
+  decisionIntro?: string;
+  /** "single" for one decision, "set" for 2 or more (one submit answers all). */
+  answerMode?: DecisionAnswerMode;
+  /** One-click answer carried by a "decision-response" message. */
+  decisionResponse?: DecisionResponseView;
+  /** Set submit carried by a "decision-response" message. */
+  decisionResponseSet?: DecisionResponseSetView;
+}
+
+// ---------------------------------------------------------------------------
+// Decisions (mirror of pkg/hub/decisions_view.go)
+// ---------------------------------------------------------------------------
+
+export type DecisionAnswerMode = 'single' | 'set';
+
+/** One option of a decision (pkg/messages Choice). */
+export interface ChoiceOption {
+  id: string;
+  label: string;
+  /** Inline markdown. */
+  description?: string;
+}
+
+/** Optional free-form Other option of a decision (pkg/messages OtherOption). */
+export interface OtherOption {
+  label: string;
+  /** Inline markdown. */
+  description?: string;
+  placeholder?: string;
+}
+
+/** The version that replaced a decision. */
+export interface DecisionReplacedBy {
+  rowId: string;
+  messageId: string;
+  version: number;
+  at: string;
+}
+
+/** When, why, and by which agent a decision was withdrawn (DecisionWithdrawn). */
+export interface DecisionWithdrawn {
+  at: string;
+  reason?: string;
+  byName: string;
+}
+
+/** When, why, and by which user a decision was dismissed (DecisionDismissed). */
+export interface DecisionDismissed {
+  at: string;
+  byUserId?: string;
+  byName: string;
+  reason?: string;
+  surface: string;
+  responseMessageId: string;
+}
+
+/** An answer as clients see it (AnswerView). */
+export interface AnswerView {
+  choiceId: string;
+  label: string;
+  otherText?: string;
+  answeredByUserId?: string;
+  answeredByName?: string;
+  answeredByEmail?: string;
+  /** "direct" or "agent_interpreted". */
+  provenance: string;
+  /** "answer", "confirm", "override", or "dismiss". */
+  outcome?: string;
+  dismissReason?: string;
+  interpretedByAgentId?: string;
+  sourceMessageId?: string;
+  surface: string;
+  responseMessageId: string;
+  batchId?: string;
+  matchedDefault?: boolean;
+  previousChoiceLabel?: string;
+  previousOtherText?: string;
+  at: string;
+}
+
+export type DecisionAnswerView = AnswerView;
+
+/** One version of a decision as clients see it (DecisionView). */
+export interface DecisionView {
+  rowId: string;
+  messageId: string;
+  key: string;
+  ref: string;
+  version: number;
+  /** "pending", "decided", "replaced", "withdrawn", or "dismissed". */
+  status: 'pending' | 'decided' | 'replaced' | 'withdrawn' | 'dismissed' | (string & {});
+  askerAgentId: string;
+  askerAgentName: string;
+  /** Markdown. */
+  question: string;
+  defaultChoiceId?: string;
+  choices: ChoiceOption[];
+  other?: OtherOption;
+  replacedBy?: DecisionReplacedBy;
+  withdrawn?: DecisionWithdrawn;
+  dismissed?: DecisionDismissed;
+  /** Hub-computed RFC3339 timestamp when this decision reaches the dismiss minimum age. */
+  dismissAvailableAt?: string;
+  /** The effective answer; absent while pending, withdrawn, or dismissed. */
+  decision?: AnswerView;
+}
+
+/** What a decision-response row of a one-click answer carries. */
+export interface DecisionResponseView {
+  rowId: string;
+  ref: string;
+  key: string;
+  version: number;
+  question: string;
+  choiceId: string;
+  label: string;
+  otherText?: string;
+  provenance: string;
+  /** "answer", "confirm", "override", or "dismiss". */
+  outcome?: string;
+  dismissReason?: string;
+  answeredByUserId?: string;
+  answeredByName?: string;
+  interpretedByAgentId?: string;
+  promptMessageId: string;
+  sourceMessageId?: string;
+  previousChoiceLabel?: string;
+  previousOtherText?: string;
+}
+
+/** One answer of a DecisionResponseSetView. */
+export interface DecisionResponseSetAnswer {
+  rowId: string;
+  ref: string;
+  key: string;
+  version: number;
+  question: string;
+  choiceId: string;
+  label: string;
+  otherText?: string;
+  provenance: string;
+  outcome: string;
+  dismissReason?: string;
+  matchedDefault: boolean;
+  answeredByUserId?: string;
+  answeredByName?: string;
+  interpretedByAgentId?: string;
+  sourceMessageId?: string;
+  promptMessageId?: string;
+  previousChoiceLabel?: string;
+  previousOtherText?: string;
+}
+
+/** What the decision-response row of a set submit carries, in position order. */
+export interface DecisionResponseSetView {
+  promptMessageId?: string;
+  batchId: string;
+  answers: DecisionResponseSetAnswer[];
+}
+
+/** Payload of the chat.decision.updated SSE event. */
+export interface DecisionUpdatedEvent {
+  decision: DecisionView;
+  messageId: string;
+  threadId: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -1665,6 +2009,18 @@ export interface Notification {
   dispatched: boolean;
   acknowledged: boolean;
   createdAt: string;
+  /** What produced the notification (for example "artifact_grant"); absent when not classified. */
+  kind?: string;
+  /** The kind of thing the notification is about (for example "artifact"); absent otherwise. */
+  resourceType?: string;
+  /** The id of the thing the notification is about; absent otherwise. */
+  resourceId?: string;
+  /**
+   * Text another principal wrote, kept apart from `message`: for an
+   * "artifact_review_summary" row, the start of the reviewer's summary note.
+   * Render it as plain text only; absent for other kinds.
+   */
+  excerpt?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -1704,7 +2060,22 @@ export interface Subscription {
  */
 export interface Capabilities {
   actions: string[];
+  /**
+   * Project self-leave (ptone/scion#7494): on a project's `_capabilities`
+   * only, and only while the hub's project-self-leave experiment is on.
+   * True when a leave would remove at least one of the caller's direct
+   * bindings. Absent means the action is not offered.
+   */
+  canLeave?: boolean;
+  /**
+   * Why a leave is blocked, when `canLeave` is false: a {@link LeaveBlockedReason}
+   * (an unknown value is treated as no reason).
+   */
+  leaveBlockedReason?: string;
 }
+
+/** Values of `leaveBlockedReason` on project and membership capabilities. */
+export type LeaveBlockedReason = 'last_owner' | 'group_derived';
 
 /**
  * Membership-specific capabilities returned in the project members API
@@ -1724,6 +2095,10 @@ export interface MembershipCapabilities {
    * Optional: absent means false.
    */
   canManageCustomRoles?: boolean;
+  /** Project self-leave; same meaning as on {@link Capabilities}. */
+  canLeave?: boolean;
+  /** Why a leave is blocked; same meaning as on {@link Capabilities}. */
+  leaveBlockedReason?: string;
 }
 
 /**
@@ -1758,6 +2133,8 @@ export interface ProjectMemberGroup {
   principalType: string;
   principalId: string;
   principalDisplayName?: string;
+  /** User account status ('active', 'invited', 'suspended') for user principals. */
+  principalStatus?: string;
   /** The built-in membership role name, or '' when the principal holds none. */
   builtInRoleName: string;
   /** Built-in binding first, then custom bindings by role name. */
@@ -1874,10 +2251,42 @@ export interface GCPServiceAccount {
    * not asked for, and from hubs that predate it.
    */
   assignStatus?: GCPServiceAccountAssignStatus;
+  /** Advisory messages attached by the Hub on create, mint, or verify. */
+  warnings?: string[];
+  /**
+   * On a mint response while hub.k8s_workload_identity_setup is on: the
+   * roles/iam.workloadIdentityUser grants the Hub made or skipped on the new
+   * account (pkg/api/workload_identity_binding.go).
+   */
+  workloadIdentityBindings?: WorkloadIdentityBinding[];
+}
+
+export type WorkloadIdentityBindingState = 'bound' | 'skipped' | 'failed';
+
+/**
+ * One entry of a GCP service account mint response's workloadIdentityBindings
+ * (mirrors api.WorkloadIdentityBinding).
+ */
+export interface WorkloadIdentityBinding {
+  pool?: string;
+  namespace?: string;
+  ksa?: string;
+  member?: string;
+  profiles?: string[];
+  /** One of WorkloadIdentityBindingState; a newer hub may send others. */
+  state: string;
+  reason?: string;
+  detail?: string;
+  manualStep?: string;
 }
 
 /** Mapping state of a GCP service account on one broker profile (mirrors hub GCPServiceAccountAssignStatus). */
-export type GCPServiceAccountAssignState = 'mapped' | 'not_mapped' | 'not_required' | 'unknown';
+export type GCPServiceAccountAssignState =
+  | 'mapped'
+  | 'creatable'
+  | 'not_mapped'
+  | 'not_required'
+  | 'unknown';
 
 export interface GCPServiceAccountAssignStatus {
   /** One of GCPServiceAccountAssignState; a newer hub may send others. */
@@ -1898,7 +2307,31 @@ export interface GCPServiceAccountAssignStatus {
  * 'not_mapped' need a complete, current report; otherwise the state is
  * 'unknown' with `unknownReason`. 'not_reported' means no report at all.
  */
-export type GCPSAMappingState = 'mapped' | 'not_mapped' | 'unknown' | 'not_reported';
+export type GCPSAMappingState = 'mapped' | 'creatable' | 'not_mapped' | 'unknown' | 'not_reported';
+
+export interface GCPServiceAccountProfileBinding {
+  state: string;
+  reason?: string;
+  pool?: string;
+  member?: string;
+  manualStep?: string;
+  stale?: boolean;
+  staleReason?: string;
+}
+
+export interface GCPServiceAccountBindingTarget {
+  pool?: string;
+  namespace?: string;
+  ksa?: string;
+  member?: string;
+  profiles?: string[];
+  state: string;
+  reason?: string;
+  manualStep?: string;
+  lastHeartbeat?: string;
+  stale?: boolean;
+  staleReason?: string;
+}
 
 /**
  * One Kubernetes broker profile's mapping for an account, from the status
@@ -1911,7 +2344,7 @@ export interface GCPServiceAccountProfileMapping {
   state: GCPSAMappingState;
   kubernetesServiceAccount?: string;
   namespace?: string;
-  /** 'mapped' (explicit mapping) or 'discovered' (annotation discovery). */
+  /** 'mapped' (explicit mapping), 'discovered' (annotation discovery), or 'created' (opt-in KSA creation). */
   source?: string;
   /** When the hub last stored or confirmed the profile's report. */
   reportedAt?: string;
@@ -1924,6 +2357,8 @@ export interface GCPServiceAccountProfileMapping {
    * 'ambiguous_mapping' (with `ambiguous` set).
    */
   unknownReason?: string;
+  /** Present when hub.k8s_workload_identity_setup is enabled on the hub. */
+  workloadIdentityBinding?: GCPServiceAccountProfileBinding;
 }
 
 /**
@@ -1939,13 +2374,17 @@ export interface GCPServiceAccountStatus {
     error?: string;
   };
   mappings: GCPServiceAccountProfileMapping[];
-  /** 'bound' | 'not_bound' | 'unknown'; only 'unknown' is produced today. */
-  workloadIdentityBinding: { state: string; reason?: string };
+  /** 'bound' | 'not_bound' | 'unknown'. */
+  workloadIdentityBinding: {
+    state: string;
+    reason?: string;
+    targets?: GCPServiceAccountBindingTarget[];
+  };
   /** kind is 'project', 'profile' (with profile set) or 'hub'. */
   defaultFor: Array<{ kind: string; profile?: string }>;
   /** Already limited to agents the caller may see; names may be truncated. */
   agents: { count: number; names: string[] };
-  /** code is 'not_verified', 'not_mapped' or 'none'. */
+  /** code is 'not_verified', 'not_mapped', 'not_bound' or 'none'. */
   nextStep: { code: string; brokerName?: string; profile?: string; message: string };
 }
 
@@ -1998,7 +2437,7 @@ export interface PolicyConditions {
 // Skills
 // ---------------------------------------------------------------------------
 
-export type SkillScope = 'core' | 'global' | 'project' | 'user';
+export type SkillScope = 'global' | 'project' | 'user';
 export type SkillVersionStatus = 'draft' | 'published' | 'deprecated' | 'archived';
 
 export interface Skill {
@@ -2208,4 +2647,110 @@ export interface ProjectSessionMetricsSummary {
   activeAgents: number;
   mostUsedTools: ToolUsageSummary[];
   mostUsedModels: ModelUsageSummary[];
+}
+
+/**
+ * Last terminal screen captured just before an agent was suspended (ptone/scion#8530).
+ * Response from GET /api/v1/agents/{id}/screen and
+ * GET /api/v1/projects/{projectId}/agents/{id}/screen.
+ */
+export interface AgentSuspendScreen {
+  agentId: string;
+  content: string;
+  capturedAt: string;
+  truncated: boolean;
+  phase: string;
+}
+
+/**
+ * Measurement status for Track 1 usage read responses (Tokenomics design §3.3).
+ */
+export type UsageMeasurementStatus =
+  | 'measured'
+  | 'partial'
+  | 'calls_only'
+  | 'unmeasured'
+  | 'legacy_client'
+  | 'stale';
+
+/**
+ * Per-bucket counts of events in the window where that bucket was NULL while
+ * other events reported known values (mixed known+unknown).
+ */
+export interface AgentUsageBucketUnknownEvents {
+  input?: number;
+  output?: number;
+  cache_read?: number;
+  cache_write?: number;
+  cache_write_1h?: number;
+  reasoning?: number;
+}
+
+/**
+ * Nullable canonical Track 1 token buckets (§3.1).
+ * null means unknown (never fabricated as 0).
+ */
+export interface AgentUsageTokens {
+  input: number | null;
+  output: number | null;
+  cache_read: number | null;
+  cache_write: number | null;
+  cache_write_1h: number | null;
+  reasoning: number | null;
+  summable_tokens: number | null;
+  unknown_events?: AgentUsageBucketUnknownEvents;
+}
+
+/**
+ * Per-model usage breakdown returned by GET /api/v1/agents/{id}/usage.
+ */
+export interface AgentUsageModelBreakdown {
+  model: string;
+  harness?: string;
+  usage_source?: string;
+  calls: number;
+  error_calls: number;
+  events: number;
+  null_token_events: number;
+  tokens: AgentUsageTokens;
+}
+
+/**
+ * Compact per-run attribution summary returned by GET /api/v1/agents/{id}/usage.
+ */
+export interface AgentUsageRunSummary {
+  run_id: string;
+  generation: number;
+  harness?: string;
+  harness_config?: string;
+  template?: string;
+  created_at: string;
+}
+
+/**
+ * Effective UTC query window for a usage read response.
+ */
+export interface AgentUsageWindow {
+  since: string;
+  until: string;
+}
+
+/**
+ * Track 1 operational token usage summary for a single agent.
+ * Response from GET /api/v1/agents/{id}/usage (behind tokenomics.usage_ledger).
+ */
+export interface AgentUsageResponse {
+  agent_id: string;
+  project_id: string;
+  window: AgentUsageWindow;
+  calls: number;
+  error_calls: number;
+  events: number;
+  null_token_events: number;
+  tokens: AgentUsageTokens;
+  by_model: AgentUsageModelBreakdown[];
+  runs?: AgentUsageRunSummary[];
+  measurement_status: UsageMeasurementStatus;
+  as_of: string;
+  last_receipt_at: string | null;
 }

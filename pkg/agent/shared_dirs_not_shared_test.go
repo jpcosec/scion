@@ -17,6 +17,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
@@ -26,10 +27,11 @@ import (
 )
 
 // TestSharedDirsNotSharedWarning: a runtime that cannot mount the shared
-// tree (Cloud Run) keeps node-local shared dirs on a shared backend, and
-// the start carries a user-visible warning (ptone/scion#5926); runtimes
-// that mount the tree, the local backend, the legacy split (refused
-// instead) and a project without shared dirs get none.
+// tree (cloudrun-sandbox) keeps node-local shared dirs on a shared backend,
+// and the start carries a user-visible warning (ptone/scion#5926); runtimes
+// that mount the tree (local-container, kubernetes, cloudrun), the local
+// backend, the legacy split (refused instead) and a project without shared
+// dirs get none.
 func TestSharedDirsNotSharedWarning(t *testing.T) {
 	nfs := projectfs.Layout{Backend: projectfs.BackendNFS}
 	local := projectfs.Layout{Backend: projectfs.BackendLocal}
@@ -42,7 +44,8 @@ func TestSharedDirsNotSharedWarning(t *testing.T) {
 		dirs    []api.SharedDir
 		want    bool
 	}{
-		{"cloudrun on nfs", nfs, false, "cloudrun", dirs, true},
+		{"cloudrun on nfs", nfs, false, "cloudrun", dirs, false},
+		{"cloudrun sandbox on nfs", nfs, false, "cloudrun-sandbox", dirs, true},
 		{"cloudrun sandbox on gke volume", projectfs.Layout{Backend: projectfs.BackendGKESharedVolume}, false, "cloudrun-sandbox", dirs, true},
 		{"docker on nfs", nfs, false, "docker", dirs, false},
 		{"kubernetes on nfs", nfs, false, "kubernetes", dirs, false},
@@ -82,4 +85,24 @@ func TestRetireSharedDirRecord(t *testing.T) {
 	require.NoError(t, os.WriteFile(rec, []byte(`{"backend":"nfs"}`), 0o600))
 	assert.Empty(t, retireSharedDirRecord(dir, nfs, dirs), "an agreeing record gives no warning")
 	assert.Empty(t, retireSharedDirRecord("", nfs, dirs))
+}
+
+// A retired record above the read cap, or a symlinked one, is not read (and
+// so gives no warning), even when its content would name another backend.
+func TestRetireSharedDirRecord_BoundedRead(t *testing.T) {
+	nfs := projectfs.Layout{Backend: projectfs.BackendNFS}
+	dirs := []api.SharedDir{{Name: "cache"}}
+	pinned := `{"backend":"nfs","dirs":{"cache":"local"}}`
+
+	dir := t.TempDir()
+	rec := filepath.Join(dir, legacySharedDirStorageRecordFile)
+	padded := pinned + strings.Repeat(" ", retiredSharedDirRecordMaxBytes)
+	require.NoError(t, os.WriteFile(rec, []byte(padded), 0o600))
+	assert.Empty(t, retireSharedDirRecord(dir, nfs, dirs), "an over-cap record is not read")
+
+	dir2 := t.TempDir()
+	target := filepath.Join(t.TempDir(), "elsewhere.json")
+	require.NoError(t, os.WriteFile(target, []byte(pinned), 0o600))
+	require.NoError(t, os.Symlink(target, filepath.Join(dir2, legacySharedDirStorageRecordFile)))
+	assert.Empty(t, retireSharedDirRecord(dir2, nfs, dirs), "a symlinked record is not followed")
 }

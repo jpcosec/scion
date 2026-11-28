@@ -89,7 +89,7 @@ var agentOperations = []OperationSpec{
 	{
 		ID:          "agent.lifecycle.control",
 		Domain:      "agent",
-		Description: "Start, stop, suspend or restart an agent",
+		Description: "Start, stop, suspend or restart an agent; suspending a never-suspend agent requires force=true from a human principal (agent principals are refused with 403 force_suspend_forbidden)",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/start", Method: "POST"},
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/stop", Method: "POST"},
@@ -107,9 +107,22 @@ var agentOperations = []OperationSpec{
 		Effects:          []SecurityEffect{EffectUpdateResource},
 		DelegationKind:   DelegationNone,
 		AuthorityEval:    AuthorityEvalNone,
-		DenialCodes:      []DenialCode{DenialForbidden},
-		TestRefs:         []TestRef{{Package: "pkg/hub", Function: "TestAgentSubRoute_CatalogDrift"}},
-		Bearer:           AdmitOn(BearerTargetAgentRecord, BearerBoundaryProject, BearerBoundaryHub),
+		// Forced manual suspend of a never-suspend agent emits agent.suspend.forced
+		// via emitMutationAudit after the broker stop and suspended status write.
+		AuditObligation: &AuditObligation{
+			EventType:              "agent.suspend.forced",
+			ContextFields:          []string{"actor_id", "agent_id"},
+			BeforeFields:           []string{"phase", "activity", "suspend_policy"},
+			AfterFields:            []string{"phase", "suspend_reason"},
+			Atomic:                 false,
+			NonAtomicJustification: "Forced suspend dispatches the container stop to the runtime broker before recording phase=suspended; the agent.suspend.forced audit record is emitted via emitMutationAudit immediately after the status write commits",
+		},
+		// forbidden: missing agent.lifecycle, or force=true from an agent principal
+		// (403 force_suspend_forbidden). conflict: suspending a never-suspend agent
+		// without force=true (409 agent_never_suspend).
+		DenialCodes: []DenialCode{DenialForbidden, DenialConflict},
+		TestRefs:    []TestRef{{Package: "pkg/hub", Function: "TestAgentSubRoute_CatalogDrift"}},
+		Bearer:      AdmitOn(BearerTargetAgentRecord, BearerBoundaryProject, BearerBoundaryHub),
 	},
 	{
 		ID:          "agent.lifecycle.restore",
@@ -146,6 +159,25 @@ var agentOperations = []OperationSpec{
 		ResourceResolver: "agent-from-url",
 		BasePermission:   "agent.attach",
 		Effects:          []SecurityEffect{EffectUpdateResource},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		DenialCodes:      []DenialCode{DenialForbidden},
+		TestRefs:         []TestRef{{Package: "pkg/hub", Function: "TestAgentSubRoute_CatalogDrift"}},
+		Bearer:           AdmitOn(BearerTargetAgentRecord, BearerBoundaryProject, BearerBoundaryHub),
+	},
+	{
+		ID:          "agent.screen.read",
+		Domain:      "agent",
+		Description: "Read the terminal screen saved before an agent's most recent suspend",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/screen", Method: "GET"},
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/projects/{projectId}/agents/{id}/screen", Method: "GET"},
+		},
+		Principals:       []PrincipalKind{PrincipalUser, PrincipalAgent},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT, CredentialAgentJWT},
+		ResourceResolver: "agent-from-url",
+		BasePermission:   "agent.attach",
+		Effects:          []SecurityEffect{EffectReadOne},
 		DelegationKind:   DelegationNone,
 		AuthorityEval:    AuthorityEvalNone,
 		DenialCodes:      []DenialCode{DenialForbidden},
@@ -211,7 +243,7 @@ var agentOperations = []OperationSpec{
 	{
 		ID:          "agent.lifecycle.reincarnate",
 		Domain:      "agent",
-		Description: "Reincarnate an agent",
+		Description: "Reincarnate an agent. Patch flags also require agent.update for user callers, and --image or --harness requires agent.attach for all callers",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/reincarnate", Method: "POST"},
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/projects/{projectId}/agents/{id}/reincarnate", Method: "POST"},
@@ -224,8 +256,12 @@ var agentOperations = []OperationSpec{
 		DelegationKind:   DelegationNone,
 		AuthorityEval:    AuthorityEvalNone,
 		DenialCodes:      []DenialCode{DenialForbidden},
-		TestRefs:         []TestRef{{Package: "pkg/hub", Function: "TestAgentSubRoute_CatalogDrift"}},
-		Bearer:           AdmitOn(BearerTargetAgentRecord, BearerBoundaryProject, BearerBoundaryHub),
+		TestRefs: []TestRef{
+			{Package: "pkg/hub", Function: "TestAgentSubRoute_CatalogDrift"},
+			{Package: "pkg/hub", Function: "TestReincarnateAgent_ImageEditRequiresAttach"},
+			{Package: "pkg/hub", Function: "TestReincarnateAgent_HarnessSwitchRequiresAttach"},
+		},
+		Bearer: AdmitOn(BearerTargetAgentRecord, BearerBoundaryProject, BearerBoundaryHub),
 	},
 
 	// =====================================================================
@@ -260,13 +296,13 @@ var agentOperations = []OperationSpec{
 	{
 		ID:          "agent.list",
 		Domain:      "agent",
-		Description: "List agents within the caller's authorized project scope. A user access token needs agent:list on either boundary: a project token lists only its boundary project's agents. The project form lists one project's agents and decides agent.list on that project",
+		Description: "List agents within the caller's authorized project scope. A user access token needs agent:list on either boundary: a project token lists only its boundary project's agents. The project form lists one project's agents and decides agent.list on that project. An agent delegated credential is admitted on the hub and project forms: its scope is the authorizing user's list scope within the grant boundary (on the project form, within that one project), and each item is also decided for agent.read",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents", Method: "GET"},
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/projects/{id}/agents", Method: "GET"},
 		},
-		Principals:       []PrincipalKind{PrincipalUser, PrincipalAgent},
-		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT, CredentialAgentJWT},
+		Principals:       []PrincipalKind{PrincipalUser, PrincipalAgent, PrincipalAgentDelegated},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT, CredentialAgentJWT, CredentialDelegatedAgent},
 		ResourceResolver: "list-scope-resolver",
 		BasePermission:   "agent.list",
 		Effects:          []SecurityEffect{EffectListScoped},
@@ -278,7 +314,7 @@ var agentOperations = []OperationSpec{
 			{ID: "no-broad-query-on-none", Description: "ScopeSetNone produces empty list without issuing any resource query", Kind: InvariantSecurity, FailClosed: true},
 			{ID: "slug-not-oracle", Description: "Project slug lookup for agent list filter must not distinguish unauthorized from nonexistent", Kind: InvariantSecurity, FailClosed: true},
 		},
-		DenialCodes: []DenialCode{DenialForbidden, DenialCredentialInsufficient, DenialUserSuspended},
+		DenialCodes: []DenialCode{DenialForbidden, DenialCredentialInsufficient, DenialUserSuspended, "credential_not_admitted", "delegated_list_sort_unsupported"},
 		TestRefs: []TestRef{
 			{Package: "pkg/hub", Function: "TestRS2_AgentListScopePushed"},
 			{Package: "pkg/hub", Function: "TestRS2_AgentListMineSharedClassification"},
@@ -298,13 +334,16 @@ var agentOperations = []OperationSpec{
 			{Package: "pkg/hub", Function: "TestListCaveats_ProjectBoundaryRequiresListPermissionInCeiling"},
 			{Package: "pkg/hub", Function: "TestProjectAgentListToken_RequiresAgentListOnTheProject"},
 			{Package: "pkg/hub", Function: "TestListFilters_CannotEnlargeTokenResults"},
+			{Package: "pkg/hub", Function: "TestAgentDelegatedAgentList_ExplicitScopeAcrossProjects"},
+			{Package: "pkg/hub", Function: "TestAgentDelegatedAgentList_MixedItemsAndCounts"},
+			{Package: "pkg/hub", Function: "TestDelegatedProjectAgentList_ScopeAndBinding"},
 		},
 		Bearer: AdmitOn(BearerTargetListScope, BearerBoundaryProject, BearerBoundaryHub),
 	},
 	{
 		ID:          "agent.update",
 		Domain:      "agent",
-		Description: "Update agent configuration or metadata",
+		Description: "Update agent configuration or metadata. Changing config.env or config.image also requires agent.attach (writes agent.suspend_policy.set audit record only when suspendPolicy changes)",
 		EntryPoints: []EntryPoint{
 			// handleAgentByID (handlers_agents_core.go) dispatches the
 			// no-action, no-sub-resource case on r.Method: PATCH, not PUT.
@@ -313,20 +352,32 @@ var agentOperations = []OperationSpec{
 		},
 		Principals:  []PrincipalKind{PrincipalUser},
 		Credentials: []CredentialKind{CredentialSessionJWT, CredentialScopedUAT},
-		// applyAgentUpdate also applies, for every caller: the passthrough
-		// gate (authorizePassthroughIdentity) on a passthrough GCP identity,
-		// gcp_service_account.assign on an assigned service account
-		// (authorizeSAAssignment), and the stateVersion check.
+		// applyAgentUpdate also applies, for every caller: agent.attach on
+		// config.env and config.image writes (and on held-edit fold in
+		// planPendingFold), the passthrough gate (authorizePassthroughIdentity)
+		// on a passthrough GCP identity, gcp_service_account.assign on an
+		// assigned service account (authorizeSAAssignment), and the
+		// stateVersion check.
 		ResourceResolver: "agent-from-url",
 		BasePermission:   "agent.update",
 		Effects:          []SecurityEffect{EffectUpdateResource},
 		DelegationKind:   DelegationNone,
 		AuthorityEval:    AuthorityEvalNone,
-		DenialCodes:      []DenialCode{DenialForbidden, DenialConflict},
+		// Written atomically in the PATCH transaction only when suspendPolicy changes.
+		AuditObligation: &AuditObligation{
+			EventType:     "agent.suspend_policy.set",
+			ContextFields: []string{"actor_id"},
+			BeforeFields:  []string{"suspend_policy"},
+			AfterFields:   []string{"suspend_policy"},
+			Atomic:        true,
+		},
+		DenialCodes: []DenialCode{DenialForbidden, DenialConflict},
 		TestRefs: []TestRef{
 			{Package: "pkg/hub/authzop", Function: "TestCatalogValidation"},
 			{Package: "pkg/hub", Function: "TestAgentUpdateToken_PassthroughGateStillApplies"},
 			{Package: "pkg/hub", Function: "TestAgentUpdateToken_ServiceAccountAssignRequiresAssignSelector"},
+			{Package: "pkg/hub", Function: "TestPatchAgent_ImageEditRequiresAttach"},
+			{Package: "pkg/hub", Function: "TestPendingReauth_ImageEditRequiresAttach"},
 		},
 		Bearer: AdmitOn(BearerTargetAgentRecord, BearerBoundaryProject, BearerBoundaryHub),
 	},
@@ -510,7 +561,7 @@ var agentOperations = []OperationSpec{
 	{
 		ID:          "agent.action.message",
 		Domain:      "agent",
-		Description: "Send a message to an agent through its message action",
+		Description: "Send a message to an agent through its message action. A user's post into a thread by thread key also needs the post action of chat-thread-access on the agent's project (project:read, then project.chat_post; 403 chat_post_denied with reason read_only), decided before any wake or row",
 		EntryPoints: []EntryPoint{
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/message", Method: "POST"},
 			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/projects/{projectId}/agents/{id}/message", Method: "POST"},
@@ -782,18 +833,83 @@ var agentOperations = []OperationSpec{
 		Bearer: NonUser(),
 	},
 	{
-		ID:          "agent.secrets.access",
+		ID:          "agent.usage.read",
 		Domain:      "agent",
-		Description: "List, read and write the secrets available to the calling agent: its project's and its creating user's",
+		Description: "Read an agent's Track 1 token usage summary and meter health (behind tokenomics.usage_ledger)",
 		EntryPoints: []EntryPoint{
-			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/secrets", Method: "GET"},
-			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/secrets/{key}", Method: "GET", Response: ResponseCredential},
-			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/secrets/{key}", Method: "PUT"},
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/usage", Method: "GET"},
+		},
+		Principals:       []PrincipalKind{PrincipalUser, PrincipalAgent},
+		Credentials:      []CredentialKind{CredentialSessionJWT, CredentialScopedUAT, CredentialAgentJWT},
+		ResourceResolver: "agent-from-url",
+		BasePermission:   "agent.read",
+		Effects:          []SecurityEffect{EffectReadOne},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		DenialCodes:      []DenialCode{DenialForbidden},
+		TestRefs:         []TestRef{{Package: "pkg/hub", Function: "TestBearerDispositionMatrix_CatalogEntryPoints"}},
+		Bearer:           AdmitOn(BearerTargetAgentRecord, BearerBoundaryProject, BearerBoundaryHub),
+	},
+	{
+		ID:          "agent.usage.ingest",
+		Domain:      "agent",
+		Description: "Ingest canonical Track 1 usage events and meter health heartbeats for the calling agent (behind tokenomics.usage_ledger)",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/usage/events", Method: "POST"},
 		},
 		Principals:       []PrincipalKind{PrincipalAgent},
 		Credentials:      []CredentialKind{CredentialAgentJWT},
 		ResourceResolver: "agent-self",
-		Effects:          []SecurityEffect{EffectReadSecret, EffectUpdateResource},
+		Effects:          []SecurityEffect{EffectUpdateResource},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		DenialCodes:      []DenialCode{DenialForbidden},
+		TestRefs:         []TestRef{{Package: "pkg/hub", Function: "TestBearerDisposition_EveryRoutePatternCovered"}},
+		Exemptions: []Exemption{{
+			Kind:   ExemptionInternalOnly,
+			Reason: "The agent authenticates with its own agent JWT for its own usage ledger; no user permission applies",
+			Scope:  "agent self access",
+			Waives: []WaivedObligation{WaiveBasePermission},
+		}},
+		Bearer: NonUser(),
+	},
+	{
+		ID:          "agent.usage.capabilities",
+		Domain:      "agent",
+		Description: "Probe Hub Track 1 usage ingest capabilities for the calling agent (behind tokenomics.usage_ledger)",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/usage/capabilities", Method: "GET"},
+		},
+		Principals:       []PrincipalKind{PrincipalAgent},
+		Credentials:      []CredentialKind{CredentialAgentJWT},
+		ResourceResolver: "agent-self",
+		Effects:          []SecurityEffect{EffectReadOne},
+		DelegationKind:   DelegationNone,
+		AuthorityEval:    AuthorityEvalNone,
+		DenialCodes:      []DenialCode{DenialForbidden},
+		TestRefs:         []TestRef{{Package: "pkg/hub", Function: "TestBearerDisposition_EveryRoutePatternCovered"}},
+		Exemptions: []Exemption{{
+			Kind:   ExemptionInternalOnly,
+			Reason: "The agent authenticates with its own agent JWT for its own usage capability probe; no user permission applies",
+			Scope:  "agent self access",
+			Waives: []WaivedObligation{WaiveBasePermission},
+		}},
+		Bearer: NonUser(),
+	},
+	{
+		ID:          "agent.secrets.access",
+		Domain:      "agent",
+		Description: "List, read, write and delete the secrets available to the calling agent: its own agent-scoped secrets, its project's and its creating user's. A user-scope write is held as a pending secret for the owner's approval (secret.user.pending.*)",
+		EntryPoints: []EntryPoint{
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/secrets", Method: "GET"},
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/secrets/{key}", Method: "GET", Response: ResponseCredential},
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/secrets/{key}", Method: "PUT"},
+			{Kind: EntryPointHTTPRoute, Pattern: "/api/v1/agents/{id}/secrets/{key}", Method: "DELETE"},
+		},
+		Principals:       []PrincipalKind{PrincipalAgent},
+		Credentials:      []CredentialKind{CredentialAgentJWT},
+		ResourceResolver: "agent-self",
+		Effects:          []SecurityEffect{EffectReadSecret, EffectUpdateResource, EffectDeleteResource},
 		DelegationKind:   DelegationNone,
 		AuthorityEval:    AuthorityEvalNone,
 		AuditObligation: &AuditObligation{

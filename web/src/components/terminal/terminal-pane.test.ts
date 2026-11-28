@@ -1,8 +1,11 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { ScionTerminalPane } from './terminal-pane.js';
 import { TerminalSessionRegistry } from '../../client/terminal-sessions.js';
 import { requestUrl } from '../../client/__fixtures__/request-url.js';
 import { getPublicSettings, invalidatePublicSettings } from '../../client/server-feature-flags.js';
+import { TERMINAL_PANE_DIALOG_OPEN_EVENT } from '../../client/terminal-workspace-events.js';
+import { crumbTuples } from '../../test-utils/crumbs.js';
+import type { ScionBreadcrumb } from '../shared/breadcrumb.js';
 
 /**
  * The automatic reconnect after a 4503 close waits a full-jitter delay;
@@ -13,8 +16,14 @@ const zeroJitter = { random: () => 0 };
 const showToast = vi.fn();
 vi.mock('../../utils/toast.js', () => ({ showToast }));
 
+type MockTerminal = Record<'dispose' | 'reset' | 'focus' | 'blur', ReturnType<typeof vi.fn>> & {
+  element: HTMLElement | undefined;
+  input: Mock<(data: string) => void>;
+  modes: { applicationCursorKeysMode: boolean; mouseTrackingMode: string };
+  textarea: HTMLTextAreaElement | undefined;
+};
 const terminal = vi.hoisted(() => ({
-  instances: [] as Array<Record<'dispose' | 'reset' | 'focus' | 'blur', ReturnType<typeof vi.fn>>>,
+  instances: [] as MockTerminal[],
   /** When set, fit() resizes the latest terminal to this measured size. */
   fitSize: null as { cols: number; rows: number } | null,
 }));
@@ -30,8 +39,21 @@ vi.mock('@xterm/xterm', () => ({
     refresh = vi.fn();
     parser = { registerOscHandler: vi.fn() };
     loadAddon = vi.fn();
-    open = vi.fn();
-    onData = vi.fn();
+    element: HTMLElement | undefined;
+    modes = { applicationCursorKeysMode: false, mouseTrackingMode: 'none' };
+    textarea: HTMLTextAreaElement | undefined = undefined;
+    open = vi.fn((parent: HTMLElement): void => {
+      this.element = document.createElement('div');
+      parent.append(this.element);
+    });
+    dataHandlers: Array<(data: string) => void> = [];
+    onData = vi.fn((handler: (data: string) => void) => {
+      this.dataHandlers.push(handler);
+    });
+    // Like xterm's input(): fires onData as typed input would.
+    input = vi.fn((data: string) => {
+      for (const handler of this.dataHandlers) handler(data);
+    });
     onBinary = vi.fn();
     attachCustomKeyEventHandler = vi.fn();
     constructor() {
@@ -958,7 +980,7 @@ describe('theme', () => {
     pane.terminal = realTerminal;
     delete (page as unknown as { session?: unknown }).session;
 
-    // The 8 chrome buttons across the three branches (the inactive window
+    // The 9 chrome buttons across the three branches (the inactive window
     // toggle has no class, so it is labelled by its parent).
     expect([...seen].sort()).toEqual([
       'active',
@@ -966,6 +988,7 @@ describe('theme', () => {
       'error-state > button',
       'metadata-retry',
       'pane-action-btn',
+      'pane-action-btn toolbar-overflow-btn',
       'port-dropdown-trigger',
       'reconnect-btn',
       'toggle-group > button',
@@ -1181,6 +1204,110 @@ describe('Capture Auth scope dialog (design ptone/scion#2291 §7)', () => {
     const conflicts = (page as unknown as { captureAuthConflicts: string[] | null })
       .captureAuthConflicts;
     expect(conflicts).toBeNull();
+  });
+
+  // ptone/scion#8121: when container-script harnesses are disallowed, fallback
+  // capture_auth.py is not staged (ptone/scion#622). Running python3 directly
+  // on a missing script path exits 2 (colliding with _CA_EXIT_NO_CREDS = 2),
+  // so /exec prechecks file existence and exits 127 when the script is absent.
+  it('missing capture_auth.py (exit 127): prechecks script existence and shows unavailable toast instead of no-credentials or generic failure', async () => {
+    await makeCaptureEligible();
+    let execBody: { command: string[] } | null = null;
+    fetcher.mockImplementation((url, init) => {
+      const path = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+      if (path.includes('/api/v1/settings/public')) {
+        return Promise.resolve(json({ agentSecretsUserScopeOnly: false }));
+      }
+      if (path.includes('/exec')) {
+        execBody = JSON.parse(init!.body as string) as { command: string[] };
+        return Promise.resolve(json({ output: '', exitCode: 127 }));
+      }
+      return Promise.resolve(json(noAuthAgent));
+    });
+
+    await openDialog();
+    clickCapture();
+
+    await vi.waitFor(() => expect(showToast).toHaveBeenCalled());
+    expect(execBody).not.toBeNull();
+    expect(execBody!.command.slice(0, 2)).toEqual(['python3', '-c']);
+    expect(execBody!.command[2]).toContain('/home/scion/.scion/harness/capture_auth.py');
+    expect(execBody!.command[2]).toContain('os.path.isfile');
+    expect(execBody!.command[2]).toContain('127');
+    expect(execBody!.command.slice(3)).toEqual(['--scope', 'project']);
+
+    expect(showToast).toHaveBeenCalledWith(
+      'Capture Auth is unavailable for this agent: no capture script is installed (container-script harnesses may be disabled on its broker).',
+      'warning'
+    );
+    expect(showToast.mock.calls[0][0]).not.toContain('No credentials found yet');
+    expect(showToast.mock.calls[0][0]).not.toContain('Capture failed');
+    const conflicts = (page as unknown as { captureAuthConflicts: string[] | null })
+      .captureAuthConflicts;
+    expect(conflicts).toBeNull();
+  });
+
+  it('exit 0: shows success toast when credentials are captured', async () => {
+    await makeCaptureEligible();
+    fetcher.mockImplementation((url) => {
+      const path = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+      if (path.includes('/api/v1/settings/public')) {
+        return Promise.resolve(json({ agentSecretsUserScopeOnly: false }));
+      }
+      if (path.includes('/exec')) {
+        return Promise.resolve(json({ output: '', exitCode: 0 }));
+      }
+      return Promise.resolve(json(noAuthAgent));
+    });
+
+    await openDialog();
+    clickCapture();
+    await vi.waitFor(() =>
+      expect(showToast).toHaveBeenCalledWith('Credentials captured successfully.', 'success')
+    );
+  });
+
+  it('exit 2: shows no-credentials toast when capture_auth.py finds no credentials', async () => {
+    await makeCaptureEligible();
+    fetcher.mockImplementation((url) => {
+      const path = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+      if (path.includes('/api/v1/settings/public')) {
+        return Promise.resolve(json({ agentSecretsUserScopeOnly: false }));
+      }
+      if (path.includes('/exec')) {
+        return Promise.resolve(
+          json({ output: 'capture-auth: no credentials found to capture', exitCode: 2 })
+        );
+      }
+      return Promise.resolve(json(noAuthAgent));
+    });
+
+    await openDialog();
+    clickCapture();
+    await vi.waitFor(() =>
+      expect(showToast).toHaveBeenCalledWith(
+        'No credentials found yet. Authenticate first, then try again.',
+        'neutral'
+      )
+    );
+  });
+
+  it('other non-zero exit codes: shows generic capture failed toast', async () => {
+    await makeCaptureEligible();
+    fetcher.mockImplementation((url) => {
+      const path = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+      if (path.includes('/api/v1/settings/public')) {
+        return Promise.resolve(json({ agentSecretsUserScopeOnly: false }));
+      }
+      if (path.includes('/exec')) {
+        return Promise.resolve(json({ output: 'unexpected error', exitCode: 1 }));
+      }
+      return Promise.resolve(json(noAuthAgent));
+    });
+
+    await openDialog();
+    clickCapture();
+    await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith('Capture failed (exit 1).'));
   });
 
   // ptone/scion#5311 keeps §7's fresh read: the dialog bypasses the shared
@@ -1399,6 +1526,94 @@ describe('Capture Auth scope dialog (design ptone/scion#2291 §7)', () => {
     expect(radio('project')?.hasAttribute('disabled')).toBe(true); // restricted
     expect(radio('user')?.hasAttribute('disabled')).toBe(false);
   });
+
+  // ptone/scion#2612: both dialogs render already open and fire no sl-show,
+  // so the pane announces each one for the workspace's palette to close.
+  describe('pane dialog open event', () => {
+    /** Records each event that reaches the document, with whether `dialog` was rendered by then. */
+    function recordDialogOpens(dialog: () => HTMLElement | null): {
+      events: Event[];
+      rendered: boolean[];
+      stop: () => void;
+    } {
+      const events: Event[] = [];
+      const rendered: boolean[] = [];
+      const listener = (e: Event): void => {
+        events.push(e);
+        rendered.push(dialog() !== null);
+      };
+      document.addEventListener(TERMINAL_PANE_DIALOG_OPEN_EVENT, listener);
+      return {
+        events,
+        rendered,
+        stop: () => document.removeEventListener(TERMINAL_PANE_DIALOG_OPEN_EVENT, listener),
+      };
+    }
+
+    function conflictDialog(): HTMLElement | null {
+      return (
+        page.shadowRoot?.querySelector<HTMLElement>('sl-dialog[label*="already exist"]') ?? null
+      );
+    }
+
+    it('the scope dialog dispatches one bubbling, composed event per open, after it renders', async () => {
+      await makeCaptureEligible();
+      fetcher.mockImplementation((url) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+        if (path.includes('/api/v1/settings/public')) {
+          return Promise.resolve(json({ agentSecretsUserScopeOnly: false }));
+        }
+        return Promise.resolve(json(noAuthAgent));
+      });
+      const record = recordDialogOpens(scopeDialog);
+      try {
+        await openDialog();
+        // Re-renders of the open dialog announce nothing new.
+        (page as unknown as { captureAuthSelectedScope: string }).captureAuthSelectedScope = 'user';
+        await page.updateComplete;
+        expect(record.events).toHaveLength(1);
+        expect(record.events[0].target).toBe(page);
+        expect(record.events[0].bubbles).toBe(true);
+        expect(record.events[0].composed).toBe(true);
+        expect(record.rendered).toEqual([true]);
+
+        (page as unknown as { captureAuthScopeDialogOpen: boolean }).captureAuthScopeDialogOpen =
+          false;
+        await page.updateComplete;
+        expect(record.events).toHaveLength(1);
+        await openDialog();
+        expect(record.events).toHaveLength(2);
+      } finally {
+        record.stop();
+      }
+    });
+
+    it('the secret-conflict dialog dispatches the event when the capture response opens it', async () => {
+      await makeCaptureEligible();
+      fetcher.mockImplementation((url) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+        if (path.includes('/api/v1/settings/public')) {
+          return Promise.resolve(json({ agentSecretsUserScopeOnly: false }));
+        }
+        if (path.includes('/exec')) {
+          return Promise.resolve(json({ output: 'secret "API_KEY" already exists', exitCode: 1 }));
+        }
+        return Promise.resolve(json(noAuthAgent));
+      });
+      await openDialog();
+      const record = recordDialogOpens(conflictDialog);
+      try {
+        clickCapture();
+        await vi.waitFor(() => expect(conflictDialog()).not.toBeNull());
+        await page.updateComplete;
+
+        expect(record.events).toHaveLength(1);
+        expect(record.rendered).toEqual([true]);
+      } finally {
+        record.stop();
+      }
+    });
+  });
 });
 
 describe('focusTerminal()', () => {
@@ -1485,8 +1700,10 @@ describe('compact pane header (ptone/scion#4324)', () => {
     return href;
   }
 
-  it('shows a folder icon and a robot emoji, labelled, with tooltips and the same destinations', async () => {
+  it('shows folder and cpu icons, labelled, with tooltips and the same destinations', async () => {
     await withProject(true);
+
+    expect(toolbar().querySelector('scion-breadcrumb')).toBeNull();
 
     const project = backLink('Back to Project')!;
     expect(project.classList.contains('compact')).toBe(true);
@@ -1499,8 +1716,9 @@ describe('compact pane header (ptone/scion#4324)', () => {
     const agent = backLink('Back to Agent')!;
     expect(agent.classList.contains('compact')).toBe(true);
     expect(agent.getAttribute('href')).toBe(`/agents/${agentId}`);
-    expect(agent.textContent!.trim()).toBe('\u{1F916}');
+    expect(agent.querySelector('sl-icon')!.getAttribute('name')).toBe('cpu');
     expect(agent.querySelector('[aria-hidden="true"]')).not.toBeNull();
+    expect(agent.textContent!.trim()).toBe('');
     expect(agent.closest('sl-tooltip')!.getAttribute('content')).toBe('Back to Agent');
     expect(clickedHref(agent)).toBe(`/agents/${agentId}`);
 
@@ -1508,16 +1726,122 @@ describe('compact pane header (ptone/scion#4324)', () => {
     expect(toolbar().textContent).not.toContain('Back to Agent');
   });
 
-  it('keeps the full text labels when there is room', async () => {
+  it('renders a two-link breadcrumb with no current crumb in full mode (#9025)', async () => {
     await withProject(false);
 
+    expect(toolbar().querySelector('a.back-link')).toBeNull();
+    const crumbEl = toolbar().querySelector<ScionBreadcrumb>('scion-breadcrumb.toolbar-crumbs')!;
+    expect(crumbEl).not.toBeNull();
+    await crumbEl.updateComplete;
+
+    expect(crumbTuples(toolbar())).toEqual([
+      ['proj-1', '/projects/proj-1'],
+      ['test', `/agents/${agentId}`],
+    ]);
+    expect(crumbEl.crumbs.every((c) => c.truncate)).toBe(true);
+    expect(crumbEl.shadowRoot!.querySelector('[aria-current]')).toBeNull();
+
+    const anchors = [...crumbEl.shadowRoot!.querySelectorAll<HTMLAnchorElement>('a')];
+    expect(anchors).toHaveLength(2);
+    expect(clickedHref(anchors[0])).toBe('/projects/proj-1');
+    expect(clickedHref(anchors[1])).toBe(`/agents/${agentId}`);
+  });
+
+  it('omits the project crumb in full mode when the agent has no project', async () => {
+    await mountConnected();
+    page.compactHeader = false;
+    page.requestUpdate();
+    await page.updateComplete;
+
+    expect(crumbTuples(toolbar())).toEqual([['test', `/agents/${agentId}`]]);
+  });
+
+  it('omits navigation links when mounted before open() binds an agentId', async () => {
+    const unbound = document.createElement('scion-terminal-pane');
+    document.body.append(unbound);
+    try {
+      await unbound.updateComplete;
+      const bar = unbound.shadowRoot!.querySelector<HTMLElement>('.toolbar')!;
+      expect(bar.querySelector('scion-breadcrumb')).toBeNull();
+      expect(bar.querySelector('a.back-link')).toBeNull();
+
+      unbound.compactHeader = true;
+      unbound.requestUpdate();
+      await unbound.updateComplete;
+      expect(bar.querySelector('scion-breadcrumb')).toBeNull();
+      expect(bar.querySelector('a.back-link')).toBeNull();
+    } finally {
+      unbound.dispose();
+      unbound.remove();
+    }
+  });
+
+  it('URL-encodes projectId in full-mode breadcrumb and compact icon links (#9025)', async () => {
+    await mountConnected();
+    (page as unknown as { projectId: string }).projectId = 'proj/a b?x';
+    page.compactHeader = false;
+    page.requestUpdate();
+    await page.updateComplete;
+
+    expect(crumbTuples(toolbar())).toEqual([
+      ['proj/a b?x', '/projects/proj%2Fa%20b%3Fx'],
+      ['test', `/agents/${agentId}`],
+    ]);
+
+    page.compactHeader = true;
+    page.requestUpdate();
+    await page.updateComplete;
+
     const project = backLink('Back to Project')!;
-    expect(project.classList.contains('compact')).toBe(false);
-    expect(project.textContent!.trim()).toBe('← Back to Project');
-    expect(project.getAttribute('href')).toBe('/projects/proj-1');
-    const agent = backLink('Back to Agent')!;
-    expect(agent.textContent!.trim()).toBe('← Back to Agent');
-    expect(toolbar().querySelector('sl-tooltip > a.back-link')).toBeNull();
+    expect(project.getAttribute('href')).toBe('/projects/proj%2Fa%20b%3Fx');
+  });
+
+  it('shows project display name or slug in full breadcrumb and compact tooltip (#8731, #9025)', async () => {
+    await withProject(false);
+    (page as unknown as { agent: { project?: string; projectSlug?: string } }).agent = {
+      project: 'Billing Service',
+      projectSlug: 'billing-service',
+    };
+    page.requestUpdate();
+    await page.updateComplete;
+
+    expect(crumbTuples(toolbar())).toEqual([
+      ['Billing Service', '/projects/proj-1'],
+      ['test', `/agents/${agentId}`],
+    ]);
+
+    // Falls back to slug when display name is blank.
+    (page as unknown as { agent: { project?: string; projectSlug?: string } }).agent = {
+      project: '   ',
+      projectSlug: 'billing-service',
+    };
+    page.requestUpdate();
+    await page.updateComplete;
+    expect(crumbTuples(toolbar())).toEqual([
+      ['billing-service', '/projects/proj-1'],
+      ['test', `/agents/${agentId}`],
+    ]);
+
+    // Compact mode uses project name in tooltip and aria-label.
+    page.compactHeader = true;
+    page.requestUpdate();
+    await page.updateComplete;
+    const compactLink = toolbar().querySelector<HTMLAnchorElement>('a.back-link.compact')!;
+    expect(compactLink.getAttribute('aria-label')).toBe('Back to billing-service');
+    expect(compactLink.closest('sl-tooltip')!.getAttribute('content')).toBe(
+      'Back to billing-service'
+    );
+  });
+
+  it('overrides breadcrumb host margins and sizing for toolbar layout', () => {
+    const styles = (
+      customElements.get('scion-terminal-pane') as unknown as {
+        styles: { cssText: string };
+      }
+    ).styles.cssText.replace(/\s+/g, ' ');
+    expect(styles).toMatch(
+      /scion-breadcrumb\.toolbar-crumbs \{[^}]*width: auto;[^}]*margin-bottom: 0;[^}]*flex-shrink: 1;[^}]*min-width: 0;[^}]*container-type: normal;/
+    );
   });
 
   it('keeps the agent name readable and the header buttons full size', async () => {
@@ -1545,5 +1869,1379 @@ describe('compact pane header (ptone/scion#4324)', () => {
     expect(bar.querySelector('.toggle-group')).not.toBeNull();
     expect(bar.querySelectorAll('a.back-link.compact')).toHaveLength(2);
     expect(bar.querySelector('.pane-action-btn')).not.toBeNull();
+  });
+
+  it('defines narrow-container toolbar rules and renders overflow menu items (ptone/scion#9406)', async () => {
+    await withProject(true);
+    const styles = (
+      customElements.get('scion-terminal-pane') as unknown as {
+        styles: { cssText: string };
+      }
+    ).styles.cssText.replace(/\s+/g, ' ');
+    expect(styles).toContain('container-type: inline-size;');
+    expect(styles).toContain('container-name: terminal-toolbar;');
+    expect(styles).toContain('@container terminal-toolbar (max-width: 520px)');
+    expect(styles).toContain('@container terminal-toolbar (max-width: 360px)');
+
+    // Populate secondary actions so all overflow entries render.
+    const internal = page as unknown as {
+      userId: string;
+      exposedPorts: Array<{ port: number; label?: string }>;
+      agent: Record<string, unknown>;
+      agentPhase: string;
+      connected: boolean;
+      idle: boolean;
+    };
+    internal.userId = 'user-1';
+    internal.exposedPorts = [{ port: 3000, label: 'Preview' }];
+    internal.agent = {
+      id: agentId,
+      name: 'test',
+      phase: 'running',
+      harnessAuth: 'none',
+      resolvedHarness: 'claude',
+    };
+    internal.agentPhase = 'running';
+    page.requestUpdate();
+    await page.updateComplete;
+
+    const bar = toolbar();
+    const overflow = bar.querySelector('sl-dropdown.toolbar-overflow')!;
+    expect(overflow).not.toBeNull();
+    expect(overflow.hasAttribute('hoist')).toBe(true);
+    const trigger = overflow.querySelector<HTMLButtonElement>('button.toolbar-overflow-btn')!;
+    expect(trigger.getAttribute('aria-label')).toBe('More actions');
+
+    const label = overflow.querySelector('sl-menu-label.toolbar-overflow-agent-label')!;
+    expect(label.textContent?.trim()).toContain('test');
+
+    const values = [...overflow.querySelectorAll('sl-menu-item')].map((el) =>
+      el.getAttribute('value')
+    );
+    expect(values).toContain('graph');
+    expect(values).toContain('port:3000');
+    expect(values).toContain('capture-auth');
+
+    // Status indicator keeps accessible label when text is hidden in narrow containers.
+    const indicator = bar.querySelector<HTMLElement>('.status-indicator')!;
+    expect(indicator.getAttribute('aria-label')).toBe('Connected');
+    expect(indicator.querySelector('.status-label')?.textContent).toBe('Connected');
+
+    // Opening a port from the overflow menu uses window.open with the proxy URL.
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    try {
+      const menu = overflow.querySelector('sl-menu')!;
+      menu.dispatchEvent(
+        new CustomEvent('sl-select', { detail: { item: { value: 'port:3000' } } })
+      );
+      expect(openSpy).toHaveBeenCalledWith(
+        `/api/v1/agents/${agentId}/ports/3000/proxy/`,
+        '_blank',
+        'noopener'
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+});
+
+describe('clipboard guard (ptone/scion#7555)', () => {
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+
+  function setClipboard(value: unknown): void {
+    Object.defineProperty(navigator, 'clipboard', { value, configurable: true });
+  }
+
+  afterEach(() => {
+    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    else delete (navigator as unknown as Record<string, unknown>).clipboard;
+    showToast.mockClear();
+  });
+
+  /** Mounts a focused, connected pane whose terminal has `selection` selected. */
+  async function mountWithSelection(selection: string): Promise<{
+    keyHandler: (e: KeyboardEvent) => boolean;
+    osc52: (data: string) => boolean;
+  }> {
+    await mountConnected();
+    const xt = terminal.instances[0] as unknown as {
+      attachCustomKeyEventHandler: ReturnType<typeof vi.fn>;
+      parser: { registerOscHandler: ReturnType<typeof vi.fn> };
+      hasSelection: () => boolean;
+      getSelection: () => string;
+    };
+    xt.hasSelection = (): boolean => selection.length > 0;
+    xt.getSelection = (): string => selection;
+    (page as unknown as { _focused: boolean })._focused = true;
+    showToast.mockClear();
+    const keyHandler = xt.attachCustomKeyEventHandler.mock.calls[0][0] as (
+      e: KeyboardEvent
+    ) => boolean;
+    const osc52 = xt.parser.registerOscHandler.mock.calls.find(
+      (c: unknown[]) => c[0] === 52
+    )![1] as (data: string) => boolean;
+    return { keyHandler, osc52 };
+  }
+
+  const key = (k: string, init: KeyboardEventInit = {}): KeyboardEvent =>
+    new KeyboardEvent('keydown', { key: k, ctrlKey: true, ...init });
+
+  it.each([
+    ['Ctrl+C', key('c')],
+    ['Ctrl+Shift+C', key('C', { shiftKey: true })],
+  ])('%s copies the selection and shows "Copied"', async (_name, event) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    setClipboard({ writeText });
+    const { keyHandler } = await mountWithSelection('selected text');
+    expect(keyHandler(event)).toBe(false);
+    await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith('Copied', 'success'));
+    expect(writeText).toHaveBeenCalledWith('selected text');
+  });
+
+  it.each([
+    ['Ctrl+C', key('c')],
+    ['Ctrl+Shift+C', key('C', { shiftKey: true })],
+  ])(
+    '%s shows "Could not copy", without throwing, when the clipboard is unavailable',
+    async (_name, event) => {
+      setClipboard(undefined);
+      const { keyHandler } = await mountWithSelection('selected text');
+      expect(() => keyHandler(event)).not.toThrow();
+      await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith('Could not copy', 'danger'));
+      expect(showToast).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each([
+    ['Ctrl+V', key('v')],
+    ['Ctrl+Shift+V', key('V', { shiftKey: true })],
+  ])('%s does not throw or toast when the clipboard is unavailable', async (_name, event) => {
+    setClipboard(undefined);
+    const { keyHandler } = await mountWithSelection('');
+    const socket = FakeSocket.instances[0];
+    socket.send.mockClear();
+    expect(() => keyHandler(event)).not.toThrow();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(showToast).not.toHaveBeenCalled();
+    expect(socket.send).not.toHaveBeenCalled();
+  });
+
+  it('OSC 52 program writes and reads do not throw or toast when the clipboard is unavailable', async () => {
+    setClipboard(undefined);
+    const { osc52 } = await mountWithSelection('');
+    expect(() => osc52(`c;${btoa('from the program')}`)).not.toThrow();
+    expect(() => osc52('c;?')).not.toThrow();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('OSC 52 program writes go to the clipboard without a toast', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    setClipboard({ writeText });
+    const { osc52 } = await mountWithSelection('');
+    osc52(`c;${btoa('from the program')}`);
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith('from the program'));
+    expect(showToast).not.toHaveBeenCalled();
+  });
+});
+
+describe('suspended agent resume in terminal pane (#8954)', () => {
+  function setupSuspendedAgent(overrides: Record<string, unknown> = {}) {
+    page.dispose();
+    page.remove();
+    FakeSocket.instances = [];
+    FakeEventSource.instances = [];
+    terminal.instances.length = 0;
+
+    const suspendedAgent = {
+      id: agentId,
+      name: 'test-agent',
+      phase: 'suspended',
+      suspendReason: 'user',
+      _capabilities: { actions: ['lifecycle', 'attach'] },
+      ...overrides,
+    };
+
+    fetcher.mockImplementation((url, init) => {
+      const href = requestUrl(url);
+      if (href.endsWith(`/api/v1/agents/${agentId}/start`) && init?.method === 'POST') {
+        return Promise.resolve(json({ ...suspendedAgent, phase: 'starting' }));
+      }
+      if (href.endsWith(`/api/v1/agents/${agentId}`)) {
+        return Promise.resolve(json(suspendedAgent));
+      }
+      return Promise.resolve(json({ ok: true }));
+    });
+
+    registry = new TerminalSessionRegistry(
+      { hubUrl: window.location.origin, accountId: 'account-1' },
+      zeroJitter
+    );
+    page = document.createElement('scion-terminal-pane');
+    page.open(registry, agentId);
+    document.body.append(page);
+    return suspendedAgent;
+  }
+
+  it('shows Resume button when agent is suspended and user has lifecycle capability', async () => {
+    setupSuspendedAgent();
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    });
+    expect(
+      page.shadowRoot?.querySelector('[data-testid="terminal-resume-unauthorized"]')
+    ).toBeNull();
+    expect(page.shadowRoot?.querySelector('.error-state')?.textContent).toContain(
+      'Agent phase is suspended'
+    );
+  });
+
+  it('hides Resume button and explains who can resume when user lacks lifecycle capability', async () => {
+    setupSuspendedAgent({ _capabilities: { actions: ['attach'] } });
+    await vi.waitFor(() => {
+      expect(
+        page.shadowRoot?.querySelector('[data-testid="terminal-resume-unauthorized"]')
+      ).not.toBeNull();
+    });
+    expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).toBeNull();
+    const text = page.shadowRoot!.querySelector('.error-state')!.textContent!;
+    expect(text).toContain('Agent phase is suspended');
+    expect(text).toMatch(/owner|admin/i);
+  });
+
+  it('resumes a suspended agent and auto-connects once when SSE reports running', async () => {
+    setupSuspendedAgent({ suspendReason: 'idle' });
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    });
+
+    // Open SSE so status updates flow to metadata.
+    const source = FakeEventSource.instances[0];
+    source.onopen?.();
+    await vi.waitFor(() => expect(registry.metadata.get(agentId)?.availability).toBe('ready'));
+
+    let isRunning = false;
+    fetcher.mockImplementation((url, init) => {
+      const href = requestUrl(url);
+      if (href.endsWith(`/api/v1/agents/${agentId}/start`) && init?.method === 'POST') {
+        return Promise.resolve(json({ id: agentId, name: 'test-agent', phase: 'starting' }));
+      }
+      if (href.endsWith(`/api/v1/agents/${agentId}`)) {
+        return Promise.resolve(
+          json({
+            id: agentId,
+            name: 'test-agent',
+            phase: isRunning ? 'running' : 'starting',
+            _capabilities: { actions: ['lifecycle', 'attach'] },
+          })
+        );
+      }
+      return Promise.resolve(json({ ok: true }));
+    });
+
+    const resumeBtn = page.shadowRoot!.querySelector<HTMLElement>(
+      '[data-testid="terminal-resume-btn"]'
+    )!;
+    resumeBtn.click();
+
+    await vi.waitFor(() => {
+      expect(fetcher).toHaveBeenCalledWith(
+        `/api/v1/agents/${agentId}/start`,
+        expect.objectContaining({ method: 'POST' })
+      );
+    });
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('.error-state')?.textContent).toMatch(/starting/i);
+    });
+
+    // SSE reports agent is running -> auto-connects once.
+    isRunning = true;
+    source.dispatchEvent(
+      new MessageEvent('update', {
+        data: JSON.stringify({
+          subject: `agent.${agentId}.status`,
+          data: { phase: 'running', activity: 'idle' },
+        }),
+      })
+    );
+
+    await vi.waitFor(() => {
+      frames.splice(0).forEach((frame) => frame(0));
+      expect(FakeSocket.instances).toHaveLength(1);
+    });
+    FakeSocket.instances[0].open();
+    FakeSocket.instances[0].data();
+    await page.updateComplete;
+    expect(page.session?.state.connection).toBe('connected');
+    expect(FakeSocket.instances).toHaveLength(1);
+  });
+
+  it('shows error and re-enables Resume when POST /start fails', async () => {
+    showToast.mockClear();
+    setupSuspendedAgent();
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    });
+
+    fetcher.mockImplementation((url, init) => {
+      const href = requestUrl(url);
+      if (href.endsWith(`/api/v1/agents/${agentId}/start`) && init?.method === 'POST') {
+        return Promise.resolve(json({ error: { message: 'Broker unavailable' } }, 503));
+      }
+      return Promise.resolve(
+        json({
+          id: agentId,
+          name: 'test-agent',
+          phase: 'suspended',
+          suspendReason: 'user',
+          _capabilities: { actions: ['lifecycle', 'attach'] },
+        })
+      );
+    });
+
+    // Pre-mounted empty alert live region exists before triggering Resume.
+    const preErrorRegion = page.shadowRoot?.querySelector<HTMLElement>(
+      '.error-state .resume-error[role="alert"][data-testid="terminal-resume-error"]'
+    );
+    expect(preErrorRegion).not.toBeNull();
+    expect(preErrorRegion?.textContent?.trim()).toBe('');
+    expect(preErrorRegion?.classList.contains('idle')).toBe(true);
+
+    page.shadowRoot!.querySelector<HTMLElement>('[data-testid="terminal-resume-btn"]')!.click();
+
+    await vi.waitFor(() => {
+      const errEl = page.shadowRoot?.querySelector('[data-testid="terminal-resume-error"]');
+      expect(errEl).toBe(preErrorRegion);
+      expect(errEl?.classList.contains('idle')).toBe(false);
+      expect(errEl?.textContent).toContain('Broker unavailable');
+      expect(errEl?.getAttribute('role')).toBe('alert');
+    });
+    // Inline role="alert" announces the failure without a duplicate toast alert.
+    expect(showToast).not.toHaveBeenCalled();
+    expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('clears starting state without looping if agent stops again after resume', async () => {
+    setupSuspendedAgent();
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    });
+    const source = FakeEventSource.instances[0];
+    source.onopen?.();
+    await vi.waitFor(() => expect(registry.metadata.get(agentId)?.availability).toBe('ready'));
+
+    const preStatusRegion = page.shadowRoot?.querySelector<HTMLElement>(
+      '.error-state .resume-progress[role="status"]'
+    );
+    const preErrorRegion = page.shadowRoot?.querySelector<HTMLElement>(
+      '.error-state .resume-error[role="alert"][data-testid="terminal-resume-error"]'
+    );
+    expect(preStatusRegion).not.toBeNull();
+    expect(preStatusRegion?.getAttribute('aria-live')).toBe('polite');
+    expect(preStatusRegion?.getAttribute('aria-atomic')).toBe('true');
+    expect(preStatusRegion?.textContent?.trim()).toBe('');
+    expect(preStatusRegion?.classList.contains('idle')).toBe(true);
+    expect(preErrorRegion).not.toBeNull();
+    expect(preErrorRegion?.textContent?.trim()).toBe('');
+    expect(preErrorRegion?.classList.contains('idle')).toBe(true);
+
+    page.shadowRoot!.querySelector<HTMLElement>('[data-testid="terminal-resume-btn"]')!.click();
+    await vi.waitFor(() => {
+      const statusEl = page.shadowRoot?.querySelector('.error-state [role="status"]');
+      expect(statusEl).toBe(preStatusRegion);
+      expect(statusEl?.classList.contains('idle')).toBe(false);
+      expect(statusEl?.getAttribute('aria-live')).toBe('polite');
+      expect(statusEl?.textContent).toMatch(/starting/i);
+    });
+
+    source.dispatchEvent(
+      new MessageEvent('update', {
+        data: JSON.stringify({
+          subject: `agent.${agentId}.status`,
+          data: { phase: 'error' },
+        }),
+      })
+    );
+    await vi.waitFor(() => {
+      const errEl = page.shadowRoot?.querySelector('[data-testid="terminal-resume-error"]');
+      expect(errEl).toBe(preErrorRegion);
+      expect(errEl?.classList.contains('idle')).toBe(false);
+      expect(errEl?.textContent?.trim()).not.toBe('');
+      expect(errEl?.getAttribute('role')).toBe('alert');
+    });
+    expect(preStatusRegion?.textContent?.trim()).toBe('');
+    expect(preStatusRegion?.classList.contains('idle')).toBe(true);
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('shows Resume button in disconnected overlay when a connected agent is suspended', async () => {
+    await mountConnected();
+    const source = FakeEventSource.instances[0];
+    source.onopen?.();
+    fetcher.mockResolvedValue(
+      json({
+        id: agentId,
+        name: 'test',
+        phase: 'suspended',
+        suspendReason: 'idle',
+        _capabilities: { actions: ['lifecycle', 'attach'] },
+      })
+    );
+    await registry.metadata.refresh(agentId);
+    page.session?.markUnavailable(
+      'agent-stopped',
+      'Agent phase is suspended. Terminal is not available until the agent has started.'
+    );
+    await page.updateComplete;
+
+    expect(
+      page.shadowRoot?.querySelector('.disconnected-overlay [data-testid="terminal-resume-btn"]')
+    ).not.toBeNull();
+  });
+
+  it('does not create duplicate sockets or loop when agent flaps suspended -> running -> suspended', async () => {
+    setupSuspendedAgent({ suspendReason: 'idle' });
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    });
+    const source = FakeEventSource.instances[0];
+    source.onopen?.();
+    await vi.waitFor(() => expect(registry.metadata.get(agentId)?.availability).toBe('ready'));
+
+    let currentPhase = 'starting';
+    fetcher.mockImplementation((url, init) => {
+      const href = requestUrl(url);
+      if (href.endsWith(`/api/v1/agents/${agentId}/start`) && init?.method === 'POST') {
+        return Promise.resolve(json({ id: agentId, name: 'test-agent', phase: 'starting' }));
+      }
+      if (href.endsWith(`/api/v1/agents/${agentId}`)) {
+        return Promise.resolve(
+          json({
+            id: agentId,
+            name: 'test-agent',
+            phase: currentPhase,
+            _capabilities: { actions: ['lifecycle', 'attach'] },
+          })
+        );
+      }
+      return Promise.resolve(json({ ok: true }));
+    });
+
+    page.shadowRoot!.querySelector<HTMLElement>('[data-testid="terminal-resume-btn"]')!.click();
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('.error-state')?.textContent).toMatch(/starting/i);
+    });
+
+    // Flaps: running -> suspended before socket connects, then running again.
+    currentPhase = 'suspended';
+    source.dispatchEvent(
+      new MessageEvent('update', {
+        data: JSON.stringify({
+          subject: `agent.${agentId}.status`,
+          data: { phase: 'running', activity: 'idle' },
+        }),
+      })
+    );
+    await vi.waitFor(() => expect(page.session?.state.connection).toBe('unavailable'));
+    expect(FakeSocket.instances).toHaveLength(0);
+
+    // A second running event after the flap must not loop or open a socket without a fresh Resume.
+    currentPhase = 'running';
+    source.dispatchEvent(
+      new MessageEvent('update', {
+        data: JSON.stringify({
+          subject: `agent.${agentId}.status`,
+          data: { phase: 'running', activity: 'idle' },
+        }),
+      })
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('navigating away (setVisible(false)) clears pending resume wait and does not dial in background', async () => {
+    setupSuspendedAgent();
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    });
+    const source = FakeEventSource.instances[0];
+    source.onopen?.();
+    await vi.waitFor(() => expect(registry.metadata.get(agentId)?.availability).toBe('ready'));
+
+    page.shadowRoot!.querySelector<HTMLElement>('[data-testid="terminal-resume-btn"]')!.click();
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('.error-state')?.textContent).toMatch(/starting/i);
+    });
+
+    page.setVisible(false);
+    source.dispatchEvent(
+      new MessageEvent('update', {
+        data: JSON.stringify({
+          subject: `agent.${agentId}.status`,
+          data: { phase: 'running', activity: 'idle' },
+        }),
+      })
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('deduplicates rapid double-click on Resume so only one POST /start is sent', async () => {
+    setupSuspendedAgent();
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    });
+
+    let resolveStart!: (res: Response) => void;
+    const pendingStart = new Promise<Response>((resolve) => {
+      resolveStart = resolve;
+    });
+    let startPosts = 0;
+    fetcher.mockImplementation((url, init) => {
+      const href = requestUrl(url);
+      if (href.endsWith(`/api/v1/agents/${agentId}/start`) && init?.method === 'POST') {
+        startPosts += 1;
+        return pendingStart;
+      }
+      return Promise.resolve(
+        json({
+          id: agentId,
+          name: 'test-agent',
+          phase: 'starting',
+          _capabilities: { actions: ['lifecycle', 'attach'] },
+        })
+      );
+    });
+
+    // Pre-mounted empty status live region exists before triggering Resume.
+    const preStatusRegion = page.shadowRoot?.querySelector<HTMLElement>(
+      '.error-state .resume-progress[role="status"]'
+    );
+    expect(preStatusRegion).not.toBeNull();
+    expect(preStatusRegion?.getAttribute('aria-live')).toBe('polite');
+    expect(preStatusRegion?.getAttribute('aria-atomic')).toBe('true');
+    expect(preStatusRegion?.textContent?.trim()).toBe('');
+    expect(preStatusRegion?.classList.contains('idle')).toBe(true);
+
+    const btn = page.shadowRoot!.querySelector<HTMLElement>('[data-testid="terminal-resume-btn"]')!;
+    btn.click();
+    btn.click();
+
+    expect(startPosts).toBe(1);
+    await page.updateComplete;
+    const statusEl = page.shadowRoot?.querySelector('.error-state [role="status"]');
+    expect(statusEl).toBe(preStatusRegion);
+    expect(statusEl?.classList.contains('idle')).toBe(false);
+    expect(statusEl?.getAttribute('aria-live')).toBe('polite');
+    expect(statusEl?.textContent).toMatch(/resuming/i);
+
+    resolveStart(json({ id: agentId, name: 'test-agent', phase: 'starting' }));
+    await vi.waitFor(() => {
+      const startingEl = page.shadowRoot?.querySelector('.error-state [role="status"]');
+      expect(startingEl).toBe(preStatusRegion);
+      expect(startingEl?.textContent).toMatch(/starting/i);
+    });
+    expect(startPosts).toBe(1);
+  });
+
+  it('handles 403 resume failure with inline role="alert" error and capability refresh', async () => {
+    showToast.mockClear();
+    setupSuspendedAgent();
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    });
+    const source = FakeEventSource.instances[0];
+    source.onopen?.();
+    await vi.waitFor(() => expect(registry.metadata.get(agentId)?.availability).toBe('ready'));
+
+    let metadataRefreshes = 0;
+    fetcher.mockImplementation((url, init) => {
+      const href = requestUrl(url);
+      if (href.endsWith(`/api/v1/agents/${agentId}/start`) && init?.method === 'POST') {
+        return Promise.resolve(
+          json({ error: { message: 'Forbidden: lifecycle permission required' } }, 403)
+        );
+      }
+      if (href.endsWith(`/api/v1/agents/${agentId}`)) {
+        metadataRefreshes += 1;
+        return Promise.resolve(
+          json({
+            id: agentId,
+            name: 'test-agent',
+            phase: 'suspended',
+            suspendReason: 'user',
+            _capabilities: { actions: ['attach'] },
+          })
+        );
+      }
+      return Promise.resolve(json({ ok: true }));
+    });
+
+    const preErrorRegion = page.shadowRoot?.querySelector<HTMLElement>(
+      '.error-state .resume-error[role="alert"][data-testid="terminal-resume-error"]'
+    );
+    expect(preErrorRegion).not.toBeNull();
+    expect(preErrorRegion?.textContent?.trim()).toBe('');
+    expect(preErrorRegion?.classList.contains('idle')).toBe(true);
+
+    page.shadowRoot!.querySelector<HTMLElement>('[data-testid="terminal-resume-btn"]')!.click();
+
+    await vi.waitFor(() => {
+      const errEl = page.shadowRoot?.querySelector('[data-testid="terminal-resume-error"]');
+      expect(errEl).toBe(preErrorRegion);
+      expect(errEl?.classList.contains('idle')).toBe(false);
+      expect(errEl?.textContent).toContain('Forbidden: lifecycle permission required');
+      expect(errEl?.getAttribute('role')).toBe('alert');
+    });
+    await vi.waitFor(() => {
+      expect(metadataRefreshes).toBeGreaterThanOrEqual(1);
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).toBeNull();
+      expect(
+        page.shadowRoot?.querySelector('[data-testid="terminal-resume-unauthorized"]')
+      ).not.toBeNull();
+    });
+    expect(showToast).not.toHaveBeenCalled();
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('clears resume wait on delete-mid-resume without stale suspend hint or reconnect', async () => {
+    setupSuspendedAgent({ suspendReason: 'user' });
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).not.toBeNull();
+    });
+    expect(page.shadowRoot?.querySelector('.suspend-hint')?.textContent).toContain(
+      'Suspended by a user'
+    );
+
+    const source = FakeEventSource.instances[0];
+    source.onopen?.();
+    await vi.waitFor(() => expect(registry.metadata.get(agentId)?.availability).toBe('ready'));
+
+    page.shadowRoot!.querySelector<HTMLElement>('[data-testid="terminal-resume-btn"]')!.click();
+    await vi.waitFor(() => {
+      expect(page.shadowRoot?.querySelector('.error-state')?.textContent).toMatch(/starting/i);
+    });
+
+    // Agent is deleted while resume is waiting for startup.
+    source.dispatchEvent(
+      new MessageEvent('update', {
+        data: JSON.stringify({
+          subject: `agent.${agentId}.deleted`,
+          data: {},
+        }),
+      })
+    );
+    await page.updateComplete;
+
+    // Metadata availability === 'deleted' clears the suspend hint on its own
+    // before markUnavailable('agent-deleted', ...) runs.
+    expect(page.shadowRoot?.querySelector('.suspend-hint')).toBeNull();
+    expect(page.shadowRoot?.querySelector('.error-state')?.textContent).not.toContain(
+      'Suspended by a user'
+    );
+
+    page.session?.markUnavailable('agent-deleted', 'Agent was deleted.');
+    await page.updateComplete;
+
+    expect(page.shadowRoot?.querySelector('.error-state')?.textContent).not.toMatch(/starting/i);
+    expect(page.shadowRoot?.querySelector('.suspend-hint')).toBeNull();
+    expect(page.shadowRoot?.querySelector('.error-state')?.textContent).not.toContain(
+      'Suspended by a user'
+    );
+    expect(page.shadowRoot?.querySelector('[data-testid="terminal-resume-btn"]')).toBeNull();
+
+    // Even if a stale running status arrives afterward, no reconnect is attempted.
+    source.dispatchEvent(
+      new MessageEvent('update', {
+        data: JSON.stringify({
+          subject: `agent.${agentId}.status`,
+          data: { phase: 'running', activity: 'idle' },
+        }),
+      })
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('gates suspendReasonHint on isSuspended and uses live regions in disconnected overlay', async () => {
+    showToast.mockClear();
+    await mountConnected();
+    const source = FakeEventSource.instances[0];
+    source.onopen?.();
+    let resolveStart!: (res: Response) => void;
+    const pendingStart = new Promise<Response>((resolve) => {
+      resolveStart = resolve;
+    });
+    fetcher.mockImplementation((url, init) => {
+      const href = requestUrl(url);
+      if (href.endsWith(`/api/v1/agents/${agentId}/start`) && init?.method === 'POST') {
+        return pendingStart;
+      }
+      return Promise.resolve(
+        json({
+          id: agentId,
+          name: 'test',
+          phase: 'suspended',
+          suspendReason: 'user',
+          _capabilities: { actions: ['lifecycle', 'attach'] },
+        })
+      );
+    });
+    await registry.metadata.refresh(agentId);
+    page.session?.markUnavailable(
+      'agent-stopped',
+      'Agent phase is suspended. Terminal is not available until the agent has started.'
+    );
+    await page.updateComplete;
+
+    expect(page.shadowRoot?.querySelector('.disconnected-overlay')?.textContent).toContain(
+      'Suspended by a user'
+    );
+
+    // Pre-mounted empty live regions exist in the disconnected overlay before triggering Resume.
+    const preStatusRegion = page.shadowRoot?.querySelector<HTMLElement>(
+      '.disconnected-overlay .overlay-resume-status[role="status"]'
+    );
+    const preErrorRegion = page.shadowRoot?.querySelector<HTMLElement>(
+      '.disconnected-overlay .overlay-resume-error[role="alert"][data-testid="terminal-resume-error"]'
+    );
+    expect(preStatusRegion).not.toBeNull();
+    expect(preStatusRegion?.getAttribute('aria-live')).toBe('polite');
+    expect(preStatusRegion?.getAttribute('aria-atomic')).toBe('true');
+    expect(preStatusRegion?.textContent?.trim()).toBe('');
+    expect(preStatusRegion?.classList.contains('idle')).toBe(true);
+    expect(preErrorRegion).not.toBeNull();
+    expect(preErrorRegion?.textContent?.trim()).toBe('');
+    expect(preErrorRegion?.classList.contains('idle')).toBe(true);
+
+    // Clicking Resume populates the same polite status live region while in flight.
+    page
+      .shadowRoot!.querySelector<HTMLElement>(
+        '.disconnected-overlay [data-testid="terminal-resume-btn"]'
+      )!
+      .click();
+    await page.updateComplete;
+    const statusEl = page.shadowRoot?.querySelector('.disconnected-overlay [role="status"]');
+    expect(statusEl).toBe(preStatusRegion);
+    expect(statusEl?.classList.contains('idle')).toBe(false);
+    expect(statusEl?.getAttribute('aria-live')).toBe('polite');
+    expect(statusEl?.textContent).toMatch(/resuming/i);
+    expect(preErrorRegion?.textContent?.trim()).toBe('');
+    expect(preErrorRegion?.classList.contains('idle')).toBe(true);
+
+    // 503 populates the same inline role="alert" in overlay without duplicate toast.
+    resolveStart(json({ error: { message: 'Broker unavailable' } }, 503));
+    await vi.waitFor(() => {
+      const errEl = page.shadowRoot?.querySelector(
+        '.disconnected-overlay [data-testid="terminal-resume-error"]'
+      );
+      expect(errEl).toBe(preErrorRegion);
+      expect(errEl?.classList.contains('idle')).toBe(false);
+      expect(errEl?.textContent).toContain('Broker unavailable');
+      expect(errEl?.getAttribute('role')).toBe('alert');
+    });
+    expect(preStatusRegion?.textContent?.trim()).toBe('');
+    expect(preStatusRegion?.classList.contains('idle')).toBe(true);
+    expect(showToast).not.toHaveBeenCalled();
+
+    // Deleting the suspended agent removes the stale suspend hint and Resume button from overlay.
+    page.session?.markUnavailable('agent-deleted', 'Agent was deleted.');
+    await page.updateComplete;
+    expect(page.shadowRoot?.querySelector('.disconnected-overlay')?.textContent).not.toContain(
+      'Suspended by a user'
+    );
+    expect(
+      page.shadowRoot?.querySelector('.disconnected-overlay [data-testid="terminal-resume-btn"]')
+    ).toBeNull();
+  });
+});
+
+describe('touch-to-wheel scrolling', () => {
+  function touch(type: string, y: number, fingers = 1, x = 0): Event {
+    const ev = new Event(type, { cancelable: true, bubbles: true });
+    const list = Array.from({ length: fingers }, () => ({ clientX: x, clientY: y }));
+    Object.defineProperty(ev, 'touches', { value: list });
+    return ev;
+  }
+
+  /** The wheel events dispatched on the xterm element, which xterm.js reports. */
+  function wheels(el: HTMLElement): WheelEvent[] {
+    const seen: WheelEvent[] = [];
+    el.addEventListener('wheel', (ev) => seen.push(ev));
+    return seen;
+  }
+
+  it('turns a one-finger drag into wheel events only while mouse reporting is on', async () => {
+    await mountConnected();
+    const xt = terminal.instances[0];
+    const el = xt.element!;
+    Object.defineProperty(el, 'clientHeight', { value: 480 });
+    const seen = wheels(el);
+
+    // Mouse reporting off: xterm.js scrolls its own viewport.
+    const untouched = touch('touchmove', 200);
+    el.dispatchEvent(touch('touchstart', 300));
+    el.dispatchEvent(untouched);
+    expect(seen).toHaveLength(0);
+    expect(untouched.defaultPrevented).toBe(false);
+    expect(el.style.touchAction).toBe('');
+
+    xt.modes.mouseTrackingMode = 'any';
+    el.dispatchEvent(touch('touchstart', 300));
+    // The browser must not pan vertically, but may still pan sideways and
+    // pinch-zoom.
+    expect(el.style.touchAction).toBe('pan-x pinch-zoom');
+    const move = touch('touchmove', 250);
+    el.dispatchEvent(move);
+    expect(move.defaultPrevented).toBe(true);
+    // The finger moved up 50px over 20px rows: two notches down.
+    expect(seen.map((w) => [w.deltaY, w.deltaMode])).toEqual([
+      [1, WheelEvent.DOM_DELTA_LINE],
+      [1, WheelEvent.DOM_DELTA_LINE],
+    ]);
+    // The 10px left over carries into the next move; down is wheel-up.
+    el.dispatchEvent(touch('touchmove', 280));
+    expect(seen.slice(2).map((w) => w.deltaY)).toEqual([-1]);
+
+    // A second finger is a pinch-zoom, which belongs to the browser.
+    seen.length = 0;
+    const pinch = touch('touchmove', 100, 2);
+    el.dispatchEvent(pinch);
+    el.dispatchEvent(touch('touchmove', 50));
+    expect(seen).toHaveLength(0);
+    expect(pinch.defaultPrevented).toBe(false);
+
+    // The application turns mouse reporting off during a drag.
+    el.dispatchEvent(touch('touchstart', 300));
+    xt.modes.mouseTrackingMode = 'none';
+    el.dispatchEvent(touch('touchmove', 200));
+    expect(seen).toHaveLength(0);
+    el.dispatchEvent(touch('touchend', 200, 0));
+    expect(el.style.touchAction).toBe('');
+  });
+
+  it('leaves a horizontal drag to the browser, and takes a drag that starts vertical', async () => {
+    await mountConnected();
+    const xt = terminal.instances[0];
+    const el = xt.element!;
+    Object.defineProperty(el, 'clientHeight', { value: 480 });
+    const seen = wheels(el);
+    xt.modes.mouseTrackingMode = 'any';
+
+    // Sideways first: the whole gesture is the browser's, also once it
+    // turns vertical.
+    el.dispatchEvent(touch('touchstart', 300, 1, 100));
+    const sideways = touch('touchmove', 305, 1, 160);
+    const thenDown = touch('touchmove', 400, 1, 160);
+    el.dispatchEvent(sideways);
+    el.dispatchEvent(thenDown);
+    expect(seen).toHaveLength(0);
+    expect(sideways.defaultPrevented).toBe(false);
+    expect(thenDown.defaultPrevented).toBe(false);
+    el.dispatchEvent(touch('touchend', 400, 0));
+
+    // A move inside the slop decides nothing and is not consumed.
+    el.dispatchEvent(touch('touchstart', 300, 1, 100));
+    const tiny = touch('touchmove', 302, 1, 101);
+    el.dispatchEvent(tiny);
+    expect(tiny.defaultPrevented).toBe(false);
+    expect(seen).toHaveLength(0);
+    // Vertical first: it stays a scroll when the finger drifts sideways.
+    const down = touch('touchmove', 345, 1, 104);
+    const drift = touch('touchmove', 350, 1, 200);
+    el.dispatchEvent(down);
+    el.dispatchEvent(drift);
+    expect(down.defaultPrevented).toBe(true);
+    expect(drift.defaultPrevented).toBe(true);
+    // 50px down over 20px rows: two notches up.
+    expect(seen.map((w) => w.deltaY)).toEqual([-1, -1]);
+  });
+
+  it('removes its listeners when the terminal is disposed', async () => {
+    await mountConnected();
+    const xt = terminal.instances[0];
+    const el = xt.element!;
+    xt.modes.mouseTrackingMode = 'any';
+    page.dispose();
+    // Restore the terminal reference after dispose so this assertion tests
+    // that the listeners were genuinely removed via AbortController.abort(),
+    // rather than only observing the null-terminal guard in mouseActive().
+    (page as unknown as { terminal: MockTerminal }).terminal = xt;
+    const move = touch('touchmove', 100);
+    el.dispatchEvent(touch('touchstart', 300));
+    el.dispatchEvent(move);
+    expect(move.defaultPrevented).toBe(false);
+    expect(el.style.touchAction).toBe('');
+  });
+});
+
+describe('touch key bar', () => {
+  const keyBar = (): HTMLElement | null => page.shadowRoot!.querySelector<HTMLElement>('.key-bar');
+  const keyGroup = (): HTMLElement | null =>
+    page.shadowRoot!.querySelector<HTMLElement>('.key-bar[role="group"]');
+  const toggle = (): HTMLButtonElement | null =>
+    page.shadowRoot!.querySelector<HTMLButtonElement>('.key-bar-toggle');
+  const key = (label: string): HTMLButtonElement =>
+    page.shadowRoot!.querySelector<HTMLButtonElement>(`.key-bar button[aria-label^="${label}"]`)!;
+  /** Data frames the pane sent over the PTY socket since the last clear. */
+  const sent = (): string[] =>
+    FakeSocket.instances[0].send.mock.calls
+      .map(([frame]) => JSON.parse(frame as string) as { type: string; data?: string })
+      .filter((frame) => frame.type === 'data')
+      .map((frame) => atob(frame.data!));
+  const press = async (label: string): Promise<void> => {
+    key(label).click();
+    await page.updateComplete;
+  };
+  /** A character typed on the on-screen keyboard reaches xterm's onData. */
+  const type = (data: string): void => {
+    terminal.instances[0].input(data);
+  };
+
+  /** Stubs the touch query; returns a function that flips it later. */
+  function stubPointer(touch: boolean): {
+    flip: (touch: boolean) => void;
+    removeEventListener: ReturnType<typeof vi.fn>;
+  } {
+    const listeners: Array<() => void> = [];
+    const removeEventListener = vi.fn((_type: string, listener: () => void) => {
+      const idx = listeners.indexOf(listener);
+      if (idx >= 0) listeners.splice(idx, 1);
+    });
+    const query = {
+      media: '(hover: none) and (pointer: coarse)',
+      matches: touch,
+      addEventListener: (_type: string, listener: () => void): void => {
+        listeners.push(listener);
+      },
+      removeEventListener,
+    };
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => query)
+    );
+    return {
+      flip: (next) => {
+        query.matches = next;
+        for (const listener of [...listeners]) listener();
+      },
+      removeEventListener,
+    };
+  }
+
+  async function mountTouch(flagEnabled = true): Promise<(touch: boolean) => void> {
+    window.__SCION_FEATURES__ = { 'web.terminal_key_bar': flagEnabled };
+    const { flip } = stubPointer(true);
+    await mountConnected();
+    FakeSocket.instances[0].send.mockClear();
+    return flip;
+  }
+
+  // happy-dom's localStorage is not functional in this setup; the pane keeps
+  // the hidden preference there, so provide a minimal stub per test.
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, String(v)),
+      removeItem: (k: string) => void store.delete(k),
+    });
+  });
+
+  afterEach(() => {
+    delete window.__SCION_FEATURES__;
+  });
+
+  it('is absent, with no toggle, when the primary pointer is not touch', async () => {
+    window.__SCION_FEATURES__ = { 'web.terminal_key_bar': true };
+    stubPointer(false);
+    await mountConnected();
+    expect(keyBar()).toBeNull();
+    expect(toggle()).toBeNull();
+    type('c');
+    expect(sent()).toContain('c');
+  });
+
+  it('is absent when the web.terminal_key_bar experiment is off, and appears when enabled', async () => {
+    await mountTouch(false);
+    expect(keyBar()).toBeNull();
+    expect(toggle()).toBeNull();
+
+    const { setFeatureFlag } = await import('../../utils/feature-flags.js');
+    setFeatureFlag('web.terminal_key_bar', true);
+    await page.updateComplete;
+    expect(keyGroup()).not.toBeNull();
+    expect(toggle()).not.toBeNull();
+  });
+
+  it('shows on a touch device with the toggle inside the key bar (not the toolbar) and remembers collapse', async () => {
+    await mountTouch();
+    expect(page.shadowRoot!.querySelector('.toolbar .key-bar-toggle')).toBeNull();
+    expect(keyGroup()).not.toBeNull();
+    expect(keyGroup()!.getAttribute('aria-label')).toBe('Terminal keys');
+    expect(toggle()!.getAttribute('aria-label')).toBe('Hide terminal keys');
+    expect(toggle()!.getAttribute('aria-expanded')).toBe('true');
+
+    toggle()!.click();
+    await page.updateComplete;
+    expect(keyGroup()).toBeNull();
+    expect(keyBar()!.classList.contains('collapsed')).toBe(true);
+    expect(keyBar()!.querySelectorAll('button')).toHaveLength(1);
+    expect(toggle()!.getAttribute('aria-label')).toBe('Show terminal keys');
+    expect(toggle()!.getAttribute('aria-expanded')).toBe('false');
+    expect(localStorage.getItem('scion-terminal-key-bar-hidden')).toBe('true');
+
+    // A pane opened later starts hidden too.
+    const other = document.createElement('scion-terminal-pane');
+    document.body.append(other);
+    expect((other as unknown as { keyBarHidden: boolean }).keyBarHidden).toBe(true);
+    other.remove();
+
+    toggle()!.click();
+    await page.updateComplete;
+    expect(keyGroup()).not.toBeNull();
+    expect(toggle()!.getAttribute('aria-label')).toBe('Hide terminal keys');
+    expect(localStorage.getItem('scion-terminal-key-bar-hidden')).toBeNull();
+  });
+
+  it("labels every key, and a text key's name starts with its visible text", async () => {
+    await mountTouch();
+    const buttons = [...keyBar()!.querySelectorAll('button')];
+    expect(buttons.length).toBeGreaterThanOrEqual(9);
+    for (const button of buttons) {
+      const name = button.getAttribute('aria-label') ?? '';
+      const text = button.textContent!.trim();
+      expect(name).toBeTruthy();
+      // Arrow glyphs and the Shift glyph are symbols, named in words.
+      if (!/^[←↑↓→⇧]/.test(text)) expect(name.startsWith(text)).toBe(true);
+    }
+  });
+
+  it("moves focus into this pane's terminal when another pane or an input has focus", async () => {
+    await mountTouch();
+    const xt = terminal.instances[0];
+    // Another pane's terminal (split layout) or any input outside this pane.
+    const other = document.createElement('input');
+    document.body.append(other);
+    try {
+      other.focus();
+      xt.focus.mockClear();
+      await press('Ctrl');
+      expect(xt.focus).toHaveBeenCalledTimes(1);
+    } finally {
+      other.remove();
+    }
+
+    // A focused button outside the pane takes no typed text, so no keyboard
+    // is open and the bar key must not open one.
+    const button = document.createElement('button');
+    document.body.append(button);
+    try {
+      button.focus();
+      expect(document.activeElement).toBe(button);
+      xt.focus.mockClear();
+      await press('PgUp');
+      expect(xt.focus).not.toHaveBeenCalled();
+    } finally {
+      button.remove();
+    }
+
+    // A focused non-text input (checkbox, radio, range...) takes no typed text,
+    // so no keyboard is open and the bar key must not open one.
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    document.body.append(checkbox);
+    try {
+      checkbox.focus();
+      expect(document.activeElement).toBe(checkbox);
+      xt.focus.mockClear();
+      await press('PgUp');
+      expect(xt.focus).not.toHaveBeenCalled();
+    } finally {
+      checkbox.remove();
+    }
+
+    // Already focused in this pane: no focus call.
+    const textarea = document.createElement('textarea');
+    page.shadowRoot!.querySelector('.terminal-container')!.append(textarea);
+    xt.textarea = textarea;
+    textarea.focus();
+    expect(page.shadowRoot!.activeElement).toBe(textarea);
+    xt.focus.mockClear();
+    await press('Esc');
+    expect(xt.focus).not.toHaveBeenCalled();
+  });
+
+  it('leaves the keyboard closed: no focus move when nothing has focus', async () => {
+    await mountTouch();
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect([null, document.body]).toContain(document.activeElement);
+    const xt = terminal.instances[0];
+    xt.focus.mockClear();
+    await press('PgUp');
+    await press('Ctrl');
+    expect(xt.focus).not.toHaveBeenCalled();
+    expect(sent()).toEqual(['\x1b[5~']);
+  });
+
+  it('clears an armed modifier on reconnect, keeps a locked one', async () => {
+    await mountTouch();
+    const reconnect = async (): Promise<void> => {
+      const socket = FakeSocket.instances.at(-1)!;
+      socket.readyState = 3;
+      socket.onclose?.({ code: 1006 });
+      await page.updateComplete;
+      const count = FakeSocket.instances.length;
+      void page.session!.connect();
+      await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(count + 1));
+      FakeSocket.instances.at(-1)!.open();
+      FakeSocket.instances.at(-1)!.data();
+      await page.updateComplete;
+    };
+    await press('Ctrl');
+    await reconnect();
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    await press('Ctrl');
+    await press('Ctrl');
+    await reconnect();
+    expect(key('Ctrl').classList.contains('locked')).toBe(true);
+  });
+
+  it('Ctrl with the on-screen Backspace sends BS (0x08)', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    type('\x7f');
+    type('\x7f');
+    expect(sent()).toEqual(['\b', '\x7f']);
+  });
+
+  it('sends Esc, Tab, Shift+Tab and Page keys through xterm input', async () => {
+    await mountTouch();
+    await press('Esc');
+    await press('Tab');
+    await press('Shift Tab');
+    await press('PgUp');
+    await press('PgDn');
+    expect(sent()).toEqual(['\x1b', '\t', '\x1b[Z', '\x1b[5~', '\x1b[6~']);
+    // Through xterm's own input path, so it acts like a typed key.
+    expect(terminal.instances[0].input).toHaveBeenCalledWith('\x1b');
+  });
+
+  it('sends arrows and Home/End in the current cursor mode (DECCKM)', async () => {
+    await mountTouch();
+    for (const label of ['Up arrow', 'Down arrow', 'Right arrow', 'Left arrow', 'Home', 'End'])
+      await press(label);
+    terminal.instances[0].modes.applicationCursorKeysMode = true;
+    for (const label of ['Up arrow', 'Down arrow', 'Right arrow', 'Left arrow', 'Home', 'End'])
+      await press(label);
+    expect(sent()).toEqual([
+      '\x1b[A',
+      '\x1b[B',
+      '\x1b[C',
+      '\x1b[D',
+      '\x1b[H',
+      '\x1b[F',
+      '\x1bOA',
+      '\x1bOB',
+      '\x1bOC',
+      '\x1bOD',
+      '\x1bOH',
+      '\x1bOF',
+    ]);
+  });
+
+  it('sticky Ctrl maps the next typed character to its control code, then clears', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('true');
+    expect(key('Ctrl').classList.contains('armed')).toBe(true);
+    type('c');
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    type('c');
+    await press('Ctrl');
+    type('[');
+    expect(sent()).toEqual(['\x03', 'c', '\x1b']);
+  });
+
+  it('sticky Ctrl applies to bar keys too: modified arrows and a bar character', async () => {
+    await mountTouch();
+    terminal.instances[0].modes.applicationCursorKeysMode = true;
+    await press('Ctrl');
+    await press('Up arrow');
+    await press('Up arrow');
+    await press('Alt');
+    await press('/');
+    expect(sent()).toEqual(['\x1b[1;5A', '\x1bOA', '\x1b/']);
+  });
+
+  it('tapping Ctrl twice locks it until it is tapped again', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    await press('Ctrl');
+    expect(key('Ctrl').classList.contains('locked')).toBe(true);
+    expect(key('Ctrl').getAttribute('aria-label')).toBe('Ctrl (Control), locked');
+    type('a');
+    type('e');
+    await press('Ctrl');
+    type('a');
+    expect(sent()).toEqual(['\x01', '\x05', 'a']);
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('sticky Alt prefixes ESC; a terminal reply (ESC first) leaves it armed', async () => {
+    await mountTouch();
+    await press('Alt');
+    type('\x1b[1;1R');
+    type('b');
+    type('b');
+    expect(sent()).toEqual(['\x1b[1;1R', '\x1bb', 'b']);
+  });
+
+  it('a multi-character input (paste, dictation, IME word) uses up an armed Ctrl', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    type('ls');
+    type(' ');
+    // Locked stays locked across it.
+    await press('Ctrl');
+    await press('Ctrl');
+    type('ls');
+    type('c');
+    expect(sent()).toEqual(['ls', ' ', 'ls', '\x03']);
+  });
+
+  it('clears an armed modifier when the touch query stops matching', async () => {
+    const flip = await mountTouch();
+    await press('Ctrl');
+    flip(false);
+    await page.updateComplete;
+    expect(keyBar()).toBeNull();
+    flip(true);
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    type('c');
+    expect(sent()).toEqual(['c']);
+  });
+
+  it('hiding the bar or the pane clears an armed modifier', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    toggle()!.click();
+    await page.updateComplete;
+    toggle()!.click();
+    await page.updateComplete;
+    // The bar is back and Ctrl is off: hiding it cleared the modifier.
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    type('c');
+    await press('Ctrl');
+    page.setVisible(false);
+    page.setVisible(true);
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    type('c');
+    expect(sent()).toEqual(['c', 'c']);
+  });
+
+  it('does not take focus: mousedown is prevented, pointerdown is not (WebKit drops the click)', async () => {
+    await mountTouch();
+    terminal.instances[0].blur.mockClear();
+    for (const target of [key('Esc'), key('Ctrl'), toggle()!]) {
+      for (const type of ['mousedown', 'pointerdown']) {
+        const event = new Event(type, { bubbles: true, cancelable: true, composed: true });
+        target.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(type === 'mousedown');
+      }
+    }
+    await press('Esc');
+    expect(terminal.instances[0].blur).not.toHaveBeenCalled();
+  });
+
+  it('disables all bar keys while disconnected without moving focus or changing modifier state', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('true');
+    expect(key('Alt').getAttribute('aria-pressed')).toBe('false');
+
+    FakeSocket.instances[0].onclose?.({ code: 1006 });
+    await page.updateComplete;
+    // aria-disabled, not disabled: a disabled button may not dispatch the
+    // mousedown that keepFocus prevents, and the tap would close the keyboard.
+    for (const label of ['Esc', 'Ctrl', 'Alt']) {
+      expect(key(label).getAttribute('aria-disabled')).toBe('true');
+      expect(key(label).disabled).toBe(false);
+    }
+
+    const other = document.createElement('input');
+    document.body.append(other);
+    try {
+      other.focus();
+      terminal.instances[0].focus.mockClear();
+      await press('Esc');
+      await press('Ctrl');
+      await press('Alt');
+      expect(sent()).toEqual([]);
+      expect(terminal.instances[0].focus).not.toHaveBeenCalled();
+      expect(key('Ctrl').getAttribute('aria-pressed')).toBe('true');
+      expect(key('Ctrl').classList.contains('locked')).toBe(false);
+      expect(key('Alt').getAttribute('aria-pressed')).toBe('false');
+    } finally {
+      other.remove();
+    }
+
+    // Typed character while disconnected must also leave an armed modifier alone.
+    type('c');
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('a pane shown again picks up a toggle made in another pane', async () => {
+    await mountTouch();
+    page.setVisible(false);
+    localStorage.setItem('scion-terminal-key-bar-hidden', 'true');
+    page.setVisible(true);
+    await page.updateComplete;
+    expect(keyGroup()).toBeNull();
+    expect(toggle()!.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('uses up an armed modifier when the tab goes to the background, keeps a locked one', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    await press('Alt');
+    await press('Alt');
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+    } finally {
+      hidden.mockRestore();
+    }
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    expect(key('Alt').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('cleans up key-bar listeners on disconnect/dispose without leaking across re-mount', async () => {
+    window.__SCION_FEATURES__ = { 'web.terminal_key_bar': true };
+    const { removeEventListener } = stubPointer(true);
+    const removeWindowSpy = vi.spyOn(window, 'removeEventListener');
+    try {
+      await mountConnected();
+      page.dispose();
+      page.remove();
+      expect(removeEventListener).toHaveBeenCalledWith('change', expect.any(Function));
+      expect(removeWindowSpy).toHaveBeenCalledWith(
+        'scion-feature-flags-changed',
+        expect.any(Function)
+      );
+    } finally {
+      removeWindowSpy.mockRestore();
+    }
   });
 });

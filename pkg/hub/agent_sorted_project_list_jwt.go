@@ -57,8 +57,7 @@ func (s *Server) listProjectAgentsSortedAgentJWT(w http.ResponseWriter, r *http.
 		cur = &decoded
 	}
 
-	memberFilter := filter
-	memberFilter.Phase = ""
+	memberFilter := unphasedAgentFilter(filter)
 	members, complete, ok := s.sortedProjectCandidates(w, ctx, memberFilter, p)
 	if !ok {
 		return
@@ -79,7 +78,7 @@ func (s *Server) listProjectAgentsSortedAgentJWT(w http.ResponseWriter, r *http.
 		page = members
 		totalCount = len(members)
 	} else {
-		r := filterMembersByPhase(members, filter.Phase)
+		r := filterMembersByPhase(members, filter.Phase, filter.Query)
 		totalCount = len(r)
 		start := 0
 		if cur != nil {
@@ -149,7 +148,7 @@ func (s *Server) listProjectAgentsSortedAgentJWT(w http.ResponseWriter, r *http.
 	agents := make([]AgentWithCapabilities, len(plainAgents))
 	for i := range plainAgents {
 		item := plainAgents[i]
-		item.AppliedConfig, item.PendingConfig = redactAgentConfigsForResponse(item.AppliedConfig, item.PendingConfig, s.envViewAllowed(ctx, identity, &item, caps[i]))
+		item.AppliedConfig, item.PendingConfig = s.redactAgentConfigsForResponse(item.AppliedConfig, item.PendingConfig, s.envViewAllowed(ctx, identity, &item, caps[i]))
 		agents[i] = AgentWithCapabilities{Agent: item, Cap: caps[i]}
 	}
 
@@ -177,5 +176,5 @@ func (s *Server) listProjectAgentsSortedAgentJWT(w http.ResponseWriter, r *http.
 		c := complete
 		resp.Complete = &c
 	}
-	s.writeAgentList(ctx, w, p.view, resp)
+	s.writeAgentList(ctx, w, p.view, parseAgentListIncludes(r.URL.Query()), resp)
 }

@@ -192,6 +192,24 @@ func TestWaitForAgentLaunch_FailureNamesCodeAndStepLabels(t *testing.T) {
 			want:   "agent 'a1' did not start (image_pull_failed) while preparing the container (image pull, volume mounts): container_create: the agent image could not be pulled (ImagePullBackOff)",
 		},
 		{
+			name:   "runtime unavailable: the message already carries the label",
+			launch: hubclient.AgentLaunch{Kind: "create", Error: "runtime_unavailable", Step: "launching"},
+			msg:    "launching: the container runtime is not running or could not be reached; start the container runtime and retry",
+			want:   "agent 'a1' create did not complete (runtime_unavailable) while launching: launching: the container runtime is not running or could not be reached; start the container runtime and retry",
+		},
+		{
+			name:   "NFS volume mount failure: the message already carries the label",
+			launch: hubclient.AgentLaunch{Kind: "start", Error: "volume_mount_failed", Step: "container_create"},
+			msg:    "container_create: an agent volume could not be mounted (FailedMount)",
+			want:   "agent 'a1' did not start (volume_mount_failed) while preparing the container (image pull, volume mounts): container_create: an agent volume could not be mounted (FailedMount)",
+		},
+		{
+			name:   "unusable NFS volume: the message already carries the label",
+			launch: hubclient.AgentLaunch{Kind: "start", Error: "volume_unhealthy", Step: "container_start"},
+			msg:    "container_start: an agent volume is mounted but not usable (ShareNotWritable)",
+			want:   "agent 'a1' did not start (volume_unhealthy) while starting the container: container_start: an agent volume is mounted but not usable (ShareNotWritable)",
+		},
+		{
 			name:   "preempted pod: the label stays a prefix of the message, printed once",
 			launch: hubclient.AgentLaunch{Kind: "start", Error: "pod_disrupted", Step: "container_create"},
 			msg:    "container_create: the agent pod was preempted, evicted or deleted while starting: it was preempted (PreemptionByScheduler)",
@@ -253,9 +271,12 @@ func TestWaitForAgentLaunch_FailureNamesCodeAndStepLabels(t *testing.T) {
 // use (kept here, not read from the table under test).
 func launchCodeText(code string) string {
 	return map[string]string{
-		"image_pull_failed": "the agent image could not be pulled",
-		"launch_timeout":    "the launch timed out",
-		"pod_disrupted":     "the agent pod was preempted, evicted or deleted while starting",
+		"image_pull_failed":   "the agent image could not be pulled",
+		"runtime_unavailable": "the container runtime is not running or could not be reached; start the container runtime and retry",
+		"launch_timeout":      "the launch timed out",
+		"pod_disrupted":       "the agent pod was preempted, evicted or deleted while starting",
+		"volume_mount_failed": "an agent volume could not be mounted",
+		"volume_unhealthy":    "an agent volume is mounted but not usable",
 	}[code]
 }
 

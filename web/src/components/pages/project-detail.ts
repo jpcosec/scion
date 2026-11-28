@@ -47,6 +47,11 @@ import {
 } from '../../shared/types.js';
 import { agentStatusBadge } from '../../shared/agent-state-display.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { loadAdminStatus } from '../../client/admin-status.js';
+import type { AdminStatus } from '../../lib/admin-permissions.js';
+import { current, projectsRoot } from '../../client/crumbs.js';
+import { projectDisplayName } from '../../client/project-label.js';
+import { showPendingSecretsStartHint } from '../../client/pending-secrets.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
 import {
   READINESS_MARKS,
@@ -79,6 +84,7 @@ import '../shared/git-remote-display.js';
 import type { ViewMode } from '../shared/view-toggle.js';
 import '../shared/status-badge.js';
 import { DeletionLeaseController } from '../shared/deletion-badge.js';
+import '../shared/authority-badge.js';
 import '../shared/deletion-banner.js';
 import { runAgentDelete, lifecycleActionErrorMessage } from '../../client/agent-delete.js';
 import type { AgentDeleteRequest } from '../../client/agent-delete.js';
@@ -101,7 +107,7 @@ import {
   WorkspaceFileEditorDataSource,
   SharedDirFileEditorDataSource,
 } from '../shared/file-editor.js';
-import type { FileEditorDataSource } from '../shared/file-editor.js';
+import type { FileEditorDataSource, ScionFileEditor } from '../shared/file-editor.js';
 import { showToast } from '../../utils/toast.js';
 import { stopAllNotices, type StopAllResult } from '../../utils/stop-all.js';
 import { pullLatestErrorMessage, type PullLatestResponse } from '../../utils/pull-latest.js';
@@ -109,12 +115,65 @@ import { showConfirm } from '../shared/confirm-dialog.js';
 import { terminalHref } from '../../client/open-terminal.js';
 import { formatInstantWithZone, formatRelative } from '../../utils/time.js';
 import { formatNumber } from '../../utils/format-number.js';
+import { replaceSearch } from '../../client/navigation.js';
+import '../shared/filter-box/filter-box.js';
+import type { FilterCommitDetail, FilterInputDetail } from '../shared/filter-box/filter-box.js';
+import {
+  buildAgentValueSuggestions,
+  canLiveAddAgent,
+  canonical,
+  drainServerQuery,
+  getActiveSingleKeyValue,
+  getViewSchema,
+  hasClientOnlyKeys,
+  hasNonPhaseServerPredicate,
+  hasServerOnlyAgentTerms,
+  knownKeysFor,
+  matchAgentQuery,
+  nonPhasePredicateForQuery,
+  nonPhaseServerPredicateForQuery,
+  parse as parseFilterQuery,
+  phasePredicateForQuery,
+  refusalKeyForQuery,
+  serverSubset,
+  setSingleKeyInQueryWithNotice,
+  validate as validateFilterQuery,
+  type AgentFilterContext,
+  type Query as FilterQuery,
+  type ViewSchema,
+} from '../../shared/filter-query/index.js';
+import {
+  collectMissingAncestorIds,
+  expandGraphMatchesWithAncestors,
+  fetchMissingGraphAncestors,
+  type GraphFilterResult,
+} from './agent-graph-filter.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
-import { navigateTo } from '../../client/navigation.js';
-import { AGENT_BADGES_FLAG, isFeatureEnabled } from '../../utils/feature-flags.js';
+import { addLeaveGuard, navigateTo } from '../../client/navigation.js';
+import {
+  leaveVisibility,
+  PROJECT_NO_ACCESS_MESSAGE,
+  PROJECT_NO_ACCESS_TITLE,
+} from '../../client/project-leave.js';
+import '../shared/project-leave-dialog.js';
+import type { ProjectLeftDetail, ScionProjectLeaveDialog } from '../shared/project-leave-dialog.js';
+import {
+  AGENT_BADGES_FLAG,
+  FEATURE_FLAGS_CHANGED_EVENT,
+  decisionsEnabled,
+  isFeatureEnabled,
+  triggersEnabled,
+} from '../../utils/feature-flags.js';
+import { fetchProjectDecisionCounts } from '../../client/project-decisions.js';
 import { agentBadges } from '../shared/agent-badges.js';
 import { ARTIFACTS_FLAG } from '../../client/artifacts.js';
 import '../shared/artifact-list.js';
+
+const PROJECT_AGENTS_FILTER_SCHEMA: ViewSchema = getViewSchema('project_agents') ?? {
+  view: 'project_agents',
+  keys: [],
+  textHelp: '',
+};
 
 /** A request/refresh trigger; every one funnels into `loadAgentsForView`, which asks the window's planner for the one request it needs. */
 type AgentsViewTrigger = AgentListTrigger;
@@ -238,6 +297,13 @@ export class ScionPageProjectDetail extends LitElement {
   private error: string | null = null;
 
   /**
+   * The project answered 404: it is gone, or the user no longer has access
+   * (left it, or was removed). Rendered as a no-access state.
+   */
+  @state()
+  private noAccess = false;
+
+  /**
    * Loading state for actions
    */
   @state()
@@ -332,28 +398,38 @@ export class ScionPageProjectDetail extends LitElement {
   private agentsExpanded = false;
 
   @state()
-  private phaseFilter: AgentPhase | '' = '';
-
-  @state()
-  private labelFilter = '';
-
-  @state()
   private sortField: AgentSortField = 'updated';
 
   @state()
   private sortDir: SortDir = 'desc';
 
-  /**
-   * The label filter as of the last commit (`sl-change`/`sl-clear`), as
-   * opposed to `labelFilter`, which also tracks every keystroke for local
-   * preview. Passed to the window's planner, which decides
-   * eligibility for the sorted request path and keys its per-label 422
-   * refusal memory, and used for the request parameters.
-   */
-  private committedLabel = '';
+  /** Unified filter query text. */
+  @state()
+  private filterQueryText = '';
 
-  /** `committedLabel`'s value just before a label commit, so a failed request can restore it instead of leaving every later request re-sending a rejected label. */
-  private labelBeforeCommit = '';
+  @state()
+  private filterNotice = '';
+
+  private filterQuery: FilterQuery | null = null;
+  private committedFilterQuery: FilterQuery | null = null;
+  private committedServerQ = '';
+  private loadedServerQ = '';
+  private committedHasClientOnly = false;
+  private serverQBeforeCommit = '';
+  private filterQueryBeforeCommit: FilterQuery | null = null;
+  private hasClientOnlyBeforeCommit = false;
+
+  private get filterContext(): AgentFilterContext {
+    return {
+      currentUserId: this.pageData?.user?.id,
+      currentUserEmail: this.pageData?.user?.email,
+    };
+  }
+
+  private readonly agentValueSuggestions = buildAgentValueSuggestions(
+    () => (this.agentWindow.state === 'paged' ? this.agentWindow.items : this.agents),
+    () => this.filterContext
+  );
 
   /** Bumped at the start of every page-level agents load; checked after each `await` so an older trigger's response can never overwrite a newer one. */
   private agentsLoadGen = 0;
@@ -419,14 +495,18 @@ export class ScionPageProjectDetail extends LitElement {
    */
   private agentWindow = new AgentListWindow({
     viewState: {
-      phaseFilter: this.phaseFilter,
-      label: this.labelFilter,
       sortField: this.sortField,
       sortDir: this.sortDir,
       pageSize: this.pagerPageSize,
       view: listViewOf(this.viewMode),
+      serverQuery: '',
+      committedNonPhasePredicate: null,
     },
     getProjectId: () => this.projectId,
+    isAddable: (agent: Agent): boolean => {
+      if (agent.projectId !== this.projectId) return false;
+      return canLiveAddAgent(this.committedFilterQuery, agent, this.filterContext);
+    },
     fetchPage: (params: PagedPageParams) => this.fetchAgentsPage(params),
     getAgent: (id: string) => stateManager.getAgent(id),
     getHeldAgents: () => this.agents,
@@ -448,12 +528,73 @@ export class ScionPageProjectDetail extends LitElement {
     const detail = (e as CustomEvent<{ data: AgentsChangedDetail }>).detail.data;
     this.agentWindow.applyChanges(detail);
     if (this.agentWindow.state !== 'paged') {
+      const prevAgents = this.agents;
       this.mergeAgentsChanged(detail);
+      if (this.agents === prevAgents && this.hasGraphContextChange(detail)) {
+        this.graphContextVersion++;
+      }
     }
   };
 
   private boundOnAgentsResync = () => {
     this.agentWindow.markResync();
+    this.cancelGraphAncestorsFetch();
+    this.attemptedGraphAncestorIds.clear();
+    if (this.viewMode === 'graph') {
+      this.graphContextVersion++;
+    }
+  };
+
+  @state()
+  private decisionsEnabled = false;
+
+  @state()
+  private triggersEnabled = false;
+
+  @state()
+  private waitingOnYouDecisionsCount = 0;
+
+  private decisionsCountAbort: AbortController | null = null;
+  private decisionsCountTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private boundOnFeatureFlagsChanged = (): void => {
+    this.triggersEnabled = triggersEnabled();
+    const next = decisionsEnabled();
+    if (next === this.decisionsEnabled) return;
+    this.decisionsEnabled = next;
+    if (!next) {
+      this.cancelDecisionsCountLoad();
+      this.waitingOnYouDecisionsCount = 0;
+      return;
+    }
+    if (this.project && this.projectId) {
+      void this.loadDecisionsCount();
+    }
+  };
+
+  private boundOnDecisionUpdated = (e: Event): void => {
+    if (!this.decisionsEnabled || !this.projectId) return;
+    const raw = (e as CustomEvent).detail as {
+      data?: { projectId?: string };
+      projectId?: string;
+    } | null;
+    const data = raw?.data ?? raw;
+    if (data?.projectId && data.projectId !== this.projectId) return;
+    this.scheduleDecisionsCountRefresh();
+  };
+
+  private boundOnChatMessageReceived = (e: Event): void => {
+    if (!this.decisionsEnabled || !this.projectId) return;
+    const raw = (e as CustomEvent).detail as {
+      data?: { projectId?: string; type?: string; decisions?: unknown };
+      projectId?: string;
+      type?: string;
+      decisions?: unknown;
+    } | null;
+    const data = raw?.data ?? raw;
+    if (data?.projectId && data.projectId !== this.projectId) return;
+    if (data?.type !== 'decision-prompt' && !Array.isArray(data?.decisions)) return;
+    this.scheduleDecisionsCountRefresh();
   };
 
   /**
@@ -944,6 +1085,13 @@ export class ScionPageProjectDetail extends LitElement {
       margin-bottom: 1rem;
     }
 
+    .leave-blocked-reason {
+      max-width: 18rem;
+      white-space: normal;
+      font-size: var(--sl-font-size-x-small, 0.75rem);
+      color: var(--sl-color-neutral-600, #4b5563);
+    }
+
     .error-state {
       text-align: center;
       padding: 3rem 2rem;
@@ -1124,7 +1272,7 @@ export class ScionPageProjectDetail extends LitElement {
 
     .scope-toggle button.active {
       background: var(--scion-primary, #3b82f6);
-      color: white;
+      color: var(--scion-primary-text, #ffffff);
     }
 
     th.sortable {
@@ -1167,6 +1315,11 @@ export class ScionPageProjectDetail extends LitElement {
       cursor: pointer;
     }
 
+    .decisions-btn sl-badge::part(base) {
+      font-size: 0.65rem;
+      margin-left: 0.35rem;
+    }
+
     @media (max-width: 768px) {
       .hide-mobile {
         display: none;
@@ -1174,7 +1327,13 @@ export class ScionPageProjectDetail extends LitElement {
     }
   `;
 
+  @state()
+  private adminStatus: AdminStatus | null = null;
+
+  private adminStatusUserId: string | null = null;
+
   private boundOnProjectsUpdated = this.onProjectsUpdated.bind(this);
+  private removeLeaveGuard: (() => void) | null = null;
 
   override connectedCallback(): void {
     super.connectedCallback();
@@ -1196,17 +1355,27 @@ export class ScionPageProjectDetail extends LitElement {
     // Read persisted agents section expand/collapse preference (user-level)
     this.agentsExpanded = localStorage.getItem(AGENTS_EXPANDED_STORAGE_KEY) === 'true';
 
-    // Read persisted phase filter
-    const storedPhase = localStorage.getItem(`scion-filter-project-agents-phase-${this.projectId}`);
-    if (
+    // Read ?q= from URL, migrating any legacy persisted phase filter once.
+    const phaseStorageKey = `scion-filter-project-agents-phase-${this.projectId}`;
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlQ = urlParams.get('q');
+    const storedPhase = localStorage.getItem(phaseStorageKey);
+    if (storedPhase !== null) {
+      localStorage.removeItem(phaseStorageKey);
+    }
+    if (urlQ !== null) {
+      this.filterQueryText = urlQ;
+    } else if (
       storedPhase === 'running' ||
       storedPhase === 'stopping' ||
       storedPhase === 'stopped' ||
       storedPhase === 'suspended' ||
       storedPhase === 'error'
     ) {
-      this.phaseFilter = storedPhase;
+      this.filterQueryText = `phase:${storedPhase}`;
+      this.syncQueryToUrl(this.filterQueryText);
     }
+    this.applyInitialFilterQuery(this.filterQueryText);
 
     // Read persisted sort
     const storedSort = localStorage.getItem(`scion-sort-project-agents-${this.projectId}`);
@@ -1241,14 +1410,29 @@ export class ScionPageProjectDetail extends LitElement {
 
     // Sync the window's view state with the persisted values read above,
     // before the initial load.
+    const fq = this.filterQuery;
+    const cfq = this.committedFilterQuery;
+    const ctx = this.filterContext;
+    const initialPred = fq ? (a: Agent) => matchAgentQuery(fq, a, ctx) : null;
+    const committedPred =
+      cfq === fq ? initialPred : cfq ? (a: Agent) => matchAgentQuery(cfq, a, ctx) : null;
     this.agentWindow.setViewState({
-      phaseFilter: this.phaseFilter,
-      label: this.labelFilter,
       sortField: this.sortField,
       sortDir: this.sortDir,
       pageSize: this.pagerPageSize,
       view: listViewOf(this.viewMode),
+      hasClientOnlyFilter: this.committedHasClientOnly,
+      filterPredicate: initialPred,
+      previewDiffersFromCommitted: false,
+      committedFilterPredicate: committedPred,
+      committedNonPhasePredicate: nonPhasePredicateForQuery(cfq, ctx),
+      committedPhasePredicate: phasePredicateForQuery(cfq),
+      localStatsPredicate: nonPhaseServerPredicateForQuery(cfq, PROJECT_AGENTS_FILTER_SCHEMA, ctx),
+      serverQuery: this.committedServerQ,
     });
+
+    this.decisionsEnabled = decisionsEnabled();
+    this.triggersEnabled = triggersEnabled();
 
     // Set SSE scope to this project (receives all agent events within
     // project) before the first load: a drain belongs to the scope
@@ -1260,21 +1444,36 @@ export class ScionPageProjectDetail extends LitElement {
 
     void this.loadData();
     void this.loadHubProjectCapabilities();
+    void this.loadAdminStatusForUser();
 
     // Listen for real-time updates
+    window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
     stateManager.addEventListener('projects-updated', this.boundOnProjectsUpdated);
     stateManager.addEventListener('agents-changed', this.boundOnAgentsChanged);
     stateManager.addEventListener('agents-resync', this.boundOnAgentsResync);
+    stateManager.addEventListener('decision-updated', this.boundOnDecisionUpdated);
+    stateManager.addEventListener('chat-message-received', this.boundOnChatMessageReceived);
     this.agentWindow.addEventListener('change', this.boundOnWindowChange);
+    this.removeLeaveGuard?.();
+    this.removeLeaveGuard = addLeaveGuard(
+      () => !this.editorDirty || window.confirm('You have unsaved changes. Leave anyway?')
+    );
   }
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    this.removeLeaveGuard?.();
+    this.removeLeaveGuard = null;
+    window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
     stateManager.removeEventListener('projects-updated', this.boundOnProjectsUpdated);
     stateManager.removeEventListener('agents-changed', this.boundOnAgentsChanged);
     stateManager.removeEventListener('agents-resync', this.boundOnAgentsResync);
+    stateManager.removeEventListener('decision-updated', this.boundOnDecisionUpdated);
+    stateManager.removeEventListener('chat-message-received', this.boundOnChatMessageReceived);
     this.agentWindow.removeEventListener('change', this.boundOnWindowChange);
     this.cancelAgentsLoad();
+    this.cancelGraphAncestorsFetch();
+    this.cancelDecisionsCountLoad();
     this.filesSectionObserver?.disconnect();
     this.filesSectionObserver = null;
     this.observedFilesPlaceholder = null;
@@ -1306,8 +1505,31 @@ export class ScionPageProjectDetail extends LitElement {
 
   override updated(changed: Map<string, unknown>): void {
     super.updated(changed);
+    if (changed.has('pageData')) {
+      void this.loadAdminStatusForUser();
+    }
+    if (changed.has('projectId')) {
+      this.cancelGraphAncestorsFetch();
+      this.attemptedGraphAncestorIds.clear();
+    }
     this.observeFilesSection();
     this.noteRowsReady();
+    this.maybeFetchMissingGraphAncestors();
+  }
+
+  private async loadAdminStatusForUser(): Promise<void> {
+    const userId = this.pageData?.user?.id ?? null;
+    if (!userId) {
+      this.adminStatusUserId = null;
+      this.adminStatus = null;
+      return;
+    }
+    if (userId === this.adminStatusUserId) return;
+    this.adminStatusUserId = userId;
+    const status = await loadAdminStatus(userId);
+    if (this.adminStatusUserId === userId) {
+      this.adminStatus = status;
+    }
   }
 
   /**
@@ -1493,7 +1715,13 @@ export class ScionPageProjectDetail extends LitElement {
       // Today's add rule: any agent in this project, or an ID
       // already held (e.g. one whose projectId changed underneath it keeps
       // getting its updates until an explicit `deleted` removes it).
-      shouldAdd: (agent) => agent.projectId === this.projectId,
+      shouldAdd: (agent): boolean => {
+        if (agent.projectId !== this.projectId) return false;
+        if (!hasNonPhaseServerPredicate(this.committedFilterQuery, PROJECT_AGENTS_FILTER_SCHEMA)) {
+          return true;
+        }
+        return canLiveAddAgent(this.committedFilterQuery, agent, this.filterContext);
+      },
       scopeCapabilities: this.agentScopeCapabilities,
     });
     if (merged !== this.agents) {
@@ -1524,6 +1752,7 @@ export class ScionPageProjectDetail extends LitElement {
    */
   private async loadData(): Promise<void> {
     this.error = null;
+    this.noAccess = false;
     const agentsLoad = this.loadPageAgents();
 
     const offered = this.hydrationOffered
@@ -1541,6 +1770,11 @@ export class ScionPageProjectDetail extends LitElement {
     try {
       const projectResponse = await apiFetch(`/api/v1/projects/${this.projectId}`);
 
+      if (projectResponse.status === 404) {
+        this.noAccess = true;
+        this.project = null;
+        return;
+      }
       if (!projectResponse.ok) {
         throw new Error(
           await extractApiError(
@@ -1596,6 +1830,9 @@ export class ScionPageProjectDetail extends LitElement {
     // Fetch metrics summary (non-blocking, gracefully degrades)
     void this.loadMetricsSummary();
     void this.loadSessionMetricsSummary();
+    if (this.decisionsEnabled) {
+      void this.loadDecisionsCount();
+    }
 
     // Auto-discover GitHub App installation if project has a GitHub remote but no installation
     if (
@@ -1626,6 +1863,46 @@ export class ScionPageProjectDetail extends LitElement {
       this.metricsSummary = data;
     } catch {
       this.metricsSummary = null;
+    }
+  }
+
+  private cancelDecisionsCountLoad(): void {
+    if (this.decisionsCountTimer !== null) {
+      clearTimeout(this.decisionsCountTimer);
+      this.decisionsCountTimer = null;
+    }
+    this.decisionsCountAbort?.abort();
+    this.decisionsCountAbort = null;
+  }
+
+  private scheduleDecisionsCountRefresh(): void {
+    if (this.decisionsCountTimer !== null) {
+      clearTimeout(this.decisionsCountTimer);
+    }
+    this.decisionsCountTimer = setTimeout(() => {
+      this.decisionsCountTimer = null;
+      if (this.isConnected && this.decisionsEnabled && this.projectId) {
+        void this.loadDecisionsCount();
+      }
+    }, 100);
+  }
+
+  private async loadDecisionsCount(): Promise<void> {
+    if (!this.decisionsEnabled || !this.projectId) return;
+    this.decisionsCountAbort?.abort();
+    const ac = new AbortController();
+    this.decisionsCountAbort = ac;
+    try {
+      const counts = await fetchProjectDecisionCounts(this.projectId, ac.signal);
+      if (ac.signal.aborted || !this.isConnected || !this.decisionsEnabled) return;
+      this.waitingOnYouDecisionsCount = counts.waitingOnYou;
+    } catch {
+      if (ac.signal.aborted) return;
+      // Non-blocking badge fetch: leave previous/0 count if unavailable.
+    } finally {
+      if (this.decisionsCountAbort === ac) {
+        this.decisionsCountAbort = null;
+      }
     }
   }
 
@@ -1697,14 +1974,14 @@ export class ScionPageProjectDetail extends LitElement {
   /**
    * A single place to react to any failed agents-load request, regardless
    * of *how* it failed (a network error or a non-OK response) or which
-   * request (fit or drain) hit it. A label commit reverts `committedLabel`
-   * to its pre-commit value, so a rejected label is not kept re-sent on
-   * the next request. A view-change clears the paged window's navigation,
-   * since the stored cursors were minted under the previous phase, dir or
-   * label and would 400 if replayed under the new, now-current params.
-   * A page-load additionally empties the page: there is no previous data
-   * to keep. Every other trigger keeps the previous data, with today's
-   * client label filter applied to it.
+   * request (fit or drain) hit it. A label commit reverts `committedServerQ`
+   * and `committedFilterQuery` to their pre-commit values, so a rejected
+   * query is not kept re-sent on the next request. A view-change clears the
+   * paged window's navigation, since the stored cursors were minted under the
+   * previous query or sort and would 400 if replayed under the new,
+   * now-current params. A page-load additionally empties the page: there is
+   * no previous data to keep. Every other trigger keeps the previous data,
+   * with the current client filter predicate applied to it.
    */
   private onAgentsLoadFailed(trigger: AgentsViewTrigger): void {
     if (trigger === 'page-load' || !this.hasAgentsResult) {
@@ -1717,7 +1994,24 @@ export class ScionPageProjectDetail extends LitElement {
       this.agentWindow.setSmall();
     }
     if (trigger === 'label-commit') {
-      this.committedLabel = this.labelBeforeCommit;
+      this.committedServerQ = this.serverQBeforeCommit;
+      this.committedFilterQuery = this.filterQueryBeforeCommit;
+      this.committedHasClientOnly = this.hasClientOnlyBeforeCommit;
+      const cfq = this.committedFilterQuery;
+      const ctx = this.filterContext;
+      this.agentWindow.setViewState({
+        previewDiffersFromCommitted: this.filterQuery !== cfq,
+        committedFilterPredicate: cfq ? (a: Agent) => matchAgentQuery(cfq, a, ctx) : null,
+        committedNonPhasePredicate: nonPhasePredicateForQuery(cfq, ctx),
+        committedPhasePredicate: phasePredicateForQuery(cfq),
+        localStatsPredicate: nonPhaseServerPredicateForQuery(
+          cfq,
+          PROJECT_AGENTS_FILTER_SCHEMA,
+          ctx
+        ),
+        serverQuery: this.committedServerQ,
+        hasClientOnlyFilter: this.committedHasClientOnly,
+      });
     }
     if (trigger === 'view-change' && this.agentWindow.state === 'paged') {
       this.agentWindow.invalidateCursors();
@@ -1733,8 +2027,9 @@ export class ScionPageProjectDetail extends LitElement {
    * again for the current view state.
    */
   private async loadAgentsForView(trigger: AgentsViewTrigger): Promise<void> {
-    const label = this.committedLabel.trim();
-    const plan = this.agentWindow.planRequest(trigger, label);
+    const serverQ = this.committedServerQ;
+    const refusalKey = refusalKeyForQuery(this.committedFilterQuery, PROJECT_AGENTS_FILTER_SCHEMA);
+    const plan = this.agentWindow.planRequest(trigger, refusalKey);
     if (plan === 'none') return;
     if (plan === 'page') {
       await this.agentWindow.refresh();
@@ -1746,8 +2041,8 @@ export class ScionPageProjectDetail extends LitElement {
     try {
       adopted =
         plan === 'fit'
-          ? await this.loadFitAgents(trigger, label)
-          : await this.drainProjectAgents(trigger, label);
+          ? await this.loadFitAgents(trigger, serverQ)
+          : await this.drainProjectAgents(trigger);
     } finally {
       this.endLoadingIndicator();
     }
@@ -1759,7 +2054,10 @@ export class ScionPageProjectDetail extends LitElement {
     if (
       adopted &&
       viewEpoch !== this.viewEpoch &&
-      this.agentWindow.planRequest('view-change', this.committedLabel.trim()) !== 'none'
+      this.agentWindow.planRequest(
+        'view-change',
+        refusalKeyForQuery(this.committedFilterQuery, PROJECT_AGENTS_FILTER_SCHEMA)
+      ) !== 'none'
     ) {
       await this.loadAgentsForView('view-change');
     }
@@ -1770,14 +2068,14 @@ export class ScionPageProjectDetail extends LitElement {
    * (small), paged, or 422 (drain). Resolves `true` when a result was
    * adopted.
    */
-  private async loadFitAgents(trigger: AgentsViewTrigger, label: string): Promise<boolean> {
+  private async loadFitAgents(trigger: AgentsViewTrigger, serverQ: string): Promise<boolean> {
     const { gen, signal } = this.beginAgentsLoad();
-    const ticket = this.agentWindow.beginSortedRequest(trigger, label);
+    const ticket = this.agentWindow.beginSortedRequest(trigger, serverQ);
     // Opened before the request is sent, so a live create or update that
     // lands while it is in flight survives the (older) response.
     const epoch = new AgentSeedEpoch();
     try {
-      return await this.loadFitAgentsInEpoch(trigger, label, gen, signal, epoch, ticket);
+      return await this.loadFitAgentsInEpoch(trigger, serverQ, gen, signal, epoch, ticket);
     } finally {
       epoch.close();
       this.agentWindow.endSortedRequest(ticket);
@@ -1786,7 +2084,7 @@ export class ScionPageProjectDetail extends LitElement {
 
   private async loadFitAgentsInEpoch(
     trigger: AgentsViewTrigger,
-    label: string,
+    serverQ: string,
     gen: number,
     signal: AbortSignal,
     epoch: AgentSeedEpoch,
@@ -1798,8 +2096,8 @@ export class ScionPageProjectDetail extends LitElement {
     params.set('limit', String(this.pagerPageSize));
     params.set('fit', String(projectAgentsFitFor(this.pagerPageSize)));
     params.set('stats', '1');
-    if (label) params.set('label', label);
-    if (this.phaseFilter) params.set('phase', this.phaseFilter);
+    params.set('include', 'authority');
+    if (serverQ) params.set('q', serverQ);
 
     let response: Response;
     try {
@@ -1815,12 +2113,14 @@ export class ScionPageProjectDetail extends LitElement {
     if (this.isStaleAgentsLoad(gen)) return false;
 
     if (response.status === 422) {
-      // Candidate ceiling: remember the refusal for this committed label
-      // and drain instead.
-      this.agentWindow.recordRefusal(label);
+      // Candidate ceiling: remember the refusal keyed on the phase-independent
+      // query (matching the hub's unphased ceiling check) and drain instead.
+      this.agentWindow.recordRefusal(
+        refusalKeyForQuery(this.committedFilterQuery, PROJECT_AGENTS_FILTER_SCHEMA)
+      );
       this.agentWindow.endSortedRequest(ticket);
       epoch.close(); // the drain runs its own epoch.
-      return await this.drainProjectAgents(trigger, label, gen);
+      return await this.drainProjectAgents(trigger, gen);
     }
 
     if (!response.ok) {
@@ -1848,9 +2148,13 @@ export class ScionPageProjectDetail extends LitElement {
     // page's own copies (`this.agents`, the window).
     if (data.complete) {
       // The complete set: the response plus live creates it predates.
+      this.loadedServerQ = refusalKeyForQuery(
+        this.committedFilterQuery,
+        PROJECT_AGENTS_FILTER_SCHEMA
+      );
       this.agents = epoch.seed(data.agents || [], {
         partial: false,
-        isMember: (agent) => this.isProjectMember(agent, label),
+        isMember: (agent) => this.isProjectMember(agent),
       }).agents;
       if (!this.agentScopeCapabilities) {
         this.agentScopeCapabilities = this.agents.find((a) => a._capabilities)?._capabilities;
@@ -1860,7 +2164,7 @@ export class ScionPageProjectDetail extends LitElement {
       // Paged: `this.agents` stays empty; stats and Stop-all read the
       // member index through `agentStats` instead.
       this.agents = [];
-      this.agentWindow.setPaged(this.seedPage(epoch, data), label, ticket.key);
+      this.agentWindow.setPaged(this.seedPage(epoch, data), ticket.key);
     }
     return true;
   }
@@ -1868,30 +2172,31 @@ export class ScionPageProjectDetail extends LitElement {
   /**
    * The complete-set drain of a complete-needing view state, a 422, or the
    * held/capped chip. Its first page is today's legacy request. It ends in
-   * small (one page), held, or capped. A first page that fails (for
-   * example a label 400) keeps the previous data. Resolves `true` when a
-   * result was adopted.
+   * small (one page), held, or capped. A first page that fails keeps the
+   * previous data. Resolves `true` when a result was adopted.
    */
   private async drainProjectAgents(
     trigger: AgentsViewTrigger,
-    label: string,
     carriedGen?: number
   ): Promise<boolean> {
     const gen = carriedGen ?? this.beginAgentsLoad().gen;
+    const drainQ = drainServerQuery(this.committedFilterQuery, PROJECT_AGENTS_FILTER_SCHEMA);
 
     const params = new URLSearchParams();
-    if (label.includes('=')) params.append('label', label);
+    if (drainQ) params.set('q', drainQ);
+    params.set('include', 'authority');
     const qs = params.toString();
     const url = qs
       ? `/api/v1/projects/${this.projectId}/agents?${qs}`
       : `/api/v1/projects/${this.projectId}/agents`;
 
+    const hasServerOnly = hasServerOnlyAgentTerms(this.committedFilterQuery, this.filterContext);
     let result: SeededDrainResult | null;
     try {
       result = await this.drainRunner.run({
         url,
         view: 'full',
-        isMember: (agent) => this.isProjectMember(agent, label),
+        ...(!hasServerOnly ? { isMember: (agent) => this.isProjectMember(agent) } : {}),
       });
     } catch (err) {
       if (this.isStaleAgentsLoad(gen) || this.isAbortError(err)) return false;
@@ -1907,6 +2212,7 @@ export class ScionPageProjectDetail extends LitElement {
       return false;
     }
 
+    this.loadedServerQ = drainQ;
     this.agents = result.agents;
     this.agentScopeCapabilities =
       result.capabilities ?? this.agents.find((a) => a._capabilities)?._capabilities;
@@ -1914,12 +2220,10 @@ export class ScionPageProjectDetail extends LitElement {
     return true;
   }
 
-  /** Membership of a live-created agent during a drain: this project, and the committed `k=v` label, if any. */
-  private isProjectMember(agent: Agent, label: string): boolean {
+  /** Membership of a live-created agent during a drain: this project, and the committed filter, if any. */
+  private isProjectMember(agent: Agent): boolean {
     if (agent.projectId !== this.projectId) return false;
-    const eq = label.indexOf('=');
-    if (eq < 0) return true;
-    return agent.labels?.[label.slice(0, eq)] === label.slice(eq + 1);
+    return canLiveAddAgent(this.committedFilterQuery, agent, this.filterContext);
   }
 
   /** The server sort of a sorted request: `created`, or `updated` for every other sort field. */
@@ -1935,7 +2239,7 @@ export class ScionPageProjectDetail extends LitElement {
    */
   private onAgentViewStateChanged(): void {
     this.viewEpoch++;
-    const superseded = this.agentWindow.supersededRequest(this.committedLabel);
+    const superseded = this.agentWindow.supersededRequest(this.committedServerQ);
     if (superseded) {
       this.cancelAgentsLoad();
       // Before any result, whatever was superseded is re-sent as the page
@@ -2014,7 +2318,6 @@ export class ScionPageProjectDetail extends LitElement {
 
   /** The window's own paged navigation and paged-chip fetches. */
   private async fetchAgentsPage(params: PagedPageParams): Promise<PagedPageResult> {
-    const label = this.committedLabel.trim();
     const qs = new URLSearchParams();
     qs.set('sort', this.serverSortField);
     qs.set('dir', this.sortDir);
@@ -2022,8 +2325,8 @@ export class ScionPageProjectDetail extends LitElement {
     if (params.cursor) qs.set('cursor', params.cursor);
     if (params.ids?.length) qs.set('ids', params.ids.join(','));
     if (params.wantStats) qs.set('stats', '1');
-    if (label) qs.set('label', label);
-    if (this.phaseFilter) qs.set('phase', this.phaseFilter);
+    qs.set('include', 'authority');
+    if (this.committedServerQ) qs.set('q', this.committedServerQ);
 
     const epoch = new AgentSeedEpoch();
     try {
@@ -2155,12 +2458,30 @@ export class ScionPageProjectDetail extends LitElement {
     this.editorInitialPreview = false;
   }
 
+  private get editorDirty(): boolean {
+    if (this.editingFilePath === null) return false;
+    const editor = this.shadowRoot?.querySelector<ScionFileEditor>('scion-file-editor');
+    return editor?.dirty ?? false;
+  }
+
   private handleEditorClosed(): void {
     this.editingFilePath = null;
     this.editorInitialPreview = false;
   }
 
-  private handleFileSaved(): void {
+  private async requestCloseEditor(): Promise<void> {
+    const editor = this.shadowRoot?.querySelector<ScionFileEditor>('scion-file-editor');
+    if (editor) {
+      await editor.requestClose();
+      return;
+    }
+    this.handleEditorClosed();
+  }
+
+  private handleFileSaved(e: CustomEvent<{ path: string }>): void {
+    if (this.editingFilePath === '' && e.detail?.path) {
+      this.editingFilePath = e.detail.path;
+    }
     // Refresh the file browser to reflect the saved/new file
     this.refreshActiveFileBrowser();
   }
@@ -2272,6 +2593,7 @@ export class ScionPageProjectDetail extends LitElement {
       if (!response.ok) {
         throw new Error(await lifecycleActionErrorMessage(response, `Failed to ${action} agent`));
       }
+      if (actionUrls[action].endsWith('/start')) void showPendingSecretsStartHint();
 
       this.backgroundRefresh();
     } catch (err) {
@@ -2290,18 +2612,6 @@ export class ScionPageProjectDetail extends LitElement {
   private toggleAgentsExpanded(): void {
     this.agentsExpanded = !this.agentsExpanded;
     localStorage.setItem(AGENTS_EXPANDED_STORAGE_KEY, String(this.agentsExpanded));
-  }
-
-  private setPhaseFilter(phase: AgentPhase | ''): void {
-    if (this.phaseFilter === phase) return;
-    this.phaseFilter = phase;
-    if (phase) {
-      localStorage.setItem(`scion-filter-project-agents-phase-${this.projectId}`, phase);
-    } else {
-      localStorage.removeItem(`scion-filter-project-agents-phase-${this.projectId}`);
-    }
-    this.agentWindow.setViewState({ phaseFilter: phase });
-    this.onAgentViewStateChanged();
   }
 
   private toggleSort(field: AgentSortField): void {
@@ -2331,75 +2641,208 @@ export class ScionPageProjectDetail extends LitElement {
     return formatRelative(isoString, { style: 'narrow' });
   }
 
+  private applyInitialFilterQuery(raw: string): void {
+    const parsed = parseFilterQuery(raw, knownKeysFor(PROJECT_AGENTS_FILTER_SCHEMA));
+    if (!parsed.error && parsed.query) {
+      const v = validateFilterQuery(parsed.query, PROJECT_AGENTS_FILTER_SCHEMA, raw);
+      if (!v.error) {
+        this.filterQuery = parsed.query;
+        this.committedFilterQuery = parsed.query;
+        this.committedServerQ = serverSubset(parsed.query, PROJECT_AGENTS_FILTER_SCHEMA);
+        this.committedHasClientOnly = hasClientOnlyKeys(parsed.query, PROJECT_AGENTS_FILTER_SCHEMA);
+        return;
+      }
+    }
+    this.filterQuery = null;
+    this.committedFilterQuery = null;
+    this.committedServerQ = '';
+    this.committedHasClientOnly = false;
+  }
+
+  private syncQueryToUrl(raw: string): void {
+    const params = new URLSearchParams(window.location.search);
+    const trimmed = raw.trim();
+    if (trimmed) {
+      params.set('q', trimmed);
+    } else {
+      params.delete('q');
+    }
+    replaceSearch(params);
+  }
+
+  private handleFilterInput(e: CustomEvent<FilterInputDetail>): void {
+    this.filterNotice = '';
+    this.filterQueryText = e.detail.value;
+    this.filterQuery = e.detail.query;
+    const fq = e.detail.query;
+    const ctx = this.filterContext;
+    this.agentWindow.setViewState({
+      filterPredicate: (a: Agent) => matchAgentQuery(fq, a, ctx),
+      previewDiffersFromCommitted: true,
+    });
+  }
+
+  private handleFilterCommit(e: CustomEvent<FilterCommitDetail>): void {
+    this.filterNotice = '';
+    // Do not overwrite `this.filterQueryText` or the URL when a deferred commit
+    // fires after the user has moved on to a newer (e.g. in-progress invalid) edit.
+    const isCurrentText = e.detail.value === this.filterQueryText;
+    this.filterQuery = e.detail.query;
+    if (isCurrentText) {
+      this.syncQueryToUrl(e.detail.value);
+    }
+    const fq = e.detail.query;
+    const nextQ = e.detail.serverQ;
+    const nextHasClientOnly = hasClientOnlyKeys(fq, PROJECT_AGENTS_FILTER_SCHEMA);
+    const serverChanged = nextQ !== this.committedServerQ;
+    const clientOnlyChanged = nextHasClientOnly !== this.committedHasClientOnly;
+    this.serverQBeforeCommit = this.committedServerQ;
+    this.filterQueryBeforeCommit = this.committedFilterQuery;
+    this.hasClientOnlyBeforeCommit = this.committedHasClientOnly;
+    this.committedServerQ = nextQ;
+    this.committedFilterQuery = fq;
+    this.committedHasClientOnly = nextHasClientOnly;
+    const ctx = this.filterContext;
+    const pred = (a: Agent) => matchAgentQuery(fq, a, ctx);
+    this.agentWindow.setViewState({
+      filterPredicate: pred,
+      previewDiffersFromCommitted: !isCurrentText,
+      committedFilterPredicate: pred,
+      committedNonPhasePredicate: nonPhasePredicateForQuery(fq, ctx),
+      committedPhasePredicate: phasePredicateForQuery(fq),
+      localStatsPredicate: nonPhaseServerPredicateForQuery(fq, PROJECT_AGENTS_FILTER_SCHEMA, ctx),
+      serverQuery: nextQ,
+      hasClientOnlyFilter: nextHasClientOnly,
+    });
+    if (serverChanged) {
+      this.backgroundRefresh('label-commit');
+    } else if (clientOnlyChanged) {
+      this.onAgentViewStateChanged();
+    }
+  }
+
+  private setPhaseChipInQuery(phase: AgentPhase | ''): void {
+    const edit = setSingleKeyInQueryWithNotice(
+      this.filterQueryText,
+      'phase',
+      phase,
+      PROJECT_AGENTS_FILTER_SCHEMA
+    );
+    const next = edit.value;
+    this.filterNotice = edit.notice ?? '';
+    if (next === this.filterQueryText) return;
+    this.filterQueryText = next;
+    this.syncQueryToUrl(next);
+    const parsed = parseFilterQuery(next, knownKeysFor(PROJECT_AGENTS_FILTER_SCHEMA));
+    if (!parsed.error && parsed.query) {
+      const v = validateFilterQuery(parsed.query, PROJECT_AGENTS_FILTER_SCHEMA, next);
+      if (!v.error) {
+        const fq = parsed.query;
+        const nextQ = serverSubset(fq, PROJECT_AGENTS_FILTER_SCHEMA);
+        const nextHasClientOnly = hasClientOnlyKeys(fq, PROJECT_AGENTS_FILTER_SCHEMA);
+        const serverChanged = nextQ !== this.committedServerQ;
+        const clientOnlyChanged = nextHasClientOnly !== this.committedHasClientOnly;
+        this.serverQBeforeCommit = this.committedServerQ;
+        this.filterQueryBeforeCommit = this.committedFilterQuery;
+        this.hasClientOnlyBeforeCommit = this.committedHasClientOnly;
+        this.filterQuery = fq;
+        this.committedFilterQuery = fq;
+        this.committedServerQ = nextQ;
+        this.committedHasClientOnly = nextHasClientOnly;
+        const ctx = this.filterContext;
+        const pred = (a: Agent) => matchAgentQuery(fq, a, ctx);
+        this.agentWindow.setViewState({
+          filterPredicate: pred,
+          previewDiffersFromCommitted: false,
+          committedFilterPredicate: pred,
+          committedNonPhasePredicate: nonPhasePredicateForQuery(fq, ctx),
+          committedPhasePredicate: phasePredicateForQuery(fq),
+          localStatsPredicate: nonPhaseServerPredicateForQuery(
+            fq,
+            PROJECT_AGENTS_FILTER_SCHEMA,
+            ctx
+          ),
+          serverQuery: nextQ,
+          hasClientOnlyFilter: nextHasClientOnly,
+        });
+        const nextLoadedQ = refusalKeyForQuery(fq, PROJECT_AGENTS_FILTER_SCHEMA);
+        if (
+          (this.loadedServerQ === '' || this.loadedServerQ === nextLoadedQ) &&
+          !hasServerOnlyAgentTerms(fq, ctx)
+        ) {
+          if (!this.agentWindow.isLocal || !this.hasAgentsResult) {
+            this.onAgentViewStateChanged();
+          }
+        } else if (serverChanged) {
+          this.backgroundRefresh('label-commit');
+        } else if (clientOnlyChanged) {
+          this.onAgentViewStateChanged();
+        }
+      }
+    }
+  }
+
+  private get hasActiveDialectFilter(): boolean {
+    return this.filterQueryText.trim() !== '' || this.committedServerQ !== '';
+  }
+
   private renderFilterBar() {
+    const activePhase = getActiveSingleKeyValue(
+      this.filterQueryText,
+      'phase',
+      PROJECT_AGENTS_FILTER_SCHEMA
+    );
+    const onPhaseClick = (phase: AgentPhase | ''): void => {
+      this.setPhaseChipInQuery(phase);
+    };
+
     return html`
       <div class="filter-bar">
         <span class="label">Status:</span>
         <div class="scope-toggle">
-          <button
-            class=${this.phaseFilter === '' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('')}
-          >
+          <button class=${activePhase === '' ? 'active' : ''} @click=${() => onPhaseClick('')}>
             All
           </button>
           <button
-            class=${this.phaseFilter === 'running' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('running')}
+            class=${activePhase === 'running' ? 'active' : ''}
+            @click=${() => onPhaseClick('running')}
           >
             Running
           </button>
           <button
-            class=${this.phaseFilter === 'stopping' ? 'active' : ''}
-            @click=${(): void => this.setPhaseFilter('stopping')}
+            class=${activePhase === 'stopping' ? 'active' : ''}
+            @click=${(): void => onPhaseClick('stopping')}
           >
             Stopping
           </button>
           <button
-            class=${this.phaseFilter === 'stopped' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('stopped')}
+            class=${activePhase === 'stopped' ? 'active' : ''}
+            @click=${() => onPhaseClick('stopped')}
           >
             Stopped
           </button>
           <button
-            class=${this.phaseFilter === 'suspended' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('suspended')}
+            class=${activePhase === 'suspended' ? 'active' : ''}
+            @click=${() => onPhaseClick('suspended')}
           >
             Suspended
           </button>
           <button
-            class=${this.phaseFilter === 'error' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('error')}
+            class=${activePhase === 'error' ? 'active' : ''}
+            @click=${() => onPhaseClick('error')}
           >
             Error
           </button>
         </div>
-        <sl-input
-          size="small"
-          placeholder="Filter by label (key=value)"
-          clearable
-          .value=${this.labelFilter}
-          @sl-input=${(e: Event) => {
-            this.labelFilter = (e.target as HTMLElement & { value: string }).value;
-            // Live preview only — no request per keystroke. `setViewState` never fetches, so
-            // this is always free regardless of window state.
-            this.agentWindow.setViewState({ label: this.labelFilter });
-          }}
-          @sl-change=${() => {
-            this.labelBeforeCommit = this.committedLabel;
-            this.committedLabel = this.labelFilter;
-            this.backgroundRefresh('label-commit');
-          }}
-          @sl-clear=${() => {
-            this.labelBeforeCommit = this.committedLabel;
-            this.labelFilter = '';
-            this.committedLabel = '';
-            this.agentWindow.setViewState({ label: '' });
-            this.backgroundRefresh('label-commit');
-          }}
-          style="max-width: 220px;"
-        >
-          <sl-icon slot="prefix" name="tag"></sl-icon>
-        </sl-input>
+        <scion-filter-box
+          view="project_agents"
+          .value=${this.filterQueryText}
+          .notice=${this.filterNotice}
+          .valueSuggestions=${this.agentValueSuggestions}
+          placeholder="Filter agents… (try phase:running,error -label:tmp)"
+          @filter-input=${this.handleFilterInput}
+          @filter-commit=${this.handleFilterCommit}
+        ></scion-filter-box>
         ${this.viewMode === 'grid'
           ? html`
               <sl-dropdown>
@@ -2698,7 +3141,13 @@ export class ScionPageProjectDetail extends LitElement {
 
     return html`
       <scion-detail-header heading=${this.project.name}>
-        <scion-back-link slot="back" href="/projects">Back to Projects</scion-back-link>
+        <scion-breadcrumb
+          slot="back"
+          .crumbs=${[
+            projectsRoot(),
+            current(projectDisplayName(this.project, this.projectId || this.project.id)),
+          ]}
+        ></scion-breadcrumb>
         ${this.renderProjectIcon()} ${this.renderLinkedBadge()}
         <div slot="meta" class="header-path">
           <scion-git-remote-display .project=${this.project}></scion-git-remote-display>
@@ -2729,8 +3178,8 @@ export class ScionPageProjectDetail extends LitElement {
                 </sl-button>
               `
             : nothing}
-          ${can(this.project?._capabilities, 'read') && can(this.hubProjectCapabilities, 'create')
-            ? this.pageData?.user?.role === 'admin'
+          ${can(this.project?._capabilities, 'update') && can(this.hubProjectCapabilities, 'create')
+            ? this.adminStatus?.isAdmin === true
               ? html`
                   <sl-dropdown>
                     <sl-button slot="trigger" size="small" caret>
@@ -2756,6 +3205,39 @@ export class ScionPageProjectDetail extends LitElement {
                   </sl-button>
                 `
             : nothing}
+          ${this.decisionsEnabled
+            ? html`
+                <a
+                  href="/projects/${encodeURIComponent(this.projectId)}/decisions"
+                  style="text-decoration: none;"
+                  data-decisions-link
+                >
+                  <sl-button size="small" class="decisions-btn" data-decisions-button>
+                    <sl-icon slot="prefix" name="signpost-split"></sl-icon>
+                    Decisions
+                    ${this.waitingOnYouDecisionsCount > 0
+                      ? html`<sl-badge variant="primary" pill class="decisions-badge"
+                          >${this.waitingOnYouDecisionsCount}</sl-badge
+                        >`
+                      : nothing}
+                  </sl-button>
+                </a>
+              `
+            : nothing}
+          ${this.triggersEnabled
+            ? html`
+                <a
+                  href="/projects/${encodeURIComponent(this.projectId)}/triggers"
+                  style="text-decoration: none;"
+                  data-triggers-link
+                >
+                  <sl-button size="small" data-triggers-button>
+                    <sl-icon slot="prefix" name="lightning-charge"></sl-icon>
+                    Triggers
+                  </sl-button>
+                </a>
+              `
+            : nothing}
           <a href="/projects/${this.projectId}/metrics" style="text-decoration: none;">
             <sl-button size="small">
               <sl-icon slot="prefix" name="graph-up"></sl-icon>
@@ -2772,6 +3254,7 @@ export class ScionPageProjectDetail extends LitElement {
                 </a>
               `
             : nothing}
+          ${this.renderHeaderOverflow()}
         </div>
       </scion-detail-header>
 
@@ -2930,7 +3413,7 @@ export class ScionPageProjectDetail extends LitElement {
         ? this.renderAgentsLoadError()
         : !this.hasAgentsResult
           ? html`<div class="empty-filter-state agents-initial-loading">Loading agents…</div>`
-          : this.agentStats.total === 0
+          : this.agentStats.total === 0 && !this.hasActiveDialectFilter
             ? html`${this.renderAgentWindowBanner()}${this.renderEmptyAgents()}`
             : html`
                 ${this.renderFilterBar()} ${this.renderAgentWindowBanner()}
@@ -3130,7 +3613,7 @@ export class ScionPageProjectDetail extends LitElement {
     if (isEditorOpen) {
       return html`
         <div class="editor-back-row">
-          <sl-button size="small" variant="text" @click=${this.handleEditorClosed}>
+          <sl-button size="small" variant="text" @click=${() => void this.requestCloseEditor()}>
             <sl-icon slot="prefix" name="arrow-left"></sl-icon>
             Back to files
           </sl-button>
@@ -3149,6 +3632,7 @@ export class ScionPageProjectDetail extends LitElement {
       return html`<scion-artifact-list
         .projectId=${this.projectId}
         .currentUserId=${this.pageData?.user?.id ?? ''}
+        urlParam="aq"
       ></scion-artifact-list>`;
     }
     return html`
@@ -3189,6 +3673,7 @@ export class ScionPageProjectDetail extends LitElement {
 
   private renderLoading() {
     return html`
+      <scion-breadcrumb .crumbs=${[projectsRoot()]}></scion-breadcrumb>
       <div class="loading-state">
         <sl-spinner></sl-spinner>
         <p>Loading project...</p>
@@ -3196,9 +3681,71 @@ export class ScionPageProjectDetail extends LitElement {
     `;
   }
 
-  private renderError() {
+  /**
+   * The header overflow menu. Its only item is Leave project, offered as the
+   * project's capabilities say (ptone/scion#7494): every member can reach the
+   * header, while Settings needs update, delete or manage.
+   */
+  private renderHeaderOverflow(): TemplateResult | typeof nothing {
+    const leave = leaveVisibility(this.project?._capabilities);
+    if (leave.kind === 'hidden') return nothing;
     return html`
-      <scion-back-link href="/projects">Back to Projects</scion-back-link>
+      <sl-dropdown placement="bottom-end" data-header-overflow>
+        <sl-icon-button
+          slot="trigger"
+          name="three-dots-vertical"
+          label="More project actions"
+        ></sl-icon-button>
+        <sl-menu>
+          <sl-menu-item
+            data-leave-project
+            ?disabled=${leave.kind === 'blocked'}
+            @click=${() => this.openLeaveDialog()}
+          >
+            <sl-icon slot="prefix" name="box-arrow-right"></sl-icon>
+            Leave project
+            ${leave.kind === 'blocked'
+              ? html`<div class="leave-blocked-reason" data-leave-blocked>${leave.reason}</div>`
+              : nothing}
+          </sl-menu-item>
+        </sl-menu>
+      </sl-dropdown>
+      <scion-project-leave-dialog
+        projectId=${this.projectId}
+        projectName=${this.project?.name ?? ''}
+        ?transferAvailable=${can(this.project?._capabilities, 'manage')}
+        @scion-project-left=${(e: CustomEvent<ProjectLeftDetail>) => {
+          if (e.detail.result.remainingAccess !== 'none') void this.loadData();
+        }}
+        @scion-leave-transfer-ownership=${() => {
+          navigateTo(`/projects/${this.projectId}/settings?transfer=1`);
+        }}
+      ></scion-project-leave-dialog>
+    `;
+  }
+
+  private openLeaveDialog(): void {
+    if (leaveVisibility(this.project?._capabilities).kind !== 'enabled') return;
+    const dialog = this.shadowRoot?.querySelector<ScionProjectLeaveDialog>(
+      'scion-project-leave-dialog'
+    );
+    void dialog?.show();
+  }
+
+  private renderError() {
+    if (this.noAccess) {
+      return html`
+        <scion-breadcrumb .crumbs=${[projectsRoot()]}></scion-breadcrumb>
+
+        <div class="error-state" data-project-no-access>
+          <sl-icon name="exclamation-triangle"></sl-icon>
+          <h2>${PROJECT_NO_ACCESS_TITLE}</h2>
+          <p>${PROJECT_NO_ACCESS_MESSAGE}</p>
+        </div>
+      `;
+    }
+    return html`
+      <scion-breadcrumb .crumbs=${[projectsRoot()]}></scion-breadcrumb>
 
       <div class="error-state">
         <sl-icon name="exclamation-triangle"></sl-icon>
@@ -3256,6 +3803,130 @@ export class ScionPageProjectDetail extends LitElement {
     `;
   }
 
+  /** Bumped when store-resolved graph context ancestors are seeded or change via SSE. */
+  @state()
+  private graphContextVersion = 0;
+
+  /** Ancestor IDs already requested via `?ids=` in this project scope (avoids retry loops). */
+  private attemptedGraphAncestorIds = new Set<string>();
+
+  /** In-flight ancestor fetch controllers, aborted on disconnect, project change or resync. */
+  private graphAncestorAborts = new Set<AbortController>();
+
+  /** Memoised graph filter result (matches ∪ ancestors + contextIds). */
+  private graphFilterCache: {
+    agents: Agent[];
+    matched: Agent[];
+    hasActiveFilter: boolean;
+    contextVersion: number;
+    result: GraphFilterResult;
+  } | null = null;
+
+  private getFilteredGraph(matched: Agent[], hasActiveFilter: boolean): GraphFilterResult {
+    if (
+      this.graphFilterCache &&
+      this.graphFilterCache.agents === this.agents &&
+      this.graphFilterCache.matched === matched &&
+      this.graphFilterCache.hasActiveFilter === hasActiveFilter &&
+      this.graphFilterCache.contextVersion === this.graphContextVersion
+    ) {
+      return this.graphFilterCache.result;
+    }
+    const result = expandGraphMatchesWithAncestors(this.agents, matched, hasActiveFilter, (id) => {
+      const a = stateManager.getAgent(id);
+      return a && a.projectId === this.projectId ? a : undefined;
+    });
+    this.graphFilterCache = {
+      agents: this.agents,
+      matched,
+      hasActiveFilter,
+      contextVersion: this.graphContextVersion,
+      result,
+    };
+    return result;
+  }
+
+  private hasGraphContextChange(detail: AgentsChangedDetail): boolean {
+    if (this.viewMode !== 'graph' || !this.graphFilterCache) return false;
+    const contextIds = this.graphFilterCache.result.contextIds;
+    if (contextIds.size === 0 && this.attemptedGraphAncestorIds.size === 0) return false;
+    for (const id of detail.upserted) {
+      if (contextIds.has(id) || this.attemptedGraphAncestorIds.has(id)) return true;
+    }
+    for (const id of detail.deleted) {
+      if (contextIds.has(id)) return true;
+    }
+    return false;
+  }
+
+  private cancelGraphAncestorsFetch(): void {
+    for (const controller of this.graphAncestorAborts) {
+      controller.abort();
+    }
+    this.graphAncestorAborts.clear();
+  }
+
+  private maybeFetchMissingGraphAncestors(): void {
+    if (
+      this.viewMode !== 'graph' ||
+      !this.hasActiveDialectFilter ||
+      this.agentWindow.state === 'paged' ||
+      !this.projectId
+    ) {
+      return;
+    }
+    const matched = this.agentWindow.display;
+    if (matched.length === 0) return;
+
+    const deleted = stateManager.getDeletedAgentIds();
+    const skip =
+      deleted.size > 0
+        ? new Set<string>([...this.attemptedGraphAncestorIds, ...deleted])
+        : this.attemptedGraphAncestorIds;
+    const missing = collectMissingAncestorIds(
+      this.agents,
+      matched,
+      (id) => {
+        const a = stateManager.getAgent(id);
+        return a && a.projectId === this.projectId ? a : undefined;
+      },
+      skip
+    );
+    if (missing.length === 0) return;
+
+    for (const id of missing) {
+      this.attemptedGraphAncestorIds.add(id);
+    }
+
+    const projectId = this.projectId;
+    const controller = new AbortController();
+    this.graphAncestorAborts.add(controller);
+    void fetchMissingGraphAncestors(`/api/v1/projects/${projectId}/agents`, missing, {
+      includeAuthority: true,
+      signal: controller.signal,
+    })
+      .then((seededCount) => {
+        if (
+          seededCount > 0 &&
+          this.isConnected &&
+          !controller.signal.aborted &&
+          this.projectId === projectId
+        ) {
+          this.graphContextVersion++;
+        }
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || this.isAbortError(err)) {
+          for (const id of missing) {
+            this.attemptedGraphAncestorIds.delete(id);
+          }
+        }
+      })
+      .finally(() => {
+        this.graphAncestorAborts.delete(controller);
+      });
+  }
+
   /**
    * The agent rows for the current view, all rendered from the window:
    * the tree from the unsliced `display`, grid and list from the page
@@ -3268,7 +3939,7 @@ export class ScionPageProjectDetail extends LitElement {
     // Read once per list render, not per row (web.agent_badges, ptone/scion#5503).
     const badgesOn = isFeatureEnabled(AGENT_BADGES_FLAG);
     const win = this.agentWindow;
-    if (win.state === 'paged' && !win.isSortedEligible(this.committedLabel)) {
+    if (win.state === 'paged' && !win.isSortedEligible()) {
       return this.agentsLoading
         ? html`<div class="empty-filter-state">Loading agents…</div>`
         : html`<div class="empty-filter-state">
@@ -3281,9 +3952,11 @@ export class ScionPageProjectDetail extends LitElement {
     if (this.viewMode === 'graph') {
       const display = win.display;
       if (display.length === 0) return this.renderNoAgentRows();
+      const graphFiltered = this.getFilteredGraph(display, this.hasActiveDialectFilter);
       return html`<scion-agent-tree-view
-        .agents=${display}
-        filterKey=${`${this.phaseFilter}|${this.labelFilter}`}
+        .agents=${graphFiltered.agents}
+        .contextIds=${graphFiltered.contextIds}
+        filterKey=${this.filterQuery ? canonical(this.filterQuery) : this.filterQueryText}
       ></scion-agent-tree-view>`;
     }
     if (this.viewMode === 'grid') {
@@ -3469,6 +4142,7 @@ export class ScionPageProjectDetail extends LitElement {
             .deletion=${this.deletingView(agent)}
             size="small"
           ></scion-deletion-badge>
+          <scion-authority-badge .authority=${agent.authority} size="small"></scion-authority-badge>
           ${this.renderDeletionBanner(agent, true)}
         </td>
         <td class="hide-mobile">
@@ -3646,6 +4320,7 @@ export class ScionPageProjectDetail extends LitElement {
             .deletion=${this.deletingView(agent)}
             size="small"
           ></scion-deletion-badge>
+          <scion-authority-badge .authority=${agent.authority} size="small"></scion-authority-badge>
         </div>
 
         ${this.renderDeletionBanner(agent, false)}

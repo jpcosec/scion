@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"time"
 
@@ -326,6 +327,10 @@ func processHookData(data []byte) error {
 		markHarnessReadyFn(ev)
 		return nil
 	})
+	// Turn-start marker and pending model/tool error, read by sciontool
+	// init's harness_error watchdogs. Local file writes only.
+	turnMarks := &handlers.TurnMarkHandler{TurnEventsPath: turnEventsFilePath, PendingErrorPath: pendingHarnessErrorFilePath}
+	processor.AddHandler(turnMarks.Handle)
 	processor.AddHandler(loggingHandler.Handle)
 	processor.AddHandler(promptHandler.Handle)
 
@@ -445,6 +450,10 @@ func runHookTelemetry(hubBudget context.Context, event *hooks.Event, hubClient *
 
 	telemetryHandler := handlers.NewTelemetryHandler(tp, lp, redactor, mp)
 	telemetryHandler.Analytics = hookUsageAnalytics(cfg)
+	telemetryHandler.MuseTurnUsageStateRequired = true
+	if home := hookHomeDir(); home != "" {
+		telemetryHandler.MuseTurnUsageStatePath = filepath.Join(home, ".scion", "muse-turn-usage.json")
+	}
 	wireSessionMetrics(hubBudget, telemetryHandler, hubClient, hookHomeDir())
 	if err := telemetryHandler.Handle(event); err != nil {
 		log.Debug("Hook telemetry handler: %v", err)
@@ -457,8 +466,8 @@ func runAskUser(message string) {
 	loggingHandler := handlers.NewLoggingHandler()
 	hubHandler := handlers.NewHubHandler()
 
-	// Update activity to waiting_for_input (sticky)
-	if err := statusHandler.UpdateActivity(state.ActivityWaitingForInput, ""); err != nil {
+	// Update activity to waiting_for_input (sticky, marked as ask-user)
+	if err := statusHandler.UpdateActivityWithSource(state.ActivityWaitingForInput, "", handlers.ActivitySourceAskUser); err != nil {
 		log.Error("Failed to update status: %v", err)
 	}
 
@@ -550,14 +559,17 @@ func hookHomeDir() string {
 
 // hookUsageAnalytics returns the hook-path agent.usage producer, or nil when
 // analytics is disabled: hook usage not selected (SCION_USAGE_SOURCE is not
-// "hooks") or no GCP exporter configured. It does no I/O.
+// "hooks") or neither GCP exporter nor Hub usage ingest is active. It does no
+// I/O until the first usage event is recorded, at which point it writes to
+// every active sink's outbox (GCP and/or Hub, discovering Hub activation from
+// disk).
 func hookUsageAnalytics(cfg *telemetry.Config) *telemetry.UsageAnalytics {
 	if os.Getenv("SCION_USAGE_SOURCE") != telemetrycontract.UsageSourceHooks || !telemetry.AnalyticsEnabledForHooks(cfg) {
 		return nil
 	}
 	// Opened lazily: only a model-end event pays for the open and flock.
-	// The directory is the agent home's (the hook runs as the agent user,
-	// HOME=<agent home>), the same one init resolves for the pipeline.
-	dir := telemetry.AnalyticsOutboxDirFor(hookHomeDir())
-	return telemetry.NewLazyUsageAnalytics(dir, nil, telemetrycontract.UsageSourceHooks)
+	// The directory is under the agent home (the hook runs as the agent user,
+	// HOME=<agent home>), the same home init resolves for the pipeline.
+	gcpEnabled := cfg != nil && cfg.IsCloudConfigured() && cfg.IsGCP()
+	return telemetry.NewLazyHookUsageAnalytics(hookHomeDir(), gcpEnabled, nil)
 }

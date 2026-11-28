@@ -47,6 +47,7 @@ var (
 	reincarnateThinkingLevel  string
 	reincarnateHarnessAuth    string
 	reincarnateImage          string
+	reincarnateHarness        string
 )
 
 // reincarnateFiveLineContract is the design §3.9 self-migration contract,
@@ -154,8 +155,8 @@ Use --dry-run to see the planned changes (template, image, harness config,
 model, env keys, branch) without migrating anything.
 
 Patch flags change a setting on the new generation, and later
-reincarnations keep the new value: --service-account, --role, --model,
---thinking-level, --harness-auth and --image. --service-account and --role
+reincarnations keep the new value: --harness, --service-account, --role,
+--model, --thinking-level, --harness-auth and --image. --service-account and --role
 get the same access checks as create. --dry-run shows the old and new
 value of each patched setting. An agent that patches itself needs the
 agent lifecycle permission, and can lower its own role but not raise it.
@@ -177,8 +178,25 @@ failing check (a broker you cannot see is reported as not found). Add
 --dry-run to see every check. Targeting a broker that does not serve the
 project yet needs project update, plus broker read and dispatch unless the
 broker auto-provides; an agent can move itself only to a broker that
-already serves its project. Patch flags combine with --broker. See "Moving
-an Agent to Another Runtime Broker" in the multi-broker docs.`,
+already serves its project. Patch flags other than --harness combine with
+--broker. See "Moving an Agent to Another Runtime Broker" in the
+multi-broker docs.
+
+Use --harness <harness-config> to move the agent to another harness config
+(for example from claude to codex) in place, keeping its ID, slug,
+workspace, branch, conversations and history. The agent's home directory
+is deleted and rebuilt exactly as for a new agent with that harness
+config: the harness session and transcripts, memory edits, tools and
+caches installed in the home, shell history and dotfile edits are lost,
+and there is no rollback. The handoff is the only continuity, so write a
+complete one. An explicit image, model or harness auth of the old harness
+is dropped unless you pass --image, --model or --harness-auth again
+(--harness-auth none runs the new harness without credentials). Run with
+--dry-run first: it shows the plan and the home-reset warning without
+changing anything. The real command shows the same warning but does not
+ask for confirmation. --harness needs the hub.reincarnate_harness_switch
+experiment, cannot be combined with --broker, and is supported on the
+runtimes the agent's Runtime Broker advertises for home reset.`,
 	Args: func(cmd *cobra.Command, args []string) error {
 		if len(args) > 1 {
 			return fmt.Errorf("accepts at most 1 argument (agent name)")
@@ -296,6 +314,9 @@ func reincarnateAgentViaHub(hubCtx *HubContext, agentName, handoff string, isSel
 			// On stderr in both output modes: an agent moving itself
 			// usually runs with --json, and it must amend the handoff.
 			printMoveForceHint(os.Stderr, err, reincarnateForce)
+			if herr := harnessNotSupportedError(err, req.HarnessConfig); herr != nil {
+				return wrapHubError(herr)
+			}
 			if perr := patchNeedsUpdateError(err, wantPatched, hubCtx.CredentialKind); perr != nil {
 				return wrapHubError(perr)
 			}
@@ -330,7 +351,13 @@ func reincarnateAgentViaHub(hubCtx *HubContext, agentName, handoff string, isSel
 		}
 		printMoveForceHint(os.Stderr, err, reincarnateForce)
 		if apiclient.IsConflictError(err) && moveVerdictFromError(err) == nil {
-			return wrapHubError(fmt.Errorf("a reincarnation is already pending for '%s': %w", agentName, err))
+			// The hub refuses with 409 for several reasons (a pending
+			// reincarnation, a start in progress, a concurrent write); its
+			// message names which, so the prefix must not claim one.
+			return wrapHubError(fmt.Errorf("cannot reincarnate '%s' now: %w", agentName, err))
+		}
+		if herr := harnessNotSupportedError(err, req.HarnessConfig); herr != nil {
+			return wrapHubError(herr)
 		}
 		if perr := patchNeedsUpdateError(err, wantPatched, hubCtx.CredentialKind); perr != nil {
 			return wrapHubError(perr)
@@ -366,6 +393,8 @@ func reincarnateAgentViaHub(hubCtx *HubContext, agentName, handoff string, isSel
 		printMoveVerdict(os.Stdout, resp.MoveVerdict)
 		if reincarnateForce && resp.MoveVerdict.TransferMode == moveTransferModeExport {
 			fmt.Println("--force was not needed: the workspace is carried through the shared NFS export.")
+		} else if reincarnateForce && resp.MoveVerdict.TransferMode == moveTransferModeBundle {
+			fmt.Println("--force was not needed: the workspace and home are copied through hub storage.")
 		}
 	}
 	printReincarnationPlan(resp.Plan)
@@ -388,11 +417,50 @@ func validateReincarnatePatchFlags() error {
 	if err := validateAgentRole(reincarnateRole); err != nil {
 		return asUsageError(err)
 	}
-	if err := validateHarnessAuthFlag(reincarnateHarnessAuth); err != nil {
+	if err := validateReincarnateHarnessFlags(reincarnateHarness, reincarnateHarnessAuth, reincarnateBroker); err != nil {
 		return asUsageError(err)
+	}
+	// "none" is accepted only with --harness (validated above).
+	if reincarnateHarness == "" || reincarnateHarnessAuth != harnessAuthNone {
+		if err := validateHarnessAuthFlag(reincarnateHarnessAuth); err != nil {
+			return asUsageError(err)
+		}
 	}
 	_, err := reincarnateThinkingLevelPatch()
 	return err
+}
+
+// harnessAuthNone is the --harness-auth value that runs a harness without
+// credentials; reincarnate accepts it only with --harness.
+const harnessAuthNone = "none"
+
+// validateReincarnateHarnessFlags checks --harness locally: a single
+// harness-config name (the hub's rule), not combined with --broker, and
+// --harness-auth none only with it.
+func validateReincarnateHarnessFlags(harnessConfig, harnessAuth, broker string) error {
+	if harnessConfig == "" {
+		if harnessAuth == harnessAuthNone {
+			return fmt.Errorf("--harness-auth none is only accepted with --harness")
+		}
+		return nil
+	}
+	if !api.IsSingleNameComponent(harnessConfig) {
+		return fmt.Errorf("invalid --harness value %q: must be a single harness-config name", harnessConfig)
+	}
+	if broker != "" {
+		return fmt.Errorf("--harness cannot be combined with --broker: move the agent and switch its harness in separate reincarnations")
+	}
+	return nil
+}
+
+// harnessNotSupportedError explains the 400 an old hub gives a --harness
+// request (it predates the field: "config overrides are not yet
+// supported"). It returns nil for any other error, or without --harness.
+func harnessNotSupportedError(err error, harnessConfig string) error {
+	if harnessConfig == "" || err == nil || !strings.Contains(err.Error(), "not yet supported") {
+		return nil
+	}
+	return fmt.Errorf("this hub does not support --harness; upgrade the hub: %w", err)
 }
 
 // reincarnateThinkingLevelChanged reports whether --thinking-level was set
@@ -422,6 +490,7 @@ func applyReincarnatePatchFlags(req *hubclient.ReincarnateAgentRequest) {
 	req.Role = reincarnateRole
 	req.Image = reincarnateImage
 	req.HarnessAuth = reincarnateHarnessAuth
+	req.HarnessConfig = reincarnateHarness
 	if reincarnateModel != "" {
 		req.Model = config.NormalizeModelAlias(reincarnateModel)
 	}
@@ -440,6 +509,7 @@ func requestedPatchFields(req *hubclient.ReincarnateAgentRequest) []string {
 			out = append(out, name)
 		}
 	}
+	add(req.HarnessConfig != "", "harness")
 	add(req.ServiceAccount != "", "serviceAccount")
 	add(req.Role != "", "role")
 	add(req.Image != "", "image")
@@ -534,6 +604,7 @@ const (
 	moveCheckResultWaived         = "waived"
 	moveCheckWorkspaceRecreatable = "workspace_recreatable"
 	moveTransferModeExport        = "export"
+	moveTransferModeBundle        = "bundle"
 	moveTransferModeRecreate      = "recreate"
 )
 
@@ -610,6 +681,13 @@ func printMoveVerdict(w io.Writer, v *hubclient.MoveVerdict) {
 	case "":
 	case moveTransferModeExport:
 		_, _ = fmt.Fprintf(w, "  %-28s %s\n", "Transfer mode:", "export (the workspace is carried through the shared NFS export)")
+	case moveTransferModeBundle:
+		desc := "bundle (workspace and home are copied through hub storage)"
+		if v.BundleEstimate != nil {
+			total := v.BundleEstimate.WorkspaceBytes + v.BundleEstimate.HomeBytes
+			desc = fmt.Sprintf("bundle (workspace and home are copied through hub storage (~%s))", formatMoveBundleSize(total))
+		}
+		_, _ = fmt.Fprintf(w, "  %-28s %s\n", "Transfer mode:", desc)
 	case moveTransferModeRecreate:
 		_, _ = fmt.Fprintf(w, "  %-28s %s\n", "Transfer mode:", "recreate (the workspace is recreated on the target)")
 	default:
@@ -617,7 +695,7 @@ func printMoveVerdict(w io.Writer, v *hubclient.MoveVerdict) {
 	}
 	for _, c := range v.Checks {
 		result := c.Result
-		if result == moveCheckResultWaived {
+		if result == moveCheckResultWaived && v.TransferMode != moveTransferModeBundle {
 			result = "waived (--force)"
 		}
 		msg := c.Message
@@ -636,6 +714,27 @@ func printMoveVerdict(w io.Writer, v *hubclient.MoveVerdict) {
 	printMoveConsequences(w, v.Consequences)
 	if v.TransferMode == moveTransferModeRecreate {
 		_, _ = fmt.Fprintln(w, "Uncommitted and unpushed work in the agent's workspace will not survive this move.")
+	}
+	if v.BundleUnavailable != "" && (!v.Eligible || v.TransferMode == moveTransferModeRecreate) {
+		_, _ = fmt.Fprintf(w, "bundle transfer unavailable: %s\n", v.BundleUnavailable)
+	}
+}
+
+func formatMoveBundleSize(b int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case b >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", b)
 	}
 }
 
@@ -666,18 +765,57 @@ func printMoveConsequences(w io.Writer, cs []hubclient.MoveConsequence) {
 // values, per design §3.2), the resolved branch, and any warnings from a
 // legacy-agent CreateInputs reconstruction.
 func printReincarnationPlan(plan hubclient.ReincarnationPlan) {
-	printChange := func(label string, c hubclient.FieldChange) {
-		if c.Old == c.New {
-			fmt.Printf("  %-14s %s (unchanged)\n", label+":", valueOrNone(c.New))
+	fprintReincarnationPlan(os.Stdout, os.Stderr, plan)
+}
+
+func fprintReincarnationPlan(w, errW io.Writer, plan hubclient.ReincarnationPlan) {
+	printFormatted := func(label, oldVal, newVal, reason string, unchanged bool) {
+		if unchanged {
+			if reason != "" {
+				_, _ = fmt.Fprintf(w, "  %-14s %s (unchanged; %s)\n", label+":", newVal, reason)
+				return
+			}
+			_, _ = fmt.Fprintf(w, "  %-14s %s (unchanged)\n", label+":", newVal)
 			return
 		}
-		fmt.Printf("  %-14s %s -> %s\n", label+":", valueOrNone(c.Old), valueOrNone(c.New))
+		if reason != "" {
+			_, _ = fmt.Fprintf(w, "  %-14s %s -> %s (%s)\n", label+":", oldVal, newVal, reason)
+			return
+		}
+		_, _ = fmt.Fprintf(w, "  %-14s %s -> %s\n", label+":", oldVal, newVal)
+	}
+	printChange := func(label string, c hubclient.FieldChange) {
+		printFormatted(label, valueOrNone(c.Old), valueOrNone(c.New), c.Reason, c.Old == c.New)
 	}
 
-	fmt.Println("Reincarnation plan:")
+	_, _ = fmt.Fprintln(w, "Reincarnation plan:")
 	printChange("Template", plan.Template)
 	printChange("Image", plan.Image)
-	printChange("Harness cfg", plan.HarnessCfg)
+	if plan.Harness != nil {
+		printChange("Harness", *plan.Harness)
+	}
+	oldHCName, newHCName := plan.HarnessName, plan.HarnessName
+	if plan.Harness != nil {
+		oldHCName = plan.Harness.Old
+		if plan.Harness.New != "" {
+			newHCName = plan.Harness.New
+		}
+	}
+	formatHarnessCfg := func(name, hash string) string {
+		if name != "" && hash != "" {
+			return name + " " + hash
+		}
+		if name != "" {
+			return name
+		}
+		return valueOrNone(hash)
+	}
+	printFormatted("Harness cfg",
+		formatHarnessCfg(oldHCName, plan.HarnessCfg.Old),
+		formatHarnessCfg(newHCName, plan.HarnessCfg.New),
+		plan.HarnessCfg.Reason,
+		oldHCName == newHCName && plan.HarnessCfg.Old == plan.HarnessCfg.New,
+	)
 	printChange("Model", plan.Model)
 	printPatch := func(label string, c *hubclient.FieldChange) {
 		if c != nil {
@@ -688,20 +826,48 @@ func printReincarnationPlan(plan hubclient.ReincarnationPlan) {
 	printPatch("Service acct", plan.ServiceAccount)
 	printPatch("Thinking", plan.ThinkingLevel)
 	printPatch("Harness auth", plan.HarnessAuth)
-	fmt.Printf("  %-14s %s\n", "Branch:", valueOrNone(plan.Branch))
+	_, _ = fmt.Fprintf(w, "  %-14s %s\n", "Branch:", valueOrNone(plan.Branch))
 
 	if len(plan.EnvKeys.Added) > 0 {
-		fmt.Printf("  Env added:     %s\n", strings.Join(plan.EnvKeys.Added, ", "))
+		_, _ = fmt.Fprintf(w, "  Env added:     %s\n", strings.Join(plan.EnvKeys.Added, ", "))
 	}
 	if len(plan.EnvKeys.Removed) > 0 {
-		fmt.Printf("  Env removed:   %s\n", strings.Join(plan.EnvKeys.Removed, ", "))
+		_, _ = fmt.Fprintf(w, "  Env removed:   %s\n", strings.Join(plan.EnvKeys.Removed, ", "))
 	}
 	if len(plan.EnvKeys.Changed) > 0 {
-		fmt.Printf("  Env changed:   %s\n", strings.Join(plan.EnvKeys.Changed, ", "))
+		_, _ = fmt.Fprintf(w, "  Env changed:   %s\n", strings.Join(plan.EnvKeys.Changed, ", "))
 	}
 
-	for _, w := range plan.Warnings {
-		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+	warnings := plan.Warnings
+	if plan.HomeReset && len(warnings) > 0 {
+		// The hub puts the home-reset warning first; the CLI only adds
+		// emphasis, so every client shows the same wording.
+		printHomeResetWarning(errW, warnings[0])
+		warnings = warnings[1:]
+	}
+	for _, warn := range warnings {
+		_, _ = fmt.Fprintf(errW, "Warning: %s\n", warn)
+	}
+}
+
+// printHomeResetWarning prints the hub's home-reset warning as a prominent
+// block: "!!" before its first line, wrapped and indented.
+func printHomeResetWarning(w io.Writer, text string) {
+	const width = 96
+	prefix := "!! "
+	line := ""
+	for _, word := range strings.Fields(text) {
+		if line != "" && len(prefix)+len(line)+1+len(word) > width {
+			_, _ = fmt.Fprintf(w, "%s%s\n", prefix, line)
+			prefix, line = "   ", ""
+		}
+		if line != "" {
+			line += " "
+		}
+		line += word
+	}
+	if line != "" {
+		_, _ = fmt.Fprintf(w, "%s%s\n", prefix, line)
 	}
 }
 
@@ -719,15 +885,16 @@ func isReincarnateHandoffTemplateInvocation(cmd *cobra.Command) bool {
 func init() {
 	reincarnateCmd.Flags().StringVar(&reincarnateHandoffFile, "handoff-file", "", "File whose content becomes the new generation's first task (required for self-migration)")
 	reincarnateCmd.Flags().BoolVar(&reincarnateDryRun, "dry-run", false, "Print the resolved reincarnation plan without migrating anything")
-	reincarnateCmd.Flags().StringVar(&reincarnateBroker, "broker", "", "Move the agent to this runtime broker (name or ID); both brokers must mount the same NFS export. The move is dry-run first and refused if not eligible")
-	reincarnateCmd.Flags().BoolVar(&reincarnateForce, "force", false, "With --broker, move even when the workspace cannot travel through a shared NFS export: the workspace is recreated on the target and uncommitted or unpushed work, the home and the harness session are lost. Run with --dry-run first to see exactly what is kept and lost")
+	reincarnateCmd.Flags().StringVar(&reincarnateBroker, "broker", "", "Move the agent to this runtime broker (name or ID). Uses a shared NFS export when available, or copies workspace and home through hub storage when bundle transfer is enabled. The move is dry-run first and refused if not eligible")
+	reincarnateCmd.Flags().BoolVar(&reincarnateForce, "force", false, "With --broker, move even when the workspace cannot travel through a shared NFS export or bundle: when nothing better applies, the workspace is recreated on the target and uncommitted or unpushed work, the home and the harness session are lost. Run with --dry-run first to see exactly what is kept and lost")
 	reincarnateCmd.Flags().BoolVar(&reincarnateHandoffTemplate, "handoff-template", false, "Print the handoff template and exit")
 	reincarnateCmd.Flags().StringVar(&reincarnateServiceAccount, "service-account", "", "GCP service account for the new generation: its id, email or display name (same access checks as create)")
 	reincarnateCmd.Flags().StringVar(&reincarnateRole, "role", "", "Agent role for the new generation: none, readonly, baseline, full (same access checks as create)")
 	reincarnateCmd.Flags().StringVar(&reincarnateModel, "model", "", "Model for the new generation (aliases accepted)")
 	reincarnateCmd.Flags().StringVar(&reincarnateThinkingLevel, "thinking-level", "", "Thinking level for the new generation: an integer 0-100, or low (25), medium (50), high (75), max (100)")
 	reincarnateThinkingLevelChanged = func() bool { return reincarnateCmd.Flags().Changed("thinking-level") }
-	reincarnateCmd.Flags().StringVar(&reincarnateHarnessAuth, "harness-auth", "", "Auth method for the new generation (api-key, oauth-token, auth-file, vertex-ai)")
+	reincarnateCmd.Flags().StringVar(&reincarnateHarnessAuth, "harness-auth", "", "Auth method for the new generation (api-key, oauth-token, auth-file, vertex-ai; with --harness also none)")
+	reincarnateCmd.Flags().StringVar(&reincarnateHarness, "harness", "", "Move the agent to this harness config; its home directory is deleted and rebuilt (no rollback). Run with --dry-run first to see the plan and warning")
 	reincarnateCmd.Flags().StringVarP(&reincarnateImage, "image", "i", "", "Container image for the new generation")
 	rootCmd.AddCommand(reincarnateCmd)
 }

@@ -35,6 +35,8 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
@@ -44,6 +46,8 @@ const (
 	githubAPIBase = "https://api.github.com"
 	githubRawBase = "https://raw.githubusercontent.com"
 )
+
+const retiredSkillScopeCoreMessage = `invalid scope "core": the "core" skill scope is no longer supported; use "global" (skill://scion/global/<name>) instead`
 
 // CreateSkillRequest is the request body for creating a skill.
 type CreateSkillRequest struct {
@@ -61,10 +65,15 @@ type CreateSkillResponse struct {
 
 // ListSkillsResponse is the response for listing skills.
 type ListSkillsResponse struct {
-	Skills       []SkillWithCapabilities `json:"skills"`
-	NextCursor   string                  `json:"nextCursor,omitempty"`
-	TotalCount   int                     `json:"totalCount"`
-	Capabilities *Capabilities           `json:"_capabilities,omitempty"`
+	Skills     []SkillWithCapabilities `json:"skills"`
+	NextCursor string                  `json:"nextCursor,omitempty"`
+	TotalCount int                     `json:"totalCount"`
+	// TotalCountApproximate marks TotalCount as a lower bound: set when a
+	// per-item list's candidate pool crossed authorizedListMaxCandidates
+	// before the count scan finished. Only the agent delegated
+	// credential's list sets it.
+	TotalCountApproximate bool          `json:"totalCountApproximate,omitempty"`
+	Capabilities          *Capabilities `json:"_capabilities,omitempty"`
 }
 
 // SkillWithCapabilities wraps a store.Skill with capability annotations.
@@ -248,6 +257,10 @@ func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
 		Status:  query.Get("status"),
 		Search:  query.Get("search"),
 	}
+	if filter.Scope == "core" {
+		ValidationError(w, retiredSkillScopeCoreMessage, nil)
+		return
+	}
 	if tagsParam := query.Get("tags"); tagsParam != "" {
 		filter.Tags = strings.Split(tagsParam, ",")
 	}
@@ -257,6 +270,14 @@ func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
 	}
 
 	identity := GetIdentityFromContext(ctx)
+
+	// An agent delegated credential takes its scope only from the delegated
+	// list arm; no project.list scope is resolved for it
+	// (.design/agent-delegation.md §11.8).
+	if d, ok := identity.(*DelegatedAgentIdentity); ok && d != nil {
+		s.listSkillsDelegated(w, r, d, filter)
+		return
+	}
 
 	// A user access token lists skills only when its ceiling carries
 	// skill.list and skill.list is eligible for its boundary kind. Without
@@ -292,8 +313,9 @@ func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
 		if identity != nil {
 			principalType = identity.Type()
 		}
-		slog.WarnContext(ctx, "listSkills: failed to resolve list scopes; failing closed",
-			"principal_type", principalType, "error", err)
+		logAuthzCheckFault(ctx, nil, "list_skills_scope",
+			"listSkills: failed to resolve list scopes; failing closed", err,
+			"principal_type", principalType)
 	}
 	switch {
 	case identity == nil:
@@ -315,7 +337,7 @@ func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
 		filter.AccessScope = &store.SkillAccessScope{}
 	case isAgentIdentity(identity):
 		// ptone/scion#1968: agents read exactly their granted set — the hub
-		// catalog (global/core), their own project's skills, and their
+		// catalog (global), their own project's skills, and their
 		// creator's own user-scoped skills, each gated
 		// by the agent JWT scope restriction and the delegation ceiling. See
 		// agentSkillAccessScope for why per-bucket probes equal the per-row
@@ -452,7 +474,7 @@ func (s *Server) listSkillsForToken(w http.ResponseWriter, r *http.Request, toke
 func (s *Server) skillListCapabilities(ctx context.Context, scopeFilter, scopeIDFilter string, projects ScopeSet) *Capabilities {
 	scopes := []string{scopeFilter}
 	if scopeFilter == "" {
-		scopes = []string{store.SkillScopeUser, store.SkillScopeProject, store.SkillScopeGlobal, store.SkillScopeCore}
+		scopes = []string{store.SkillScopeUser, store.SkillScopeProject, store.SkillScopeGlobal}
 	}
 	for _, scope := range scopes {
 		if s.canCreateSkillInScope(ctx, scope, scopeIDFilter, projects) {
@@ -472,16 +494,19 @@ func (s *Server) canCreateSkillInScope(ctx context.Context, scope, scopeID strin
 		// user scope, so another user's scope is never creatable.
 		userIdent := GetUserIdentityFromContext(ctx)
 		return userIdent != nil && (scopeID == "" || scopeID == userIdent.ID())
-	case store.SkillScopeGlobal, store.SkillScopeCore:
+	case store.SkillScopeGlobal:
 		userIdent := GetUserIdentityFromContext(ctx)
 		if userIdent == nil {
 			return false
 		}
-		return s.authzService.CheckAccess(ctx, userIdent, skillScopeResource(scope, ""), globalWriteAction(scope, ActionCreate)).Allowed
+		return s.authzService.CheckAccess(ctx, userIdent, skillScopeResource(scope, ""), catalogWriteAction(permissions.ResourceSkill, scope, ActionCreate)).Allowed
 	case store.SkillScopeProject:
 		if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
 			own := agentIdent.ProjectID()
-			return own != "" && agentIdent.HasScope(ScopeAgentCreate) && (scopeID == "" || scopeID == own)
+			if own == "" || (scopeID != "" && scopeID != own) {
+				return false
+			}
+			return s.authzService.CheckAccess(ctx, agentIdent, skillScopeResource(store.SkillScopeProject, own), ActionCreate).Allowed
 		}
 		userIdent := GetUserIdentityFromContext(ctx)
 		if userIdent == nil {
@@ -511,7 +536,7 @@ func (s *Server) canCreateSkillInScope(ctx context.Context, scope, scopeID strin
 // For an agent principal every term of Decide depends on a skill row only
 // through its bucket: (scope kind, project) for hub and project skills, and
 // (scope kind, owning user) for user skills. The project-scoped JWT binding,
-// the synthetic agent-skill-catalog binding (Step 5b/5b2, global/core only
+// the synthetic agent-skill-catalog binding (Step 5b/5b2, global only
 // after Step 5c), the personal-skill progeny relationship grant (Step 9, user
 // skills owned by the agent's origin user only, with that user's admission to
 // the agent's execution project, a per-agent fact), the JWT scope restriction
@@ -521,8 +546,6 @@ func (s *Server) canCreateSkillInScope(ctx context.Context, scope, scopeID strin
 // that bucket, and the store predicate built from the probes returns exactly
 // the rows the per-row check allows.
 //
-// global and core share one probe: the store predicate groups them
-// (ScopeIn(global, core)) and every Decide input treats them identically.
 // The only user bucket that can be granted is the origin user's, so that is
 // the only one probed; every other user's skills stay out of the predicate.
 func (s *Server) agentSkillAccessScope(ctx context.Context, agent AgentIdentity) *store.SkillAccessScope {
@@ -599,6 +622,34 @@ func readSkillWriteBody(w http.ResponseWriter, r *http.Request, v interface{}) b
 	return true
 }
 
+// writeSkillMissingScope answers 403 missing_scope when an agent presenting a
+// real token (with a token ID) is denied a write on a skill in its own project
+// because its token lacks project:skill:write (ptone/scion#9452). It never
+// grants access and never fires for global, user, or another project's skills,
+// avoiding any cross-project existence leakage.
+func writeSkillMissingScope(w http.ResponseWriter, identity Identity, scope, scopeID string) bool {
+	if scope != store.SkillScopeProject || scopeID == "" {
+		return false
+	}
+	agent, ok := identity.(*agentIdentityWrapper)
+	if !ok || agent == nil || agent.AgentTokenClaims == nil || agent.ID() == "" || agent.TokenID() == "" {
+		return false
+	}
+	if agent.ProjectID() != scopeID {
+		return false
+	}
+	if agentHasAnyScope(agent, []string{string(ScopeProjectSkillWrite)}) {
+		return false
+	}
+	writeError(w, http.StatusForbidden, apiclient.ErrCodeMissingScope,
+		fmt.Sprintf("the credential does not carry the %s scope needed to publish skills in this project", ScopeProjectSkillWrite),
+		map[string]any{
+			"scope":  string(ScopeProjectSkillWrite),
+			"scopes": []string{string(ScopeProjectSkillWrite)},
+		})
+	return true
+}
+
 // createSkill creates a new skill record.
 func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -624,26 +675,33 @@ func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
 		scope = store.SkillScopeGlobal
 	}
 	switch scope {
-	case store.SkillScopeGlobal, store.SkillScopeProject, store.SkillScopeUser, store.SkillScopeCore:
+	case store.SkillScopeGlobal, store.SkillScopeProject, store.SkillScopeUser:
+	case "core":
+		ValidationError(w, retiredSkillScopeCoreMessage, nil)
+		return
 	default:
-		ValidationError(w, fmt.Sprintf("invalid scope %q: must be one of global, project, user, core", scope), nil)
+		ValidationError(w, fmt.Sprintf("invalid scope %q: must be one of global, project, user", scope), nil)
 		return
 	}
 
 	// Authorize
 	switch scope {
-	case store.SkillScopeGlobal, store.SkillScopeCore:
+	case store.SkillScopeGlobal:
 		userIdent := GetUserIdentityFromContext(ctx)
 		if userIdent == nil {
+			if GetIdentityFromContext(ctx) != nil {
+				writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to create global skills", nil)
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required", nil)
 			return
 		}
-		// A global or core skill is a new record in the hub catalog: the
+		// A global skill is a new record in the hub catalog: the
 		// check is skill.create_global on a collection-level request at the
 		// hub scope, so a user access token needs skill:create_global on a
 		// hub boundary.
 		decision := s.authzService.CheckAccessWithEvidence(ctx, userIdent, skillScopeResource(scope, ""),
-			globalWriteAction(scope, ActionCreate), hubCollectionEvidence("skill.create_global"))
+			catalogWriteAction(permissions.ResourceSkill, scope, ActionCreate), hubCollectionEvidence("skill.create_global"))
 		if !decision.Allowed {
 			writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to create global skills", nil)
 			return
@@ -654,29 +712,32 @@ func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
 				"scopeId is required for project-scoped skills", nil)
 			return
 		}
-		if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
-			if !agentIdent.HasScope(ScopeAgentCreate) {
-				writeError(w, http.StatusForbidden, ErrCodeForbidden, "Missing required scope", nil)
-				return
-			}
-			if req.ScopeID != agentIdent.ProjectID() {
-				writeError(w, http.StatusForbidden, ErrCodeForbidden, "Agents can only manage resources within their own project", nil)
-				return
-			}
-		} else if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
-			decision := s.authzService.CheckAccess(ctx, userIdent,
-				skillScopeResource(store.SkillScopeProject, req.ScopeID), ActionCreate)
-			if !decision.Allowed {
-				writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to create skills in this project", nil)
-				return
-			}
-		} else {
+		identity := GetIdentityFromContext(ctx)
+		if identity == nil {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required", nil)
 			return
+		}
+		decision := s.authzService.CheckAccess(ctx, identity,
+			skillScopeResource(store.SkillScopeProject, req.ScopeID), ActionCreate)
+		if !decision.Allowed {
+			if writeSkillMissingScope(w, identity, store.SkillScopeProject, req.ScopeID) {
+				return
+			}
+			writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to create skills in this project", nil)
+			return
+		}
+		if agentIdent, ok := identity.(AgentIdentity); ok {
+			if s.agentStandingForbidden(ctx, w, agentIdent.ID()) {
+				return
+			}
 		}
 	case store.SkillScopeUser:
 		userIdent := GetUserIdentityFromContext(ctx)
 		if userIdent == nil {
+			if GetIdentityFromContext(ctx) != nil {
+				writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to create skills in user scope", nil)
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "unauthorized", "User authentication required for user-scoped skills", nil)
 			return
 		}
@@ -724,7 +785,7 @@ func (s *Server) createSkill(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.CreateSkill(ctx, skill); err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		if errors.Is(err, store.ErrAlreadyExists) {
 			writeError(w, http.StatusConflict, "conflict", "A skill with this slug already exists in the target scope", nil)
 			return
 		}
@@ -784,8 +845,11 @@ func (s *Server) updateSkill(w http.ResponseWriter, r *http.Request, id string) 
 	if !requireSkillProfileWriter(w, r, existing) {
 		return
 	}
-	decision := s.authzService.CheckAccess(ctx, identity, skillResource(existing), ActionUpdate)
+	decision := s.authzService.CheckAccess(ctx, identity, skillResource(existing), catalogWriteAction(permissions.ResourceSkill, existing.Scope, ActionUpdate))
 	if !decision.Allowed {
+		if writeSkillMissingScope(w, identity, existing.Scope, existing.ScopeID) {
+			return
+		}
 		writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to update this skill", nil)
 		return
 	}
@@ -837,7 +901,7 @@ func (s *Server) deleteSkill(w http.ResponseWriter, r *http.Request, id string) 
 	if !requireSkillProfileWriter(w, r, existing) {
 		return
 	}
-	decision := s.authzService.CheckAccess(ctx, identity, skillResource(existing), ActionDelete)
+	decision := s.authzService.CheckAccess(ctx, identity, skillResource(existing), catalogWriteAction(permissions.ResourceSkill, existing.Scope, ActionDelete))
 	if !decision.Allowed {
 		writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to delete this skill", nil)
 		return
@@ -898,7 +962,13 @@ func (s *Server) listSkillVersions(w http.ResponseWriter, r *http.Request, skill
 		return
 	}
 
-	result, err := s.store.ListSkillVersions(ctx, skillID, store.ListOptions{
+	// Version status filter (skill_version_status.go), applied in the store
+	// so the page and totalCount agree.
+	var filter store.SkillVersionFilter
+	if !s.skillVersionsAllStatuses(ctx, identity, skill) {
+		filter.Statuses = skillVersionListedStatuses
+	}
+	result, err := s.store.ListSkillVersions(ctx, skillID, filter, store.ListOptions{
 		Limit: 100,
 	})
 	if err != nil {
@@ -939,8 +1009,11 @@ func (s *Server) getSkillVersion(w http.ResponseWriter, r *http.Request, skillID
 		return
 	}
 
-	if sv.SkillID != skillID {
-		NotFound(w, "SkillVersion")
+	// A version of another skill, and a version outside the status filter
+	// (skill_version_status.go), get the same response as a missing
+	// version ID.
+	if sv.SkillID != skillID || !s.skillVersionVisible(ctx, identity, skill, sv) {
+		writeErrorFromErr(w, store.ErrNotFound, "")
 		return
 	}
 
@@ -970,8 +1043,11 @@ func (s *Server) deprecateSkillVersion(w http.ResponseWriter, r *http.Request, s
 	if !requireSkillProfileWriter(w, r, skill) {
 		return
 	}
-	decision := s.authzService.CheckAccess(ctx, identity, skillResource(skill), ActionUpdate)
+	decision := s.authzService.CheckAccess(ctx, identity, skillResource(skill), catalogWriteAction(permissions.ResourceSkill, skill.Scope, ActionUpdate))
 	if !decision.Allowed {
+		if writeSkillMissingScope(w, identity, skill.Scope, skill.ScopeID) {
+			return
+		}
 		writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to deprecate versions of this skill", nil)
 		return
 	}
@@ -1032,10 +1108,18 @@ func (s *Server) publishSkillVersion(w http.ResponseWriter, r *http.Request, ski
 	if !requireSkillProfileWriter(w, r, skill) {
 		return
 	}
-	decision := s.authzService.CheckAccess(ctx, identity, skillResource(skill), ActionUpdate)
+	decision := s.authzService.CheckAccess(ctx, identity, skillResource(skill), catalogWriteAction(permissions.ResourceSkill, skill.Scope, ActionUpdate))
 	if !decision.Allowed {
+		if writeSkillMissingScope(w, identity, skill.Scope, skill.ScopeID) {
+			return
+		}
 		writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to publish versions for this skill", nil)
 		return
+	}
+	if agentIdent, ok := identity.(AgentIdentity); ok {
+		if s.agentStandingForbidden(ctx, w, agentIdent.ID()) {
+			return
+		}
 	}
 
 	// Dispatch based on content type: multipart uploads are handled inline,
@@ -1107,7 +1191,7 @@ func (s *Server) publishSkillVersion(w http.ResponseWriter, r *http.Request, ski
 		}
 
 		if err := s.store.CreateSkillVersion(ctx, sv); err != nil {
-			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			if errors.Is(err, store.ErrAlreadyExists) {
 				writeError(w, http.StatusConflict, "conflict",
 					fmt.Sprintf("version %s already exists for this skill", req.Version), nil)
 				return
@@ -1129,7 +1213,7 @@ func (s *Server) publishSkillVersion(w http.ResponseWriter, r *http.Request, ski
 			uploadURLs, _, err := generateUploadURLs(ctx, stor, versionPath, req.Files)
 			if err == nil && len(uploadURLs) > 0 {
 				if stor.Provider() == storage.ProviderLocal {
-					hubURL := requestBaseURL(r)
+					hubURL := s.requestBaseURL(r)
 					uploadURLs = rewriteLocalUploadURLs(uploadURLs, hubURL, "skills", skillID)
 					uploadURLs = withSkillVersionUploadQuery(uploadURLs, req.Version)
 				}
@@ -1250,7 +1334,7 @@ func (s *Server) publishSkillVersionMultipart(w http.ResponseWriter, r *http.Req
 		sv.PublisherID = identity.ID()
 	}
 	if err := s.store.CreateSkillVersion(ctx, sv); err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		if errors.Is(err, store.ErrAlreadyExists) {
 			writeError(w, http.StatusConflict, "conflict",
 				fmt.Sprintf("version %s already exists for this skill", version), nil)
 			return
@@ -1311,7 +1395,8 @@ func (s *Server) publishSkillVersionMultipart(w http.ResponseWriter, r *http.Req
 	}
 	if err := g.Wait(); err != nil {
 		_ = s.store.DeleteSkillVersion(ctx, sv.ID)
-		RuntimeError(w, "Failed to upload files: "+err.Error())
+		slog.ErrorContext(ctx, "skill file upload failed", "skill_id", skill.ID, "version", version, "error", upstreamText(err.Error()))
+		RuntimeError(w, "Failed to upload files")
 		return
 	}
 
@@ -1362,10 +1447,18 @@ func (s *Server) handleSkillUpload(w http.ResponseWriter, r *http.Request, skill
 	if !requireSkillProfileWriter(w, r, skill) {
 		return
 	}
-	decision := s.authzService.CheckAccess(ctx, identity, skillResource(skill), ActionUpdate)
+	decision := s.authzService.CheckAccess(ctx, identity, skillResource(skill), catalogWriteAction(permissions.ResourceSkill, skill.Scope, ActionUpdate))
 	if !decision.Allowed {
+		if writeSkillMissingScope(w, identity, skill.Scope, skill.ScopeID) {
+			return
+		}
 		writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to upload files for this skill", nil)
 		return
+	}
+	if agentIdent, ok := identity.(AgentIdentity); ok {
+		if s.agentStandingForbidden(ctx, w, agentIdent.ID()) {
+			return
+		}
 	}
 
 	stor := s.GetStorage()
@@ -1402,12 +1495,13 @@ func (s *Server) handleSkillUpload(w http.ResponseWriter, r *http.Request, skill
 		if writeInvalidFilePathError(w, err) {
 			return
 		}
-		RuntimeError(w, "Failed to generate upload URLs: "+err.Error())
+		slog.ErrorContext(ctx, "skill upload URLs failed", "skill_id", skill.ID, "version", req.Version, "error", upstreamText(err.Error()))
+		RuntimeError(w, "Failed to generate upload URLs")
 		return
 	}
 
 	if stor.Provider() == storage.ProviderLocal {
-		hubURL := requestBaseURL(r)
+		hubURL := s.requestBaseURL(r)
 		uploadURLs = rewriteLocalUploadURLs(uploadURLs, hubURL, "skills", skillID)
 		uploadURLs = withSkillVersionUploadQuery(uploadURLs, req.Version)
 	}
@@ -1442,8 +1536,11 @@ func (s *Server) handleSkillFinalize(w http.ResponseWriter, r *http.Request, ski
 	if !requireSkillProfileWriter(w, r, skill) {
 		return
 	}
-	decision := s.authzService.CheckAccess(ctx, identity, skillResource(skill), ActionUpdate)
+	decision := s.authzService.CheckAccess(ctx, identity, skillResource(skill), catalogWriteAction(permissions.ResourceSkill, skill.Scope, ActionUpdate))
 	if !decision.Allowed {
+		if writeSkillMissingScope(w, identity, skill.Scope, skill.ScopeID) {
+			return
+		}
 		writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to finalize versions for this skill", nil)
 		return
 	}
@@ -1525,7 +1622,12 @@ func (s *Server) handleSkillFinalize(w http.ResponseWriter, r *http.Request, ski
 		if writeInvalidFilePathError(w, err) {
 			return
 		}
-		ValidationError(w, err.Error(), nil)
+		var notFound *fileNotFoundError
+		if errors.As(err, &notFound) {
+			ValidationError(w, err.Error(), nil)
+			return
+		}
+		writeErrorFromErr(w, err, "")
 		return
 	}
 
@@ -1572,6 +1674,10 @@ func (s *Server) handleSkillDownload(w http.ResponseWriter, r *http.Request, ski
 		NotFound(w, "Skill")
 		return
 	}
+	if agentIdent, ok := identity.(AgentIdentity); ok && s.agentStanding(ctx, agentIdent.ID()) != nil {
+		NotFound(w, "Skill")
+		return
+	}
 
 	stor := s.GetStorage()
 	if stor == nil {
@@ -1594,12 +1700,13 @@ func (s *Server) handleSkillDownload(w http.ResponseWriter, r *http.Request, ski
 	versionPath := skill.StoragePath + "/" + sv.Version
 	downloadURLs, manifestURL, expires, err := generateDownloadURLs(ctx, stor, versionPath, s.legacyFallbackPath(versionPath), sv.Files)
 	if err != nil {
-		RuntimeError(w, fmt.Sprintf("skill %q version %q: %s", skill.Name, sv.Version, err))
+		slog.ErrorContext(ctx, "skill download URLs failed", "skill_id", skill.ID, "version", sv.Version, "error", upstreamText(err.Error()))
+		RuntimeError(w, fmt.Sprintf("skill %q version %q: failed to generate download URLs", skill.Name, sv.Version))
 		return
 	}
 
 	if stor.Provider() == storage.ProviderLocal {
-		hubURL := requestBaseURL(r)
+		hubURL := s.requestBaseURL(r)
 		downloadURLs = rewriteLocalDownloadURLs(downloadURLs, hubURL, "skills", skillID)
 		downloadURLs = withSkillVersionDownloadQuery(downloadURLs, sv.Version)
 	}
@@ -1659,6 +1766,12 @@ func (s *Server) handleSkillsResolve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+
+	if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
+		if s.agentStandingForbidden(ctx, w, agentIdent.ID()) {
+			return
+		}
+	}
 
 	var req ResolveSkillsRequest
 	if err := readJSON(r, &req); err != nil {
@@ -1761,7 +1874,7 @@ func (s *Server) handleSkillsResolve(w http.ResponseWriter, r *http.Request) {
 
 		baseURL := ""
 		if stor != nil && stor.Provider() == storage.ProviderLocal {
-			baseURL = requestBaseURL(r)
+			baseURL = s.requestBaseURL(r)
 		}
 		entry, resolveErr := s.resolveRegistrySkillRef(ctx, GetIdentityFromContext(ctx), skillRef.URI, uri,
 			req.ProjectID, req.UserID, baseURL)
@@ -1845,7 +1958,7 @@ func determineScopeSearchOrder(uri *api.SkillURI, projectID string) []scopeEntry
 		return []scopeEntry{{scope: uri.Scope, scopeID: uri.ScopeID}}
 	}
 
-	// Default search order: user > project > global > core
+	// Default search order: user > project > global
 	var order []scopeEntry
 	if uri.ScopeID != "" {
 		order = append(order, scopeEntry{scope: store.SkillScopeUser, scopeID: uri.ScopeID})
@@ -1853,10 +1966,7 @@ func determineScopeSearchOrder(uri *api.SkillURI, projectID string) []scopeEntry
 	if projectID != "" {
 		order = append(order, scopeEntry{scope: store.SkillScopeProject, scopeID: projectID})
 	}
-	order = append(order,
-		scopeEntry{scope: store.SkillScopeGlobal},
-		scopeEntry{scope: store.SkillScopeCore},
-	)
+	order = append(order, scopeEntry{scope: store.SkillScopeGlobal})
 	return order
 }
 
@@ -1868,21 +1978,6 @@ func expandScopeAliases(uri *api.SkillURI, projectID, userID string) {
 	if uri.Scope == store.SkillScopeUser && uri.ScopeID == "" && userID != "" {
 		uri.ScopeID = userID
 	}
-}
-
-// globalWriteAction maps a CRUD action to its global-catalog twin for records
-// that live in the hub catalog. Project- and user-scoped records are unchanged.
-// Key off the record's stored scope, not parentlessness — user-scoped records
-// are also parentless but must NOT require global permissions. See design §3.1.
-func globalWriteAction(scope string, a Action) Action {
-	switch scope {
-	case store.SkillScopeGlobal, store.SkillScopeCore:
-		switch a {
-		case ActionCreate:
-			return ActionCreateGlobal
-		}
-	}
-	return a
 }
 
 // skillResource constructs a Resource from a store.Skill for capability computation.
@@ -1920,7 +2015,7 @@ func writeSkillLookupError(w http.ResponseWriter, err error) {
 // (e.g. minting a project's GitHub App token before any specific skill is
 // resolved — see canUseProjectGitHubToken). scope should be one of the
 // store.SkillScope* constants; scopeID is the owning user or project ID and
-// is ignored for global/core scope.
+// is ignored for global scope.
 //
 // ptone/scion#1901 finding F3/F4: every ad hoc skill Resource literal must
 // set ScopeKind through this constructor (or skillResource, for a real
@@ -1977,7 +2072,10 @@ func (s *Server) canUseProjectGitHubToken(ctx context.Context, projectID string)
 		return err == nil
 	}
 	if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
-		return agentIdent.ProjectID() == projectID
+		if agentIdent.ProjectID() != projectID {
+			return false
+		}
+		return s.agentStanding(ctx, agentIdent.ID()) == nil
 	}
 	// Last arm, and the only one left: anything that is not a broker or an agent
 	// must be a user holding read on the project's skills. The nil test is
@@ -2049,20 +2147,50 @@ func (s *Server) resolveGitHubToken(ctx context.Context, projectID string) (inst
 // upstream is unresponsive.
 const hubGitHubRefreshTimeout = 2 * time.Minute
 
-// ghRefreshFailureBackoff bounds how often a background stale-refresh is
-// retried for the same cache key after it fails. Without this, a
-// persistently failing ref (rate limit, outage) would start a brand new
-// refresh attempt on every single stale hit, while silently continuing to
+// ghRefreshFailureBackoff is the nominal duration a background stale-refresh
+// waits before retrying the same cache key after a failure (jittered via
+// agent.JitteredTTL so failed refreshes do not all retry together). Without
+// this, a persistently failing ref (rate limit, outage) would start a brand
+// new refresh attempt on every single stale hit, while silently continuing to
 // serve the stale value regardless.
 const ghRefreshFailureBackoff = 1 * time.Minute
 
+// hubGHRefreshConcurrency bounds how many background GitHub skill refreshes
+// may hit GitHub concurrently across distinct cache keys, so a burst of stale
+// entries (for example right after a rate-limit cooldown ends) drains smoothly
+// instead of stampeding GitHub's rate limit again.
+const hubGHRefreshConcurrency = 2
+
+func (s *Server) ghClockNow() time.Time {
+	if s.ghNow != nil {
+		return s.ghNow()
+	}
+	return time.Now()
+}
+
+func (s *Server) ghRand() func() float64 {
+	if s.ghRandFloat64 != nil {
+		return s.ghRandFloat64
+	}
+	return rand.Float64
+}
+
+func (s *Server) ghRefreshSemaphore() chan struct{} {
+	s.ghRefreshSemOnce.Do(func() {
+		if s.ghRefreshSem == nil {
+			s.ghRefreshSem = make(chan struct{}, hubGHRefreshConcurrency)
+		}
+	})
+	return s.ghRefreshSem
+}
+
 // recentGHRefreshFailure reports whether a background refresh for cacheKey
-// failed within the last ghRefreshFailureBackoff.
+// is still within its jittered failure backoff window.
 func (s *Server) recentGHRefreshFailure(cacheKey string) bool {
 	s.ghRefreshFailMu.Lock()
 	defer s.ghRefreshFailMu.Unlock()
-	t, ok := s.ghLastRefreshFailure[cacheKey]
-	return ok && time.Since(t) < ghRefreshFailureBackoff
+	retryAfter, ok := s.ghLastRefreshFailure[cacheKey]
+	return ok && s.ghClockNow().Before(retryAfter)
 }
 
 func (s *Server) recordGHRefreshFailure(cacheKey string) {
@@ -2071,7 +2199,8 @@ func (s *Server) recordGHRefreshFailure(cacheKey string) {
 	if s.ghLastRefreshFailure == nil {
 		s.ghLastRefreshFailure = make(map[string]time.Time)
 	}
-	s.ghLastRefreshFailure[cacheKey] = time.Now()
+	backoff := agent.JitteredTTL(ghRefreshFailureBackoff, s.ghRand())
+	s.ghLastRefreshFailure[cacheKey] = s.ghClockNow().Add(backoff)
 }
 
 func (s *Server) clearGHRefreshFailure(cacheKey string) {
@@ -2418,6 +2547,27 @@ func (s *Server) refreshGitHubSkillInBackground(cacheKey, rawURI string, ghRef *
 		if entry, hit, gerr := s.ghResolutionStore.Get(ctx, cacheKey); gerr == nil && hit {
 			return entry, nil
 		}
+		sem := s.ghRefreshSemaphore()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		// Re-check after waiting for a refresh slot: another instance may have
+		// populated the cache, or an earlier refresh may have tripped a
+		// rate-limit cooldown.
+		if entry, hit, gerr := s.ghResolutionStore.Get(ctx, cacheKey); gerr == nil && hit {
+			return entry, nil
+		}
+		cooldownID := agent.GitHubCooldownIdentityForInstallation(installID)
+		if retryAt, cooling := s.githubCooldown().Active(cooldownID); cooling {
+			return nil, &agent.GitHubRateLimitError{
+				Ref:             rawURI,
+				RetryAt:         retryAt,
+				Unauthenticated: agent.GitHubCooldownIdentityIsAnonymous(cooldownID),
+			}
+		}
 		return s.fetchAndCacheGitHubSkill(ctx, cacheKey, rawURI, ghRef, token, installID, isBranchRef, nil)
 	})
 
@@ -2529,7 +2679,7 @@ func (s *Server) fetchAndCacheGitHubSkill(
 		FileEntries: fileEntries,
 		BundleHash:  bundleHash,
 		TokenScope:  installID,
-		ExpiresAt:   time.Now().Add(agent.JitteredTTL(ttl, rand.Float64)),
+		ExpiresAt:   s.ghClockNow().Add(agent.JitteredTTL(ttl, s.ghRand())),
 		OriginalURI: rawURI,
 	}
 

@@ -51,11 +51,12 @@ type AuthLoginResponse struct {
 
 // UserResponse is the user info returned in auth responses.
 type UserResponse struct {
-	ID          string `json:"id"`
-	Email       string `json:"email"`
-	DisplayName string `json:"displayName"`
-	Role        string `json:"role"`
-	AvatarURL   string `json:"avatarUrl,omitempty"`
+	ID           string `json:"id"`
+	Email        string `json:"email"`
+	DisplayName  string `json:"displayName"`
+	Role         string `json:"role"`
+	AvatarURL    string `json:"avatarUrl,omitempty"`
+	ViewAsMember bool   `json:"viewAsMember,omitempty"`
 
 	// Preferences is populated only by handleAuthMe, from a live store read.
 	Preferences *store.UserPreferences `json:"preferences,omitempty"`
@@ -345,9 +346,14 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accessToken, refreshToken, expiresIn, err := s.userTokenService.GenerateTokenPair(
-		user.ID, user.Email, user.DisplayName, user.Role, ClientTypeWeb,
-	)
+	accessToken, refreshToken, expiresIn, err := s.userTokenService.MintTokenPair(UserTokenSubject{
+		UserID:            user.ID,
+		Email:             user.Email,
+		DisplayName:       user.DisplayName,
+		Role:              user.Role,
+		SessionGeneration: user.SessionGeneration,
+		ClientType:        ClientTypeWeb,
+	})
 	if err != nil {
 		InternalError(w)
 		return
@@ -460,9 +466,14 @@ func (s *Server) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accessToken, refreshToken, expiresIn, err := s.userTokenService.GenerateTokenPair(
-		user.ID, user.Email, user.DisplayName, user.Role, clientType,
-	)
+	accessToken, refreshToken, expiresIn, err := s.userTokenService.MintTokenPair(UserTokenSubject{
+		UserID:            user.ID,
+		Email:             user.Email,
+		DisplayName:       user.DisplayName,
+		Role:              user.Role,
+		SessionGeneration: user.SessionGeneration,
+		ClientType:        clientType,
+	})
 	if err != nil {
 		InternalError(w)
 		return
@@ -527,10 +538,9 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 	// Re-evaluate admin status on token refresh. The stored role is the source
 	// of truth for UI-granted promotions; admin_emails can only add to it.
 	//
-	// storedRole deliberately starts empty rather than at claims.Role: if the
-	// store cannot be read we fall back to config-only evaluation instead of
-	// trusting the token's own role claim, which would let a stale admin claim
-	// renew itself indefinitely through the rotating refresh chain.
+	// storedRole deliberately starts empty rather than at claims.Role, so the
+	// token's own role claim is never trusted: a stale admin claim must not
+	// renew itself through the rotating refresh chain.
 	role := claims.Role
 	storedRole := ""
 	var user *store.User
@@ -547,8 +557,13 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 				"invalid refresh token", nil)
 			return
 		default:
-			slog.Warn("Refresh: user lookup failed, falling back to config-only role",
+			// Without the row the session generation cannot be compared,
+			// so no pair is minted.
+			slog.Error("Refresh rejected: user lookup failed",
 				"email", claims.Email, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "store_error",
+				"unable to verify user status", nil)
+			return
 		}
 	}
 	if user != nil && user.Status == store.UserStatusSuspended {
@@ -565,6 +580,18 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized,
 			"invalid refresh token", nil)
 		return
+	}
+	// The refresh token's session generation must equal the users row's
+	// (any difference refuses; a missing claim reads as 0). With no store
+	// there is no row to compare; the new pair still carries the claim's
+	// generation and the bearer arm checks it on use.
+	if user != nil {
+		if reason := sessionGenerationRefusal(claims.SessionGeneration, user.SessionGeneration); reason != "" {
+			logSessionGenerationRefusal(r.Context(), slog.Default(), "auth_refresh", user.ID, claims.SessionGeneration, user.SessionGeneration, reason)
+			writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized,
+				"invalid refresh token", nil)
+			return
+		}
 	}
 	refreshUserID := ""
 	if user != nil {
@@ -587,12 +614,18 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 			} else {
 				if oldRole == store.UserRoleAdmin {
 					s.deleteSuperAdminBinding(r.Context(), user.ID)
-				} else if role == store.UserRoleAdmin {
-					s.ensureSuperAdminBinding(r.Context(), user.ID)
-				}
-				if err := syncHubRoleGrants(r.Context(), s.store, user.ID, role, store.SystemReconcileCreatedBy); err != nil {
-					slog.Warn("failed to sync hub role grants on token refresh",
-						"email", claims.Email, "user_id", user.ID, "role", role, "error", err)
+					if err := applyDefaultUserRoleGrants(r.Context(), s.store, user.ID, role, s.DefaultUserRole(), s.CustomDefaultRoleEnabled()); err != nil {
+						slog.Warn("failed to apply default user role grants on token refresh",
+							"email", claims.Email, "user_id", user.ID, "role", role, "error", err)
+					}
+				} else {
+					if role == store.UserRoleAdmin {
+						s.ensureSuperAdminBinding(r.Context(), user.ID)
+					}
+					if err := syncHubRoleGrants(r.Context(), s.store, user.ID, role, store.SystemReconcileCreatedBy); err != nil {
+						slog.Warn("failed to sync hub role grants on token refresh",
+							"email", claims.Email, "user_id", user.ID, "role", role, "error", err)
+					}
 				}
 				s.publishConduitAuthzChanged(conduitAuthzMatch{UserID: user.ID})
 			}
@@ -606,9 +639,18 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 		userID = user.ID
 	}
 
-	accessToken, refreshToken, expiresIn, err := s.userTokenService.GenerateTokenPair(
-		userID, claims.Email, claims.DisplayName, role, claims.ClientType,
-	)
+	// The new pair carries the presented refresh token's own session
+	// generation, never a fresh row read, so a refresh cannot move a
+	// credential to a newer generation.
+	accessToken, refreshToken, expiresIn, err := s.userTokenService.MintTokenPair(UserTokenSubject{
+		UserID:            userID,
+		Email:             claims.Email,
+		DisplayName:       claims.DisplayName,
+		Role:              role,
+		SessionGeneration: claims.SessionGeneration,
+		ClientType:        claims.ClientType,
+		ViewAsMember:      claims.ViewAsMember && claims.ClientType == ClientTypeWeb,
+	})
 	if err != nil {
 		InternalError(w)
 		return
@@ -678,6 +720,13 @@ func (s *Server) handleAuthValidate(w http.ResponseWriter, r *http.Request) {
 			return
 		case testFixtureRejection(u, s.testIdentities.enabled, s.testIdentities.clock()) != "":
 			// Same test-identity rule as the middleware's row block.
+			writeJSON(w, http.StatusOK, AuthValidateResponse{Valid: false})
+			return
+		}
+		// Same session generation rule as the middleware's row block: any
+		// difference between the token's claim and the row is not valid.
+		if reason := sessionGenerationRefusal(claims.SessionGeneration, u.SessionGeneration); reason != "" {
+			logSessionGenerationRefusal(r.Context(), slog.Default(), "auth_validate", claims.UserID, claims.SessionGeneration, u.SessionGeneration, reason)
 			writeJSON(w, http.StatusOK, AuthValidateResponse{Valid: false})
 			return
 		}
@@ -777,11 +826,12 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, UserResponse{
-		ID:          user.ID(),
-		Email:       user.Email(),
-		DisplayName: user.DisplayName(),
-		Role:        user.Role(),
-		Preferences: loadUserPreferences(r.Context(), s.store, user.ID()),
+		ID:           user.ID(),
+		Email:        user.Email(),
+		DisplayName:  user.DisplayName(),
+		Role:         user.Role(),
+		ViewAsMember: authUserViewAsMember(user),
+		Preferences:  loadUserPreferences(r.Context(), s.store, user.ID()),
 	})
 }
 
@@ -790,6 +840,7 @@ type AdminStatusResponse struct {
 	IsAdmin      bool     `json:"isAdmin"`
 	IsSuperAdmin bool     `json:"isSuperAdmin"`
 	Permissions  []string `json:"permissions"`
+	ViewAsMember bool     `json:"viewAsMember"`
 }
 
 // handleAuthAdminStatus handles GET /api/v1/auth/admin-status.
@@ -867,6 +918,7 @@ func (s *Server) handleAuthAdminStatus(w http.ResponseWriter, r *http.Request) {
 		IsAdmin:      isAdmin,
 		IsSuperAdmin: isSuperAdmin,
 		Permissions:  perms,
+		ViewAsMember: authUserViewAsMember(user),
 	})
 }
 
@@ -1379,9 +1431,14 @@ func (s *Server) handleCLIAuthToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accessToken, refreshToken, expiresIn, err := s.userTokenService.GenerateTokenPair(
-		user.ID, user.Email, user.DisplayName, user.Role, ClientTypeCLI,
-	)
+	accessToken, refreshToken, expiresIn, err := s.userTokenService.MintTokenPair(UserTokenSubject{
+		UserID:            user.ID,
+		Email:             user.Email,
+		DisplayName:       user.DisplayName,
+		Role:              user.Role,
+		SessionGeneration: user.SessionGeneration,
+		ClientType:        ClientTypeCLI,
+	})
 	if err != nil {
 		InternalError(w)
 		return
@@ -1606,9 +1663,14 @@ func (s *Server) completeOAuthLogin(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 
-	accessToken, refreshToken, expiresIn, err := s.userTokenService.GenerateTokenPair(
-		user.ID, user.Email, user.DisplayName, user.Role, ClientTypeCLI,
-	)
+	accessToken, refreshToken, expiresIn, err := s.userTokenService.MintTokenPair(UserTokenSubject{
+		UserID:            user.ID,
+		Email:             user.Email,
+		DisplayName:       user.DisplayName,
+		Role:              user.Role,
+		SessionGeneration: user.SessionGeneration,
+		ClientType:        ClientTypeCLI,
+	})
 	if err != nil {
 		InternalError(w)
 		return
@@ -1686,13 +1748,12 @@ func (s *Server) provisionUser(ctx context.Context, info *ExternalUserInfo) (*st
 		if user.Role == "admin" {
 			s.ensureSuperAdminBinding(ctx, user.ID)
 		}
-		// Make the hub-members group and hub-viewer binding match the role
-		// now, so the user's first request already has the right hub
-		// permissions. Best-effort: a grant write failure degrades the
-		// session but must not fail the login; the startup backfill repairs
-		// it.
-		if err := syncHubRoleGrants(ctx, s.store, user.ID, user.Role, store.SystemReconcileCreatedBy); err != nil {
-			slog.Warn("failed to sync hub role grants on login", "email", info.Email, "user_id", user.ID, "role", user.Role, "error", err)
+		// Apply initial default role grants (built-in or custom) now, so the
+		// user's first request already has the right hub permissions.
+		// Best-effort: a grant write failure degrades the session but must not
+		// fail the login; the startup backfill repairs built-in grants.
+		if err := applyDefaultUserRoleGrants(ctx, s.store, user.ID, user.Role, s.DefaultUserRole(), s.CustomDefaultRoleEnabled()); err != nil {
+			slog.Warn("failed to apply default user role grants on login", "email", info.Email, "user_id", user.ID, "role", user.Role, "error", err)
 		}
 		return user, nil
 	}
@@ -1744,6 +1805,9 @@ func (s *Server) signInPolicyDeps() signInPolicyDeps {
 		deleteSuperAdminBinding: s.deleteSuperAdminBinding,
 		syncGrants: func(ctx context.Context, userID, role string) error {
 			return syncHubRoleGrants(ctx, s.store, userID, role, store.SystemReconcileCreatedBy)
+		},
+		applyDefaultGrants: func(ctx context.Context, userID, role string) error {
+			return applyDefaultUserRoleGrants(ctx, s.store, userID, role, s.DefaultUserRole(), s.CustomDefaultRoleEnabled())
 		},
 		auditActivated: func(ctx context.Context, email, userID string) {
 			LogInviteAudit(ctx, s.auditLogger, InviteAuditUserActivated, email, "", userID, email, nil)
@@ -2101,7 +2165,9 @@ type ScopeEligibility struct {
 	// admitted, since the caller already knows the project exists in that
 	// case. It appears ONLY as the request's uniform 403 -- never here --
 	// when EVERY evaluated selector was denied for project access; see
-	// handleAuthScopes.
+	// handleAuthScopes. For a hub boundary a denial is authority_required
+	// (or boundary_not_allowed / unknown_selector); the response never
+	// collapses.
 	Reason string `json:"reason,omitempty"`
 	Note   string `json:"note,omitempty"`
 	// IneligibleMembers is set only on an alias entry (AuthScopeAlias): the
@@ -2207,11 +2273,10 @@ func boundaryKindsToStrings(kinds []permissions.BoundaryKind) []string {
 }
 
 // parseAuthScopesBoundary interprets the ?boundary=/?projectId= query
-// parameters for GET /api/v1/auth/scopes. A nil *TokenBoundary with a nil
-// error means "no boundary requested" (today's unchanged catalog-only
-// response). This validation is intentionally independent of the hub-
-// boundary feature gate below it: when that gate is later removed, the
-// projectId-conflict and missing-projectId 400s must still hold.
+// parameters for GET /api/v1/auth/scopes. A nil *TokenBoundary with
+// handled false means "no boundary requested" (the catalog-only response).
+// boundary=project needs a projectId and boundary=hub refuses one; both
+// mistakes, and an unknown boundary value, are 400.
 func parseAuthScopesBoundary(w http.ResponseWriter, r *http.Request) (boundary *TokenBoundary, handled bool) {
 	query := r.URL.Query()
 	boundaryParam := query.Get("boundary")
@@ -2230,17 +2295,12 @@ func parseAuthScopesBoundary(w http.ResponseWriter, r *http.Request) (boundary *
 		}
 		return &TokenBoundary{Kind: BoundaryKindProject, ProjectID: projectID}, false
 	case "hub":
-		// A hub boundary never accepts a projectId, regardless of whether
-		// hub eligibility itself is enabled yet.
+		// A hub boundary never accepts a projectId.
 		if projectID != "" {
 			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "boundary=hub does not accept projectId", nil)
 			return nil, true
 		}
-		// Hub-boundary eligibility is not enabled yet; enabling it is this
-		// single switch. The two validation cases above must keep
-		// returning 400 unchanged when it is.
-		writeError(w, http.StatusBadRequest, "unsupported_boundary", "hub boundary eligibility is not available yet", nil)
-		return nil, true
+		return &TokenBoundary{Kind: BoundaryKindHub}, false
 	default:
 		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "unknown boundary", nil)
 		return nil, true
@@ -2252,7 +2312,10 @@ func parseAuthScopesBoundary(w http.ResponseWriter, r *http.Request) (boundary *
 // ?projectId= (or the equivalent ?boundary=project&projectId=), each entry
 // additionally reports whether the authenticated user may currently select
 // it as a project-boundary restriction (CanMintSelector), computed fresh for
-// the principal and never widened by whatever credential made this request.
+// the principal. With ?boundary=hub, each entry reports the same for a hub
+// boundary. Eligibility is answered only for an interactive session or dev
+// credential: a user access token reads the catalog alone, and a token
+// request naming a boundary or project is refused with 403.
 //
 // Project-access aggregation: the whole response collapses to the same
 // oracle-resistant 403 as token mint ONLY when the batch has at least one
@@ -2270,7 +2333,8 @@ func parseAuthScopesBoundary(w http.ResponseWriter, r *http.Request) (boundary *
 // admitted for at least one selector already knows the project exists, so
 // seeing which of their own selectors also lack authority is not a new
 // oracle. This keeps the listing consistent with mint: a selector the list
-// shows eligible must mint, and one it shows ineligible must not.
+// shows eligible must mint, and one it shows ineligible must not. A hub
+// boundary names no project, so a hub request always answers per-entry.
 func (s *Server) handleAuthScopes(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		MethodNotAllowed(w, http.MethodGet)
@@ -2284,8 +2348,18 @@ func (s *Server) handleAuthScopes(w http.ResponseWriter, r *http.Request) {
 		Unauthorized(w)
 		return
 	}
-	if _, ok := selfReadCredential(r.Context(), identity, "user.self.scopes"); !ok {
+	token, ok := selfReadCredential(r.Context(), identity, "user.self.scopes")
+	if !ok {
 		refuseSelfReadCredential(w, r, identity, "user")
+		return
+	}
+	// A user access token reads the selector catalog only. Mint
+	// eligibility is answered for an interactive session or dev
+	// credential, the credentials that may mint.
+	query := r.URL.Query()
+	if token != nil && (query.Has("boundary") || query.Has("projectId")) {
+		logAuthzDenial(r, identity, Resource{Type: "user"}, ActionRead, "boundary eligibility requires a session credential")
+		writeSessionOnlyDenial(w, ErrCodeForbidden, "boundary eligibility requires an interactive session", authzop.ReasonCredentialManagement)
 		return
 	}
 
@@ -2336,7 +2410,7 @@ func (s *Server) handleAuthScopes(w http.ResponseWriter, r *http.Request) {
 				sawProjectAccessDenial = true
 			}
 		}
-		if sawProjectAccessDenial && !sawAdmitted {
+		if boundary.Kind == BoundaryKindProject && sawProjectAccessDenial && !sawAdmitted {
 			// Every selector that reached the project-admission gate was
 			// denied for lack of project access, and nothing else was
 			// admitted: identical to a nonexistent or wholly inaccessible

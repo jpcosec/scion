@@ -28,13 +28,13 @@ go test -overlay /tmp/ov/overlay.json -tags hubshard,hubshard_3 ./pkg/hub
 
 CI never compiles the whole `pkg/hub` test package: the `pkg/hub shard K/N`
 jobs run the shards in parallel, and the `pkg/hub SQLite Tests` check
-passes only when all of them do (N = 6 today, from `-shards`).
+passes only when all of them do (N = 10 today, from `-shards`).
 
 ## Commands
 
 ```sh
 make test-hub-shard SHARD=2            # compile shard 2, check its test list, run it
-make test-hub-shard SHARD=2 NOSQLITE=1 # the same with -tags no_sqlite (RACE=1 adds -race)
+make test-hub-shard SHARD=2 NOSQLITE=1 # the same with -tags no_sqlite (RACE=1 adds -race; RUN=pat adds -run pat)
 make build-hub-shard SHARD=2           # compile only (binary discarded)
 make vet-hub-shard SHARD=2             # go vet the shard with both vet tag sets
 make test-hub-postgres SHARD=2         # the shard's Postgres tests (needs the Postgres env vars)
@@ -42,11 +42,20 @@ make test-hub-postgres-default SHARD=2     # ... only the default-tag ones (CI: 
 make test-hub-postgres-integration SHARD=2 # ... only the -tags integration ones (CI: own job)
 make hub-postgres-integration-shards   # the shards holding a -tags integration Postgres test
 make hubshard-parity                   # parse only: every test runs in exactly one shard
+make hub-dupcheck                      # parse only: no top-level name declared twice (any CI tag set)
 make test-hub-shards                   # every shard in turn (NOSQLITE=1, RACE=1 as above)
 make test-hub-sqlite                   # every shard in turn, plus the non-hub SQLite packages
 hack/hubshard/hubshard.sh              # print the shard sizes
 hack/hubshard/hubshard.sh -v           # ... and the common files (with the reason) and groups
+hack/hubshard/shard.sh postgres all "" TestA TestB # run named tests (space-separated, not `|` regexes) on SQLite when no Postgres DSN/URL is set
 ```
+
+Despite the `postgres` subcommand name, `TAGS=""` runs named tests under
+default/SQLite tags when no `SCION_TEST_POSTGRES_*` variable is set (pass a
+shard number `K` instead of `all` to restrict to one shard). For repeated
+targeted runs or mutation checks that reuse one compiled shard binary
+(`-overlay`, `go test -c`, and `-test.run`), see
+`docs-repo/agents/sandbox-go-toolchain.md`.
 
 The make targets call [`shard.sh`](shard.sh), which builds the tool once
 and writes the overlay to a temporary directory (removed on exit), so they
@@ -90,12 +99,13 @@ the recorded output of a real one ([`testdata/skip-summary`](testdata/skip-summa
 ok  	pkg/hub shard 2 (tags: hubshard,hubshard_2)	412s
 ```
 
-Tool flags: `-n N` (shard count, default 6), `-shards` (print 1..N; the
+Tool flags: `-n N` (shard count, default 10), `-shards` (print 1..N; the
 CI matrix and `make test-hub-shards` loop over it),
 `-overlay DIR`, `-parity`, `-list K` (the tests shard K's binary compiles,
 under `-tags`), `-skip K` (the `go test -skip` pattern for shard K, see
-below), `-locate NAME...` (the shard that runs each named test), `-untag`
-(strip clauses an older generator committed), `-v`, `-dumpgraph FILE`.
+below), `-locate NAME...` (the shard that runs each named test),
+`-match PATTERN` (every test matching a `go test -run` regex and its shard),
+`-untag` (strip clauses an older generator committed), `-v`, `-dumpgraph FILE`.
 
 ## Exactly once
 
@@ -124,6 +134,14 @@ with `go/build` itself deciding which file each build compiles:
   example on a branch that predates this) is stripped with `go run
   ./hack/hubshard -untag`; a clause outside `pkg/hub` (a file moved by
   `hack/pkgmove`) is deleted by hand.
+
+Parity does not see a top-level name declared twice in two shards' files:
+each shard builds, and every whole-package build (`go vet ./pkg/hub/`)
+fails with "redeclared in this block". `make hub-dupcheck`
+([`hack/dupdecl`](../dupdecl/main.go), parse only, a few seconds) checks
+`pkg/hub` and its test files for that (and for a top-level name that
+clashes with an import's name) under every tag set CI compiles
+`pkg/hub` with; Build & Test runs it next to the parity check.
 
 Each shard job also compares its compiled binary's `-test.list` with
 `hubshard -list K` and fails on any difference, so the static check and
@@ -167,11 +185,22 @@ builds only.
    members use; the one chosen has the best ratio of "group members using
    it" to "lines added to common". A group without a candidate stays whole,
    and the cut stops there.
-6. **Assignment.** Groups go, largest first (ties by name), onto the
-   lightest shard by lines. Nothing is stored: the same tree always gives
-   the same shards, and a change to the test files may move other files
-   between shards. That is invisible (no committed tags) and covered by
-   the parity check.
+6. **Common-file splitting (overlay only).** Non-helper common files (regular
+   `*_test.go` files pulled into `common` by closure or cut) are partitioned
+   in the overlay at top-level declaration granularity: only declarations
+   referenced by other files, `init`/`TestMain`, blank-identifier assertions,
+   methods on external types, and their intra-file closure stay in the
+   untagged file; unreferenced `Test*` functions and file-private helpers and
+   types (notably `store.Store`-embedding test doubles, which each generate
+   ~1,800 wrapper methods) move into a generated sharded file
+   `zz_hubshard_split_<orig>` with `//line` directives so stack traces and
+   test output keep original file names and line numbers.
+7. **Assignment.** Groups and split-out common pieces go, largest compile
+   weight first (lines plus a `store.Store`-embed penalty; ties by name), onto
+   the lightest shard. Nothing is stored: the same tree always gives the same
+   shards, and a change to the test files may move other files between
+   shards. That is invisible (no committed tags) and covered by the parity
+   check.
 
 ## Blank imports (driver registration)
 

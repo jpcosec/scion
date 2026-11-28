@@ -101,6 +101,9 @@ type AgentService interface {
 	// Exec executes a command in an agent container.
 	Exec(ctx context.Context, agentID string, command []string, timeout int) (*ExecResponse, error)
 
+	// GetScreen retrieves the terminal screen saved before an agent's most recent suspend.
+	GetScreen(ctx context.Context, agentID string) (*AgentScreen, error)
+
 	// GetLogs retrieves agent logs.
 	GetLogs(ctx context.Context, agentID string, opts *GetLogsOptions) (string, error)
 
@@ -154,14 +157,14 @@ type agentService struct {
 
 func (s *agentService) agentPath(agentID string) string {
 	if s.projectID != "" {
-		return "/api/v1/projects/" + s.projectID + "/agents/" + agentID
+		return "/api/v1/projects/" + url.PathEscape(s.projectID) + "/agents/" + url.PathEscape(agentID)
 	}
-	return "/api/v1/agents/" + agentID
+	return "/api/v1/agents/" + url.PathEscape(agentID)
 }
 
 func (s *agentService) agentsPath() string {
 	if s.projectID != "" {
-		return "/api/v1/projects/" + s.projectID + "/agents"
+		return "/api/v1/projects/" + url.PathEscape(s.projectID) + "/agents"
 	}
 	return "/api/v1/agents"
 }
@@ -197,6 +200,15 @@ type ListAgentsOptions struct {
 	// all its descendants. Used by CLI --lineage.
 	LineageRootID string
 
+	// IncludeAuthority asks the Hub to include each agent's authority
+	// state (include=authority). It costs the Hub a delegation chain walk
+	// per listed agent.
+	IncludeAuthority bool
+
+	// IncludeCapabilities asks the Hub to include each agent's
+	// resolvedHarness and harnessCapabilities (include=capabilities).
+	IncludeCapabilities bool
+
 	Page apiclient.PageOptions
 }
 
@@ -229,23 +241,27 @@ type StopAllResponse struct {
 
 // CreateAgentRequest is the request body for creating an agent.
 type CreateAgentRequest struct {
-	Name            string            `json:"name"`
-	ProjectID       string            `json:"projectId"`
-	Template        string            `json:"template,omitempty"`
-	HarnessConfig   string            `json:"harnessConfig,omitempty"` // Explicit harness config name (used during sync when template may not be on Hub)
-	HarnessAuth     string            `json:"harnessAuth,omitempty"`   // Late-binding override for auth_selected_type
-	RuntimeBrokerID string            `json:"runtimeBrokerId,omitempty"`
-	Profile         string            `json:"profile,omitempty"`
-	Task            string            `json:"task,omitempty"`
-	Branch          string            `json:"branch,omitempty"`
-	Workspace       string            `json:"workspace,omitempty"`
-	Labels          map[string]string `json:"labels,omitempty"`
-	Annotations     map[string]string `json:"annotations,omitempty"`
-	Config          *api.ScionConfig  `json:"config,omitempty"`
-	Resume          bool              `json:"resume,omitempty"`
-	ForceResume     bool              `json:"forceResume,omitempty"`
-	Attach          bool              `json:"attach,omitempty"`        // If true, signals interactive attach mode to the broker/harness
-	ProvisionOnly   bool              `json:"provisionOnly,omitempty"` // If true, provision only (write task to prompt.md) without starting
+	Name            string `json:"name"`
+	ProjectID       string `json:"projectId"`
+	Template        string `json:"template,omitempty"`
+	HarnessConfig   string `json:"harnessConfig,omitempty"` // Explicit harness config name (used during sync when template may not be on Hub)
+	HarnessAuth     string `json:"harnessAuth,omitempty"`   // Late-binding override for auth_selected_type
+	RuntimeBrokerID string `json:"runtimeBrokerId,omitempty"`
+	Profile         string `json:"profile,omitempty"`
+	// ManagedAgent selects hub-direct managed-agent execution (e.g. managed:google),
+	// bypassing Runtime Brokers entirely. Mutually exclusive with RuntimeBrokerID,
+	// ExpectedRuntimeTargetID, and Runtime Broker Profile selection.
+	ManagedAgent  bool              `json:"managedAgent,omitempty"`
+	Task          string            `json:"task,omitempty"`
+	Branch        string            `json:"branch,omitempty"`
+	Workspace     string            `json:"workspace,omitempty"`
+	Labels        map[string]string `json:"labels,omitempty"`
+	Annotations   map[string]string `json:"annotations,omitempty"`
+	Config        *api.ScionConfig  `json:"config,omitempty"`
+	Resume        bool              `json:"resume,omitempty"`
+	ForceResume   bool              `json:"forceResume,omitempty"`
+	Attach        bool              `json:"attach,omitempty"`        // If true, signals interactive attach mode to the broker/harness
+	ProvisionOnly bool              `json:"provisionOnly,omitempty"` // If true, provision only (write task to prompt.md) without starting
 	// WorkspaceFiles is populated for non-git workspace bootstrap.
 	WorkspaceFiles []transfer.FileInfo `json:"workspaceFiles,omitempty"`
 
@@ -268,9 +284,13 @@ type CreateAgentRequest struct {
 	NoAuth bool `json:"noAuth,omitempty"`
 
 	// MessageMode specifies the initial message mode for the agent.
-	// Valid values: "none", "lineage", "branch", "project", "hub".
+	// Valid values: "none", "owner", "direct", "tree", "project", "hub".
 	// When omitted, resolved from template, parent inheritance, or "project" default.
 	MessageMode string `json:"messageMode,omitempty"`
+
+	// SuspendPolicy sets the agent's automatic suspension policy ("auto" or "never").
+	// Requires the lifecycle.never_suspend experiment on the Hub.
+	SuspendPolicy string `json:"suspendPolicy,omitempty"`
 
 	// GCPIdentity specifies the GCP identity assignment for the agent.
 	// Controls metadata server behavior and optional service account binding.
@@ -288,6 +308,22 @@ type CreateAgentRequest struct {
 	// on a different runtime target than the caller showed
 	// (.design/flat-runtime-brokers-contract.md section 9).
 	ExpectedRuntimeTargetID string `json:"expectedRuntimeTargetId,omitempty"`
+
+	// Secrets supplies agent-scoped secrets to store at creation time (behind
+	// hub.agent_secrets). Never persisted on the agent record.
+	Secrets []AgentSecretInput `json:"secrets,omitempty"`
+}
+
+// AgentSecretInput describes an agent-scoped secret supplied at agent creation
+// (or existing-agent start) time.
+type AgentSecretInput struct {
+	Key           string `json:"key"`
+	Value         string `json:"value"` // base64-encoded when Encoding == "base64"; raw UTF-8 otherwise
+	Encoding      string `json:"encoding,omitempty"`
+	Type          string `json:"type,omitempty"` // environment (default) | file | variable
+	Target        string `json:"target,omitempty"`
+	InjectionMode string `json:"injectionMode,omitempty"`
+	Description   string `json:"description,omitempty"`
 }
 
 // GCPIdentityConfig specifies GCP identity configuration for agent creation.
@@ -324,7 +360,7 @@ type CreateAgentResponse struct {
 type SecretKeyInfo struct {
 	Description string `json:"description,omitempty"`
 	Source      string `json:"source"`         // "harness", "template", "settings"
-	Type        string `json:"type,omitempty"` // "environment" (default), "variable", "file"
+	Type        string `json:"type,omitempty"` // "environment" (default), "file"
 }
 
 type EnvGatherResponse struct {
@@ -480,6 +516,16 @@ func (s *agentService) List(ctx context.Context, opts *ListAgentsOptions) (*List
 		}
 		if opts.LineageRootID != "" {
 			query.Set("lineageRootId", opts.LineageRootID)
+		}
+		var includes []string
+		if opts.IncludeAuthority {
+			includes = append(includes, "authority")
+		}
+		if opts.IncludeCapabilities {
+			includes = append(includes, "capabilities")
+		}
+		if len(includes) > 0 {
+			query.Set("include", strings.Join(includes, ","))
 		}
 		opts.Page.ToQuery(query)
 	}
@@ -712,6 +758,38 @@ func lifecycleStartBody(opts LifecycleStartOptions) interface{} {
 	return opts
 }
 
+// LifecycleSuspendOptions is the optional body of a suspend request.
+type LifecycleSuspendOptions struct {
+	Reason string `json:"reason,omitempty"`
+	Force  bool   `json:"force,omitempty"`
+}
+
+// LifecycleOptionsSuspender suspends an agent with options. It is a separate
+// interface so AgentService implementations outside this package are not
+// affected; the client's agent service implements it.
+type LifecycleOptionsSuspender interface {
+	// SuspendWithOptions is Suspend with a request body. Zero options post no
+	// body, exactly like Suspend.
+	SuspendWithOptions(ctx context.Context, agentID string, opts LifecycleSuspendOptions) (*LifecycleResponse, error)
+}
+
+var _ LifecycleOptionsSuspender = (*agentService)(nil)
+
+// SuspendWithOptions suspends a running agent with options; see
+// LifecycleOptionsSuspender.
+func (s *agentService) SuspendWithOptions(ctx context.Context, agentID string, opts LifecycleSuspendOptions) (*LifecycleResponse, error) {
+	return s.lifecycleWithBody(ctx, agentID, "suspend", lifecycleSuspendBody(opts))
+}
+
+// lifecycleSuspendBody returns the body for opts: nil (no body) for zero
+// options, so a plain suspend is unchanged on the wire.
+func lifecycleSuspendBody(opts LifecycleSuspendOptions) interface{} {
+	if opts == (LifecycleSuspendOptions{}) {
+		return nil
+	}
+	return opts
+}
+
 // ResetAuth injects a fresh token into a running agent without restarting.
 func (s *agentService) ResetAuth(ctx context.Context, agentID string) error {
 	resp, err := s.c.post(ctx, s.agentPath(agentID)+"/reset-auth", nil, nil)
@@ -894,6 +972,10 @@ type MessageResponse struct {
 	// mid-`scion reincarnate` (design agent-reincarnate §3.7). The message
 	// was saved to conversation history but not dispatched.
 	Deferred string `json:"deferred,omitempty"`
+	// ConversationID is the conversation the message was recorded in, so
+	// the sender can reply into it. Empty on hubs that predate this field,
+	// or when the message was not recorded in a conversation.
+	ConversationID string `json:"conversation_id,omitempty"`
 	// MentionResults reports the outcome of server-side @mention fan-out,
 	// one entry per resolved mention name. Empty when the message had no
 	// mentions, or on hubs that predate this field.
@@ -1046,6 +1128,44 @@ type OutboundMessageRequest struct {
 	// AttachmentIDs names attachments the sending agent uploaded, by id
 	// (ptone/scion#4596). Attachments keeps meaning staged paths.
 	AttachmentIDs []string `json:"attachment_ids,omitempty"`
+	// Decisions makes the message a decision prompt: the decisions as the JSON
+	// array scion message takes. The hub validates them (the web.decisions
+	// experiment); Msg is then the optional intro.
+	Decisions json.RawMessage `json:"decisions,omitempty"`
+	// DecisionsUpdate lets Decisions replace decisions whose keys exist.
+	DecisionsUpdate bool `json:"decisions_update,omitempty"`
+	// SecretRequests makes the message a secret request prompt: the requested
+	// keys as a JSON array of SecretRequestInput. The hub validates them (the
+	// hub.agent_secrets experiment); Msg is then the optional intro.
+	SecretRequests json.RawMessage `json:"secret_requests,omitempty"`
+	// SecretRequestsUpdate lets SecretRequests replace pending secret requests
+	// whose keys already exist.
+	SecretRequestsUpdate bool `json:"secret_requests_update,omitempty"`
+	// CommandRequest makes the message a command-execution proposal for a named
+	// human to approve (hub.command_requests experiment).
+	CommandRequest json.RawMessage `json:"command_request,omitempty"`
+	// CommandRequestUpdate lets CommandRequest replace a pending command request
+	// for the same key.
+	CommandRequestUpdate bool `json:"command_request_update,omitempty"`
+}
+
+// DecisionSendResult is one decision of a sent decision prompt.
+type DecisionSendResult struct {
+	Key      string            `json:"key"`
+	Version  int               `json:"version"`
+	Ref      string            `json:"ref"`
+	RowID    string            `json:"row_id,omitempty"`
+	Replaced *DecisionReplaced `json:"replaced"`
+}
+
+// DecisionReplaced is the version a decision prompt replaced.
+// For a decided version, Answer is the effective answer's label and
+// AnsweredBy who gave it (the name, else the email).
+type DecisionReplaced struct {
+	Version    int    `json:"version"`
+	Status     string `json:"status"`
+	Answer     string `json:"answer,omitempty"`
+	AnsweredBy string `json:"answered_by,omitempty"`
 }
 
 // OutboundMessageResult is the parsed response from a successful outbound
@@ -1067,8 +1187,8 @@ type OutboundMessageResult struct {
 	// Deferred is set only when Status == "deferred".
 	Deferred string `json:"deferred,omitempty"`
 	// ConversationID is the conversation the message was recorded in. It is
-	// empty on hubs that predate this field, and on paths that do not report
-	// it (for example, a send to another agent).
+	// empty on hubs that predate this field, or when the message was not
+	// recorded in a conversation.
 	ConversationID string `json:"conversation_id,omitempty"`
 	// MentionResults reports the outcome of server-side @mention fan-out,
 	// one entry per resolved mention name. Empty when the message had no
@@ -1092,6 +1212,18 @@ type OutboundMessageResult struct {
 	// message, which was still sent without them. Empty when every
 	// attachment was recorded, or on hubs that predate this field.
 	AttachmentWarnings []AttachmentWarning `json:"attachment_warnings,omitempty"`
+
+	// Decisions lists the decisions of a decision prompt, one per decision
+	// sent; empty for any other message.
+	Decisions []DecisionSendResult `json:"decisions,omitempty"`
+
+	// SecretRequests lists the secret requests of a secret-request prompt, one
+	// per key sent; empty for any other message.
+	SecretRequests []messages.SecretRequestSendResult `json:"secret_requests,omitempty"`
+
+	// CommandRequest reports the created command request row when sending a
+	// command-request prompt; nil for any other message.
+	CommandRequest *messages.CommandRequestSendResult `json:"command_request,omitempty"`
 }
 
 // SendOutboundMessage sends a message from an agent via the outbound endpoint.
@@ -1131,7 +1263,7 @@ func (s *agentService) BroadcastMessage(ctx context.Context, msg *messages.Struc
 		StructuredMessage: msg,
 		Interrupt:         interrupt,
 	}
-	resp, err := s.c.post(ctx, "/api/v1/projects/"+s.projectID+"/broadcast", body, nil)
+	resp, err := s.c.post(ctx, "/api/v1/projects/"+url.PathEscape(s.projectID)+"/broadcast", body, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1153,6 +1285,24 @@ func (s *agentService) Exec(ctx context.Context, agentID string, command []strin
 		return nil, err
 	}
 	return apiclient.DecodeRequired[ExecResponse](resp)
+}
+
+// AgentScreen is the saved terminal screen returned by GET .../agents/{id}/screen.
+type AgentScreen struct {
+	AgentID    string    `json:"agentId"`
+	Content    string    `json:"content"`
+	CapturedAt time.Time `json:"capturedAt"`
+	Truncated  bool      `json:"truncated"`
+	Phase      string    `json:"phase"`
+}
+
+// GetScreen retrieves the terminal screen saved before an agent's most recent suspend.
+func (s *agentService) GetScreen(ctx context.Context, agentID string) (*AgentScreen, error) {
+	resp, err := s.c.get(ctx, s.agentPath(agentID)+"/screen", nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[AgentScreen](resp)
 }
 
 // GetLogs retrieves agent logs.
@@ -1362,9 +1512,12 @@ type ReincarnateAgentRequest struct {
 	Model          string `json:"model,omitempty"`
 	ThinkingLevel  *int   `json:"thinkingLevel,omitempty"`
 	HarnessAuth    string `json:"harnessAuth,omitempty"`
+	// HarnessConfig (`--harness`) moves the agent to another harness config
+	// and resets its home (ptone/scion#7757). A hub that predates it
+	// answers 400 "not yet supported".
+	HarnessConfig string `json:"harnessConfig,omitempty"`
 
 	// Overrides not yet supported by the hub.
-	HarnessConfig  string            `json:"harnessConfig,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 	TemplateHash   string            `json:"templateHash,omitempty"`
 	ResetOverrides bool              `json:"resetOverrides,omitempty"`
@@ -1385,16 +1538,15 @@ type ReincarnateAgentResponse struct {
 	// MoveVerdict is the move eligibility verdict of a dry-run move.
 	MoveVerdict *MoveVerdict `json:"moveVerdict,omitempty"`
 	// TransferMode is how an accepted cross-broker move carries the
-	// workspace: "export" or "recreate" (a forced move). Empty for a plain
-	// reincarnation and from a hub that predates forced moves.
+	// workspace: "export", "bundle", or "recreate" (a forced move). Empty for
+	// a plain reincarnation and from a hub that predates forced moves.
 	TransferMode string `json:"transferMode,omitempty"`
 }
 
 // MoveVerdict is the hub's eligibility verdict for moving an agent to
 // another broker. A refused request carries it in the error details under
 // "verdict". Checks lists every check in evaluation order, each passed,
-// failed, not_evaluated or (for a forced move) waived; treat any other
-// value as not passed.
+// failed, not_evaluated or waived; treat any other value as not passed.
 type MoveVerdict struct {
 	Eligible     bool          `json:"eligible"`
 	SourceBroker MoveBrokerRef `json:"sourceBroker"`
@@ -1403,13 +1555,29 @@ type MoveVerdict struct {
 	RuntimeType  string        `json:"runtimeType,omitempty"`
 	Checks       []MoveCheck   `json:"checks"`
 	// TransferMode is how the workspace reaches the target of an eligible
-	// move: "export" (carried through a shared NFS export) or "recreate"
-	// (provisioned fresh; local state is lost). A hub that predates
-	// --force never sets it.
+	// move: "export" (carried through a shared NFS export), "bundle"
+	// (workspace and $HOME copied through Hub object storage), or "recreate"
+	// (provisioned fresh; local state is lost). A hub that predates --force
+	// never sets it.
 	TransferMode string `json:"transferMode,omitempty"`
 	// Consequences lists what an eligible move keeps, carries, recreates
 	// and loses.
 	Consequences []MoveConsequence `json:"consequences,omitempty"`
+	// BundleUnavailable explains why transfer mode "bundle" did not apply when
+	// export failed and bundle could not be used.
+	BundleUnavailable string `json:"bundleUnavailable,omitempty"`
+	// BundleEstimate carries the source broker's stat-only workspace and $HOME
+	// estimate when transfer mode "bundle" is selected.
+	BundleEstimate *MoveBundleEstimate `json:"bundleEstimate,omitempty"`
+}
+
+// MoveBundleEstimate is the stat-only size/entry estimate reported by the
+// source broker during move-bundle precheck.
+type MoveBundleEstimate struct {
+	WorkspaceBytes   int64 `json:"workspaceBytes"`
+	WorkspaceEntries int64 `json:"workspaceEntries"`
+	HomeBytes        int64 `json:"homeBytes"`
+	HomeEntries      int64 `json:"homeEntries"`
 }
 
 // MoveConsequence is one item a move keeps, carries, recreates or loses.
@@ -1433,10 +1601,12 @@ type MoveCheck struct {
 }
 
 // FieldChange describes an old→new change to a single scalar field on the
-// reincarnation plan.
+// reincarnation plan, with an optional hub-written reason explaining why the
+// field changed (or noting broker-side resolution).
 type FieldChange struct {
-	Old string `json:"old,omitempty"`
-	New string `json:"new,omitempty"`
+	Old    string `json:"old,omitempty"`
+	New    string `json:"new,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // KeyDiff describes an old→new change to a set of map keys (e.g. env var
@@ -1466,4 +1636,12 @@ type ReincarnationPlan struct {
 	ServiceAccount *FieldChange `json:"serviceAccount,omitempty"`
 	ThinkingLevel  *FieldChange `json:"thinkingLevel,omitempty"`
 	HarnessAuth    *FieldChange `json:"harnessAuth,omitempty"`
+
+	// HomeReset is set when the reincarnation deletes and rebuilds the
+	// agent's home (a harness switch); Warnings[0] is then the home-reset
+	// warning. Harness is the harness-config name old→new. HarnessName is
+	// the resolved harness-config name for the new generation.
+	HomeReset   bool         `json:"homeReset,omitempty"`
+	Harness     *FieldChange `json:"harness,omitempty"`
+	HarnessName string       `json:"harnessName,omitempty"`
 }

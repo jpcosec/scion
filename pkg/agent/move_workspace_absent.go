@@ -114,13 +114,23 @@ func (m *AgentManager) moveNFSOwnAgentDir(ctx context.Context, opts api.StartOpt
 		runtimeName = m.Runtime.Name()
 	}
 	emptyPerAgent := isEmptyPerAgentStart(opts)
-	emptyDirName, cloneDirName, _, err := nfsOwnAgentDirSelection(runtimeName, ws, emptyPerAgent, opts.Env, opts.GitClone, opts.Name)
+	emptyDirName, cloneDirName, _, err := nfsOwnAgentDirSelection(runtimeName, projectDir, ws, emptyPerAgent, opts.Env, opts.GitClone, opts.Name)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrMoveWorkspaceUnconfirmed, err)
 	}
 	dirName, mode := cloneDirName, store.SharingModeSharedPlain
 	if emptyPerAgent {
 		dirName, mode = emptyDirName, store.SharingModeEmptyPerAgent
+	}
+	if dirName == "" && ws.Backend == "nfs" {
+		if mbRT, ok := lookupMoveBundleRuntime(runtimeName); ok && mbRT.UsesNFSWorkspaceTarget() {
+			if opts.WorkspaceSource == api.WorkspaceSourceMoveBundle || (isCloudRunMoveBundleRuntime(runtimeName) && isClonePerAgentStart(opts)) {
+				if !isNFSWorktreeName(opts.Name) {
+					return "", fmt.Errorf("%w: invalid agent slug %q", ErrMoveWorkspaceUnconfirmed, opts.Name)
+				}
+				dirName = opts.Name
+			}
+		}
 	}
 	if dirName == "" {
 		return "", nil

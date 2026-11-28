@@ -87,7 +87,7 @@ commands without `--apply`; read that transcript before applying.
 
 | Change | Command |
 | :--- | :--- |
-| Any config value the mediator uses (`TARGET_REPOS`, `MAX_CONCURRENT_RUNNERS`, `CLAIM_TTL`, `MEDIATOR_MIN_INSTANCES`, ...) | edit `config.env`, `scripts/deploy-mediator.sh --apply` |
+| Any config value the mediator uses (`TARGET_REPOS`, `MAX_CONCURRENT_RUNNERS`, `CLAIM_TTL`, `MEDIATOR_MIN_INSTANCES`, ...) | edit `config.env`, `scripts/deploy-mediator.sh --apply` (see [Reconstructing and diffing `config.env`](#reconstructing-and-diffing-configenv) if `config.env` is missing) |
 | Mediator code | commit, then `scripts/deploy-mediator.sh --apply` (new tag from the source tree hash) |
 | Runner shape (`RUNNER_CPU`, `RUNNER_MEMORY`, `RUNNER_DISK_GI`, `TASK_TIMEOUT`, `RUNNER_IDLE_TIMEOUT`) | edit `config.env`, `scripts/deploy-job.sh --apply` |
 | Runner image | see [Runner image updates](#runner-image-updates) |
@@ -103,7 +103,7 @@ for waits until the stale registration is reaped. That happened in redeploy #2
 (2026-10-27), which updated the job first. `deploy-mediator.sh` notes when the
 job's image tag differs from the current `runner/` tree hash; deploy the job next.
 (The earlier rule, runner first, came from the mediator's `/home/runner/work`
-work folder, which needs a runner image that links it to `/scratch`; every image
+work folder, which needs a runner image that puts it on the disk; every image
 since PR-img does.) The mediator-first order assumes the job runs a runner image at or
 after PR-img; with an older one, deploy the job first.
 
@@ -112,6 +112,110 @@ recovery. A mediator deploy restarts the single instance and loses pending
 claims; affected jobs are relaunched by the next reconcile
 ([single instance](#mediator-single-instance)). Deploy outside busy CI
 periods when possible.
+
+## Reconstructing and diffing `config.env`
+
+`cr-ci/config.env` is gitignored and lives only on the deployer's workstation.
+Because `scripts/deploy-mediator.sh --apply` passes **every** key from
+`config.example.env` via `--set-env-vars` (replacing the entire set on the
+Cloud Run service), redeploying from a hand-rebuilt or stale `config.env`
+risks silently overwriting live values.
+
+**Where to run and permissions needed:** run all commands below from the
+`cr-ci/` directory of a checkout (target file: `cr-ci/config.env`). Reading
+the live configuration requires `roles/run.viewer` (or `run.services.get` and
+`run.jobs.get`) on `GCP_PROJECT`, plus optionally `roles/cloudscheduler.viewer`
+to cross-check the scheduler. Applying changes requires the C12/C13 roles in
+[permissions-matrix.md, section 3](permissions-matrix.md#3-operations-at-a-glance).
+
+### 1. Reconstruct `config.env` from the live mediator service
+
+`deploy-mediator.sh` sets all 32 keys of `config.example.env` as environment
+variables on the mediator Cloud Run service, so describing that service recovers
+the full `config.env` in one command (the `awk` pass appends `=` when a key's
+value is empty, such as `BUILD_STAGING_BUCKET=`):
+
+```bash
+cd cr-ci
+gcloud run services describe MEDIATOR_SERVICE_NAME \
+  --region=REGION --project=GCP_PROJECT \
+  --flatten='spec.template.spec.containers[0].env[]' \
+  --format='value[separator="="](spec.template.spec.containers[0].env.name,spec.template.spec.containers[0].env.value)' \
+  | awk -F= 'NF == 0 { next } NF == 1 { print $0 "="; next } { print }' \
+  > config.env
+```
+
+Validate the reconstructed file immediately (this checks every key against
+`config.example.env` and catches unknown, duplicate, or invalid values):
+
+```bash
+scripts/check-config.sh
+```
+
+### 2. Cross-check against the live Cloud Run Job (and Scheduler)
+
+If the runner job or scheduler was updated separately from the mediator, verify
+that the live runner shape and schedule match the reconstructed `config.env`:
+
+```bash
+gcloud run jobs describe RUNNER_JOB_NAME \
+  --region=REGION --project=GCP_PROJECT \
+  --format='yaml(spec.template.spec.template.spec.serviceAccountName,spec.template.spec.template.spec.timeoutSeconds,spec.template.spec.template.spec.containers[0].image,spec.template.spec.template.spec.containers[0].resources.limits,spec.template.spec.template.spec.containers[0].env,spec.template.spec.template.spec.volumes)'
+
+gcloud scheduler jobs describe RECONCILER_JOB_NAME \
+  --location=REGION --project=GCP_PROJECT \
+  --format='yaml(schedule,httpTarget.uri,httpTarget.oidcToken.serviceAccountEmail)'
+```
+
+### 3. Key map (secret vs. non-secret)
+
+`config.env` **never contains secret values.** The GitHub App private key (PEM)
+and webhook secret live only in Secret Manager; `config.env` and the mediator's
+environment hold only their Secret Manager **names** (non-secret identifiers).
+
+| Keys in `config.env` | Secret? | Where `deploy-mediator.sh` / sibling scripts push them |
+| :--- | :--- | :--- |
+| `TARGET_REPOS`, `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_SCOPE`, `RUNNER_LABEL`, `CLAIM_TTL`, `MAX_CONCURRENT_RUNNERS`, `GITHUB_RUNNER_GROUP_ID`, `ROUTING_VARIABLE_NAME` | Non-secret | Mediator service env (`spec.template.spec.containers[0].env`) |
+| `GCP_PROJECT`, `REGION`, `ARTIFACT_REPO`, `BUILD_STAGING_BUCKET`, `MEDIATOR_SERVICE_NAME`, `MEDIATOR_IMAGE_NAME`, `MEDIATOR_URL` | Non-secret | Mediator service env; also service name/region/image and `status.url` / `run.googleapis.com/urls` |
+| `MEDIATOR_MIN_INSTANCES` | Non-secret | Mediator service env and `--min-instances` (`autoscaling.knative.dev/minScale`; `maxScale` is always `1`) |
+| `RUNNER_JOB_NAME`, `RUNNER_IMAGE_NAME`, `RUNNER_CPU`, `RUNNER_MEMORY`, `RUNNER_DISK_GI`, `RUNNER_BUILD_CACHE_IN_RAM`, `TASK_TIMEOUT`, `RUNNER_IDLE_TIMEOUT` | Non-secret | Mediator service env; also Cloud Run Job `RUNNER_JOB_NAME` spec (`image`, `resources.limits.cpu`/`memory`, ephemeral-disk `volumes[].emptyDir.sizeLimit`, `RUNNER_BUILD_CACHE_IN_RAM`, `timeoutSeconds`, and `RUNNER_IDLE_TIMEOUT_SECONDS`) |
+| `RECONCILER_JOB_NAME`, `RECONCILE_SCHEDULE` | Non-secret | Mediator service env; also Cloud Scheduler job `RECONCILER_JOB_NAME` (`schedule`) |
+| `BUILD_SA_NAME`, `MEDIATOR_SA_NAME`, `SCHEDULER_SA_NAME`, `EXEC_SA_NAME` | Non-secret | Mediator service env; also service accounts on Cloud Build, mediator service (`serviceAccountName`), scheduler OIDC token, and runner job (`serviceAccountName`) |
+| `GITHUB_APP_PRIVATE_KEY_SECRET_NAME`, `GITHUB_WEBHOOK_SECRET_NAME` | **Secret name only** (value lives in Secret Manager) | Mediator service env; the mediator reads `latest` from Secret Manager at runtime |
+
+### 4. Diff before running `deploy-mediator.sh --apply`
+
+To inspect changes read-only before running `--apply`:
+
+```bash
+# 1. Read-only diff of live mediator env vs. resolved config.env:
+diff -u \
+  <(gcloud run services describe MEDIATOR_SERVICE_NAME \
+      --region=REGION --project=GCP_PROJECT \
+      --flatten='spec.template.spec.containers[0].env[]' \
+      --format='value[separator="="](spec.template.spec.containers[0].env.name,spec.template.spec.containers[0].env.value)' \
+    | awk -F= 'NF == 0 { next } NF == 1 { print $0 "="; next } { print }' \
+    | sort) \
+  <(scripts/check-config.sh | sort)
+
+# 2. Dry-run to review the exact gcloud commands:
+scripts/deploy-mediator.sh
+```
+
+When you run `scripts/deploy-mediator.sh --apply` against an existing mediator
+service, the script also performs a built-in pre-apply diff automatically:
+
+1. It fetches the live service's environment variables and compares every key
+   against `config.env` (including any extra live keys that `--set-env-vars`
+   would remove).
+2. If all keys match, it prints `config matches live service ... (N keys unchanged)`
+   and proceeds without prompting.
+3. If any key differs, it prints the diff (`- KEY=live` / `+ KEY=config`) along
+   with the unchanged count and prompts `Apply these config changes to ...? [y/N]`
+   before building or deploying. Answering anything other than `y`/`yes` aborts
+   with nothing changed.
+4. For non-interactive runs, pass `--yes` (`scripts/deploy-mediator.sh --apply --yes`)
+   to print the diff and apply without prompting.
 
 ## Two stacks (region move)
 
@@ -204,7 +308,11 @@ All tool versions and checksums are pinned in one place, the `ARG` block of
    runs one no-op execution, so the first real job does not pay the image import.
    New executions use the new tag; running ones finish on the old image.
 
-**Rollback:** `scripts/deploy-job.sh --tag <previous tag> --apply`. Old tags
+**Rollback:** `scripts/deploy-job.sh --tag <previous tag> --apply`. Across the
+runner layout switch (below), run `deploy-job.sh` from the older commit: it sets
+the older volume mount together with the older tag. Routed jobs that use
+`setup-go-cache` then fail its parity step: since cr-ci FIXUP-7 it accepts only
+the new layout, so restore its old-layout branch first. Old tags
 stay in `ARTIFACT_REPO` (list them with
 `gcloud artifacts docker tags list REGION-docker.pkg.dev/GCP_PROJECT/ARTIFACT_REPO/RUNNER_IMAGE_NAME`).
 
@@ -215,6 +323,40 @@ itself at start-up on every execution. Check
 `ACTIONS_RUNNER_VERSION` soon after each release. Keep `GO_VERSION` in step
 with `go.mod`. golangci-lint follows `runner/golangci-lint/VERSIONS`, which CI's
 lint job uses too: a change there changes both.
+
+## Runner layout switch
+
+cr-ci FIXUP-5 moved the runner's ephemeral disk from `/scratch` to HOME
+(`/home/runner`), with the work folder and caches as real directories on it and
+the runner installed at `/opt/actions-runner`
+([architecture](architecture.md#constraints), "Runner layout"). The image and the
+job's volume mount must match:
+- **A new image on a job that still mounts `/scratch`**, or an old image on a job
+  that mounts HOME, exits 2 at startup, before any claim (`/home/runner exists but
+  is not a mount point; ... run deploy-job.sh`, or the old image's `/scratch`
+  check). The job it was launched for waits until reconcile reaps the
+  registration.
+- **So switch with one `deploy-job.sh --apply --warm-up`** from the commit that
+  has the new layout: it updates the image tag and the mount in the same
+  `gcloud run jobs update`, and the warm-up execution checks the new layout
+  before the first real job. The mediator does not change.
+- **The parity check in `.github/actions/setup-go-cache` accepts only the new
+  layout**: real directories on a volume at HOME. **Removal step: done** (cr-ci
+  FIXUP-7, 2026-10-31). During the switch it also accepted the old `/scratch`
+  links. That branch was removed after usw2 ran the new image (job generation 4;
+  the routed parity steps logged `real directory` lines and no `old cr-ci runner
+  layout` note). A runner still on the old layout now fails the parity step
+  (`real directory /home/runner/work is '/scratch/_work'`): run `deploy-job.sh
+  --apply --warm-up` from a current commit. `templates_test.go`
+  (`TestCacheParityActionNewLayoutOnly`) keeps the branch out.
+- **Live verification after the switch** (on a named companion GO): a routed
+  diagnostic job checks `pwd -P`, actions/setup-node's npm cache, a temp-directory
+  ancestor check, and single-node-vm's tests, and ii3 reads its memory and disk.
+  Also check the **peak memory of a routed extras-ci.yml `build-and-test`** run: with
+  `TMPDIR` unset its `t.TempDir()` files are in RAM.
+- After the switch, the first start logs `volume root /home/runner: owner uid N,
+  mode M`. Record it: if the runner's uid (1001) owns the root, the entrypoint
+  has set it to 0755; otherwise HOME stays world-writable (a documented residual).
 
 ## Capacity and quotas
 
@@ -267,6 +409,7 @@ logged (a unit test enforces this).
 | `SECURITY_REJECT_FORK_PR` | WARNING | A run outside the allowlist was refused a runner: a fork PR (`reason=head_repository_differs`), or any event but `push` and `pull_request` (`reason=event_not_allowed:<event>`). **Alert on this.** |
 | `SECURITY_KILL_HIJACKED_RUNNER` | ERROR / WARNING | An untrusted job started on a cr-ci runner minted for another job; the execution was cancelled and the registration deleted ([architecture](architecture.md#residual-risk-label-matched-job-assignment)). **Alert on the ERROR and review the run.** While GitHub still shows the untrusted job running it refuses to delete the busy registration: the ERROR then has `registration_deleted=false` and GitHub's 422 in `registration_error`, and every later guard pass retries at WARNING (`repeat=true`) until GitHub times the job out, about 10 minutes. The WARNING `hijacked runner's registration deleted` follows when GitHub's `completed` delivery for that job arrives (if it is lost, reconcile forgets the runner after an hour). The execution is gone from the first line on |
 | `runner_swap` | INFO | A runner started a different legitimate job; harmless. `inherited_budget` is the task time that job has left (`TASK_TIMEOUT` minus `execution_age`) |
+| `runner_rebind` | INFO | Follows `runner_swap`: the idle runner launched for the job that took the runner (`rebound_runner`) now serves the displaced job (`rebound_to_job_id`). In a chain of swaps the displaced job is handed on once per swap, so several runners can carry the same `served_job_id` over time; only the latest one serves it |
 | `runner_swap_low_budget` | WARNING | That job inherited less than 20 minutes; if it fails on the task timeout, re-run it. Frequent ones: lower `RUNNER_IDLE_TIMEOUT` or raise `TASK_TIMEOUT` ([architecture](architecture.md#flow)) |
 | `webhook_rejected` | WARNING | Bad signature, malformed payload or repo outside `TARGET_REPOS` |
 | `webhook_ignored` | INFO / DEBUG / WARNING | Not `workflow_job`, or job without `RUNNER_LABEL`; WARNING with `reason=labels_unservable` when a job has `RUNNER_LABEL` plus other labels a cr-ci runner cannot satisfy (fix its `runs-on`) |

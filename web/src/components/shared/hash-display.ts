@@ -25,12 +25,27 @@
 
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { copyToClipboard, showCopyFailedToast } from '../../utils/clipboard.js';
 
 @customElement('scion-hash-display')
 export class ScionHashDisplay extends LitElement {
   /** Full hash string (e.g. "sha256:ba81f11e..."). */
   @property({ type: String })
   hash = '';
+
+  /**
+   * Optional visible label override (e.g. 7-char short commit SHA) while
+   * keeping the full `hash` in the title tooltip and copy action.
+   */
+  @property({ type: String, attribute: 'display-text' })
+  displayText = '';
+
+  /**
+   * Optional link URL. When set, the visible hash text is rendered as an
+   * external link while the copy button remains a sibling control.
+   */
+  @property({ type: String })
+  href = '';
 
   /**
    * CSS max-width applied to the visible hash text. Anything beyond this
@@ -66,6 +81,15 @@ export class ScionHashDisplay extends LitElement {
       min-width: 0;
     }
 
+    a.hash-text {
+      color: var(--scion-primary, var(--sl-color-primary-600, #3b82f6));
+      text-decoration: none;
+    }
+
+    a.hash-text:hover {
+      text-decoration: underline;
+    }
+
     .copy-btn {
       cursor: pointer;
       background: transparent;
@@ -96,23 +120,34 @@ export class ScionHashDisplay extends LitElement {
   private async copy(e: Event): Promise<void> {
     e.stopPropagation();
     if (!this.hash) return;
-    try {
-      await navigator.clipboard.writeText(this.hash);
-      this.copied = true;
-      setTimeout(() => {
-        this.copied = false;
-      }, 1500);
-    } catch {
-      // Clipboard unavailable; silently fail. The full hash remains
-      // selectable in the DOM via the title tooltip.
+    if (!(await copyToClipboard(this.hash))) {
+      // The full hash remains selectable in the DOM via the title tooltip.
+      showCopyFailedToast();
+      return;
     }
+    this.copied = true;
+    setTimeout(() => {
+      this.copied = false;
+    }, 1500);
   }
 
   override render(): unknown {
     if (!this.hash) return nothing;
     const styleAttr = `--scion-hash-max-width: ${this.maxWidth}`;
+    const label = this.displayText || this.hash;
+    const textEl = this.href
+      ? html`<a
+          class="hash-text"
+          style=${styleAttr}
+          href=${this.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          title=${this.hash}
+          >${label}</a
+        >`
+      : html`<span class="hash-text" style=${styleAttr} title=${this.hash}>${label}</span>`;
     return html`
-      <span class="hash-text" style=${styleAttr} title=${this.hash}>${this.hash}</span>
+      ${textEl}
       <sl-tooltip content=${this.copied ? 'Copied!' : 'Copy to clipboard'}>
         <button
           type="button"

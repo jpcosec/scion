@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"entgo.io/ent/dialect/sql"
+	"entgo.io/ent/dialect/sql/sqlgraph"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/predicate"
 	"github.com/google/uuid"
 )
@@ -163,6 +164,11 @@ func Error(v string) predicate.ScheduledEvent {
 // ScheduleID applies equality check predicate on the "schedule_id" field. It's identical to ScheduleIDEQ.
 func ScheduleID(v string) predicate.ScheduledEvent {
 	return predicate.ScheduledEvent(sql.FieldEQ(FieldScheduleID, v))
+}
+
+// Manual applies equality check predicate on the "manual" field. It's identical to ManualEQ.
+func Manual(v bool) predicate.ScheduledEvent {
+	return predicate.ScheduledEvent(sql.FieldEQ(FieldManual, v))
 }
 
 // Created applies equality check predicate on the "created" field. It's identical to CreatedEQ.
@@ -1555,6 +1561,16 @@ func ScheduleIDContainsFold(v string) predicate.ScheduledEvent {
 	return predicate.ScheduledEvent(sql.FieldContainsFold(FieldScheduleID, v))
 }
 
+// ManualEQ applies the EQ predicate on the "manual" field.
+func ManualEQ(v bool) predicate.ScheduledEvent {
+	return predicate.ScheduledEvent(sql.FieldEQ(FieldManual, v))
+}
+
+// ManualNEQ applies the NEQ predicate on the "manual" field.
+func ManualNEQ(v bool) predicate.ScheduledEvent {
+	return predicate.ScheduledEvent(sql.FieldNEQ(FieldManual, v))
+}
+
 // CreatedEQ applies the EQ predicate on the "created" field.
 func CreatedEQ(v time.Time) predicate.ScheduledEvent {
 	return predicate.ScheduledEvent(sql.FieldEQ(FieldCreated, v))
@@ -1593,6 +1609,29 @@ func CreatedLT(v time.Time) predicate.ScheduledEvent {
 // CreatedLTE applies the LTE predicate on the "created" field.
 func CreatedLTE(v time.Time) predicate.ScheduledEvent {
 	return predicate.ScheduledEvent(sql.FieldLTE(FieldCreated, v))
+}
+
+// HasExecRun applies the HasEdge predicate on the "exec_run" edge.
+func HasExecRun() predicate.ScheduledEvent {
+	return predicate.ScheduledEvent(func(s *sql.Selector) {
+		step := sqlgraph.NewStep(
+			sqlgraph.From(Table, FieldID),
+			sqlgraph.Edge(sqlgraph.O2O, false, ExecRunTable, ExecRunColumn),
+		)
+		sqlgraph.HasNeighbors(s, step)
+	})
+}
+
+// HasExecRunWith applies the HasEdge predicate on the "exec_run" edge with a given conditions (other predicates).
+func HasExecRunWith(preds ...predicate.ScheduledExecRun) predicate.ScheduledEvent {
+	return predicate.ScheduledEvent(func(s *sql.Selector) {
+		step := newExecRunStep()
+		sqlgraph.HasNeighborsWith(s, step, func(s *sql.Selector) {
+			for _, p := range preds {
+				p(s)
+			}
+		})
+	})
 }
 
 // And groups predicates with the AND operator between them.

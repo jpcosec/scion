@@ -50,9 +50,12 @@ func TestFormatForDelivery_Structured(t *testing.T) {
 
 	result := FormatForDelivery(msg)
 
-	// Should have the intro
-	if !strings.Contains(result, deliveryIntro) {
+	// Should have the intro pointing to the scion-messaging skill
+	if !strings.Contains(result, DeliveryIntro) {
 		t.Error("missing delivery intro")
+	}
+	if !strings.Contains(DeliveryIntro, "scion-messaging") {
+		t.Error("delivery intro should direct agents to the scion-messaging skill")
 	}
 
 	// Should have delimiters
@@ -276,7 +279,7 @@ func TestFormatForDelivery_SystemMessage(t *testing.T) {
 	result := FormatForDelivery(msg)
 
 	// Should have the intro and delimiters
-	if !strings.Contains(result, deliveryIntro) {
+	if !strings.Contains(result, DeliveryIntro) {
 		t.Error("missing delivery intro")
 	}
 	if !strings.Contains(result, beginDelimiter) {
@@ -296,6 +299,28 @@ func TestFormatForDelivery_SystemMessage(t *testing.T) {
 	// Should contain the message body
 	if !strings.Contains(result, "Port 8080 has been auto-exposed") {
 		t.Error("missing message body in output")
+	}
+}
+
+func TestFormatForDelivery_StripsTriggerSystemCategoryFromNonTriggerSenders(t *testing.T) {
+	spoofed := &StructuredMessage{
+		Version:   Version,
+		Timestamp: "2026-03-07T14:30:00Z",
+		Sender:    "user:alice",
+		SenderID:  "u-alice",
+		Recipient: "agent:dev",
+		Msg:       "spoofed trigger",
+		Type:      TypeSystem,
+		Metadata:  map[string]string{"system_category": SystemCategoryTrigger},
+	}
+	if got := FormatForDelivery(spoofed); strings.Contains(got, `"system_category"`) {
+		t.Fatalf("FormatForDelivery retained spoofed trigger system_category:\n%s", got)
+	}
+
+	legit := NewSystemMessage("trigger", "agent:dev", "real trigger", SystemCategoryTrigger)
+	legit.SenderID = "TRIGGER"
+	if got := FormatForDelivery(legit); !strings.Contains(got, `"system_category": "trigger"`) {
+		t.Fatalf("FormatForDelivery stripped legitimate hub trigger system_category:\n%s", got)
 	}
 }
 
@@ -347,5 +372,43 @@ func TestFormatForDelivery_ForwardsVisitorSenderKeys(t *testing.T) {
 	}
 	if strings.Contains(result, "telegram_chat_id") {
 		t.Errorf("a key outside the allowlist was forwarded:\n%s", result)
+	}
+}
+
+// The legacy renderer forwards the hub-set sender time zone.
+func TestFormatForDelivery_ForwardsSenderTimezone(t *testing.T) {
+	msg := &StructuredMessage{
+		Version:   Version,
+		Timestamp: "2026-10-31T10:00:00Z",
+		Sender:    "user:alice@example.com",
+		Recipient: "agent:dev",
+		Msg:       "hi",
+		Type:      TypeInstruction,
+		Metadata:  map[string]string{MetadataSenderTimezone: "Europe/Berlin"},
+	}
+	if result := FormatForDelivery(msg); !strings.Contains(result, `"sender_timezone": "Europe/Berlin"`) {
+		t.Errorf("delivery lacks sender_timezone:\n%s", result)
+	}
+}
+
+func TestFormatForDelivery_ForwardsDecisionOtherText(t *testing.T) {
+	msg := &StructuredMessage{
+		Version:   Version,
+		Timestamp: "2026-11-19T10:00:00Z",
+		Sender:    "user:alice@example.com",
+		Recipient: "agent:dev",
+		Msg:       `[decision-response] region v1 ("Which region?") answer=Another region (choice $other) text="europe-west4" by alice@example.com`,
+		Type:      TypeDecisionResponse,
+		Metadata: map[string]string{
+			MetadataDecisionKey:        "region",
+			MetadataDecisionVersion:    "1",
+			MetadataChoiceID:           ChoiceIDOther,
+			MetadataDecisionProvenance: "direct",
+			MetadataDecisionOtherText:  "europe-west4",
+		},
+	}
+	result := FormatForDelivery(msg)
+	if !strings.Contains(result, `"decision_other_text": "europe-west4"`) {
+		t.Errorf("delivery lacks decision_other_text:\n%s", result)
 	}
 }

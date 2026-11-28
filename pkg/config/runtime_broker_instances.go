@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -48,6 +49,7 @@ var runtimeBrokerInstanceKeyRe = regexp.MustCompile(RuntimeBrokerInstanceKeyPatt
 const (
 	RuntimeTargetTypeDocker     = "docker"
 	RuntimeTargetTypeKubernetes = "kubernetes"
+	RuntimeTargetTypeCloudRun   = "cloudrun"
 )
 
 // ErrRuntimeBrokerInstancesInServerYAML is returned by LoadGlobalConfig when a
@@ -55,8 +57,11 @@ const (
 var ErrRuntimeBrokerInstancesInServerYAML = errors.New(
 	"runtimeBroker.instances is only supported under server.broker.instances in settings.yaml")
 
-// RuntimeBrokerHostingError is the P1 fail-closed refusal of a flat instance
-// without the Hub in the same process.
+// RuntimeBrokerHostingError is the fail-closed refusal of a flat instance
+// whose Hub is not in the same process and whose remote activation the host
+// did not validate (runtimebroker.FlatInstanceConfig.RemoteCredentials). Its
+// message is the frozen text of contract section 2; validated remote hosting
+// never reaches it.
 type RuntimeBrokerHostingError struct {
 	InstanceKey string
 }
@@ -102,30 +107,11 @@ func ValidateRuntimeBrokerInstances(instances []V1RuntimeBrokerInstanceConfig) [
 		}
 		switch t.Type {
 		case RuntimeTargetTypeDocker:
-			for _, f := range []struct{ field, v string }{{"context", t.Context}, {"namespace", t.Namespace}, {"kubeconfig", t.Kubeconfig},
-				{"kubernetes_block_service_account", t.KubernetesBlockServiceAccount},
-				{"shared_dir_storage_class", t.SharedDirStorageClass}, {"shared_dir_size", t.SharedDirSize},
-				{"priority_class_name", t.PriorityClassName}, {"runtime_class_name", t.RuntimeClassName}} {
-				if field, v := f.field, f.v; v != "" {
-					errs = append(errs, ValidationError{Path: p + ".runtime_target." + field,
-						Message: "field not valid for runtime target type docker"})
-				}
-			}
-			// gke false and an absent safe_to_evict are unset; any other
-			// value of them is refused, as for the string fields above.
-			for _, f := range []struct {
-				field string
-				set   bool
-			}{{"kubernetes_service_account_mappings", len(t.KubernetesServiceAccountMappings) > 0},
-				{"gke", t.GKE}, {"safe_to_evict", t.SafeToEvict != nil},
-				{"node_selector", len(t.NodeSelector) > 0}, {"tolerations", len(t.Tolerations) > 0}} {
-				if f.set {
-					errs = append(errs, ValidationError{Path: p + ".runtime_target." + f.field,
-						Message: "field not valid for runtime target type docker"})
-				}
-			}
+			errs = append(errs, fieldsNotValidFor(p, t.Type, kubernetesOnlyFieldsSet(t))...)
+			errs = append(errs, fieldsNotValidFor(p, t.Type, cloudRunOnlyFieldsSet(t))...)
 			errs = append(errs, validateInstanceRemovedStorageOverrides(p, t)...)
 		case RuntimeTargetTypeKubernetes:
+			errs = append(errs, fieldsNotValidFor(p, t.Type, cloudRunOnlyFieldsSet(t))...)
 			if t.Kubeconfig != "" && !validInstanceKubeconfigPath(t.Kubeconfig) {
 				errs = append(errs, ValidationError{Path: p + ".runtime_target.kubeconfig",
 					Message: fmt.Sprintf("kubeconfig must be one absolute local file path (no ~, environment variables or path list): %q", t.Kubeconfig)})
@@ -138,6 +124,9 @@ func ValidateRuntimeBrokerInstances(instances []V1RuntimeBrokerInstanceConfig) [
 			if err := ValidateKubernetesServiceAccountMappings(t.KubernetesServiceAccountMappings); err != nil {
 				errs = append(errs, ValidationError{Path: p + ".runtime_target.kubernetes_service_account_mappings", Message: err.Error()})
 			}
+			if err := ValidateWorkloadIdentityPool(t.WorkloadIdentityPool); err != nil {
+				errs = append(errs, ValidationError{Path: p + ".runtime_target.workload_identity_pool", Message: err.Error()})
+			}
 			if err := ValidateSharedDirSize(t.SharedDirSize); err != nil {
 				errs = append(errs, ValidationError{Path: p + ".runtime_target.shared_dir_size", Message: err.Error()})
 			}
@@ -149,13 +138,289 @@ func ValidateRuntimeBrokerInstances(instances []V1RuntimeBrokerInstanceConfig) [
 			}
 			errs = append(errs, ValidatePlacementFields(p+".runtime_target", t.NodeSelector, t.Tolerations, t.RuntimeClassName)...)
 			errs = append(errs, validateInstanceRemovedStorageOverrides(p, t)...)
+		case RuntimeTargetTypeCloudRun:
+			errs = append(errs, fieldsNotValidFor(p, t.Type, kubernetesOnlyFieldsSet(t))...)
+			errs = append(errs, validateCloudRunTarget(p+".runtime_target", t)...)
+			errs = append(errs, validateInstanceRemovedStorageOverrides(p, t)...)
 		default:
 			errs = append(errs, ValidationError{Path: p + ".runtime_target.type",
-				Message: fmt.Sprintf("unsupported runtime target type %q (supported: docker, kubernetes)", t.Type)})
+				Message: fmt.Sprintf("unsupported runtime target type %q (supported: docker, kubernetes, cloudrun)", t.Type)})
 		}
 	}
 	sort.SliceStable(errs, func(a, b int) bool { return errs[a].Path < errs[b].Path })
 	return errs
+}
+
+// kubernetesOnlyFieldsSet returns the settings names of the Kubernetes-only
+// runtime_target fields t sets, in a fixed order. gke false and an absent
+// safe_to_evict are unset; any other value of them is set.
+func kubernetesOnlyFieldsSet(t *V1RuntimeTargetConfig) []string {
+	var set []string
+	for _, f := range []struct {
+		field string
+		set   bool
+	}{{"context", t.Context != ""}, {"namespace", t.Namespace != ""}, {"kubeconfig", t.Kubeconfig != ""},
+		{"kubernetes_block_service_account", t.KubernetesBlockServiceAccount != ""},
+		{"shared_dir_storage_class", t.SharedDirStorageClass != ""}, {"shared_dir_size", t.SharedDirSize != ""},
+		{"priority_class_name", t.PriorityClassName != ""}, {"runtime_class_name", t.RuntimeClassName != ""},
+		{"kubernetes_service_account_mappings", len(t.KubernetesServiceAccountMappings) > 0},
+		{"workload_identity_pool", t.WorkloadIdentityPool != ""},
+		{"create_service_accounts", t.CreateServiceAccounts},
+		{"gke", t.GKE}, {"safe_to_evict", t.SafeToEvict != nil},
+		{"node_selector", len(t.NodeSelector) > 0}, {"tolerations", len(t.Tolerations) > 0}} {
+		if f.set {
+			set = append(set, f.field)
+		}
+	}
+	return set
+}
+
+// cloudRunOnlyFieldsSet returns the settings names of the Cloud-Run-only
+// runtime_target fields t sets, in a fixed order.
+func cloudRunOnlyFieldsSet(t *V1RuntimeTargetConfig) []string {
+	var set []string
+	for _, f := range []struct {
+		field string
+		set   bool
+	}{
+		{"project_id", t.ProjectID != ""},
+		{"region", t.Region != ""},
+		{"service_account", t.ServiceAccount != ""},
+		{"block_service_account", t.BlockServiceAccount != ""},
+		{"assignable_service_accounts", len(t.AssignableServiceAccounts) > 0},
+		{"network", t.Network != ""},
+		{"subnetwork", t.Subnetwork != ""},
+		{"credentials_file", t.CredentialsFile != ""},
+	} {
+		if f.set {
+			set = append(set, f.field)
+		}
+	}
+	return set
+}
+
+// fieldsNotValidFor reports each named runtime_target field as not valid
+// for runtime target type typ.
+func fieldsNotValidFor(p, typ string, fields []string) []ValidationError {
+	var errs []ValidationError
+	for _, f := range fields {
+		errs = append(errs, ValidationError{Path: p + ".runtime_target." + f,
+			Message: "field not valid for runtime target type " + typ})
+	}
+	return errs
+}
+
+// Cloud Run runtime_target forms (contract amendment P5-CR, CR2). The JSON
+// schema mirrors each pattern, so scion config validate agrees with
+// ValidateRuntimeBrokerInstances.
+var (
+	cloudRunProjectIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	cloudRunRegionRe    = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+$`)
+	// cloudRunServiceAccountRe is a user-managed service account:
+	// <name>@<project_id>.iam.gserviceaccount.com, both parts in GCP ID form.
+	cloudRunServiceAccountRe = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$`)
+	// cloudRunServiceAgentRe is a Google-managed service agent that the
+	// user-managed form would also match: service-<project number>@... or
+	// any account in a gcp-sa-* domain.
+	cloudRunServiceAgentRe = regexp.MustCompile(`^service-[0-9]+@|@gcp-sa-`)
+	// cloudRunComputeDefaultSARe is a project's default compute service
+	// account. It is matched against the lower-cased address.
+	cloudRunComputeDefaultSARe = regexp.MustCompile(`^[0-9]+-compute@developer\.gserviceaccount\.com$`)
+)
+
+// cloudRunAppEngineDefaultSADomain is the domain of a project's App Engine
+// default service account, <project_id>@appspot.gserviceaccount.com.
+const cloudRunAppEngineDefaultSADomain = "@appspot.gserviceaccount.com"
+
+const cloudRunIAMServiceAccountSuffix = ".iam.gserviceaccount.com"
+
+// FlatCloudRunGCPHostPair parses the normalized GCP host service account email
+// and project ID from a flat Cloud Run instance's runtime_target.service_account
+// (<name>@<project>.iam.gserviceaccount.com). Non-cloudrun targets, nil targets,
+// and empty or malformed addresses return ("", "") without panicking.
+func FlatCloudRunGCPHostPair(inst V1RuntimeBrokerInstanceConfig) (email, projectID string) {
+	if inst.RuntimeTarget == nil || inst.RuntimeTarget.Type != RuntimeTargetTypeCloudRun {
+		return "", ""
+	}
+	normalized := strings.ToLower(strings.TrimSpace(inst.RuntimeTarget.ServiceAccount))
+	if normalized == "" {
+		return "", ""
+	}
+	name, domain, ok := strings.Cut(normalized, "@")
+	if !ok || name == "" || !strings.HasSuffix(domain, cloudRunIAMServiceAccountSuffix) {
+		return "", ""
+	}
+	proj := strings.TrimSuffix(domain, cloudRunIAMServiceAccountSuffix)
+	if proj == "" {
+		return "", ""
+	}
+	return normalized, proj
+}
+
+// cloudRunDefaultServiceAccount reports whether sa is one of the two project
+// default service account forms of contract amendment P5-CR, CR2: the
+// compute default (<number>-compute@developer.gserviceaccount.com) or the
+// instance project's App Engine default (<projectID>@appspot.gserviceaccount.com).
+// The comparison ignores case. Every other address, other appspot addresses
+// included, is left to the user-managed form check, which refuses it.
+func cloudRunDefaultServiceAccount(sa, projectID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(sa))
+	return cloudRunComputeDefaultSARe.MatchString(lower) ||
+		(projectID != "" && lower == strings.ToLower(projectID)+cloudRunAppEngineDefaultSADomain)
+}
+
+const maxCloudRunAssignableServiceAccounts = 64
+
+// validateCloudRunServiceAccountForm checks one Cloud Run service account
+// address against contract amendment P5-CR, CR2: neither project default
+// service account is allowed, and only a lower-case user-managed service
+// account (<name>@<project_id>.iam.gserviceaccount.com, excluding Google
+// service agents) is accepted. Callers check emptiness first because each
+// field has its own required message.
+func validateCloudRunServiceAccountForm(fieldLabel, sa, projectID string) error {
+	switch {
+	case cloudRunDefaultServiceAccount(sa, projectID):
+		return errors.New("the project default service accounts are not allowed")
+	case !cloudRunServiceAccountRe.MatchString(sa) || cloudRunServiceAgentRe.MatchString(sa):
+		return fmt.Errorf("%s must be a user-managed service account (name@project.iam.gserviceaccount.com)", fieldLabel)
+	default:
+		return nil
+	}
+}
+
+// validateCloudRunTarget checks the Cloud Run fields of a cloudrun
+// runtime_target at path (server.broker.instances[<i>].runtime_target).
+// Only the form is checked here; the credentials file itself (existence,
+// type, owner, mode, parse), project resolution and region validity are
+// checked on the host when the instance activates.
+func validateCloudRunTarget(path string, t *V1RuntimeTargetConfig) []ValidationError {
+	var errs []ValidationError
+	add := func(field, msg string) {
+		errs = append(errs, ValidationError{Path: path + "." + field, Message: msg})
+	}
+	switch {
+	case t.ProjectID == "":
+		add("project_id", "project_id is required for runtime target type cloudrun")
+	case strings.Contains(t.ProjectID, ":"):
+		add("project_id", fmt.Sprintf("domain-scoped project IDs are not supported: %q", t.ProjectID))
+	case !cloudRunProjectIDRe.MatchString(t.ProjectID):
+		add("project_id", fmt.Sprintf("project_id must be a GCP project ID (6 to 30 lower-case letters, digits or hyphens, starting with a letter): %q", t.ProjectID))
+	}
+	switch {
+	case t.Region == "":
+		add("region", "region is required for runtime target type cloudrun (e.g. us-central1)")
+	case !cloudRunRegionRe.MatchString(t.Region):
+		add("region", fmt.Sprintf("region must be a Cloud Run region (e.g. us-central1): %q", t.Region))
+	}
+	if t.ServiceAccount == "" {
+		add("service_account", "service_account is required for runtime target type cloudrun; the platform default compute identity is never implied")
+	} else if err := validateCloudRunServiceAccountForm("service_account", t.ServiceAccount, t.ProjectID); err != nil {
+		add("service_account", err.Error())
+	}
+	if t.BlockServiceAccount == "" {
+		add("block_service_account", path+".block_service_account is required: agents with no GCP identity run as this no-role account")
+	} else if err := validateCloudRunServiceAccountForm("block_service_account", t.BlockServiceAccount, t.ProjectID); err != nil {
+		add("block_service_account", err.Error())
+	}
+	if len(t.AssignableServiceAccounts) > maxCloudRunAssignableServiceAccounts {
+		add("assignable_service_accounts", fmt.Sprintf("assignable_service_accounts accepts at most %d entries (got %d)", maxCloudRunAssignableServiceAccounts, len(t.AssignableServiceAccounts)))
+	} else {
+		seen := make(map[string]int, len(t.AssignableServiceAccounts))
+		for i, sa := range t.AssignableServiceAccounts {
+			elemField := fmt.Sprintf("assignable_service_accounts[%d]", i)
+			if sa == "" {
+				add(elemField, elemField+" must be a user-managed service account (name@project.iam.gserviceaccount.com)")
+				continue
+			}
+			if err := validateCloudRunServiceAccountForm(elemField, sa, t.ProjectID); err != nil {
+				add(elemField, err.Error())
+				continue
+			}
+			lower := strings.ToLower(sa)
+			if prev, dup := seen[lower]; dup {
+				add(elemField, fmt.Sprintf("duplicate service account %q in assignable_service_accounts (also at index %d)", sa, prev))
+				continue
+			}
+			seen[lower] = i
+		}
+	}
+	errs = append(errs, cloudRunServiceAccountOverlapErrors(path, t)...)
+	if t.Network == "" && t.Subnetwork == "" {
+		add("network", "a VPC network or subnetwork is required: Cloud Run agents mount the NFS share over the VPC")
+	}
+	switch {
+	case t.CredentialsFile == "":
+		add("credentials_file", "credentials_file is required for runtime target type cloudrun")
+	case !validInstanceCredentialsFilePath(t.CredentialsFile):
+		add("credentials_file", fmt.Sprintf("credentials_file must be one clean absolute local file path (no ~, environment variables, path list, \"//\", \".\" or \"..\" element or trailing \"/\"): %q", t.CredentialsFile))
+	}
+	return errs
+}
+
+// cloudRunServiceAccountOverlapErrors reports cross-field Cloud Run
+// service-account errors that the JSON schema cannot express: a form-valid
+// block_service_account must differ from service_account and must not appear
+// among unique, form-valid assignable_service_accounts entries.
+func cloudRunServiceAccountOverlapErrors(path string, t *V1RuntimeTargetConfig) []ValidationError {
+	if t == nil || t.Type != RuntimeTargetTypeCloudRun || t.BlockServiceAccount == "" {
+		return nil
+	}
+	if validateCloudRunServiceAccountForm("block_service_account", t.BlockServiceAccount, t.ProjectID) != nil {
+		return nil
+	}
+	var errs []ValidationError
+	if t.ServiceAccount != "" && strings.EqualFold(t.BlockServiceAccount, t.ServiceAccount) {
+		errs = append(errs, ValidationError{
+			Path:    path + ".block_service_account",
+			Message: "block_service_account must differ from service_account: agents with no GCP identity run as this no-role account",
+		})
+	}
+	if len(t.AssignableServiceAccounts) <= maxCloudRunAssignableServiceAccounts {
+		seen := make(map[string]struct{}, len(t.AssignableServiceAccounts))
+		for i, sa := range t.AssignableServiceAccounts {
+			elemField := fmt.Sprintf("assignable_service_accounts[%d]", i)
+			if sa == "" || validateCloudRunServiceAccountForm(elemField, sa, t.ProjectID) != nil {
+				continue
+			}
+			lower := strings.ToLower(sa)
+			if _, dup := seen[lower]; dup {
+				continue
+			}
+			seen[lower] = struct{}{}
+			if strings.EqualFold(sa, t.BlockServiceAccount) {
+				errs = append(errs, ValidationError{
+					Path:    path + "." + elemField,
+					Message: "block_service_account must not appear in assignable_service_accounts",
+				})
+			}
+		}
+	}
+	return errs
+}
+
+// RuntimeBrokerInstanceCloudRunServiceAccounts reports cross-field Cloud Run
+// service-account errors that the JSON schema cannot express (block account
+// equal to service_account or listed in assignable_service_accounts), so
+// ValidateSettings and LoadRuntimeBrokerInstances stay in parity.
+func RuntimeBrokerInstanceCloudRunServiceAccounts(instances []V1RuntimeBrokerInstanceConfig) []ValidationError {
+	var errs []ValidationError
+	for i, inst := range instances {
+		errs = append(errs, cloudRunServiceAccountOverlapErrors(
+			fmt.Sprintf("server.broker.instances[%d].runtime_target", i),
+			inst.RuntimeTarget,
+		)...)
+	}
+	return errs
+}
+
+// validInstanceCredentialsFilePath reports whether p is one absolute local
+// file path: it starts with "/", names more than the root, has no ~, $
+// (environment syntax) or path-list separator (":" or ";"), and is already
+// clean (no "//", "." or ".." element and no trailing "/"), so the path that
+// is checked and logged is the path that is opened. It is never expanded;
+// the file itself is checked when the instance activates.
+func validInstanceCredentialsFilePath(p string) bool {
+	return strings.HasPrefix(p, "/") && !strings.ContainsAny(p, "~$:;") && strings.Trim(p, "/") != "" && path.Clean(p) == p
 }
 
 // validateInstanceRemovedStorageOverrides reports the removed storage overrides
@@ -271,6 +536,12 @@ func LoadRuntimeBrokerInstances(configPath string) ([]V1RuntimeBrokerInstanceCon
 	if !found {
 		return nil, nil
 	}
+	return instancesFromServerSection(raw)
+}
+
+// instancesFromServerSection strictly decodes and validates
+// server.broker.instances from the raw server section of a settings file.
+func instancesFromServerSection(raw map[string]interface{}) ([]V1RuntimeBrokerInstanceConfig, error) {
 	brokerVal, present := raw["broker"]
 	if !present || brokerVal == nil {
 		return nil, nil
@@ -340,10 +611,22 @@ func checkInstanceScalarsAreStrings(instRaw interface{}) error {
 				return fmt.Errorf("%s.runtime_target must be a mapping", p)
 			}
 			if err := checkStrings(p+".runtime_target", tm, "type", "display_name", "context", "namespace", "kubeconfig",
-				"kubernetes_block_service_account",
+				"kubernetes_block_service_account", "workload_identity_pool",
 				"shared_dir_storage_class", "shared_dir_size", "priority_class_name", "runtime_class_name",
-				"shared_dir_storage_backend", "home_storage_backend", "home_storage_leaf"); err != nil {
+				"shared_dir_storage_backend", "home_storage_backend", "home_storage_leaf",
+				"project_id", "region", "service_account", "block_service_account", "network", "subnetwork", "credentials_file"); err != nil {
 				return err
+			}
+			if v, present := tm["assignable_service_accounts"]; present {
+				items, isList := v.([]interface{})
+				if !isList {
+					return fmt.Errorf("%s.runtime_target.assignable_service_accounts must be a list", p)
+				}
+				for j, elem := range items {
+					if _, isString := elem.(string); !isString {
+						return fmt.Errorf("%s.runtime_target.assignable_service_accounts[%d] must be a string", p, j)
+					}
+				}
 			}
 			// The YAML decoder would turn a string such as "yes" into a
 			// bool, so only a YAML boolean is accepted, as in the schema:
@@ -352,6 +635,11 @@ func checkInstanceScalarsAreStrings(instRaw interface{}) error {
 			if v, present := tm["gke"]; present {
 				if _, isBool := v.(bool); !isBool {
 					return fmt.Errorf("%s.runtime_target.gke must be true or false", p)
+				}
+			}
+			if v, present := tm["create_service_accounts"]; present {
+				if _, isBool := v.(bool); !isBool {
+					return fmt.Errorf("%s.runtime_target.create_service_accounts must be true or false", p)
 				}
 			}
 			if v, present := tm["safe_to_evict"]; present && v != nil {
@@ -566,6 +854,12 @@ func readServerSectionStrict(dir string) (map[string]interface{}, bool, error) {
 		}
 		return nil, false, fmt.Errorf("read %s: %w", path, err)
 	}
+	return parseServerSectionStrict(data, path)
+}
+
+// parseServerSectionStrict returns the raw server section of the settings
+// file data (named path in errors), as readServerSectionStrict does.
+func parseServerSectionStrict(data []byte, path string) (map[string]interface{}, bool, error) {
 	var doc map[string]interface{}
 	if err := yamlv3.Unmarshal(data, &doc); err != nil {
 		return nil, false, fmt.Errorf("parse %s: %w", path, err)
@@ -785,6 +1079,8 @@ func v1InstancesToGlobal(in []V1RuntimeBrokerInstanceConfig) []RuntimeBrokerInst
 				Kubeconfig:                       i.RuntimeTarget.Kubeconfig,
 				KubernetesBlockServiceAccount:    i.RuntimeTarget.KubernetesBlockServiceAccount,
 				KubernetesServiceAccountMappings: copyStringMap(i.RuntimeTarget.KubernetesServiceAccountMappings),
+				WorkloadIdentityPool:             i.RuntimeTarget.WorkloadIdentityPool,
+				CreateServiceAccounts:            i.RuntimeTarget.CreateServiceAccounts,
 				SharedDirStorageClass:            i.RuntimeTarget.SharedDirStorageClass,
 				SharedDirSize:                    i.RuntimeTarget.SharedDirSize,
 				GKE:                              i.RuntimeTarget.GKE,
@@ -797,6 +1093,14 @@ func v1InstancesToGlobal(in []V1RuntimeBrokerInstanceConfig) []RuntimeBrokerInst
 				SharedDirStorageBackends:         copyStringMap(i.RuntimeTarget.SharedDirStorageBackends),
 				HomeStorageBackend:               i.RuntimeTarget.HomeStorageBackend,
 				HomeStorageLeaf:                  i.RuntimeTarget.HomeStorageLeaf,
+				ProjectID:                        i.RuntimeTarget.ProjectID,
+				Region:                           i.RuntimeTarget.Region,
+				ServiceAccount:                   i.RuntimeTarget.ServiceAccount,
+				BlockServiceAccount:              i.RuntimeTarget.BlockServiceAccount,
+				AssignableServiceAccounts:        slices.Clone(i.RuntimeTarget.AssignableServiceAccounts),
+				Network:                          i.RuntimeTarget.Network,
+				Subnetwork:                       i.RuntimeTarget.Subnetwork,
+				CredentialsFile:                  i.RuntimeTarget.CredentialsFile,
 			}
 		}
 		if d := copyInstanceAgentDefaults(i.AgentDefaults); d != nil {
@@ -832,6 +1136,8 @@ func globalInstancesToV1(in []RuntimeBrokerInstanceConfig) []V1RuntimeBrokerInst
 				Kubeconfig:                       i.RuntimeTarget.Kubeconfig,
 				KubernetesBlockServiceAccount:    i.RuntimeTarget.KubernetesBlockServiceAccount,
 				KubernetesServiceAccountMappings: copyStringMap(i.RuntimeTarget.KubernetesServiceAccountMappings),
+				WorkloadIdentityPool:             i.RuntimeTarget.WorkloadIdentityPool,
+				CreateServiceAccounts:            i.RuntimeTarget.CreateServiceAccounts,
 				SharedDirStorageClass:            i.RuntimeTarget.SharedDirStorageClass,
 				SharedDirSize:                    i.RuntimeTarget.SharedDirSize,
 				GKE:                              i.RuntimeTarget.GKE,
@@ -844,6 +1150,14 @@ func globalInstancesToV1(in []RuntimeBrokerInstanceConfig) []V1RuntimeBrokerInst
 				SharedDirStorageBackends:         copyStringMap(i.RuntimeTarget.SharedDirStorageBackends),
 				HomeStorageBackend:               i.RuntimeTarget.HomeStorageBackend,
 				HomeStorageLeaf:                  i.RuntimeTarget.HomeStorageLeaf,
+				ProjectID:                        i.RuntimeTarget.ProjectID,
+				Region:                           i.RuntimeTarget.Region,
+				ServiceAccount:                   i.RuntimeTarget.ServiceAccount,
+				BlockServiceAccount:              i.RuntimeTarget.BlockServiceAccount,
+				AssignableServiceAccounts:        slices.Clone(i.RuntimeTarget.AssignableServiceAccounts),
+				Network:                          i.RuntimeTarget.Network,
+				Subnetwork:                       i.RuntimeTarget.Subnetwork,
+				CredentialsFile:                  i.RuntimeTarget.CredentialsFile,
 			}
 		}
 		if i.AgentDefaults != nil {

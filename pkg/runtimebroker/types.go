@@ -23,6 +23,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/version"
 )
 
 // ============================================================================
@@ -104,6 +105,10 @@ type BrokerCapabilities struct {
 	// directory at <projectDir>/agents/<slug>/workspace (design #2703). The
 	// hub refuses to dispatch such agents to a broker without it (412).
 	EmptyPerAgentWorkspace bool `json:"emptyPerAgentWorkspace"`
+	// EphemeralPersistence indicates the broker's runtime can run an agent
+	// with persistence: ephemeral (ptone/scion#7780; Cloud Run only). The
+	// hub refuses an ephemeral create on a broker without it.
+	EphemeralPersistence bool `json:"ephemeralPersistence,omitempty"`
 	// AgentMove indicates this broker can take part in moving an agent to
 	// or from another broker on the same workspace export (`scion
 	// reincarnate --broker`). The hub refuses a move unless both brokers
@@ -113,11 +118,24 @@ type BrokerCapabilities struct {
 	// move: it provisions the agent with a fresh workspace after confirming
 	// it has no files for the agent.
 	AgentMoveRecreate bool `json:"agentMoveRecreate,omitempty"`
+	// AgentMoveBundle indicates this broker implements the portable
+	// workspace+$HOME bundle move endpoints (precheck, export, import) and
+	// WorkspaceSource="move-bundle" provision (ptone/scion#8960).
+	AgentMoveBundle bool `json:"agentMoveBundle,omitempty"`
 	// ReprovisionEmptyPerAgent indicates this broker's reprovision reuses an
 	// empty-per-agent agent's private workspace in place (same-broker
 	// `scion reincarnate`, miller79/scion#167). Set on every runtime: the
 	// hub checks runtime suitability separately.
 	ReprovisionEmptyPerAgent bool `json:"reprovisionEmptyPerAgent,omitempty"`
+	// ReprovisionResetHomeRuntimes lists the runtimes on which this broker's
+	// reprovision can reset an agent home completely (broker dir plus any
+	// NFS leaf). The hub refuses a home-resetting reincarnation (412) for any
+	// other runtime, before anything is stopped (ptone/scion#7757).
+	ReprovisionResetHomeRuntimes []string `json:"reprovisionResetHomeRuntimes,omitempty"`
+	// RestartingRuntimes lists the runtimes on which the platform may
+	// restart an agent container that exited, so the hub stops a run that
+	// reported limits_exceeded (ptone/scion#7928).
+	RestartingRuntimes []string `json:"restartingRuntimes,omitempty"`
 	// ChangedFields indicates this broker re-renders, at start, the files
 	// provisioning wrote for the provision-rendered keys the hub lists in
 	// the inline config's changed_fields (ptone/scion#3982).
@@ -125,6 +143,14 @@ type BrokerCapabilities struct {
 	// ClearedFields indicates this broker applies the inline config's
 	// cleared_fields at start (ptone/scion#3906, ptone/scion#4890).
 	ClearedFields bool `json:"clearedFields,omitempty"`
+	// UnlimitedCountLimits indicates this broker honours an explicit
+	// max_turns or max_model_calls of 0 as "no limit" over an inherited one
+	// (ptone/scion#5605).
+	UnlimitedCountLimits bool `json:"unlimitedCountLimits,omitempty"`
+	// ClearedResourceSubfields indicates this broker applies the resources
+	// sub-field entries of cleared_fields (api.ResourceSubPaths) at start
+	// (ptone/scion#5676).
+	ClearedResourceSubfields bool `json:"clearedResourceSubfields,omitempty"`
 	// StartsInFlight indicates the broker reports the agent starts still
 	// running on it in every heartbeat (BrokerHeartbeat.StartsInFlight). Only
 	// then does the hub read a start's absence from that list as "no start
@@ -137,6 +163,15 @@ type BrokerCapabilities struct {
 	// create/start/restart as policy above everything. A hub may stop writing those values into
 	// InlineConfig only for a broker that reports this (ptone/scion#4222).
 	TemplateTiers bool `json:"templateTiers,omitempty"`
+	// HomeFiles indicates this broker writes create-time HomeFiles entries into
+	// the newly provisioned agent's home directory under .scion/ before
+	// starting the harness (ptone/scion#8058).
+	HomeFiles bool `json:"homeFiles,omitempty"`
+	// GitHubTokenInstallationOnly indicates this broker honours the
+	// githubTokenInstallationOnly dispatch flag by refusing host-env
+	// passthrough and non-Hub config/bundle injection for blocked GitHub token
+	// keys (ptone/scion#8058).
+	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
 }
 
 // ProjectInfo is a summary of a project registered on this broker.
@@ -167,6 +202,15 @@ type HubConnectionInfo struct {
 	IsColocated       bool   `json:"isColocated,omitempty"`
 	HasHeartbeat      bool   `json:"hasHeartbeat"`
 	HasControlChannel bool   `json:"hasControlChannel"`
+	// CommandPath is whether the hub can send commands over this
+	// connection's control channel: healthy, unknown (starting or
+	// reconnecting) or unhealthy (ControlChannelClient.CommandPathState).
+	// Empty when the connection runs no control channel.
+	CommandPath string `json:"commandPath,omitempty"`
+	// TransportRefused reports that the hub's transport policy refused the
+	// last dial of this connection's control channel or conduit (the hub
+	// requires TLS or a proxy it trusts: server.trusted_proxies).
+	TransportRefused bool `json:"transportRefused,omitempty"`
 }
 
 // ============================================================================
@@ -202,6 +246,7 @@ type AgentResponse struct {
 	StatusReason        string            `json:"statusReason,omitempty"`
 	Ready               bool              `json:"ready,omitempty"`
 	ContainerStatus     string            `json:"containerStatus,omitempty"`
+	RuntimeState        string            `json:"runtimeState,omitempty"`
 	Config              *AgentConfig      `json:"config,omitempty"`
 	Runtime             *AgentRuntime     `json:"runtimeInfo,omitempty"` // Renamed JSON tag to avoid conflict
 	Labels              map[string]string `json:"labels,omitempty"`
@@ -221,6 +266,19 @@ type AgentResponse struct {
 	// the agent's workspace (api.WorkspacePlacementExport or
 	// WorkspacePlacementLocal). Empty when no start resolved it.
 	WorkspacePlacement string `json:"workspacePlacement,omitempty"`
+
+	// The broker's effective configuration of the start (WP1 slice 3
+	// addendum v12 section 5): the template content hash, the harness and
+	// the effective model Start resolved, and the broker build. Older
+	// brokers omit them, and the hub then records nothing.
+	TemplateHash    string   `json:"templateHash,omitempty"`
+	Harness         string   `json:"harness,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	BrokerBuild     string   `json:"brokerBuild,omitempty"`
+	MaxTurns        int      `json:"maxTurns,omitempty"`
+	MaxModelCalls   int      `json:"maxModelCalls,omitempty"`
+	MaxDuration     string   `json:"maxDuration,omitempty"`
+	LimitsClampedBy []string `json:"limitsClampedBy,omitempty"`
 }
 
 // AgentConfig contains agent configuration details.
@@ -253,6 +311,15 @@ type ListAgentsResponse struct {
 }
 
 // CreateAgentRequest is the request body for creating an agent.
+// RemoteInitFirewall carries the hub's operator-authoritative egress firewall
+// policy on create, start, and restart dispatches. It is read only from the
+// top-level request field (never from Config, InlineConfig, or env),
+// re-validated on receipt, and unioned with the broker's own policy.
+type RemoteInitFirewall struct {
+	AllowDomains []string `json:"allowDomains,omitempty"`
+	AllowSSH     bool     `json:"allowSsh,omitempty"`
+}
+
 type CreateAgentRequest struct {
 	// workspaceAbsentAtAdmission is set by createAgent when the hub-managed
 	// project path ~/.scion/projects/<slug> did not exist when the request
@@ -263,6 +330,10 @@ type CreateAgentRequest struct {
 	// sets workspaceAbsentAtAdmission). Without the check, a workspace
 	// bootstrap is never treated as finding an existing workspace.
 	workspaceAdmissionChecked bool
+	// workspaceHubConn names the Hub connection the create arrived on
+	// (resolveHubNameForLaunch), which the signed-URL workspace download
+	// asks for its URLs. It is never read from the wire.
+	workspaceHubConn string
 
 	RequestID   string             `json:"requestId,omitempty"`
 	ID          string             `json:"id,omitempty"`   // Hub UUID for status reporting
@@ -281,6 +352,11 @@ type CreateAgentRequest struct {
 	// side effect.
 	ExpectedRuntimeTargetID string `json:"expectedRuntimeTargetId,omitempty"`
 
+	// Persistence is the agent's persistence as the hub stamped it at
+	// create (ptone/scion#7780): ephemeral, or empty for persistent. The
+	// hub sends it on every create, start and restart.
+	Persistence api.Persistence `json:"persistence,omitempty"`
+
 	// ResolvedEnv contains the fully merged environment variables and secrets
 	// from all applicable scopes (user, project, runtime broker). These are resolved
 	// by the Hub before dispatching the agent creation request.
@@ -295,7 +371,7 @@ type CreateAgentRequest struct {
 
 	// ResolvedSecrets contains type-aware secrets resolved by the Hub.
 	// These are projected into the agent container based on their type
-	// (environment variable, file, or variable).
+	// (environment variable or file).
 	ResolvedSecrets []api.ResolvedSecret `json:"resolvedSecrets,omitempty"`
 
 	// CreatorName is the human-readable identity of who created this agent.
@@ -317,6 +393,15 @@ type CreateAgentRequest struct {
 	// while preserving the agent's home directory and clone-per-agent
 	// workspace. Ignored when ProvisionOnly is false.
 	Reprovision bool `json:"reprovision,omitempty"`
+	// ResetHome, on a ProvisionOnly+Reprovision request only (any other
+	// request is refused with 400), resets the agent's home: after every
+	// reprovision precondition has passed, the broker moves the existing
+	// home aside and composes a fresh one, exactly as a create does (a
+	// harness switch, ptone/scion#7757). ResetHomeID is required with it and
+	// must be 1 to 64 characters of [A-Za-z0-9-]; the hub sends the
+	// reincarnation ID.
+	ResetHome   bool   `json:"resetHome,omitempty"`
+	ResetHomeID string `json:"resetHomeId,omitempty"`
 	// ExpectExistingNFSWorkspace is the moved-agent workspace expectation of
 	// a ProvisionOnly request for an agent moved here from another broker
 	// (the JSON key predates the third value). For a move on the same NFS
@@ -334,6 +419,11 @@ type CreateAgentRequest struct {
 	// reincarnation ID: the provision writes it into the agent directory it
 	// creates as the move marker (agent.MoveMarkerFile).
 	MoveReincarnationID string `json:"moveReincarnationId,omitempty"`
+	// WorkspaceSource, when set to api.WorkspaceSourceMoveBundle
+	// ("move-bundle") on a ProvisionOnly fresh-agent-dir move provision,
+	// leaves the workspace directory empty (no clone, no empty-repo init)
+	// while rendering $HOME normally so move-bundle/import can populate it.
+	WorkspaceSource string `json:"workspaceSource,omitempty"`
 	// ProjectPath is the local filesystem path to the project on this runtime broker.
 	// This is provided by the Hub from the project provider record.
 	ProjectPath string `json:"projectPath,omitempty"`
@@ -344,11 +434,23 @@ type CreateAgentRequest struct {
 	// sent by the hub that uploaded it. When empty the broker falls back to
 	// its own StorageBucket setting (older hubs do not send it).
 	WorkspaceStorageBucket string `json:"workspaceStorageBucket,omitempty"`
+	// WorkspaceDownloadMode selects how a WorkspaceStoragePath upload is
+	// downloaded: empty for the bucket download with this broker's
+	// credentials, api.WorkspaceDownloadModeSignedURLs for the Hub's
+	// signed-URL workspace download (no storage credential, no bucket
+	// listing). Any other value is refused: the broker never falls back to
+	// the bucket download for a mode it does not know.
+	WorkspaceDownloadMode string `json:"workspaceDownloadMode,omitempty"`
 
 	// ProjectSlug is the project slug for hub-managed projects.
 	// When set, the broker creates the workspace at ~/.scion.projects/<slug>/
 	// instead of the default worktree-based path.
 	ProjectSlug string `json:"projectSlug,omitempty"`
+
+	// InitFirewall carries the hub's operator-authoritative egress firewall
+	// policy. Re-validated and unioned with the broker's own init_firewall
+	// policy before rendering into netns-setup argv.
+	InitFirewall *RemoteInitFirewall `json:"initFirewall,omitempty"`
 
 	// GatherEnv indicates the broker should evaluate env completeness before starting.
 	// If required keys are missing, the broker returns HTTP 202 with EnvRequirementsResponse
@@ -420,6 +522,16 @@ type CreateAgentRequest struct {
 	// LaunchKeepaliveSeconds is the Hub's configured keepalive interval. The
 	// broker defaults to 15 when absent (design §3.7).
 	LaunchKeepaliveSeconds int `json:"launchKeepaliveSeconds,omitempty"`
+
+	// HomeFiles carries small control-plane files the Hub asks the broker to
+	// write under .scion/ in the newly provisioned agent's home directory on
+	// create only (ptone/scion#8058). Content is base64-encoded on the wire.
+	HomeFiles []api.HomeFile `json:"homeFiles,omitempty"`
+
+	// GitHubTokenInstallationOnly instructs the broker to strip blocked GitHub
+	// token env keys from broker host-env passthrough and non-Hub config layers
+	// (Stage 2 §5.1a, ptone/scion#8058).
+	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
 }
 
 // CreateAgentConfig contains configuration for agent creation.
@@ -510,16 +622,25 @@ type GCPIdentityConfig struct {
 	ProjectID    string `json:"project_id,omitempty"` // GCP project ID
 
 	// RequireLocalRuntime marks a "passthrough" mode granted by the hub's
-	// hub-default identity rung, which resolves the runtime this agent will
-	// use from the broker's own registration data rather than from
-	// project-effective settings at dispatch time. When this is set, the
-	// broker re-checks the resolved runtime once it knows it (after
-	// resolveManagerForOpts) and downgrades passthrough to block itself if
-	// that runtime is not a local container runtime — see buildStartContext.
-	// Explicit and project-level passthrough are never flagged, so their
+	// hub-default or project-default identity rung, which resolves the
+	// runtime this agent will use from the broker's own registration data
+	// rather than from project-effective settings at dispatch time. When
+	// this is set, the broker re-checks the resolved runtime once it knows
+	// it (after resolveManagerForOpts) and downgrades passthrough to block
+	// itself if that runtime is not a local container runtime — see
+	// buildStartContext. Explicit passthrough is never flagged, so its
 	// behavior is unaffected. The JSON tag must match
 	// hub.RemoteGCPIdentityConfig's field of the same name.
 	RequireLocalRuntime bool `json:"require_local_runtime,omitempty"`
+
+	// NativeCloudRun is set by the hub on a create when it decides that the
+	// agent's Cloud Run instance runs natively as the assigned account
+	// (hub.cloudrun_native_identity). With the experiment on, a Cloud Run
+	// "assign" create without it is refused (cloudRunNativeMarked). It is
+	// read only on a create: start and restart carry the same decision as
+	// the resolved env key SCION_METADATA_NATIVE_CLOUDRUN. native_cloud_run
+	// is its wire name in the create request.
+	NativeCloudRun bool `json:"native_cloud_run,omitempty"`
 }
 
 // CreateAgentResponse is the response for creating an agent.
@@ -535,6 +656,11 @@ type CreateAgentResponse struct {
 	// treats an absent echo on a reprovision dispatch as a failure, which is
 	// what keeps that failure mode closed instead of a silent no-op.
 	Reprovisioned bool `json:"reprovisioned,omitempty"`
+
+	// HomeReset is set true only when a reprovision that asked for
+	// ResetHome succeeded, so the agent's previous home was moved aside and
+	// a fresh one composed. A broker that predates the field never sets it.
+	HomeReset bool `json:"homeReset,omitempty"`
 
 	// LaunchPending is set true instead of running Manager.Start inline when
 	// the broker accepted an async launch (design §3.2, §7 P1b-1): the Hub
@@ -674,6 +800,20 @@ type StatsResponse struct {
 // Conversion Functions
 // ============================================================================
 
+// effectiveBrokerBuild is the broker build echoed with info: this
+// broker's version.Short() when the start that produced info resolved the
+// agent's configuration (info.ConfigResolved, set only by agent Start's
+// resolving return paths), else "". A start that found the agent already
+// running, and every list or get entry, carry no brokerBuild and so no
+// effective-only field: the hub records nothing for them (WP1 slice 3
+// addendum v14 section 5).
+func effectiveBrokerBuild(info api.AgentInfo) string {
+	if !info.ConfigResolved {
+		return ""
+	}
+	return version.Short()
+}
+
 // AgentInfoToResponse converts an api.AgentInfo to an AgentResponse.
 func AgentInfoToResponse(info api.AgentInfo) AgentResponse {
 	phase := info.Phase
@@ -726,6 +866,14 @@ func AgentInfoToResponse(info api.AgentInfo) AgentResponse {
 		HarnessConfigRevision: info.HarnessConfigRevision,
 		HarnessConfigSource:   info.HarnessConfigSource,
 		HarnessAuth:           info.HarnessAuth,
+		TemplateHash:          info.TemplateHash,
+		Harness:               info.Harness,
+		Model:                 info.Model,
+		BrokerBuild:           effectiveBrokerBuild(info),
+		MaxTurns:              info.EffectiveMaxTurns,
+		MaxModelCalls:         info.EffectiveMaxModelCalls,
+		MaxDuration:           info.EffectiveMaxDuration,
+		LimitsClampedBy:       append([]string(nil), info.LimitsClampedBy...),
 		Image:                 info.Image,
 		RuntimeType:           info.Runtime,
 		Profile:               info.Profile,
@@ -734,6 +882,7 @@ func AgentInfoToResponse(info api.AgentInfo) AgentResponse {
 		Phase:                 phase,
 		Activity:              activity,
 		ContainerStatus:       info.ContainerStatus,
+		RuntimeState:          info.RuntimeState,
 		Labels:                info.Labels,
 		CreatedAt:             info.Created,
 		Ready:                 phase == string(state.PhaseRunning),

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -41,14 +42,14 @@ const sharedDirsNotSharedMessage = "Warning: shared directories are not shared o
 
 // sharedDirsNotSharedWarning returns sharedDirsNotSharedMessage for a start
 // with shared dirs on a shared backend whose runtime type cannot mount the
-// shared tree (it is neither a local-container nor a Kubernetes runtime),
-// and "" otherwise. The legacy split is refused by resolveSharedDirs
-// instead.
+// shared tree (it is neither a local-container, Kubernetes, nor Cloud Run
+// Instances runtime), and "" otherwise. The legacy split is refused by
+// resolveSharedDirs instead.
 func sharedDirsNotSharedWarning(sdLayout projectfs.Layout, split bool, runtimeName string, dirs []api.SharedDir) string {
 	if len(dirs) == 0 || split || !sdLayout.Backend.Shared() {
 		return ""
 	}
-	if isLocalContainerRuntime(runtimeName) || isKubernetesRuntime(runtimeName) {
+	if isLocalContainerRuntime(runtimeName) || isKubernetesRuntime(runtimeName) || isCloudRunRuntime(runtimeName) {
 		return ""
 	}
 	return sharedDirsNotSharedMessage
@@ -67,15 +68,16 @@ func sharedDirsNotSharedWarning(sdLayout projectfs.Layout, split bool, runtimeNa
 // local layout: shared dirs are ensured and mounted under the broker-local
 // layout, and errors are logged and swallowed rather than failing agent
 // start. Runtimes that neither bind-mount host paths nor consume
-// RunConfig.SharedDirStorage (Cloud Run) also keep that behaviour, unless
-// the shared dirs are on the split legacy export, which they cannot mount.
+// RunConfig.SharedDirStorage (e.g. cloudrun-sandbox) also keep that
+// behaviour, unless the shared dirs are on the split legacy export, which
+// they cannot mount.
 //
 // On a shared backend, resolution fails closed (design G5): a missing or
 // invalid hub project ID, an invalid shared-dir name, or a missing host
-// base on a local-container runtime return an error instead of silently
-// falling back to local disk. The returned SharedDirRealization is
-// non-nil exactly on a shared backend; the Kubernetes runtime's buildPod
-// mounts every dir from it by subPath.
+// base on a runtime that requires a broker mount return an error instead of
+// silently falling back to local disk. The returned SharedDirRealization is
+// non-nil exactly on a shared backend; Kubernetes' buildPod and Cloud Run
+// Instances' buildCloudRunInstance mount every dir from it.
 //
 // Keep the shared-backend chain in lockstep with
 // runtime.ResolveSharedDirHostPath, which chat plugins use to find the same
@@ -88,8 +90,9 @@ func sharedDirsNotSharedWarning(sdLayout projectfs.Layout, split bool, runtimeNa
 // refused with EACCES/EPERM/EROFS, skips EnsureLeaf, the backstop and the
 // leaf-group read for that start (kubeletMayCreateSharedDirs, as
 // ensureNFSWorkspaceLeaf does for the workspace); the pod then mounts only
-// the leaf by the subPath sharedDirClaimSubPath checks. The plugin chain
-// always refuses. A change to either chain must be made to both;
+// the leaf by the subPath sharedDirClaimSubPath checks. When that share has
+// no claim (inline pod volumes, inlineSharedDirs), both cases refuse the
+// start instead. The plugin chain always refuses. A change to either chain must be made to both;
 // TestSharedDirChainsParity runs one table of refusals through both.
 func resolveSharedDirs(
 	sdLayout projectfs.Layout,
@@ -104,11 +107,19 @@ func resolveSharedDirs(
 		return nil, nil, nil
 	}
 
-	mountsShare := isLocalContainerRuntime(runtimeName) || isKubernetesRuntime(runtimeName)
-	if !sdLayout.Backend.Shared() || (!mountsShare && !split) {
+	if usesLocalSharedDirLayout(sdLayout, split, runtimeName) {
 		// The local layout. Errors here are logged and swallowed, not
 		// propagated — this preserves exact pre-existing behaviour (design
 		// AC1).
+		//
+		// Names that fail api.ValidateSharedDirs are skipped with a log line
+		// and get no directory; the valid ones are created and mounted. This
+		// filter is defensive, for direct callers: Start already passes a
+		// filtered list (run.go).
+		dirs = validLocalSharedDirs(dirs)
+		if len(dirs) == 0 {
+			return nil, nil, nil
+		}
 		if err := config.EnsureSharedDirs(projectDir, dirs); err != nil {
 			util.Debugf("Start: failed to ensure shared dirs: %v", err)
 		}
@@ -124,12 +135,17 @@ func resolveSharedDirs(
 		return nil, nil, fmt.Errorf(
 			"shared dirs are on the %s backend (server.project_storage) but no hub project ID is available; shared dirs cannot be resolved", backend)
 	}
-	if !mountsShare {
+	mountsSplitShare := isLocalContainerRuntime(runtimeName) || isKubernetesRuntime(runtimeName)
+	if split && !mountsSplitShare {
 		// e.g. cloudrun/cloudrun-sandbox with the split legacy export:
-		// neither bind-mounts a host path nor consumes
-		// RunConfig.SharedDirStorage, so silently succeeding would produce
-		// volumes nobody reads (design G5).
+		// Cloud Run Instances mount shared dirs only from the workspace's
+		// unified NFS share, and cloudrun-sandbox neither bind-mounts a host
+		// path nor consumes RunConfig.SharedDirStorage, so silently
+		// succeeding would produce volumes nobody reads (design G5).
 		return nil, nil, fmt.Errorf("shared dirs on the server.shared_dir_storage nfs export are not supported on runtime %q", runtimeName)
+	}
+	if isCloudRunRuntime(runtimeName) && backend != projectfs.BackendNFS {
+		return nil, nil, fmt.Errorf("shared dirs on the %s backend are not supported on runtime %q: the Cloud Run runtime mounts shared dirs only from an nfs share", backend, runtimeName)
 	}
 
 	// Shared-dir names and the project ID are both path segments in the
@@ -190,7 +206,12 @@ func resolveSharedDirs(
 		}
 		for i, d := range dirs {
 			rel := resolved[i].RelPath // relative to HostBase, e.g. projects/<pid>/shared-dirs/<name>
-			leafFd, _, walkErr := ensureSharedDirLeaf(resolvedHostBase, rel)
+			// A root broker gives the directories it creates the
+			// shared-dir Layout's owner (its nfs uid and gid).
+			leafFd, _, walkErr := ensureSharedDirLeaf(resolvedHostBase, rel, resolved[i].Owner())
+			if walkErr != nil && isNFSLeafPermissionError(walkErr) && inlineSharedDirs(runtimeName, sdLayout, split) {
+				return nil, nil, fmt.Errorf("shared dir %q: %w", d.Name, nfsInlineLeafRefusal(hostBase, rel, walkErr))
+			}
 			if walkErr != nil && isNFSLeafPermissionError(walkErr) && kubeletMayCreateSharedDirs(runtimeName, sdLayout, split) {
 				// As for the workspace directory on the same export
 				// (ensureNFSWorkspaceLeaf): the broker may not be allowed
@@ -230,6 +251,9 @@ func resolveSharedDirs(
 			volumes[i].Source = resolvedLeaf
 		}
 	} else if errors.Is(statErr, fs.ErrNotExist) {
+		if inlineSharedDirs(runtimeName, sdLayout, split) {
+			return nil, nil, fmt.Errorf("shared dir %q: %w", dirs[0].Name, inlineShareNotVisible(hostBase))
+		}
 		if !kubeletMayCreateSharedDirs(runtimeName, sdLayout, split) {
 			return nil, nil, fmt.Errorf(
 				"shared dirs on the %s backend require this broker to have the share mounted at %q "+
@@ -249,13 +273,30 @@ func resolveSharedDirs(
 	for i, d := range dirs {
 		subPaths[d.Name] = resolved[i].SubPath
 	}
-	return volumes, &runtime.SharedDirRealization{
+	realization := &runtime.SharedDirRealization{
 		Backend:            string(backend),
 		PVClaimName:        sdLayout.Share.PVName,
 		ProjectID:          projectID,
 		SubPaths:           subPaths,
 		SupplementalGroups: sharedDirLeafGroups(leafGIDs, sdLayout.GID),
-	}, nil
+	}
+	if sdLayout.Backend == projectfs.BackendNFS && !split {
+		// The Layout's own nfs share: a Kubernetes pod mounts it inline when
+		// it has no claim, and Cloud Run Instances always mount shared dirs
+		// inline from Server/Export/SubPathRoot. The transitional split never
+		// gets these, so without its claim the pod and Cloud Run fail closed.
+		realization.Server, realization.Export, realization.SubPathRoot = sdLayout.Share.Server, sdLayout.Share.Export, sdLayout.SubPathRoot
+	}
+	return volumes, realization, nil
+}
+
+// inlineSharedDirs reports whether a Kubernetes start mounts the shared
+// dirs as inline NFS volumes: they ride the Layout's own nfs share (no
+// legacy split) and it has no claim. The broker must then create every
+// shared-dir directory itself; nothing falls back to the node.
+func inlineSharedDirs(runtimeName string, sdLayout projectfs.Layout, split bool) bool {
+	return isKubernetesRuntime(runtimeName) && sdLayout.Backend == projectfs.BackendNFS && !split &&
+		sdLayout.Share.PVName == "" && sdLayout.Share.Server != "" && sdLayout.Share.Export != ""
 }
 
 // kubeletMayCreateSharedDirs reports whether a Kubernetes start may leave
@@ -271,9 +312,10 @@ func kubeletMayCreateSharedDirs(runtimeName string, sdLayout projectfs.Layout, s
 	return isKubernetesRuntime(runtimeName) && sdLayout.Backend == projectfs.BackendNFS && !split
 }
 
-// ensureSharedDirLeaf is shareddirs.EnsureLeaf, replaceable in tests to
-// replace a path component after the walk and reach the backstop check.
-var ensureSharedDirLeaf = shareddirs.EnsureLeaf
+// ensureSharedDirLeaf is projectfs.EnsureSharedLeafOwned
+// (shareddirs.EnsureLeafOwned), replaceable in tests to replace a path
+// component after the walk and reach the backstop check.
+var ensureSharedDirLeaf = projectfs.EnsureSharedLeafOwned
 
 // fdGID is shareddirs.FdGID, replaceable in tests to simulate a failed stat.
 var fdGID = shareddirs.FdGID
@@ -356,6 +398,12 @@ func isKubernetesRuntime(name string) bool {
 	return name == "kubernetes"
 }
 
+// isCloudRunRuntime reports whether name is the Cloud Run Instances
+// runtime ("cloudrun", not "cloudrun-sandbox").
+func isCloudRunRuntime(name string) bool {
+	return name == "cloudrun"
+}
+
 // writeAgentRecordFile writes v as JSON to the file name in agentDir. It is
 // the single writer for the per-agent storage records (home storage). The file is written to a temporary name and renamed
 // into place, so a reader never sees a partial record. The file and the
@@ -406,6 +454,47 @@ func writeAgentRecordFile(agentDir, name string, v any) error {
 	return nil
 }
 
+// usesLocalSharedDirLayout reports whether resolveSharedDirs takes its local
+// layout branch for this start: the shared-dir Layout is not on a shared
+// backend, or the runtime neither bind-mounts host paths nor consumes
+// RunConfig.SharedDirStorage (cloudrun-sandbox) and the shared dirs are not on
+// the split legacy export.
+func usesLocalSharedDirLayout(sdLayout projectfs.Layout, split bool, runtimeName string) bool {
+	mountsShare := isLocalContainerRuntime(runtimeName) || isKubernetesRuntime(runtimeName) || isCloudRunRuntime(runtimeName)
+	return !sdLayout.Backend.Shared() || (!mountsShare && !split)
+}
+
+// validLocalSharedDirs returns the entries of dirs that pass
+// api.ValidateSharedDirs, in order: a name that is not a slug, or that
+// repeats a kept name, is skipped with one warning naming the entry, its
+// position in dirs and the reason (never a host path), so no directory is
+// created for it.
+func validLocalSharedDirs(dirs []api.SharedDir) []api.SharedDir {
+	kept := make([]api.SharedDir, 0, len(dirs))
+	for i, d := range dirs {
+		if err := api.ValidateSharedDirs(append(kept, d)); err != nil {
+			slog.Warn("shared dirs: skipping an invalid shared-dir name; no directory is created for it",
+				"index", i, "name", d.Name, "reason", sharedDirReason(err))
+			continue
+		}
+		kept = append(kept, d)
+	}
+	return kept
+}
+
+// sharedDirReason returns err's text without the "shared_dirs[N]: " prefix
+// api.ValidateSharedDirs adds, whose N is a position in the list it was
+// given, not in the project's list.
+func sharedDirReason(err error) string {
+	msg := err.Error()
+	if rest, ok := strings.CutPrefix(msg, "shared_dirs["); ok {
+		if _, reason, ok := strings.Cut(rest, "]: "); ok {
+			return reason
+		}
+	}
+	return msg
+}
+
 // agentSharedDirs returns the agent's shared dirs: the project
 // settings' shared_dirs when set, else the dirs the hub dispatched.
 func agentSharedDirs(settings *config.VersionedSettings, opts api.StartOptions) []api.SharedDir {
@@ -425,6 +514,45 @@ const legacySharedDirStorageRecordFile = "shared-dir-storage.json"
 // backend record when it is moved aside.
 const retiredSharedDirRecordSuffix = ".retired"
 
+// retiredSharedDirRecordMaxBytes caps the read of a retired shared-dir
+// backend record (a small JSON object written by earlier versions).
+const retiredSharedDirRecordMaxBytes = 64 << 10
+
+// readRetiredSharedDirRecord reads the retired record at path: a regular
+// file (a symlink or anything else is refused, checked with Lstat, by the
+// open itself on unix (openRetiredSharedDirRecord, O_NOFOLLOW) and again on
+// the opened file), at most retiredSharedDirRecordMaxBytes. The record is
+// in the broker-local agent directory, which the agent container does not
+// mount (it mounts the home below it), so this is defence in depth; a
+// larger file is refused rather than read.
+func readRetiredSharedDirRecord(path string) ([]byte, error) {
+	if fi, err := os.Lstat(path); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	f, err := openRetiredSharedDirRecord(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > retiredSharedDirRecordMaxBytes {
+		return nil, fmt.Errorf("%s: not a regular file of at most %d bytes", path, retiredSharedDirRecordMaxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, retiredSharedDirRecordMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > retiredSharedDirRecordMaxBytes {
+		return nil, fmt.Errorf("%s: larger than %d bytes", path, retiredSharedDirRecordMaxBytes)
+	}
+	return data, nil
+}
+
 // retireSharedDirRecord handles an agent's per-agent shared-dir backend
 // record from earlier versions, once: when it named another backend for any
 // of dirs than the one sdLayout now places them on, it returns a warning for
@@ -437,7 +565,7 @@ func retireSharedDirRecord(agentDir string, sdLayout projectfs.Layout, dirs []ap
 		return ""
 	}
 	path := filepath.Join(agentDir, legacySharedDirStorageRecordFile)
-	data, err := os.ReadFile(path)
+	data, err := readRetiredSharedDirRecord(path)
 	if err != nil {
 		return ""
 	}

@@ -114,12 +114,8 @@ func (s *Server) delegatedDeliveryRefusal(ctx context.Context, target *store.Age
 	if deferred {
 		return nil
 	}
-	held, err := s.agentHeld(ctx, target.ID)
-	if err != nil {
-		return heldLookupFaultDMError()
+	if dmErr := s.heldTargetRefusal(ctx, target); dmErr != nil {
+		return dmErr
 	}
-	if held {
-		return heldTargetDMError(target)
-	}
-	return validateAgentDeliverable(target)
+	return s.validateAgentDeliverable(target)
 }

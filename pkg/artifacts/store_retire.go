@@ -40,9 +40,14 @@ const (
 	// EventGrantCreated, EventGrantChanged and EventLinkCreated record who
 	// gave access, and by what authority (ptone/scion#4882). A link_created
 	// event carries the link id and expiry, never the token or its hash.
-	EventGrantCreated = "grant_created"
-	EventGrantChanged = "grant_changed"
-	EventLinkCreated  = "link_created"
+	EventGrantCreated     = "grant_created"
+	EventGrantChanged     = "grant_changed"
+	EventLinkCreated      = "link_created"
+	EventOwnerTransferred = "owner_transferred"
+	// Review request lifecycle events (ptone/scion#9296).
+	EventReviewRequestCreated   = "review_request.created"
+	EventReviewRequestReminded  = "review_request.reminded"
+	EventReviewRequestDismissed = "review_request.dismissed"
 )
 
 // Event actor kinds: the principal kinds, and system for the hub's own
@@ -56,6 +61,9 @@ const (
 	AuthorityCustodianProjectAdmin = "custodian_project_admin"
 	AuthorityRetention             = "retention"
 	AuthorityReconciler            = "reconciler"
+	// AuthorityMigration is a store migration's own change, such as
+	// 0014_review_ladder's conversions (see applyReviewLadder).
+	AuthorityMigration = "migration"
 	// AuthorityStewardProjectOwner and AuthorityStewardDelegator are the
 	// steward clauses (design D25): an owner of the home project of an
 	// artifact owned by an agent (artifact.steward there), and the user who
@@ -63,6 +71,15 @@ const (
 	// project. See Stewardship.
 	AuthorityStewardProjectOwner = "steward_project_owner"
 	AuthorityStewardDelegator    = "steward_delegator"
+	// AuthoritySponsorReview is the hub's own act of giving an agent's
+	// recorded delegating user review access to a new artifact the agent
+	// creates (ptone/scion#7134; see sponsor_review.go). Only the creation
+	// path records it.
+	AuthoritySponsorReview = "sponsor_review"
+	// AuthorityPublisher and AuthorityReviewer are the authorities recorded
+	// for review request lifecycle events (ptone/scion#9296).
+	AuthorityPublisher = "publisher"
+	AuthorityReviewer  = "reviewer"
 )
 
 // isSteward reports whether authority is a steward clause. A steward may
@@ -151,6 +168,10 @@ var reconcilerActor = Actor{Kind: ActorKindSystem, Ref: AuthorityReconciler, Aut
 // retentionActor is the actor of the expiry sweep's deleted events.
 var retentionActor = Actor{Kind: ActorKindSystem, Ref: AuthorityRetention, Authority: AuthorityRetention}
 
+// sponsorReviewActor is the actor of the grant_created event of the
+// automatic review grant written with a new artifact (ptone/scion#7134).
+var sponsorReviewActor = Actor{Kind: ActorKindSystem, Ref: AuthoritySponsorReview, Authority: AuthoritySponsorReview}
+
 // Event is a row of the append-only artifact_event table.
 type Event struct {
 	ID         string
@@ -201,6 +222,7 @@ type DeleteOptions struct {
 type DeleteResult struct {
 	Grants int
 	Links  int
+	Drafts int
 }
 
 // insertEvent writes one artifact_event row inside tx.
@@ -249,8 +271,8 @@ func (s *sqlStore) DeleteArtifact(ctx context.Context, artifactID string, opts D
 }
 
 // deleteArtifactTx is the one soft delete: inside tx it sets deleted_at,
-// removes every grant and share link of the artifact, and records the
-// deleted event with what was removed.
+// removes every grant, share link, review session and review draft row of
+// the artifact, and records the deleted event with the counts it removed.
 func (s *sqlStore) deleteArtifactTx(ctx context.Context, tx *sql.Tx, artifactID string, opts DeleteOptions, now time.Time) (DeleteResult, error) {
 	at := s.timeArg(now)
 	q := `UPDATE artifact SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`
@@ -307,8 +329,20 @@ func (s *sqlStore) deleteArtifactTx(ctx context.Context, tx *sql.Tx, artifactID 
 	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_grant WHERE artifact_id = ?`), artifactID); err != nil {
 		return DeleteResult{}, fmt.Errorf("artifacts: drop grants: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_review_session WHERE artifact_id = ?`), artifactID); err != nil {
+		return DeleteResult{}, fmt.Errorf("artifacts: drop review sessions: %w", err)
+	}
+	dr, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_review_draft WHERE artifact_id = ?`), artifactID)
+	if err != nil {
+		return DeleteResult{}, fmt.Errorf("artifacts: drop review drafts: %w", err)
+	}
+	draftsRemoved, err := dr.RowsAffected()
+	if err != nil {
+		return DeleteResult{}, fmt.Errorf("artifacts: drop review drafts: %w", err)
+	}
+	res.Drafts = int(draftsRemoved)
 	if err := s.insertEvent(ctx, tx, artifactID, EventDeleted, opts.Actor, now,
-		map[string]any{"grantsRemoved": res.Grants, "linksRevoked": res.Links}); err != nil {
+		map[string]any{"grantsRemoved": res.Grants, "linksRevoked": res.Links, "draftsRemoved": res.Drafts}); err != nil {
 		return DeleteResult{}, err
 	}
 	return res, nil
@@ -410,16 +444,23 @@ func (s *sqlStore) setOwnerOrphaned(ctx context.Context, owner Owner, orphaned b
 	if err := rows.Err(); err != nil {
 		return 0, fmt.Errorf("artifacts: find owner's artifacts: %w", err)
 	}
+	if s.beforeOrphanUpdate != nil {
+		if err := s.beforeOrphanUpdate(tx); err != nil {
+			return 0, err
+		}
+	}
 	var value any
 	if orphaned {
 		value = s.timeArg(now)
 	}
 	n := 0
 	for _, id := range ids {
-		// The condition is checked again so a concurrent pass cannot mark
-		// one artifact twice.
+		// The owner and condition are checked again so a concurrent pass cannot
+		// mark one artifact twice, and a concurrent ownership transfer cannot
+		// be re-marked orphaned under the old owner.
 		r, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET orphaned_at = ?
-			WHERE id = ? AND deleted_at IS NULL AND `+notAttachmentScope("scope_kind")+` AND `+cond), value, id)
+			WHERE id = ? AND owner_kind = ? AND owner_ref = ? AND deleted_at IS NULL AND `+notAttachmentScope("scope_kind")+` AND `+cond),
+			value, id, owner.Kind, owner.Ref)
 		if err != nil {
 			return 0, fmt.Errorf("artifacts: mark orphan: %w", err)
 		}

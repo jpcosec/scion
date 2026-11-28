@@ -64,8 +64,17 @@ func redactAppliedConfigEnvForResponse(ac *store.AgentAppliedConfig, canAttach b
 // applied config and pending config for a viewer with canAttach (see
 // redactAppliedConfigEnvForResponse): the pending config's env gets the same
 // gate as the applied config's (store.AgentPendingConfig.ResponseView).
-func redactAgentConfigsForResponse(ac *store.AgentAppliedConfig, pc *store.AgentPendingConfig, canAttach bool) (*store.AgentAppliedConfig, *store.AgentPendingConfig) {
-	return redactAppliedConfigEnvForResponse(ac, canAttach), pc.ResponseView(canAttach)
+// With hub.agent_edit_held off, stored pending edits are inert and no
+// response carries them: the pending view is nil (ptone/scion#5864).
+//
+// Its name and three arguments are what TestAgentEnvVisibility_DecidedOnlyByTheHelpers
+// finds every response site by; keep both.
+func (s *Server) redactAgentConfigsForResponse(ac *store.AgentAppliedConfig, pc *store.AgentPendingConfig, canAttach bool) (*store.AgentAppliedConfig, *store.AgentPendingConfig) {
+	if !s.heldEditsEnabled() {
+		pc = nil
+	}
+	installationOnly := ac != nil && ac.GitHubTokenPreference == DispatchAgentGitHubTokenInstallation
+	return redactAppliedConfigEnvForResponse(ac, canAttach), pc.ResponseViewForGitHubPolicy(canAttach, installationOnly)
 }
 
 // canViewAgentEnv answers the same access-level question as
@@ -74,16 +83,54 @@ func redactAgentConfigsForResponse(ac *store.AgentAppliedConfig, pc *store.Agent
 // for it (e.g. lifecycle actions). It returns false for an unauthenticated
 // caller.
 func canViewAgentEnv(ctx context.Context, s *Server, agent *store.Agent) bool {
-	identity := GetIdentityFromContext(ctx)
+	allowed, _ := canIdentityViewAgentEnv(ctx, s, GetIdentityFromContext(ctx), agent)
+	return allowed
+}
+
+// crossAgentEnvViewAllowed is the single shared helper used by both
+// canIdentityViewAgentEnv and envViewAllowed to enforce non-delegated and
+// Stage 2 §5.1a cross-agent installation isolation before admitting persisted
+// env into any response (project list, global list, single-agent GET,
+// PendingConfig, EffectiveNextRun, or lifecycle responses). Caller preference
+// is memoized per request context so list endpoints perform at most one store
+// lookup. indeterminate is true when the caller-preference lookup hits a
+// transient store error (non-ErrNotFound).
+func (s *Server) crossAgentEnvViewAllowed(ctx context.Context, identity Identity, agent *store.Agent) (allowed, indeterminate bool) {
 	if identity == nil || agent == nil {
-		return false
+		return false, false
 	}
 	// An agent delegated credential never sees an unredacted environment,
 	// whatever its grant holds (.design/agent-delegation.md §11.7).
 	if isDelegatedAgentIdentity(identity) {
-		return false
+		return false, false
 	}
-	return s.authzService.CheckAccess(ctx, identity, agentResource(agent), ActionAttach).Allowed
+	// Execution containers hold human CLI credentials (ptone/scion#8812
+	// §3.4 S1/I1): no agent principal may reveal an execution container's
+	// persisted environment, even an ancestor or same-project agent.
+	if isShellAgent(agent) && identity.Type() == "agent" {
+		return false, false
+	}
+	if s != nil {
+		if denied, indet, _ := s.installationAgentCrossAgentDenied(ctx, identity, agent); denied {
+			return false, indet
+		}
+	}
+	return true, false
+}
+
+// canIdentityViewAgentEnv is canViewAgentEnv's rule for any identity: attach
+// on the agent, and never for an agent delegated credential or an
+// installation-only agent viewing a non-installation peer. indeterminate
+// reports a deny the check could not decide (Decision.IsIndeterminate or a
+// transient caller-preference lookup fault), so a held edit's fold, which asks
+// it for the env saver's rebuilt identity, can refuse rather than fold an env
+// edit on a fault (ptone/scion#5864).
+func canIdentityViewAgentEnv(ctx context.Context, s *Server, identity Identity, agent *store.Agent) (allowed, indeterminate bool) {
+	if ok, indet := s.crossAgentEnvViewAllowed(ctx, identity, agent); !ok {
+		return false, indet
+	}
+	d := s.authzService.CheckAccess(ctx, identity, agentResource(agent), ActionAttach)
+	return d.Allowed, d.IsIndeterminate()
 }
 
 // redactedAgentCopy returns a shallow copy of agent with AppliedConfig passed
@@ -97,21 +144,18 @@ func redactedAgentCopy(ctx context.Context, s *Server, agent *store.Agent) *stor
 		return agent
 	}
 	redacted := *agent
-	redacted.AppliedConfig, redacted.PendingConfig = redactAgentConfigsForResponse(agent.AppliedConfig, agent.PendingConfig, canViewAgentEnv(ctx, s, agent))
+	redacted.AppliedConfig, redacted.PendingConfig = s.redactAgentConfigsForResponse(agent.AppliedConfig, agent.PendingConfig, canViewAgentEnv(ctx, s, agent))
 	return &redacted
 }
 
 // envViewAllowed decides whether a response for identity may include
 // agent's persisted env, given the capability set the handler already
-// computed for identity on agent. Env is included only when that set
-// allows attach; a nil set includes nothing. Every list and single-agent
-// response that computes capabilities decides env visibility here.
+// computed for identity on agent. Env is included only when cross-agent
+// isolation allows it (crossAgentEnvViewAllowed) and the capability set allows
+// attach; a nil set includes nothing. Every list and single-agent response
+// that computes capabilities decides env visibility here.
 func (s *Server) envViewAllowed(ctx context.Context, identity Identity, agent *store.Agent, cap *Capabilities) bool {
-	if identity == nil || agent == nil {
-		return false
-	}
-	// See canViewAgentEnv: never for an agent delegated credential.
-	if isDelegatedAgentIdentity(identity) {
+	if ok, _ := s.crossAgentEnvViewAllowed(ctx, identity, agent); !ok {
 		return false
 	}
 	return capabilityAllows(cap, ActionAttach)

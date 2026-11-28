@@ -17,7 +17,6 @@ package hub
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -55,6 +54,7 @@ const (
 	MessageDenialAttachmentUnauthorized          MessageDenialCode = "attachment_unauthorized"
 	MessageDenialDeliveryDuplicate               MessageDenialCode = "delivery_duplicate" // reserved: delivery deduplication guard
 
+	MessageDenialPolicyRejected MessageDenialCode = "message_policy_rejected"
 )
 
 // MessageDecision captures the outcome of an agent message authorization
@@ -64,6 +64,8 @@ type MessageDecision struct {
 	Allowed               bool              `json:"allowed"`
 	Code                  MessageDenialCode `json:"code,omitempty"`
 	Reason                string            `json:"reason,omitempty"`
+	Policy                string            `json:"policy,omitempty"`
+	Class                 string            `json:"class,omitempty"`
 	CrossProject          bool              `json:"crossProject,omitempty"`
 	HubPolicyRevision     int64             `json:"hubPolicyRevision,omitempty"`
 	ProjectPolicyRevision int64             `json:"projectPolicyRevision,omitempty"`
@@ -77,8 +79,26 @@ type MessageDecision struct {
 // error. Both refuse delivery, but infrastructure failure should be retryable.
 type EffectiveMembershipResult struct {
 	IsMember bool
-	Role     string // highest built-in role found: owner, admin, member, or "" (custom-only or non-member)
+	Role     string // highest built-in role found: owner, admin, member, viewer, or "" (custom-only or non-member)
 	Err      error  // non-nil only for infrastructure/store errors
+	// ViewerOnly is true when the only membership the user holds is the
+	// built-in project-viewer role (it reads chat and cannot post messages). That membership does
+	// not admit a principal to act through the project: the cross-project
+	// "members" inbound policy and material runtime admission refuse it
+	// (ptone/scion#5519, AdmitsBeyondViewer).
+	ViewerOnly bool
+}
+
+// AdmitsBeyondViewer reports whether the result is a membership that admits
+// acting through the project: any membership other than project-viewer
+// alone.
+func (r EffectiveMembershipResult) AdmitsBeyondViewer() bool {
+	return r.IsMember && !r.ViewerOnly
+}
+
+// isBuiltInViewerRole reports whether rd is the seeded project-viewer role.
+func isBuiltInViewerRole(rd *store.RoleDefinition) bool {
+	return rd != nil && rd.System && rd.Name == store.ProjectRoleViewer
 }
 
 // CheckEffectiveMembership checks whether a user is an active member of a
@@ -139,33 +159,20 @@ func checkEffectiveMembership(ctx context.Context, st store.Store, authz *AuthzS
 		return rd, nil
 	}
 
-	isMember := false
-	bestRole := ""
 	for _, rb := range directBindings {
-		if rb.ScopeType != store.RoleScopeProject || rb.ScopeID != projectID {
+		if rb == nil || rb.ScopeType != store.RoleScopeProject || rb.ScopeID != projectID {
 			continue
 		}
 		if !isBindingActive(rb, now) {
 			continue
 		}
-		rd, rdErr := getRoleDef(rb.RoleDefinitionID)
-		if rdErr != nil {
+		if _, rdErr := getRoleDef(rb.RoleDefinitionID); rdErr != nil {
 			return EffectiveMembershipResult{Err: rdErr}
-		}
-		// A role that does not confer membership (project-visitor) is
-		// ignored.
-		if !rd.ConfersProjectMembership() {
-			continue
-		}
-		// Any other active project binding confers membership; Role
-		// tracks only the built-in tier.
-		isMember = true
-		if store.IsBuiltInProjectMembershipRole(rd.Name) {
-			bestRole = higherProjectRole(bestRole, rd.Name)
 		}
 	}
 
 	// 2. Group-derived bindings.
+	var groupBindings []*store.RoleBinding
 	groupIDs, err := st.GetEffectiveGroups(ctx, userID)
 	if err != nil {
 		return EffectiveMembershipResult{Err: fmt.Errorf("get effective groups for user %s: %w", userID, err)}
@@ -175,7 +182,7 @@ func checkEffectiveMembership(ctx context.Context, st store.Store, authz *AuthzS
 		for _, gid := range groupIDs {
 			principals = append(principals, store.PrincipalRef{Type: store.RoleBindingPrincipalGroup, ID: gid})
 		}
-		groupBindings, err := st.ListRoleBindingsForPrincipals(ctx, principals, nil, nil)
+		groupBindings, err = st.ListRoleBindingsForPrincipals(ctx, principals, nil, nil)
 		if err != nil {
 			return EffectiveMembershipResult{Err: fmt.Errorf("list group bindings: %w", err)}
 		}
@@ -183,35 +190,96 @@ func checkEffectiveMembership(ctx context.Context, st store.Store, authz *AuthzS
 			return EffectiveMembershipResult{Err: fmt.Errorf("test identity clamp for user %s: %w", userID, err)}
 		}
 		for _, rb := range groupBindings {
-			if rb.ScopeType != store.RoleScopeProject || rb.ScopeID != projectID {
+			if rb == nil || rb.ScopeType != store.RoleScopeProject || rb.ScopeID != projectID {
 				continue
 			}
 			if !isBindingActive(rb, now) {
 				continue
 			}
-			rd, rdErr := getRoleDef(rb.RoleDefinitionID)
-			if rdErr != nil {
+			if _, rdErr := getRoleDef(rb.RoleDefinitionID); rdErr != nil {
 				return EffectiveMembershipResult{Err: rdErr}
 			}
-			// Groups can only confer admin or member, never owner, and a
-			// role that does not confer membership is ignored. That second
-			// check is defensive: the store binds such a role only to a user
-			// principal (CreateVisitorRoleBinding), so no group binding of
-			// one is written today.
-			if rd.Name == store.ProjectRoleOwner || !rd.ConfersProjectMembership() {
-				continue
-			}
-			isMember = true
-			if store.IsBuiltInProjectMembershipRole(rd.Name) {
-				bestRole = higherProjectRole(bestRole, rd.Name)
-			}
+		}
+	}
+
+	return evaluateEffectiveMembership(userID, projectID, now, directBindings, groupBindings, rdCache)
+}
+
+// evaluateEffectiveMembership computes effective project membership from
+// already-loaded, already-clamped direct and group role bindings and their
+// role definitions. It is pure (no store I/O) and shared between
+// checkEffectiveMembership and the N-principal bell preload path so membership
+// semantics cannot drift.
+func evaluateEffectiveMembership(
+	_ string,
+	projectID string,
+	now time.Time,
+	directBindings, groupBindings []*store.RoleBinding,
+	roleDefs map[string]*store.RoleDefinition,
+) EffectiveMembershipResult {
+	isMember := false
+	beyondViewer := false
+	bestRole := ""
+
+	for _, rb := range directBindings {
+		if rb == nil || rb.ScopeType != store.RoleScopeProject || rb.ScopeID != projectID {
+			continue
+		}
+		if !isBindingActive(rb, now) {
+			continue
+		}
+		rd := roleDefs[rb.RoleDefinitionID]
+		if rd == nil {
+			return EffectiveMembershipResult{Err: fmt.Errorf("role definition %s is nil", rb.RoleDefinitionID)}
+		}
+		// A role that does not confer membership (project-visitor) is
+		// ignored.
+		if !rd.ConfersProjectMembership() {
+			continue
+		}
+		// Any other active project binding confers membership; Role
+		// tracks only the built-in tier.
+		isMember = true
+		if !isBuiltInViewerRole(rd) {
+			beyondViewer = true
+		}
+		if store.IsBuiltInProjectMembershipRoleDef(rd) {
+			bestRole = higherProjectRole(bestRole, rd.Name)
+		}
+	}
+
+	for _, rb := range groupBindings {
+		if rb == nil || rb.ScopeType != store.RoleScopeProject || rb.ScopeID != projectID {
+			continue
+		}
+		if !isBindingActive(rb, now) {
+			continue
+		}
+		rd := roleDefs[rb.RoleDefinitionID]
+		if rd == nil {
+			return EffectiveMembershipResult{Err: fmt.Errorf("role definition %s is nil", rb.RoleDefinitionID)}
+		}
+		// Groups can only confer admin or member, never owner, and a
+		// role that does not confer membership is ignored. That second
+		// check is defensive: the store binds such a role only to a user
+		// principal (CreateVisitorRoleBinding), so no group binding of
+		// one is written today.
+		if builtInRoleName(rd) == store.ProjectRoleOwner || !rd.ConfersProjectMembership() {
+			continue
+		}
+		isMember = true
+		if !isBuiltInViewerRole(rd) {
+			beyondViewer = true
+		}
+		if store.IsBuiltInProjectMembershipRoleDef(rd) {
+			bestRole = higherProjectRole(bestRole, rd.Name)
 		}
 	}
 
 	if !isMember {
 		return EffectiveMembershipResult{IsMember: false}
 	}
-	return EffectiveMembershipResult{IsMember: true, Role: bestRole}
+	return EffectiveMembershipResult{IsMember: true, Role: bestRole, ViewerOnly: !beyondViewer}
 }
 
 // messageReasonSenderNotPermitted is the message denial reason for an agent
@@ -412,7 +480,7 @@ func (s *Server) authorizeUserToAgent(
 		}
 	}
 
-	// Ancestry check: U in target.Ancestry → ALLOW (lineage/branch/project)
+	// Ancestry check: U in target.Ancestry → ALLOW (owner/direct/tree/project/hub)
 	// Only trust ancestry when hub-attested (not federated). A full-session
 	// local user must also hold active access to the target's project
 	// (ptone/scion#2141), the check uatMessageGate applies to a UAT holder
@@ -435,7 +503,7 @@ func (s *Server) authorizeUserToAgent(
 		}
 	}
 
-	// Project owner pierces lineage/branch/project (D6).
+	// Project owner pierces owner/direct/tree/project/hub (D6).
 	// Owner only — NOT admin. Admin piercing would let admins unseal agents.
 	if !uatDeniesMessage && s.isProjectOwner(ctx, userIdent.ID(), targetAgent.ProjectID) {
 		return true, "project owner piercing"
@@ -452,8 +520,8 @@ func (s *Server) authorizeUserToAgent(
 		return false, "agent.message permission denied: " + decision.Reason
 	}
 
-	// target.mode is lineage or branch, and sender is not in ancestry and
-	// not project owner → DENY.
+	// target.mode is a narrow mode (owner, direct, tree) or unknown, and sender
+	// is not in ancestry and not project owner → DENY.
 	return false, fmt.Sprintf("user not authorized for target agent with message_mode %q", targetAgent.MessageMode)
 }
 
@@ -502,8 +570,9 @@ func (s *Server) EvaluateAgentMessage(
 	// Fetch the sender agent's record for mode, project, ancestry.
 	senderAgent, err := s.store.GetAgent(ctx, agentIdent.ID())
 	if err != nil {
-		slog.Warn("EvaluateAgentMessage: failed to fetch sender agent",
-			"sender_id", agentIdent.ID(), "error", err)
+		logAuthzCheckFault(ctx, nil, "message_sender_agent",
+			"EvaluateAgentMessage: failed to fetch sender agent", err,
+			"sender_id", agentIdent.ID())
 		return MessageDecision{Reason: "failed to fetch sender agent record"}
 	}
 	if senderAgent == nil {
@@ -553,7 +622,13 @@ func (s *Server) evaluateAgentMessageModes(ctx context.Context, agentIdent Agent
 }
 
 // evaluateSameProjectModes implements the same-project mode compatibility
-// matrix from design Section 3.
+// matrix:
+//   - project/hub ↔ project/hub → ALLOW
+//   - direct ↔ direct → ALLOW iff direct parent/child, else DENY (mode_direct_no_edge)
+//   - tree ↔ {tree, project, hub} → ALLOW iff same creation tree, else DENY (mode_tree_outside)
+//   - tree ↔ direct → ALLOW iff same creation tree AND direct parent/child, else DENY
+//     (mode_tree_outside if different tree, else mode_direct_no_edge)
+//   - all other combinations (owner, direct↔project/hub, unknown) → DENY (mode_incompatible)
 func (s *Server) evaluateSameProjectModes(sender, target *store.Agent) MessageDecision {
 	sMode := sender.MessageMode
 	tMode := target.MessageMode
@@ -564,16 +639,52 @@ func (s *Server) evaluateSameProjectModes(sender, target *store.Agent) MessageDe
 		return MessageDecision{Allowed: true, Reason: "both agents in project/hub communication cell"}
 	}
 
-	// Both branch mode with parent/child relationship → ALLOW
-	if sMode == store.MessageModeBranch && tMode == store.MessageModeBranch {
+	// Both direct mode with parent/child relationship → ALLOW
+	if sMode == store.MessageModeDirect && tMode == store.MessageModeDirect {
 		if isDirectParentChild(sender, target) {
-			return MessageDecision{Allowed: true, Reason: "branch mode parent/child relationship"}
+			return MessageDecision{Allowed: true, Reason: "direct mode parent/child relationship"}
 		}
-		return MessageDecision{Reason: "branch mode agents without direct parent/child relationship"}
+		return MessageDecision{
+			Code:   MessageDenialCode(ReasonModeDirectNoEdge),
+			Reason: "direct mode agents without direct parent/child relationship",
+		}
 	}
 
-	// All other combinations (including lineage mode, mixed modes) → DENY
+	// Symmetric tree bond: at least one side is tree.
+	if sMode == store.MessageModeTree || tMode == store.MessageModeTree {
+		other := tMode
+		if tMode == store.MessageModeTree {
+			other = sMode
+		}
+		switch other {
+		case store.MessageModeTree, store.MessageModeProject, store.MessageModeHub:
+			if sameTree(sender, target) {
+				return MessageDecision{Allowed: true, Reason: "same creation tree"}
+			}
+			return MessageDecision{
+				Code:   MessageDenialCode(ReasonModeTreeOutside),
+				Reason: "tree mode agents in different creation trees",
+			}
+		case store.MessageModeDirect:
+			if !sameTree(sender, target) {
+				return MessageDecision{
+					Code:   MessageDenialCode(ReasonModeTreeOutside),
+					Reason: "tree mode agents in different creation trees",
+				}
+			}
+			if isDirectParentChild(sender, target) {
+				return MessageDecision{Allowed: true, Reason: "direct/tree mode parent/child relationship"}
+			}
+			return MessageDecision{
+				Code:   MessageDenialCode(ReasonModeDirectNoEdge),
+				Reason: "direct mode agents without direct parent/child relationship",
+			}
+		}
+	}
+
+	// All other combinations (including owner mode, direct↔project/hub, unknown) → DENY
 	return MessageDecision{
+		Code:   MessageDenialCode(ReasonModeIncompatible),
 		Reason: fmt.Sprintf("agent-to-agent messaging denied: sender mode %q, target mode %q", sMode, tMode),
 	}
 }
@@ -627,8 +738,9 @@ func (s *Server) evaluateCrossProject(
 	// Gate (d): Destination project's crossProjectInbound policy.
 	destProject, err := s.store.GetProject(ctx, targetAgent.ProjectID)
 	if err != nil {
-		slog.Warn("EvaluateAgentMessage: failed to fetch destination project",
-			"project_id", targetAgent.ProjectID, "error", err)
+		logAuthzCheckFault(ctx, nil, "message_dest_project",
+			"EvaluateAgentMessage: failed to fetch destination project", err,
+			"project_id", targetAgent.ProjectID)
 		decision.Reason = "failed to fetch destination project"
 		return decision
 	}
@@ -673,14 +785,16 @@ func (s *Server) evaluateCrossProject(
 	if inboundPolicy == store.CrossProjectInboundMembers {
 		memberResult := s.CheckEffectiveMembership(ctx, originUserID, targetAgent.ProjectID)
 		if memberResult.Err != nil {
-			slog.Warn("EvaluateAgentMessage: membership check failed",
-				"user_id", originUserID, "project_id", targetAgent.ProjectID,
-				"error", memberResult.Err)
+			logAuthzCheckFault(ctx, nil, "message_membership",
+				"EvaluateAgentMessage: membership check failed", memberResult.Err,
+				"user_id", originUserID, "project_id", targetAgent.ProjectID)
 			// Infrastructure error → retryable denial, not a membership denial.
 			decision.Reason = "membership check failed: " + memberResult.Err.Error()
 			return decision
 		}
-		if !memberResult.IsMember {
+		// A project-viewer is not a member for this policy: the
+		// role does not let its holder act through the project.
+		if !memberResult.AdmitsBeyondViewer() {
 			decision.Code = MessageDenialCrossProjectNotMember
 			decision.Reason = "origin user is not an active member of the destination project"
 			return decision
@@ -723,8 +837,9 @@ func (s *Server) validateCrossProjectOrigin(ctx context.Context, agentIdent Agen
 
 	originUser, err := s.store.GetUser(ctx, originUserID)
 	if err != nil {
-		slog.Warn("validateCrossProjectOrigin: failed to fetch origin user",
-			"user_id", originUserID, "error", err)
+		logAuthzCheckFault(ctx, nil, "message_origin_user",
+			"validateCrossProjectOrigin: failed to fetch origin user", err,
+			"user_id", originUserID)
 		return "", &MessageDecision{
 			CrossProject: true,
 			Code:         MessageDenialCrossProjectUntrusted,
@@ -834,8 +949,9 @@ func (s *Server) authorizeCrossProjectAgentMessage(
 	// 4. Destination project's inbound policy.
 	targetProject, err := s.store.GetProject(ctx, targetAgent.ProjectID)
 	if err != nil || targetProject == nil {
-		slog.Warn("authorizeCrossProjectAgentMessage: failed to fetch target project",
-			"project_id", targetAgent.ProjectID, "error", err)
+		logAuthzCheckFault(ctx, nil, "message_target_project",
+			"authorizeCrossProjectAgentMessage: failed to fetch target project", err,
+			"project_id", targetAgent.ProjectID)
 		return false, "cross_project_target_project_unavailable"
 	}
 
@@ -951,6 +1067,32 @@ func (s *Server) EvaluateCrossProjectReadAccess(
 	return true, "cross_project_read_authorized"
 }
 
+// treeKey returns the origin owner and owner-created root agent of a's
+// creation tree. ok is false when a has no recorded ancestry (fail closed).
+// Ancestry is immutable and hub-written: [originUser, rootAgent, ..., directParent].
+// When len(Ancestry) == 1, the agent itself is the owner-created root.
+func treeKey(a *store.Agent) (owner, root string, ok bool) {
+	if a == nil || a.ID == "" || len(a.Ancestry) == 0 || a.Ancestry[0] == "" {
+		return "", "", false
+	}
+	owner = a.Ancestry[0]
+	if len(a.Ancestry) == 1 {
+		return owner, a.ID, true
+	}
+	if a.Ancestry[1] == "" {
+		return "", "", false
+	}
+	return owner, a.Ancestry[1], true
+}
+
+// sameTree reports whether two agents share the same origin owner and
+// owner-created root agent in their immutable Ancestry chains.
+func sameTree(a, b *store.Agent) bool {
+	ao, ar, aok := treeKey(a)
+	bo, br, bok := treeKey(b)
+	return aok && bok && ao == bo && ar == br
+}
+
 // isDirectParentChild reports whether two agents have a direct parent/child
 // relationship. The last element of an agent's Ancestry array is its parent
 // (which may be a user or an agent).
@@ -969,7 +1111,7 @@ func isDirectParentChild(a, b *store.Agent) bool {
 // isProjectOwner reports whether the user has the project-owner role (and ONLY
 // the owner role, not admin) in the given project. This is stricter than
 // isProjectOwnerOrAdmin: for messaging piercing (D6), only the owner role
-// confers the ability to message lineage/branch agents.
+// confers the ability to message owner/direct/tree agents.
 func (s *Server) isProjectOwner(ctx context.Context, userID, projectID string) bool {
 	if userID == "" || projectID == "" {
 		return false
@@ -1006,7 +1148,9 @@ func (a *AuthzService) messageAncestorProjectAccess(ctx context.Context, sender 
 	if err != nil {
 		if isProjectAccessLookupFault(err) {
 			if a.logger != nil {
-				a.logger.Warn("message ancestry project access check failed (fail-closed)", "project_id", projectID, "error", err)
+				logAuthzCheckFault(ctx, a.logger, "message_ancestry_project_access",
+					"message ancestry project access check failed (fail-closed)", err,
+					"project_id", projectID)
 			}
 			return false, true
 		}

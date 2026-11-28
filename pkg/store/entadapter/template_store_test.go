@@ -65,6 +65,65 @@ func TestCreateAndGetTemplate(t *testing.T) {
 	assert.Equal(t, "home/.bashrc", got.Files[0].Path)
 }
 
+func TestTemplateSourceCommit_RoundTripAndMetadataPreservation(t *testing.T) {
+	ts := newTestTemplateStore(t)
+	ctx := context.Background()
+
+	const commit1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const commit2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	tmpl := &store.Template{
+		ID:           uuid.New().String(),
+		Name:         "from-gh",
+		Slug:         "from-gh",
+		Harness:      "claude",
+		Scope:        store.TemplateScopeGlobal,
+		ContentHash:  "sha256:h1",
+		SourceURL:    "https://github.com/acme/repo/tree/main/.scion/templates/from-gh",
+		SourceCommit: commit1,
+	}
+	require.NoError(t, ts.CreateTemplate(ctx, tmpl))
+
+	got, err := ts.GetTemplate(ctx, tmpl.ID)
+	require.NoError(t, err)
+	assert.Equal(t, commit1, got.SourceCommit)
+
+	// Metadata update (UpdateTemplate) must not touch source_commit even if the
+	// caller passes a different value.
+	got.Description = "updated description"
+	got.SourceCommit = ""
+	require.NoError(t, ts.UpdateTemplate(ctx, got))
+
+	afterMeta, err := ts.GetTemplate(ctx, tmpl.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "updated description", afterMeta.Description)
+	assert.Equal(t, commit1, afterMeta.SourceCommit)
+
+	// Content update (UpdateTemplateContent) writes source_commit.
+	afterMeta.ContentHash = "sha256:h2"
+	afterMeta.SourceCommit = commit2
+	require.NoError(t, ts.UpdateTemplateContent(ctx, afterMeta, store.TemplateContentPrecondition{
+		ContentHash: "sha256:h1",
+		Layout:      afterMeta.Layout,
+	}))
+
+	afterContent, err := ts.GetTemplate(ctx, tmpl.ID)
+	require.NoError(t, err)
+	assert.Equal(t, commit2, afterContent.SourceCommit)
+
+	// Clearing source_commit via UpdateTemplateContent persists empty string.
+	afterContent.ContentHash = "sha256:h3"
+	afterContent.SourceCommit = ""
+	require.NoError(t, ts.UpdateTemplateContent(ctx, afterContent, store.TemplateContentPrecondition{
+		ContentHash: "sha256:h2",
+		Layout:      afterContent.Layout,
+	}))
+
+	afterClear, err := ts.GetTemplate(ctx, tmpl.ID)
+	require.NoError(t, err)
+	assert.Empty(t, afterClear.SourceCommit)
+}
+
 func TestGetTemplateNotFound(t *testing.T) {
 	ts := newTestTemplateStore(t)
 	_, err := ts.GetTemplate(context.Background(), uuid.New().String())
@@ -185,7 +244,39 @@ func TestUpdateTemplate(t *testing.T) {
 	got, err := ts.GetTemplate(ctx, tmpl.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "new", got.Name)
-	assert.Equal(t, store.TemplateStatusArchived, got.Status)
+	// Status is written by the commit path (UpdateTemplateContent), not by
+	// the metadata update (ptone/scion#4967).
+	assert.Equal(t, store.TemplateStatusActive, got.Status)
+}
+
+// TestTemplateMetadataUpdate_KeepsSourceURLAndStatus: a metadata write from
+// a stale read does not revert a concurrent commit's source URL or status
+// (ptone/scion#4967).
+func TestTemplateMetadataUpdate_KeepsSourceURLAndStatus(t *testing.T) {
+	ts := newTestTemplateStore(t)
+	ctx := context.Background()
+
+	tmpl := &store.Template{
+		ID: uuid.New().String(), Name: "src", Slug: "src", Harness: "claude", Scope: "global",
+		Status: store.TemplateStatusPending, SourceURL: "https://example.com/source/v1",
+	}
+	require.NoError(t, ts.CreateTemplate(ctx, tmpl))
+	stale := *tmpl
+
+	content := *tmpl
+	content.SourceURL = "https://example.com/source/v2"
+	content.Status = store.TemplateStatusActive
+	content.ContentHash = "sha256:h1"
+	require.NoError(t, ts.UpdateTemplateContent(ctx, &content, store.TemplateContentPrecondition{}))
+
+	stale.Name = "renamed"
+	require.NoError(t, ts.UpdateTemplate(ctx, &stale))
+
+	got, err := ts.GetTemplate(ctx, tmpl.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "renamed", got.Name)
+	assert.Equal(t, "https://example.com/source/v2", got.SourceURL, "metadata write must not revert the commit's source URL")
+	assert.Equal(t, store.TemplateStatusActive, got.Status, "metadata write must not revert the commit's status")
 }
 
 // TestTemplateAgentConfigRoundTrip covers the derived agent_config column

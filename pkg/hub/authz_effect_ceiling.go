@@ -78,7 +78,11 @@ var selfOperationPermissionIDs = []string{
 
 // nonSelfOperationPermissionIDs lists agent-scoped permissions without a UAT
 // selector that are deliberately not self operations. A bounded ceiling
-// allows them only by listing them.
+// allows them only by listing them. A hop recorded from a user access token
+// is the one exception: uatHopEffectCeiling adds secret.use to it, under its
+// own rule (uatIntrinsicPermissionIDs), for any target. secret.use stays out
+// of the self-operation set, which applies to every bounded ceiling and only
+// to the bearer itself.
 var nonSelfOperationPermissionIDs = []string{
 	"project.secret_read",
 	"secret.use",
@@ -86,6 +90,76 @@ var nonSelfOperationPermissionIDs = []string{
 }
 
 var selfOperationSet = toPermissionSet(selfOperationPermissionIDs)
+
+// uatIntrinsicPermissionIDs are the agent-only permissions that a token's
+// permission list cannot express and does not narrow. A session-created
+// agent of the same role has their effect; each is still bound by a
+// per-item relationship or ownership rule outside the ceiling.
+// project.secret_read and agent.identity_token are deliberately not here.
+var uatIntrinsicPermissionIDs = []string{
+	"secret.deliver", "env_var.deliver", "skill_injection.deliver", "secret.use",
+}
+
+var uatIntrinsicPermissionSet = toPermissionSet(uatIntrinsicPermissionIDs)
+
+// uatRecordedHop reports whether a recorded edge's bounded ceiling was copied
+// from a user access token of the edge's own delegator — either directly
+// (SourceCredentialKind == "uat") or through a consistent UAT-initiated
+// scheduler/trigger hop (SourceCredentialKind == "scheduler",
+// InitiatorCredentialKind == "uat", carrying a revision reference and with
+// InitiatorPrincipal == SourcePrincipal == the edge's user delegator;
+// headless-identity-note.md §2.2). delegatorType and delegatorID are the
+// edge's delegator (for a credential not yet recorded on an edge, the
+// requester, which is the source principal). Every writer records a token edge
+// with that user as its delegator; an edge whose delegator or initiator is
+// anyone else is inconsistent and gets no intrinsic permission.
+func uatRecordedHop(delegatorType, delegatorID string, prov store.AuthorityProvenance, c store.EffectCeiling) bool {
+	if c.Kind != store.EffectCeilingBounded ||
+		!knownProvenanceVersion(prov.ProvenanceVersion) ||
+		prov.SourcePrincipalKind != store.DelegationPrincipalUser ||
+		prov.SourcePrincipalID == "" ||
+		delegatorType != store.DelegationPrincipalUser ||
+		delegatorID != prov.SourcePrincipalID {
+		return false
+	}
+	if prov.SourceCredentialKind == store.SourceCredentialUAT {
+		return true
+	}
+	return prov.SourceCredentialKind == store.SourceCredentialScheduler &&
+		prov.SourceEventID != "" &&
+		prov.SourceAuthorizationRevision >= 1 &&
+		prov.InitiatorCredentialKind == store.InitiatorCredentialKindUAT &&
+		prov.InitiatorPrincipalKind == store.DelegationPrincipalUser &&
+		prov.InitiatorPrincipalID == prov.SourcePrincipalID
+}
+
+// uatHopEffectCeiling is the ceiling a recorded hop applies: the stored ceiling,
+// plus uatIntrinsicPermissionIDs when the hop is uatRecordedHop. It never
+// changes a stored row: the result is a copy, and the stored ceiling's Version
+// is kept, so a version FrozenPermissionCeiling.Allows does not interpret
+// still denies every permission. Every reader of a hop's ceiling goes through
+// it (TestUATIntrinsic_CeilingReadersUseHopCeiling pins the sites).
+func uatHopEffectCeiling(delegatorType, delegatorID string, prov store.AuthorityProvenance, c store.EffectCeiling) store.EffectCeiling {
+	if !uatRecordedHop(delegatorType, delegatorID, prov, c) {
+		return c
+	}
+	ids := make([]string, 0, len(c.PermissionIDs)+len(uatIntrinsicPermissionIDs))
+	ids = append(ids, c.PermissionIDs...)
+	ids = append(ids, uatIntrinsicPermissionIDs...)
+	out := c
+	out.PermissionIDs = sortedUniqueIDs(ids)
+	return out
+}
+
+// uatIntrinsicDecides reports whether the intrinsic rule alone admits
+// permissionID on a hop: its stored ceiling denies it and
+// uatHopEffectCeiling allows it. Explain steps and the
+// scion.hub.authz.uat_intrinsic counter use it.
+func uatIntrinsicDecides(delegatorType, delegatorID string, prov store.AuthorityProvenance, c store.EffectCeiling, permissionID string) bool {
+	return uatIntrinsicPermissionSet[permissionID] &&
+		!EffectCeilingAllows(c, permissionID, false) &&
+		EffectCeilingAllows(uatHopEffectCeiling(delegatorType, delegatorID, prov, c), permissionID, false)
+}
 
 // recordedProvenanceRequiredIDs are the permissions whose effect is issuing,
 // using or delivering sensitive material. An unrecorded hop never allows
@@ -103,8 +177,9 @@ var recordedProvenanceRequiredIDs = []string{
 
 var recordedProvenanceRequired = toPermissionSet(recordedProvenanceRequiredIDs)
 
-// legacyChainExcludedPermissions are the permissions covered by the
-// ceilingOptionalRoleScopes (the artifact permissions). A chain with no
+// legacyChainExcludedPermissions are the permissions covered by
+// ceilingOptionalRoleScopes (every additive scope added to existing role
+// bundles, starting with the artifact permissions). A chain with no
 // recorded bound (an unrecorded ceiling or a migration-sentinel edge) never
 // held them, so it is not issued those scopes and is denied these
 // permissions at use. Principal chains are unaffected: their authority is
@@ -305,15 +380,20 @@ func ceilingAllowsScope(c store.EffectCeiling, scope AgentTokenScope) bool {
 }
 
 // ceilingOptionalRoleScopes are role scopes that do not decide whether a
-// role fits a ceiling. A child whose ceiling does not allow one still gets
-// the role; the mint filter (ceilingAllowsScope at issue time) leaves the
-// scope out of its tokens. The artifact scopes joined the agent roles after
-// UAT selector sets were in use, so making them optional keeps every token
-// that fit a role before still fitting it, while a child only uses the
-// artifact service when its source could.
+// role fits a ceiling (roleFitsCeiling) or may be delegated
+// (canAgentDelegateToAgent). Every scope added to an existing agent role
+// bundle (ScopesForRole) must be listed here (enforced by
+// TestScopesForRole_NonOptionalScopesAreFrozen, reviewed in
+// TestCeilingOptionalRoleScopesAreReviewed): a child whose ceiling does not
+// allow one still gets the role, and the mint filter (ceilingAllowsScope at
+// issue time) leaves the scope out of its tokens with droppedScopesWarning
+// until a top-down 'scion reset-auth --reissue-scopes'. This prevents a deploy
+// that adds a role scope from breaking delegation for pre-deploy agent JWTs,
+// frozen bounded agent chains, or existing UAT selector sets (ptone/scion#8324).
 var ceilingOptionalRoleScopes = map[AgentTokenScope]bool{
 	ScopeProjectArtifactRead:  true,
 	ScopeProjectArtifactWrite: true,
+	ScopeProjectSkillWrite:    true,
 }
 
 // roleFitsCeiling reports whether every scope of role, other than the
@@ -328,6 +408,62 @@ func roleFitsCeiling(c store.EffectCeiling, role AgentRole) bool {
 		}
 	}
 	return true
+}
+
+// noUsableRoleMessage is the denial message for a defaulted role that fits
+// no role above none under c. For a bounded ceiling it names the UAT
+// selectors the readonly role, the smallest role above none, still needs:
+// for each non-optional readonly scope, every covered permission c does not
+// allow, as its registry UATScope. The names come from the static registry,
+// so the message reveals nothing about any principal. It falls back to
+// reasonNoUsableRole when no selector can be named.
+func noUsableRoleMessage(c store.EffectCeiling) string {
+	missing := missingRoleSelectors(c, AgentRoleReadOnly)
+	if len(missing) == 0 {
+		return reasonNoUsableRole
+	}
+	return "the token's scopes fit no usable agent role; the readonly role also needs the selectors " +
+		strings.Join(missing, ", ") + "; add them, request role=none explicitly, or create from a session"
+}
+
+// missingRoleSelectors returns, sorted, the UAT selectors whose permissions
+// a bounded ceiling c lacks for role's non-optional scopes, using the same
+// per-permission rule as ceilingAllowsScope (a self operation never
+// blocks). It returns nil for any other ceiling kind, and nil when a
+// selector cannot be named (a covered permission without a UAT selector,
+// or a required scope with no registry coverage), so the caller never
+// presents an incomplete list as the full set. c must be a hop ceiling:
+// noUsableRoleMessage's only caller passes uatHopEffectCeiling inline,
+// which TestUATIntrinsic_CeilingReadersUseHopCeiling enforces.
+func missingRoleSelectors(c store.EffectCeiling, role AgentRole) []string {
+	if c.Kind != store.EffectCeilingBounded {
+		return nil
+	}
+	frozen, ok := c.Frozen()
+	if !ok {
+		return nil
+	}
+	var selectors []string
+	for _, scope := range ScopesForRole(role) {
+		if ceilingOptionalRoleScopes[scope] {
+			continue
+		}
+		coverage := agentScopeCoverage([]AgentTokenScope{scope})
+		if len(coverage) == 0 {
+			return nil
+		}
+		for _, permID := range coverage {
+			if frozen.Allows(permID) || selfOperationSet[permID] {
+				continue
+			}
+			p, ok := registryPermission(permID)
+			if !ok || p.UATScope == "" {
+				return nil
+			}
+			selectors = append(selectors, p.UATScope)
+		}
+	}
+	return sortedUniqueIDs(selectors)
 }
 
 // childRoleWithinCeiling decides the child's stored role under the source's
@@ -441,7 +577,8 @@ func (a *AuthzService) devLocalHopUsable(ctx context.Context, edge *store.Delega
 // chainEffectCeiling walks the agent's active project-scoped edges upward
 // (depth ≤ maxDelegationDepth) and folds every hop's frozen ceiling:
 //   - bounded hops intersect over the registry: the result holds each
-//     registry permission that every bounded hop's own Allows admits;
+//     registry permission that every bounded hop's own Allows admits; a
+//     hop recorded from a user access token contributes uatHopEffectCeiling;
 //   - principal is the identity element;
 //   - an unrecorded hop adds no narrowing and is counted in UnrecordedHops;
 //   - a hop whose ProvenanceVersion fails knownProvenanceVersion is counted
@@ -526,7 +663,9 @@ walk:
 
 		switch edge.Kind {
 		case store.EffectCeilingBounded:
-			frozen, _ := edge.Frozen()
+			// The intrinsic additions of a token hop enter before the fold,
+			// so a narrower hop anywhere on the chain still bounds them.
+			frozen, _ := uatHopEffectCeiling(edge.DelegatorType, edge.DelegatorID, edge.AuthorityProvenance, edge.EffectCeiling).Frozen()
 			bounded = append(bounded, frozen)
 		case store.EffectCeilingPrincipal, store.EffectCeilingUnrecorded:
 		default:
@@ -740,7 +879,7 @@ func assignmentAllowsGCPScope(sc ScopeCeilings, scope AgentTokenScope) bool {
 	if !knownProvenanceVersion(row.ProvenanceVersion) || row.Kind == store.EffectCeilingUnrecorded {
 		return false
 	}
-	if !EffectCeilingAllows(row.EffectCeiling, gcpServiceAccountAssignPermission, false) {
+	if !EffectCeilingAllows(uatHopEffectCeiling(row.SourcePrincipalKind, row.SourcePrincipalID, row.AuthorityProvenance, row.EffectCeiling), gcpServiceAccountAssignPermission, false) {
 		return false
 	}
 	if assignmentHasDevLocalProvenance(row) && !sc.DevLocalUsable {
@@ -1037,7 +1176,7 @@ func (a *AuthzService) agentRowEffectCeiling(ctx context.Context, parent *store.
 		deliver       []string
 	)
 	if len(active) == 1 {
-		parentCeiling = active[0].EffectCeiling
+		parentCeiling = uatHopEffectCeiling(active[0].DelegatorType, active[0].DelegatorID, active[0].AuthorityProvenance, active[0].EffectCeiling)
 		deliver, err = a.parentDeliverEligibility(ctx, parent)
 		if err != nil {
 			return store.EffectCeiling{}, err

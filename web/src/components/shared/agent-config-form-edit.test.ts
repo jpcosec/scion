@@ -369,11 +369,13 @@ describe('environment in edit mode', () => {
     expect(el.missingRequiredEnv()).toEqual(['NEEDED']);
   });
 
-  it('says that saving replaces the stored environment', async () => {
+  it('says that only changed or removed variables are sent and hidden values are kept', async () => {
     const el = await mount('stopped');
-    expect(
-      field(el, 'config.env').querySelector('[data-testid="env-replace-note"]')!.textContent
-    ).toContain('replaces the agent');
+    const note = field(el, 'config.env').querySelector(
+      '[data-testid="env-merge-note"]'
+    )!.textContent!;
+    expect(note).toContain('Only added, changed, or removed variables are sent');
+    expect(note).toContain('kept');
   });
 
   it('an untouched env sends nothing', async () => {
@@ -381,7 +383,7 @@ describe('environment in edit mode', () => {
     expect(el.collectConfigPatch()).toEqual({});
   });
 
-  it('a row edit sends the whole env, without TZ or untouched auto-expose keys', async () => {
+  it('a row edit sends only changed and added keys, without unchanged rows, TZ, or untouched auto-expose keys', async () => {
     const el = await mount('stopped');
     const editor = field(el, 'config.env').querySelector('scion-env-editor')!;
     editor.dispatchEvent(
@@ -397,11 +399,75 @@ describe('environment in edit mode', () => {
       })
     );
     await el.updateComplete;
-    expect(el.collectConfigPatch()).toEqual({ env: { FOO: 'bar', NEEDED: 'x', NEW: '1' } });
+    expect(el.collectConfigPatch()).toEqual({ env: { NEEDED: 'x', NEW: '1' } });
     expect(el.missingRequiredEnv()).toEqual([]);
   });
 
-  it('the auto-expose control shows an explicit value; using it sends the keys with the stored rows', async () => {
+  it('deleting a stored row sends null for the deleted key, and deleting all rows sends null for every stored key', async () => {
+    const el = await mount('stopped');
+    const editor = field(el, 'config.env').querySelector('scion-env-editor')!;
+    editor.dispatchEvent(
+      new CustomEvent('env-change', {
+        detail: { entries: [{ key: 'NEEDED', value: '' }] },
+      })
+    );
+    await el.updateComplete;
+    expect(el.collectConfigPatch()).toEqual({ env: { FOO: null } });
+
+    editor.dispatchEvent(new CustomEvent('env-change', { detail: { entries: [] } }));
+    await el.updateComplete;
+    expect(el.collectConfigPatch()).toEqual({ env: { FOO: null, NEEDED: null } });
+  });
+
+  it('renaming a stored row sends the new key and null for the old key', async () => {
+    const el = await mount('stopped');
+    const editor = field(el, 'config.env').querySelector('scion-env-editor')!;
+    editor.dispatchEvent(
+      new CustomEvent('env-change', {
+        detail: {
+          entries: [
+            { key: 'FOO_RENAMED', value: 'bar' },
+            { key: 'NEEDED', value: '' },
+          ],
+        },
+      })
+    );
+    await el.updateComplete;
+    expect(el.collectConfigPatch()).toEqual({ env: { FOO_RENAMED: 'bar', FOO: null } });
+  });
+
+  it('emptying a stored row sends "" rather than null, and a no-op edit sends no env', async () => {
+    const el = await mount('stopped');
+    const editor = field(el, 'config.env').querySelector('scion-env-editor')!;
+    editor.dispatchEvent(
+      new CustomEvent('env-change', {
+        detail: {
+          entries: [
+            { key: 'FOO', value: '' },
+            { key: 'NEEDED', value: '' },
+          ],
+        },
+      })
+    );
+    await el.updateComplete;
+    expect(el.collectConfigPatch()).toEqual({ env: { FOO: '' } });
+
+    editor.dispatchEvent(
+      new CustomEvent('env-change', {
+        detail: {
+          entries: [
+            { key: 'FOO', value: 'bar' },
+            { key: 'NEEDED', value: '' },
+            { key: 'TZ', value: 'Asia/Tokyo' },
+          ],
+        },
+      })
+    );
+    await el.updateComplete;
+    expect(el.collectConfigPatch()).toEqual({});
+  });
+
+  it('the auto-expose control shows an explicit value; using it sends only the auto-expose keys', async () => {
     const el = await mount('stopped', {
       editValues: { ...EDIT_VALUES, explicitEnv: { SCION_AUTO_EXPOSE_PORTS: 'true' } },
     });
@@ -416,8 +482,6 @@ describe('environment in edit mode', () => {
     await el.updateComplete;
     expect(el.collectConfigPatch()).toEqual({
       env: {
-        FOO: 'bar',
-        NEEDED: '',
         SCION_AUTO_EXPOSE_PORTS: 'true',
         SCION_AUTO_EXPOSE_MODE: 'denylist',
         SCION_AUTO_EXPOSE_PORTS_LIST: '22,8080',
@@ -528,8 +592,6 @@ describe('auto-expose source and inheritance in edit mode', () => {
     await el.updateComplete;
     expect(el.collectConfigPatch()).toEqual({
       env: {
-        FOO: 'bar',
-        NEEDED: '',
         SCION_AUTO_EXPOSE_PORTS: 'true',
         SCION_AUTO_EXPOSE_MODE: 'denylist',
         SCION_AUTO_EXPOSE_PORTS_LIST: '22',
@@ -728,30 +790,74 @@ describe('Resources: removing a stored value', () => {
   const note = (el: ScionAgentConfigForm) =>
     field(el, 'config.resources').querySelector('[data-testid="clear-note"]');
   const stored = { resources: { requests: { cpu: '1', memory: '2Gi' }, limits: { cpu: '4' } } };
+  // The agent's broker cannot apply a removed sub-field at a start.
+  const base = hubEditability('stopped');
+  const unsupported: AgentEditability = {
+    ...base,
+    fields: {
+      ...base.fields,
+      'config.resources': { ...base.fields['config.resources'], subfieldClearUnsupported: true },
+    },
+  };
 
   it('emptying one stored value says the removal waits for a reincarnation', async () => {
-    const el = await mount('stopped', { values: stored });
+    const el = await mount('stopped', { values: stored }, unsupported);
     expect(note(el)).toBeNull();
     await setSub(el, 'limits.cpu', '');
-    expect(note(el)!.textContent).toContain('next reincarnation');
+    expect(note(el)!.textContent).toContain(
+      'Clearing a resource limit takes effect at the next reincarnation'
+    );
     expect(el.collectConfigPatch()).toEqual({
       resources: { requests: { cpu: '1', memory: '2Gi' } },
     });
   });
 
   it('emptying every stored value sends null and says the same', async () => {
-    const el = await mount('stopped', { values: stored });
+    const el = await mount('stopped', { values: stored }, unsupported);
     for (const name of ['requests.cpu', 'requests.memory', 'limits.cpu'])
       await setSub(el, name, '');
     expect(el.collectConfigPatch()).toEqual({ resources: null });
     expect(note(el)!.textContent).toContain('next reincarnation');
   });
 
-  it('changing or adding a value shows no note', async () => {
+  it('a held removal says the whole resources edit waits for a reincarnation', async () => {
     const el = await mount('stopped', { values: stored });
+    await setSub(el, 'limits.cpu', '');
+    // The agent starts running: the drafted edit is now a held edit.
+    el.editability = hubEditability('running', {
+      'config.resources': { tier: 'T1', disposition: 'held', subfieldClearUnsupported: true },
+    });
+    await el.updateComplete;
+    expect(field(el, 'config.resources').dataset.disposition).toBe('held');
+    expect(note(el)!.textContent).toContain('holds the whole resources edit until a reincarnation');
+    expect(note(el)!.textContent).not.toContain('next start');
+  });
+
+  it('a held removal shows no note when the broker applies it at the next start', async () => {
+    const el = await mount('stopped', { values: stored });
+    await setSub(el, 'limits.cpu', '');
+    el.editability = hubEditability('running', {
+      'config.resources': { tier: 'T1', disposition: 'held' },
+    });
+    await el.updateComplete;
+    expect(field(el, 'config.resources').dataset.disposition).toBe('held');
+    expect(note(el)).toBeNull();
+  });
+
+  it('changing or adding a value shows no note', async () => {
+    const el = await mount('stopped', { values: stored }, unsupported);
     await setSub(el, 'limits.cpu', '8');
     await setSub(el, 'disk', '20Gi');
     expect(note(el)).toBeNull();
+  });
+
+  it('shows no note when the broker applies the removal at the next start', async () => {
+    const el = await mount('stopped', { values: stored });
+    await setSub(el, 'limits.cpu', '');
+    expect(note(el)).toBeNull();
+    expect(el.collectConfigPatch()).toEqual({
+      resources: { requests: { cpu: '1', memory: '2Gi' } },
+    });
   });
 });
 

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
 
@@ -38,11 +40,14 @@ var (
 	convProject string
 	convJSON    bool
 	convLimit   int
+	convAll     bool
 
 	convMsgLimit  int
+	convMsgAll    bool
 	convMsgBefore string
 	convMsgAfter  string
 	convMsgJSON   bool
+	convMsgFull   bool
 
 	convCreateJSON bool
 
@@ -53,7 +58,10 @@ var (
 	convParticipantsJSON bool
 
 	convCatchUpSince string
+	convCatchUpLimit int
+	convCatchUpAll   bool
 	convCatchUpJSON  bool
+	convCatchUpFull  bool
 )
 
 // conversationCmd is the top-level command for conversation management.
@@ -77,9 +85,11 @@ Commands:
   scion conversation group ...                  Manage project thread groups
 
 Conversation references:
-  conv:<uuid>     Direct conversation ID
+  conv:<uuid>     Direct conversation ID (full 36-character UUID)
+  <uuid>          Bare 36-character conversation ID
   @<agent-name>   Agent DM conversation
   #<thread-name>  Named thread conversation`,
+	Args: cobra.NoArgs,
 	RunE: runConversationList,
 }
 
@@ -93,7 +103,9 @@ Examples:
   scion conversation list
   scion conversation list --kind group
   scion conversation list --surface discord --json
-  scion conversation list --limit 10`,
+  scion conversation list --limit 10
+  scion conversation list --all`,
+	Args: cobra.NoArgs,
 	RunE: runConversationList,
 }
 
@@ -101,15 +113,19 @@ Examples:
 var conversationMessagesCmd = &cobra.Command{
 	Use:   "messages <conversation-ref>",
 	Short: "View messages in a conversation",
-	Long: `View messages in a conversation.
+	Long: `View messages in a conversation, in chronological order.
+
+Pass --full to print complete untruncated message bodies and message IDs.
 
 Conversation references:
-  conv:<uuid>     Direct conversation ID
+  conv:<uuid>     Direct conversation ID (full 36-character UUID)
+  <uuid>          Bare 36-character conversation ID
   @<agent-name>   Agent DM conversation
   #<thread-name>  Named thread conversation
 
 Examples:
   scion conversation messages conv:a1b2c3d4-...
+  scion conversation messages a1b2c3d4-... --full
   scion conversation messages @my-agent --limit 50
   scion conversation messages #design-thread --json`,
 	Args: cobra.ExactArgs(1),
@@ -121,6 +137,10 @@ var conversationCreateCmd = &cobra.Command{
 	Use:   "create <name>",
 	Short: "Create a new group conversation",
 	Long: `Create a new group conversation.
+
+A name is 1 to 100 characters after trimming, must start with an ASCII
+letter or digit (a-z, A-Z, 0-9), and may contain only ASCII letters,
+digits, spaces, underscores (_), and hyphens (-).
 
 Examples:
   scion conversation create "Design Discussion"
@@ -207,13 +227,19 @@ Examples:
 
 // conversationJoinCmd adds a participant to a conversation.
 var conversationJoinCmd = &cobra.Command{
-	Use:   "join <conversation-ref> <principal-kind> <principal-id>",
+	Use:   "join <conversation-ref> <principal-kind> <principal>",
 	Short: "Add a participant to a conversation",
 	Long: `Add a participant to a conversation.
 
+The principal argument accepts a user ID, email, or handle (display name,
+hyphenated display-name slug, or email local part) for kind "user", and an
+agent ID, slug, or name for kind "agent".
+
 Examples:
+  scion conversation join conv:a1b2c3d4-... agent my-agent
   scion conversation join conv:a1b2c3d4-... agent 0b56e8d0-...
-  scion conversation join #design-thread user a1b2c3d4-...`,
+  scion conversation join #design-thread user alice@example.com
+  scion conversation join #design-thread user alice-smith`,
 	Args: cobra.ExactArgs(3),
 	RunE: runConversationJoin,
 }
@@ -235,10 +261,13 @@ Examples:
 var conversationCatchUpCmd = &cobra.Command{
 	Use:   "catch-up <conversation-ref>",
 	Short: "Show recent messages in a conversation",
-	Long: `Show recent messages in a conversation. Defaults to the last hour.
+	Long: `Show recent messages in a conversation, in chronological order. Defaults to the last hour.
+
+Pass --full to print complete untruncated message bodies and message IDs.
 
 Examples:
   scion conversation catch-up conv:a1b2c3d4-...
+  scion conversation catch-up a1b2c3d4-... --full
   scion conversation catch-up @my-agent --since 30m
   scion conversation catch-up #design-thread --since 2h --json`,
 	Args: cobra.ExactArgs(1),
@@ -265,13 +294,16 @@ func init() {
 		cmd.Flags().StringVar(&convProject, "project", "", "Filter by project ID")
 		cmd.Flags().BoolVar(&convJSON, "json", false, "Output in JSON format")
 		cmd.Flags().IntVar(&convLimit, "limit", 50, "Maximum number of conversations to show")
+		cmd.Flags().BoolVar(&convAll, "all", false, "Return all conversations without a limit")
 	}
 
 	// Messages flags
 	conversationMessagesCmd.Flags().IntVar(&convMsgLimit, "limit", 25, "Maximum number of messages to show")
+	conversationMessagesCmd.Flags().BoolVar(&convMsgAll, "all", false, "Return all messages without a limit")
 	conversationMessagesCmd.Flags().StringVar(&convMsgBefore, "before", "", "Show messages before this time (RFC3339)")
 	conversationMessagesCmd.Flags().StringVar(&convMsgAfter, "after", "", "Show messages after this time (RFC3339)")
 	conversationMessagesCmd.Flags().BoolVar(&convMsgJSON, "json", false, "Output in JSON format")
+	conversationMessagesCmd.Flags().BoolVar(&convMsgFull, "full", false, "Show full untruncated message text and message IDs")
 
 	// Create flags
 	conversationCreateCmd.Flags().StringVar(&convProject, "project", "", "Project ID (defaults to current project)")
@@ -287,10 +319,17 @@ func init() {
 
 	// Catch-up flags
 	conversationCatchUpCmd.Flags().StringVar(&convCatchUpSince, "since", "1h", "Show messages from this duration ago (e.g. 30m, 2h)")
+	conversationCatchUpCmd.Flags().IntVar(&convCatchUpLimit, "limit", 50, "Maximum number of messages to show")
+	conversationCatchUpCmd.Flags().BoolVar(&convCatchUpAll, "all", false, "Return all messages without a limit")
 	conversationCatchUpCmd.Flags().BoolVar(&convCatchUpJSON, "json", false, "Output in JSON format")
+	conversationCatchUpCmd.Flags().BoolVar(&convCatchUpFull, "full", false, "Show full untruncated message text and message IDs")
 }
 
 func runConversationList(cmd *cobra.Command, args []string) error {
+	if err := validateListLimitFlags(cmd, convLimit, convAll, "limit", "all"); err != nil {
+		return err
+	}
+
 	if convJSON {
 		outputFormat = "json"
 	}
@@ -300,13 +339,18 @@ func runConversationList(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	ctx, cancel := listRequestContext(cmdContext(cmd), convAll)
 	defer cancel()
+
+	limit := convLimit
+	if convAll {
+		limit = 0
+	}
 
 	opts := &hubclient.ListConversationsOptions{
 		Kind:    convKind,
 		Surface: convSurface,
-		Limit:   convLimit,
+		Limit:   limit,
 	}
 
 	// Review round 1 finding #2 / design §3.2 addendum: project_id keeps
@@ -331,7 +375,11 @@ func runConversationList(cmd *cobra.Command, args []string) error {
 	}
 
 	if isJSONOutput() {
-		return outputJSON(result)
+		if err := outputJSON(result); err != nil {
+			return err
+		}
+		printListTruncationNotice(os.Stderr, len(result.Conversations), result.Total, result.Truncated, "conversations", "limit", "all")
+		return nil
 	}
 
 	if len(result.Conversations) == 0 {
@@ -341,21 +389,30 @@ func runConversationList(cmd *cobra.Command, args []string) error {
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "ID\tKIND\tSURFACE\tNAME\tDEFAULT AGENT\tLAST ACTIVITY")
+	// IDs are printed in full so a listed ID can be passed back as
+	// conv:<id> (ptone/scion#7131).
 	for _, conv := range result.Conversations {
-		shortID := truncateRunes(conv.ID, 12, false)
 		name := truncateRunes(conversationListName(conv), 20, true)
 		defaultAgent := ""
 		if conv.DefaultAgentID != nil {
-			defaultAgent = truncateRunes(*conv.DefaultAgentID, 12, false)
+			defaultAgent = *conv.DefaultAgentID
 		}
 		lastActivity := clitime.Ago(conv.LastActivityAt)
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			shortID, conv.Kind, conv.Surface, name, defaultAgent, lastActivity)
+			conv.ID, conv.Kind, conv.Surface, name, defaultAgent, lastActivity)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	printListTruncationNotice(os.Stderr, len(result.Conversations), result.Total, result.Truncated, "conversations", "limit", "all")
+	return nil
 }
 
 func runConversationMessages(cmd *cobra.Command, args []string) error {
+	if err := validateListLimitFlags(cmd, convMsgLimit, convMsgAll, "limit", "all"); err != nil {
+		return err
+	}
+
 	if convMsgJSON {
 		outputFormat = "json"
 	}
@@ -365,7 +422,7 @@ func runConversationMessages(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	ctx, cancel := listRequestContext(cmdContext(cmd), convMsgAll)
 	defer cancel()
 
 	conversationID, err := resolveConversationRef(ctx, client, args[0])
@@ -373,31 +430,49 @@ func runConversationMessages(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	opts := &hubclient.ConversationMessagesOptions{
-		Limit:  convMsgLimit,
-		Before: convMsgBefore,
-		After:  convMsgAfter,
-	}
-
-	result, err := client.Conversations().ListMessages(ctx, conversationID, opts)
+	pageRes, err := fetchListPages(ctx, convMsgLimit, convMsgAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]store.Message, string, int, error) {
+		opts := &hubclient.ConversationMessagesOptions{
+			Limit:  pageLimit,
+			Cursor: cursor,
+			Before: convMsgBefore,
+			After:  convMsgAfter,
+		}
+		res, err := client.Conversations().ListMessages(ctx, conversationID, opts)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		return res.Items, res.NextCursor, res.TotalCount, nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed to list messages: %w", err)
 	}
 
 	if isJSONOutput() {
-		return outputJSON(result)
+		if err := outputJSON(messageListJSONOutput(pageRes)); err != nil {
+			return err
+		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+		return nil
 	}
 
-	if len(result.Items) == 0 {
+	if len(pageRes.Items) == 0 {
 		fmt.Println("No messages found.")
 		return nil
 	}
 
+	items := chronologicalMessages(pageRes.Items)
 	label := newUserLabeler(ctx, client)
+	if convMsgFull {
+		if err := writeConversationMessagesFull(os.Stdout, items, label); err != nil {
+			return err
+		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+		return nil
+	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "TIME\tFROM\tMESSAGE")
-	for i := range result.Items {
-		msg := &result.Items[i]
+	for i := range items {
+		msg := &items[i]
 		timeStr := clitime.Format(msg.CreatedAt, clitime.Clock)
 		from := truncateRunes(msg.Sender, 20, true)
 		body := truncateRunes(msg.Msg, 60, true)
@@ -406,7 +481,11 @@ func runConversationMessages(cmd *cobra.Command, args []string) error {
 			_, _ = fmt.Fprintf(tw, "\t\t%s\n", authorizedBy)
 		}
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+	return nil
 }
 
 func runConversationCreate(cmd *cobra.Command, args []string) error {
@@ -488,9 +567,9 @@ func runConversationCreate(cmd *cobra.Command, args []string) error {
 		// (pkg/hub/handlers_conversations.go): the conversation exists and
 		// is visible on the web, but until a participant row exists the
 		// creator can't read it back via `scion conversation
-		// show/messages/participants` or see it in `scion conversation list`.
+		// get/messages/participants` or see it in `scion conversation list`.
 		fmt.Fprintf(os.Stderr, "warning: created conversation %s but could not add you as a participant; "+
-			"it won't appear in `scion conversation list` or be readable via `scion conversation show` yet\n", conv.ID)
+			"it won't appear in `scion conversation list` or be readable via `scion conversation get` yet\n", conv.ID)
 	}
 
 	fmt.Printf("Conversation created: %s\n", conv.ID)
@@ -582,8 +661,7 @@ func writeConversationGetParticipants(w io.Writer, participants []hubclient.Conv
 	_, _ = fmt.Fprintln(tw, "  KIND\tID\tROLE\tMSG MODE")
 	restricted := false
 	for _, p := range participants {
-		shortID := truncateRunes(p.PrincipalID, 12, false)
-		_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", p.PrincipalKind, shortID, p.Role, participantModeCell(p))
+		_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", p.PrincipalKind, p.PrincipalID, p.Role, participantModeCell(p))
 		switch p.MessageMode {
 		case "", "project", "hub":
 		default:
@@ -777,11 +855,16 @@ func runConversationJoin(cmd *cobra.Command, args []string) error {
 		PrincipalID:   args[2],
 	}
 
-	if _, err := client.Conversations().AddParticipant(ctx, conversationID, req); err != nil {
+	participant, err := client.Conversations().AddParticipant(ctx, conversationID, req)
+	if err != nil {
 		return fmt.Errorf("failed to add participant: %w", err)
 	}
 
-	fmt.Printf("Added %s %s to conversation %s\n", req.PrincipalKind, req.PrincipalID, conversationID)
+	if participant != nil && participant.PrincipalID != "" && participant.PrincipalID != req.PrincipalID {
+		fmt.Printf("Added %s %s (%s) to conversation %s\n", req.PrincipalKind, req.PrincipalID, participant.PrincipalID, conversationID)
+	} else {
+		fmt.Printf("Added %s %s to conversation %s\n", req.PrincipalKind, req.PrincipalID, conversationID)
+	}
 	return nil
 }
 
@@ -808,6 +891,10 @@ func runConversationLeave(cmd *cobra.Command, args []string) error {
 }
 
 func runConversationCatchUp(cmd *cobra.Command, args []string) error {
+	if err := validateListLimitFlags(cmd, convCatchUpLimit, convCatchUpAll, "limit", "all"); err != nil {
+		return err
+	}
+
 	if convCatchUpJSON {
 		outputFormat = "json"
 	}
@@ -817,7 +904,7 @@ func runConversationCatchUp(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	ctx, cancel := listRequestContext(cmdContext(cmd), convCatchUpAll)
 	defer cancel()
 
 	conversationID, err := resolveConversationRef(ctx, client, args[0])
@@ -832,29 +919,48 @@ func runConversationCatchUp(cmd *cobra.Command, args []string) error {
 
 	afterTime := time.Now().UTC().Add(-since).Format(time.RFC3339)
 
-	opts := &hubclient.ConversationMessagesOptions{
-		After: afterTime,
-	}
-
-	result, err := client.Conversations().ListMessages(ctx, conversationID, opts)
+	pageRes, err := fetchListPages(ctx, convCatchUpLimit, convCatchUpAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]store.Message, string, int, error) {
+		opts := &hubclient.ConversationMessagesOptions{
+			Limit:  pageLimit,
+			Cursor: cursor,
+			After:  afterTime,
+		}
+		res, err := client.Conversations().ListMessages(ctx, conversationID, opts)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		return res.Items, res.NextCursor, res.TotalCount, nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed to list messages: %w", err)
 	}
 
 	if isJSONOutput() {
-		return outputJSON(result)
+		if err := outputJSON(messageListJSONOutput(pageRes)); err != nil {
+			return err
+		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+		return nil
 	}
 
-	if len(result.Items) == 0 {
+	if len(pageRes.Items) == 0 {
 		fmt.Printf("No messages in the last %s.\n", convCatchUpSince)
 		return nil
 	}
 
+	items := chronologicalMessages(pageRes.Items)
 	label := newUserLabeler(ctx, client)
+	if convCatchUpFull {
+		if err := writeConversationMessagesFull(os.Stdout, items, label); err != nil {
+			return err
+		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+		return nil
+	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "TIME\tFROM\tMESSAGE")
-	for i := range result.Items {
-		msg := &result.Items[i]
+	for i := range items {
+		msg := &items[i]
 		timeStr := clitime.Format(msg.CreatedAt, clitime.Clock)
 		from := truncateRunes(msg.Sender, 20, true)
 		body := truncateRunes(msg.Msg, 60, true)
@@ -869,7 +975,55 @@ func runConversationCatchUp(cmd *cobra.Command, args []string) error {
 			_, _ = fmt.Fprintf(tw, "\t\t%s\n", messaging.AttachmentNotDeliveredLine(a.Name, a.Size, "the message was deferred"))
 		}
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+	return nil
+}
+
+// chronologicalMessages returns a copy of msgs sorted from oldest to newest
+// by CreatedAt, preserving relative order when timestamps are equal.
+func chronologicalMessages(msgs []store.Message) []store.Message {
+	sorted := append([]store.Message(nil), msgs...)
+	slices.SortStableFunc(sorted, func(a, b store.Message) int {
+		return a.CreatedAt.Compare(b.CreatedAt)
+	})
+	return sorted
+}
+
+// writeConversationMessagesFull prints full untruncated messages in
+// chronological order (ptone/scion#8469).
+func writeConversationMessagesFull(w io.Writer, items []store.Message, label func(string) string) error {
+	for i := range items {
+		if i > 0 {
+			if _, err := fmt.Fprintln(w); err != nil {
+				return err
+			}
+		}
+		msg := &items[i]
+		header := fmt.Sprintf("[%s] %s", clitime.Format(msg.CreatedAt, clitime.Full), msg.Sender)
+		if msg.ID != "" {
+			header += fmt.Sprintf(" (id: %s)", msg.ID)
+		}
+		if _, err := fmt.Fprintln(w, header); err != nil {
+			return err
+		}
+		if authorizedBy := messageAuthorizedBy(msg, label); authorizedBy != "" {
+			if _, err := fmt.Fprintf(w, "  %s\n", authorizedBy); err != nil {
+				return err
+			}
+		}
+		if _, err := fmt.Fprintln(w, msg.Msg); err != nil {
+			return err
+		}
+		for _, a := range msg.DeferredAttachments {
+			if _, err := fmt.Fprintf(w, "  %s\n", messaging.AttachmentNotDeliveredLine(a.Name, a.Size, "the message was deferred")); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // conversationListName is the NAME column of conversation list
@@ -889,11 +1043,20 @@ func conversationListName(conv hubclient.ConversationDetail) string {
 }
 
 // resolveConversationRef resolves a conversation reference string to a conversation ID.
-// Supports conv:<uuid> directly. For @agent and #thread, it first lists the caller's
-// conversations and tries to match.
+// Supports conv:<uuid> and bare 36-character <uuid> directly. For @agent and
+// #thread, it first lists the caller's conversations and tries to match.
 func resolveConversationRef(ctx context.Context, client hubclient.Client, refStr string) (string, error) {
+	if len(refStr) == 36 {
+		if id, err := uuid.Parse(refStr); err == nil {
+			return id.String(), nil
+		}
+	}
+
 	ref, err := messaging.ParseReference(refStr)
 	if err != nil {
+		if looksLikeTruncatedUUID(refStr) {
+			return "", newUsageError("invalid conversation reference %q: truncated conversation IDs do not resolve; use a full 36-character UUID (conv:<uuid> or <uuid>): %w", refStr, err)
+		}
 		return "", newUsageError("invalid conversation reference %q: %w", refStr, err)
 	}
 
@@ -936,6 +1099,28 @@ func resolveConversationRef(ctx context.Context, client hubclient.Client, refStr
 	default:
 		return "", newUsageError("unsupported conversation reference type: %s", refStr)
 	}
+}
+
+// looksLikeTruncatedUUID reports whether s looks like a shortened hex/UUID
+// prefix (4 to 35 hex/hyphen characters, optionally ending in "..." or "…")
+// rather than another reference kind.
+func looksLikeTruncatedUUID(s string) bool {
+	s = strings.TrimSuffix(strings.TrimSuffix(s, "..."), "…")
+	if len(s) < 4 || len(s) >= 36 {
+		return false
+	}
+	hasHex := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			hasHex = true
+		case c == '-':
+		default:
+			return false
+		}
+	}
+	return hasHex
 }
 
 // truncateRunes truncates a string to at most max runes, preserving multi-byte

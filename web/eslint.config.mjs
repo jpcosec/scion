@@ -93,6 +93,7 @@ const componentTests = [
   'src/components/shared/agent-tree-view.test.ts',
   'src/components/shared/deep-active-element.test.ts',
   'src/components/terminal/terminal-pane.test.ts',
+  'src/components/terminal/terminal-keys.test.ts',
   'src/components/shared/header.test.ts',
   'src/components/shared/group-member-editor-membership.test.ts',
   'src/components/pages/onboarding.test.ts',
@@ -137,8 +138,17 @@ export default defineConfig([
     rules: sharedRules,
   },
 
-  // Checks the Playwright configs, so it needs their TS project.
-  project(['src/utils/playwright-forbid-only.test.ts'], './tsconfig.e2e-configs.json'),
+  // Checks the Playwright configs and shared Chromium launch helper, so they
+  // need their TS project.
+  project(
+    [
+      'playwright-chromium.ts',
+      'playwright.config.ts',
+      'src/utils/playwright-chromium.test.ts',
+      'src/utils/playwright-forbid-only.test.ts',
+    ],
+    './tsconfig.e2e-configs.json'
+  ),
   // Playwright suites. The suites that load src share one lint-only TS
   // project (e2e/tsconfig.eslint.json) so ESLint builds one program for
   // them, not one per suite. Each suite's tsconfig.json still owns its
@@ -146,26 +156,34 @@ export default defineConfig([
   // load src and keep their own project.
   project(
     [
+      'e2e/agent-create-secrets/*.ts',
+      'e2e/agent-graph/*.ts',
       'e2e/agent-store-count/*.ts',
       'e2e/artifacts-access/*.ts',
       'e2e/artifacts-agent-owned/*.ts',
       'e2e/artifacts-review/*.ts',
       'e2e/chat/*.ts',
+      'e2e/chat-decisions/*.ts',
+      'e2e/decision-retention/*.ts',
       'e2e/chat-file-preview/*.ts',
       'e2e/chat-mobile/*.ts',
       'e2e/chat-palette/*.ts',
+      'e2e/dialog-nested-popup/*.ts',
       'e2e/project-files-tabs/*.ts',
+      'e2e/secret-request/*.ts',
       'e2e/terminal-entrypoints/*.ts',
       'e2e/terminal-hidden/*.ts',
       'e2e/terminal-pane/*.ts',
       'e2e/terminal-workspace/*.ts',
       'e2e/test-hub-banner/*.ts',
+      'e2e/maintenance-preflight/*.ts',
       'e2e/broker-area/*.ts',
       'e2e/test-identity-session/*.ts',
       'e2e/page-policy/*.ts',
       'e2e/iap-driver/*.ts',
       'e2e/iap-journey/*.ts',
       'e2e/harness-selftest/*.ts',
+      'e2e/inbox/*.ts',
       'e2e/async-create/*.ts',
       'e2e/client-main-stub.ts',
       'e2e/event-source-stub.ts',
@@ -175,7 +193,9 @@ export default defineConfig([
       'e2e/groups/*.ts',
       'e2e/harness/*.ts',
       'e2e/roles/*.ts',
+      'e2e/system-one/*.ts',
       'e2e/terminal-coordinator/*.ts',
+      'e2e/tokens/*.ts',
     ],
     './e2e/tsconfig.eslint.json'
   ),

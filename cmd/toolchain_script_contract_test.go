@@ -212,3 +212,222 @@ func TestToolchainScriptStillRunsWhenExecuted(t *testing.T) {
 		t.Errorf("executing the script with an unknown step: err %v, output:\n%s", err, out)
 	}
 }
+
+// TestToolchainPlaywrightDeps: the playwright-deps step installs Playwright's
+// WebKit/Firefox library list only on a suite it has a list for, uses the real
+// trixie ALSA package name, and skips any other suite without touching apt.
+func TestToolchainPlaywrightDeps(t *testing.T) {
+	e := newToolchainEnv(t)
+	osRelease := func(body string) string {
+		p := filepath.Join(t.TempDir(), "os-release")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// apt-get is stubbed: every call is logged on fd 3, which the step does
+	// not redirect, so the simulate pre-flight (run with its output sent to
+	// /dev/null) is visible too. The pre-flight succeeds unless APT_SIM_FAIL
+	// names a package in the set. apt_cleanup is stubbed too, so the test
+	// never removes /var/lib/apt/lists even as root.
+	const stubs = `exec 3>&1
+apt-get() {
+  echo "APT $*" >&3
+  if [ "$1" = install ] && [ "$2" = -s ] && [ -n "${APT_SIM_FAIL:-}" ]; then
+    case " $* " in *" $APT_SIM_FAIL "*) return 100 ;; esac
+  fi
+  return 0
+}
+apt_cleanup() { echo "APT-CLEANUP"; }
+`
+	trixie := osRelease("PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\nVERSION_ID=\"13\"\n")
+	noble := osRelease("PRETTY_NAME=\"Ubuntu 24.04.3 LTS\"\nID=ubuntu\nVERSION_ID=\"24.04\"\n")
+
+	out, code := e.run(systemPath, stubs+`OS_RELEASE_FILE="`+trixie+`"; step_playwright_deps`)
+	expectOutput(t, "debian 13", out, code, 0,
+		"installing Playwright WebKit and Firefox system libraries",
+		"APT install -s --no-install-recommends",
+		"APT install -y --no-install-recommends",
+		" libasound2t64 ", " libgtk-4-1 ", " gstreamer1.0-plugins-bad ", " libicu76 ", " libavcodec61 ",
+		"APT-CLEANUP")
+	if strings.Contains(out, " libasound2 ") {
+		t.Errorf("debian 13: installs the virtual libasound2 instead of libasound2t64; output:\n%s", out)
+	}
+
+	out, code = e.run(systemPath, stubs+`OS_RELEASE_FILE="`+noble+`"; step_playwright_deps`)
+	expectOutput(t, "ubuntu 24.04", out, code, 0, "skip: no Playwright WebKit/Firefox library list for Ubuntu 24.04.3 LTS")
+	if strings.Contains(out, "APT ") {
+		t.Errorf("ubuntu 24.04: touched apt on a suite with no list; output:\n%s", out)
+	}
+
+	out, code = e.run(systemPath, stubs+`OS_RELEASE_FILE="`+filepath.Join(t.TempDir(), "missing")+`"; step_playwright_deps`)
+	expectOutput(t, "missing os-release", out, code, 0, "skip: no Playwright WebKit/Firefox library list for unknown")
+	if strings.Contains(out, "APT ") {
+		t.Errorf("missing os-release: touched apt; output:\n%s", out)
+	}
+
+	out, code = e.run(systemPath, stubs+`APT_SIM_FAIL=libicu76; apt_installable() { [ "$1" != libicu76 ]; }
+OS_RELEASE_FILE="`+trixie+`"; step_playwright_deps`)
+	expectOutput(t, "renamed package", out, code, 1, "FAIL: apt cannot install these Playwright libraries: libicu76")
+	if strings.Contains(out, "APT install -y") {
+		t.Errorf("renamed package: installed despite a failed pre-flight; output:\n%s", out)
+	}
+}
+
+// TestToolchainAptCommonIncludesFfmpeg verifies step_apt_common installs system
+// ffmpeg with --no-install-recommends on every base image chain (core-base and
+// thick-prep) so Playwright video recording does not download ffmpeg at runtime.
+func TestToolchainAptCommonIncludesFfmpeg(t *testing.T) {
+	e := newToolchainEnv(t)
+	const stubs = `exec 3>&1
+apt-get() { echo "APT $*" >&3; return 0; }
+apt_cleanup() { echo "APT-CLEANUP"; }
+`
+	out, code := e.run(systemPath, stubs+`step_apt_common`)
+	expectOutput(t, "apt-common includes ffmpeg", out, code, 0,
+		"APT install -s --no-install-recommends",
+		"APT install -y --no-install-recommends",
+		" ffmpeg ",
+		"APT-CLEANUP")
+}
+
+// TestToolchainPlaywrightFfmpeg verifies step_playwright_ffmpeg populates an
+// immutable 0755 root:root seed tree (/usr/local/share/scion-playwright-ffmpeg,
+// overridable via SCION_PLAYWRIGHT_FFMPEG_SEED_DIR in tests) with symlinks to
+// the system ffmpeg binary, installation markers, browsers.json, and
+// package.json across known Playwright ffmpeg revisions plus any revision
+// declared by the globally installed @playwright/cli package, without creating
+// a world-writable PLAYWRIGHT_BROWSERS_PATH registry.
+func TestToolchainPlaywrightFfmpeg(t *testing.T) {
+	t.Run("seeds baseline and dynamic cli revisions", func(t *testing.T) {
+		e := newToolchainEnv(t)
+		ffmpegBin := e.fake(e.bin, "ffmpeg", `if [ "${1:-}" = "-version" ]; then echo "ffmpeg version 7.1.5"; exit 0; fi; exit 0`)
+
+		seedDir := filepath.Join(t.TempDir(), "scion-playwright-ffmpeg")
+		npmPrefix := filepath.Join(t.TempDir(), "npm-global")
+		cliCoreDir := filepath.Join(npmPrefix, "lib", "node_modules", "@playwright", "cli", "node_modules", "playwright-core")
+		if err := os.MkdirAll(cliCoreDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		browsersJSON := `{"comment":"test","browsers":[{"name":"chromium","revision":"1200"},{"name":"ffmpeg","revision":"1099"}]}`
+		if err := os.WriteFile(filepath.Join(cliCoreDir, "browsers.json"), []byte(browsersJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		snippet := `export SCION_PLAYWRIGHT_FFMPEG_SEED_DIR="` + seedDir + `"
+export NPM_CONFIG_PREFIX="` + npmPrefix + `"
+step_playwright_ffmpeg`
+		out, code := e.run(systemPath, snippet)
+		expectOutput(t, "playwright-ffmpeg", out, code, 0, "seeding Playwright ffmpeg")
+
+		fi, err := os.Stat(seedDir)
+		if err != nil {
+			t.Fatalf("stat %s: %v", seedDir, err)
+		}
+		if got := fi.Mode() & (os.ModeSticky | os.ModePerm); got != 0o755 {
+			t.Errorf("%s mode = %v, want 0755", seedDir, got)
+		}
+		if _, err := os.Lstat(filepath.Join(seedDir, ".links")); !os.IsNotExist(err) {
+			t.Errorf("seed dir should not contain .links (found err=%v); .links are seeded into the persistent home registry by sciontool init", err)
+		}
+
+		for _, rev := range []string{"1009", "1010", "1011", "1012", "1013", "1099"} {
+			revDir := filepath.Join(seedDir, "ffmpeg-"+rev)
+			rfi, err := os.Stat(revDir)
+			if err != nil {
+				t.Fatalf("stat %s: %v", revDir, err)
+			}
+			if got := rfi.Mode() & (os.ModeSticky | os.ModePerm); got != 0o755 {
+				t.Errorf("%s mode = %v, want 0755", revDir, got)
+			}
+			target, err := os.Readlink(filepath.Join(revDir, "ffmpeg-linux"))
+			if err != nil {
+				t.Fatalf("readlink ffmpeg-%s/ffmpeg-linux: %v", rev, err)
+			}
+			if target != ffmpegBin {
+				t.Errorf("ffmpeg-%s/ffmpeg-linux -> %q, want %q", rev, target, ffmpegBin)
+			}
+			for _, marker := range []string{"INSTALLATION_COMPLETE", "DEPENDENCIES_VALIDATED"} {
+				if _, err := os.Stat(filepath.Join(revDir, marker)); err != nil {
+					t.Errorf("ffmpeg-%s/%s missing: %v", rev, marker, err)
+				}
+			}
+			descBytes, err := os.ReadFile(filepath.Join(revDir, "browsers.json"))
+			if err != nil {
+				t.Fatalf("read ffmpeg-%s/browsers.json: %v", rev, err)
+			}
+			if !strings.Contains(string(descBytes), `"name":"ffmpeg"`) || !strings.Contains(string(descBytes), `"revision":"`+rev+`"`) {
+				t.Errorf("ffmpeg-%s/browsers.json = %q, want ffmpeg descriptor for %s", rev, descBytes, rev)
+			}
+			// `playwright install --list` calls require(path.join(referenceDir, "package.json"))
+			// and sorts by version.split(".").
+			pkgBytes, err := os.ReadFile(filepath.Join(revDir, "package.json"))
+			if err != nil {
+				t.Fatalf("read ffmpeg-%s/package.json: %v", rev, err)
+			}
+			if !strings.Contains(string(pkgBytes), `"version":"0.0.0"`) {
+				t.Errorf("ffmpeg-%s/package.json = %q, want semver version field", rev, pkgBytes)
+			}
+		}
+	})
+
+	t.Run("works when @playwright/cli browsers.json is absent", func(t *testing.T) {
+		e := newToolchainEnv(t)
+		e.fake(e.bin, "ffmpeg", `echo "ffmpeg version 7.1.5"`)
+		seedDir := filepath.Join(t.TempDir(), "scion-playwright-ffmpeg")
+		npmPrefix := filepath.Join(t.TempDir(), "empty-npm")
+
+		out, code := e.run(systemPath, `export SCION_PLAYWRIGHT_FFMPEG_SEED_DIR="`+seedDir+`"
+export NPM_CONFIG_PREFIX="`+npmPrefix+`"
+step_playwright_ffmpeg`)
+		expectOutput(t, "without cli browsers.json", out, code, 0, "seeding Playwright ffmpeg")
+		for _, rev := range []string{"1011", "1013"} {
+			if _, err := os.Stat(filepath.Join(seedDir, "ffmpeg-"+rev, "ffmpeg-linux")); err != nil {
+				t.Errorf("ffmpeg-%s/ffmpeg-linux missing: %v", rev, err)
+			}
+		}
+	})
+
+	t.Run("fails when ffmpeg is missing or broken", func(t *testing.T) {
+		e := newToolchainEnv(t)
+		seedDir := filepath.Join(t.TempDir(), "scion-playwright-ffmpeg")
+		// Restrict PATH to fake bin + basic coreutils without /usr/bin/ffmpeg:
+		// place symlinks to needed utilities in a clean dir so host ffmpeg is hidden.
+		cleanSys := filepath.Join(t.TempDir(), "sys")
+		if err := os.MkdirAll(cleanSys, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, util := range []string{"mkdir", "chmod", "ln", "rm", "touch", "cat", "tr", "sort"} {
+			if p, err := exec.LookPath(util); err == nil {
+				_ = os.Symlink(p, filepath.Join(cleanSys, util))
+			}
+		}
+
+		out, code := e.run(":"+cleanSys, `export SCION_PLAYWRIGHT_FFMPEG_SEED_DIR="`+seedDir+`"; step_playwright_ffmpeg`)
+		expectOutput(t, "missing ffmpeg", out, code, 1, "FAIL: ffmpeg not found")
+
+		e.fake(e.bin, "ffmpeg", broken)
+		out, code = e.run(":"+cleanSys, `export SCION_PLAYWRIGHT_FFMPEG_SEED_DIR="`+seedDir+`"; step_playwright_ffmpeg`)
+		expectOutput(t, "broken ffmpeg", out, code, 1, "FAIL: ffmpeg")
+	})
+
+	t.Run("dispatches via main", func(t *testing.T) {
+		e := newToolchainEnv(t)
+		e.fake(e.bin, "ffmpeg", `echo "ffmpeg version 7.1.5"`)
+		seedDir := filepath.Join(t.TempDir(), "scion-playwright-ffmpeg")
+		cmd := exec.Command("bash", e.script, "playwright-ffmpeg")
+		cmd.Env = []string{
+			"PATH=" + e.bin + systemPath,
+			"SCION_PLAYWRIGHT_FFMPEG_SEED_DIR=" + seedDir,
+			"NPM_CONFIG_PREFIX=" + filepath.Join(t.TempDir(), "empty-npm"),
+			"LC_ALL=C",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash %s playwright-ffmpeg failed: %v\n%s", e.script, err, out)
+		}
+		if _, err := os.Stat(filepath.Join(seedDir, "ffmpeg-1013", "ffmpeg-linux")); err != nil {
+			t.Errorf("dispatched run did not create ffmpeg-1013/ffmpeg-linux: %v", err)
+		}
+	})
+}

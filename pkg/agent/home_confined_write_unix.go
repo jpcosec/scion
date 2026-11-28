@@ -17,11 +17,8 @@
 package agent
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -88,6 +85,23 @@ func writeHomeFile(agentHome, rel string, data []byte, mode os.FileMode) error {
 	return dirfd.WriteAtNoFollowWithChown(fd, leaf, rel, data, mode, 0, 0, dirfd.ReplaceLeaf, noChown)
 }
 
+// writeHomeFileExclusive creates rel inside agentHome with O_CREAT|O_EXCL|O_NOFOLLOW
+// semantics through dirfd, confined to agentHome. Any pre-existing entry at rel
+// (regular file, symlink, directory, or FIFO) is refused with os.ErrExist rather
+// than overwritten.
+func writeHomeFileExclusive(agentHome, rel string, data []byte, mode os.FileMode) error {
+	parent, leaf, err := splitHomeRel(rel)
+	if err != nil {
+		return err
+	}
+	fd, err := homeParentFd(agentHome, parent)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	return dirfd.WriteAtNoFollowWithChown(fd, leaf, rel, data, mode, 0, 0, dirfd.CreateExclusive, noChown)
+}
+
 // removeHomeFile removes rel inside the agent home when it is there,
 // confined to the home: an entry at rel that is a symbolic link is
 // removed itself, never its target, and a missing parent means there is
@@ -119,159 +133,4 @@ func removeHomeFile(agentHome, rel string) error {
 		return err
 	}
 	return nil
-}
-
-// installHomeDir replaces the directory dstRel inside the agent home with a
-// copy of srcDir (a broker-owned directory; regular files and directories
-// only), confined to the home: the copy is made under a temporary name in
-// dstRel's parent through the parent's no-follow descriptor, whatever is at
-// dstRel is then removed through the same descriptor (a link itself, a
-// directory with its contents, never following a link), and the copy is
-// renamed into place.
-func installHomeDir(srcDir, agentHome, dstRel string) error {
-	parent, leaf, err := splitHomeRel(dstRel)
-	if err != nil {
-		return err
-	}
-	pfd, err := homeParentFd(agentHome, parent)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = syscall.Close(pfd) }()
-
-	var suffix [8]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		return err
-	}
-	tmp := "." + leaf + ".tmp-" + hex.EncodeToString(suffix[:])
-	if err := unix.Mkdirat(pfd, tmp, 0o755); err != nil {
-		return err
-	}
-	installed := false
-	defer func() {
-		if !installed {
-			_ = removeEntryAt(pfd, tmp)
-		}
-	}()
-	tfd, err := unix.Openat(pfd, tmp, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_RDONLY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	// Closed once, on every return; the rename below works with it open.
-	defer func() { _ = syscall.Close(tfd) }()
-	if err := copyDirInto(srcDir, tfd, 0); err != nil {
-		return err
-	}
-	if err := removeEntryAt(pfd, leaf); err != nil {
-		return err
-	}
-	if err := dirfd.RenameAt(pfd, tmp, leaf); err != nil {
-		return err
-	}
-	installed = true
-	return nil
-}
-
-// maxInstallDepth bounds copyDirInto's recursion.
-const maxInstallDepth = 32
-
-// copyDirInto copies the regular files and directories of srcDir (a
-// broker-owned directory, read with Lstat so links are skipped) into the
-// directory dstFd refers to, creating every entry relative to its parent's
-// descriptor with O_NOFOLLOW / O_EXCL.
-func copyDirInto(srcDir string, dstFd, depth int) error {
-	if depth > maxInstallDepth {
-		return fmt.Errorf("%s: directory tree too deep", srcDir)
-	}
-	entries, err := os.ReadDir(srcDir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		src := filepath.Join(srcDir, e.Name())
-		fi, err := os.Lstat(src)
-		if err != nil {
-			return err
-		}
-		switch {
-		case fi.IsDir():
-			if err := unix.Mkdirat(dstFd, e.Name(), uint32(fi.Mode().Perm()|0o700)); err != nil {
-				return err
-			}
-			cfd, err := unix.Openat(dstFd, e.Name(), unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_RDONLY|unix.O_CLOEXEC, 0)
-			if err != nil {
-				return err
-			}
-			err = copyDirInto(src, cfd, depth+1)
-			_ = syscall.Close(cfd)
-			if err != nil {
-				return err
-			}
-		case fi.Mode().IsRegular():
-			if err := copyFileInto(src, dstFd, e.Name(), fi.Mode().Perm()); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// copyFileInto copies the regular file src to name in the directory dstFd
-// refers to, created with O_EXCL|O_NOFOLLOW.
-func copyFileInto(src string, dstFd int, name string, mode os.FileMode) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-	out, err := dirfd.CreateExclAt(dstFd, name, mode)
-	if err != nil {
-		return err
-	}
-	// The deferred Close covers the error returns; after the final Close
-	// below it is a no-op (an *os.File reports os.ErrClosed, ignored here).
-	defer func() { _ = out.Close() }()
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	if err := out.Chmod(mode); err != nil {
-		return err
-	}
-	return out.Close()
-}
-
-// removeEntryAt removes name in the directory pfd refers to, never
-// following a link: a link or file is unlinked, a directory is emptied
-// through its own no-follow descriptor (dirfd.RemoveContentsNoFollow) and
-// then removed. A missing entry is not an error.
-func removeEntryAt(pfd int, name string) error {
-	var st unix.Stat_t
-	if err := unix.Fstatat(pfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return dirfd.UnlinkAt(pfd, name)
-	}
-	cfd, err := unix.Openat(pfd, name, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_RDONLY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	dir := os.NewFile(uintptr(cfd), name)
-	var firstErr error
-	_, err = dirfd.RemoveContentsNoFollow(dir, nil, func(n string, e error) {
-		if firstErr == nil {
-			firstErr = fmt.Errorf("%s/%s: %w", name, n, e)
-		}
-	})
-	_ = dir.Close()
-	if err != nil {
-		return err
-	}
-	if firstErr != nil {
-		return firstErr
-	}
-	return unix.Unlinkat(pfd, name, unix.AT_REMOVEDIR)
 }

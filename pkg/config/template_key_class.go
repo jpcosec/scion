@@ -16,6 +16,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -63,6 +64,13 @@ const reservedTemplateEnvPrefix = "SCION_"
 // hub-dispatched agent. pkg/agent's IsHubOnlyEnvKey delegates here.
 var hubOnlyEnvKeys = map[string]struct{}{
 	"TZ": {},
+	// The project's recorded git remote the git token is bound to
+	// (api.EnvGitTokenRemote). Only the broker sets it, from the hub's
+	// GitClone; no settings, harness-config or agent config layer may.
+	api.EnvGitTokenRemote: {},
+	// The in-container clone URL. Only the broker sets it, from the hub's
+	// GitClone and after its clone URL check.
+	"SCION_GIT_CLONE_URL": {},
 }
 
 // IsHubOnlyEnvKey reports whether key may be supplied only by the hub for a
@@ -70,6 +78,51 @@ var hubOnlyEnvKeys = map[string]struct{}{
 func IsHubOnlyEnvKey(key string) bool {
 	_, ok := hubOnlyEnvKeys[key]
 	return ok
+}
+
+// reservedLifecycleEnvKeys lists SCION_* environment keys owned by container
+// initialization and staged-harness plumbing; harness-config env /
+// env_template maps and persisted agent config env layers may not set them.
+var reservedLifecycleEnvKeys = map[string]struct{}{
+	"SCION_HOOKS_DIR":            {},
+	"SCION_HARNESS_BUNDLE":       {},
+	"SCION_HARNESS_SECRETS_DIR":  {},
+	"SCION_HARNESS_OUTPUTS_DIR":  {},
+	"SCION_PROVISION_STATE_DIR":  {},
+	"SCION_SECRETS":              {},
+	"SCION_SECRETS_FILE":         {}, // retired path, reserved so stale tooling or a template cannot reuse it with different meaning
+	"SCION_HUB_TOKEN_STAGED":     {},
+	"SCION_RESOLVED_AUTH_STAGED": {},
+}
+
+// IsReservedLifecycleEnvKey reports whether key is reserved for container
+// lifecycle and staged-harness initialization.
+func IsReservedLifecycleEnvKey(key string) bool {
+	_, ok := reservedLifecycleEnvKeys[key]
+	return ok
+}
+
+// FilterHarnessConfigEnv returns a copy of env with reserved lifecycle
+// initialization keys removed, without mutating env. Nil yields nil. Dropped
+// keys are logged at warn level by name only.
+func FilterHarnessConfigEnv(env map[string]string) map[string]string {
+	if env == nil {
+		return nil
+	}
+	out := make(map[string]string, len(env))
+	var dropped []string
+	for k, v := range env {
+		if IsReservedLifecycleEnvKey(k) {
+			dropped = append(dropped, k)
+			continue
+		}
+		out[k] = v
+	}
+	sort.Strings(dropped)
+	for _, k := range dropped {
+		slog.Warn("ignoring reserved lifecycle environment variable in harness-config", "key", k)
+	}
+	return out
 }
 
 // IsReservedTemplateEnvKey reports whether a template may not set env key

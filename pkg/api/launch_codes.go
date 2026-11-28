@@ -45,8 +45,8 @@ const (
 	// covers both the image pull and the volume mounts (pod status cannot
 	// tell them apart).
 	LaunchStepContainerCreate = "container_create"
-	// LaunchStepImagePull is reserved for a reader of Kubernetes Events that
-	// can see an image pull in progress. No runtime reports it yet.
+	// LaunchStepImagePull: pulling the agent image before starting the
+	// container (local container runtimes: Docker, Podman, Apple Container).
 	LaunchStepImagePull = "image_pull"
 	// LaunchStepContainerStart: the main container is running and the
 	// runtime is waiting for it to accept commands.
@@ -90,15 +90,50 @@ const (
 	LaunchCodeHarnessConfigUnusable = BrokerErrCodeHarnessConfigUnusable
 	LaunchCodeAgentStateUnavailable = "agent_state_unavailable"
 	LaunchCodeAgentStateConflict    = "agent_state_conflict"
+	// LaunchCodeProjectPathNotInitialized: the project path on the broker
+	// holds no .scion directory or marker (BrokerErrCodeProjectPathNotInitialized).
+	LaunchCodeProjectPathNotInitialized = BrokerErrCodeProjectPathNotInitialized
+	// LaunchCodeGitConfigRefused: the repository's git config sets keys
+	// agents may not be given. The broker's synchronous refusal uses the
+	// same value (BrokerErrCodeGitConfigRefused).
+	LaunchCodeGitConfigRefused = "git_config_refused"
+	// LaunchCodeHostedConfigRefused: a hosted broker refused config written
+	// by project members (a harness config's volumes). The synchronous
+	// refusal uses the same value (pkg/hostedguard.ErrorCode).
+	LaunchCodeHostedConfigRefused = "hosted_config_refused"
+	// LaunchCodeAgentPolicyRefused: the broker's operator agent_policy
+	// refused the agent's configuration (for example an image outside
+	// allowed_image_prefixes or resources above max_resources).
+	LaunchCodeAgentPolicyRefused = "agent_policy_refused"
+	// LaunchCodeWorkspaceNotPermitted: the agent's workspace path is not
+	// permitted on this hosted server or runtime broker.
+	LaunchCodeWorkspaceNotPermitted = "workspace_not_permitted"
 
 	// LaunchCodeImagePullFailed: the agent image could not be pulled
-	// (Kubernetes ImagePullBackOff or ErrImagePull).
+	// (Kubernetes ImagePullBackOff or ErrImagePull, or a failed local
+	// container runtime pull).
 	LaunchCodeImagePullFailed = "image_pull_failed"
 	// LaunchCodeInvalidImage: the image reference is not valid
-	// (Kubernetes InvalidImageName).
+	// (Kubernetes InvalidImageName, or a malformed container image reference).
 	LaunchCodeInvalidImage = "invalid_image"
-	// LaunchCodeContainerConfig: the container could not be configured,
-	// e.g. a missing secret or volume (Kubernetes CreateContainerConfigError).
+	// LaunchCodeRuntimeUnavailable: the local container runtime daemon or
+	// service is not running or could not be reached.
+	LaunchCodeRuntimeUnavailable = "runtime_unavailable"
+	// LaunchCodeImageLacksNetnsSetup: the agent image does not support the
+	// `sciontool netns-setup` sidecar required by the broker for
+	// runtime-managed metadata interception (broker/image version skew).
+	LaunchCodeImageLacksNetnsSetup = "image_lacks_netns_setup"
+	// LaunchCodeFirewallRequiresMetadataInterception: SCION_INIT_FIREWALL was
+	// requested on Docker or Podman without runtime-managed metadata
+	// interception (block or assign mode).
+	LaunchCodeFirewallRequiresMetadataInterception = "firewall_requires_metadata_interception"
+	// LaunchCodePodmanHostGatewayUnsupported: the host's Podman version is
+	// older than 4.7 and cannot accept --add-host <host>:host-gateway.
+	LaunchCodePodmanHostGatewayUnsupported = "podman_host_gateway_unsupported"
+	// LaunchCodeContainerConfig: the runtime refused the agent container's
+	// configuration, e.g. a missing secret or volume (Kubernetes
+	// CreateContainerConfigError), or CPU and memory limits outside what
+	// Cloud Run offers (runtime.ResourceLimitsError).
 	LaunchCodeContainerConfig = "container_config"
 	// LaunchCodeCrashLoop: the main container keeps crashing on start
 	// (Kubernetes CrashLoopBackOff).
@@ -106,6 +141,17 @@ const (
 	// LaunchCodeInitContainerFailed: an init container exited non-zero or
 	// could not start.
 	LaunchCodeInitContainerFailed = "init_container_failed"
+	// LaunchCodeVolumeMountFailed: an NFS volume of the agent pod could
+	// not be mounted (Kubernetes FailedMount or FailedAttachVolume).
+	LaunchCodeVolumeMountFailed = "volume_mount_failed"
+	// LaunchCodeVolumeUnhealthy: an NFS volume of the agent pod mounted
+	// but is not usable from the agent container (not mounted there,
+	// read-only, unreadable, not writable, or not answering).
+	LaunchCodeVolumeUnhealthy = "volume_unhealthy"
+	// LaunchCodeUnsupportedVolumeType: a configured volume uses a type that
+	// the target runtime cannot realize (for example cloudrun-volume or
+	// gke-shared-volume on a bind runtime).
+	LaunchCodeUnsupportedVolumeType = "unsupported_volume_type"
 	// LaunchCodeUnschedulable: the pod cannot be scheduled and the cluster
 	// will not add capacity for it (not GKE).
 	LaunchCodeUnschedulable = "unschedulable"

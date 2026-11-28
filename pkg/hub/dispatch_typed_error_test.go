@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -256,8 +257,9 @@ func TestCrossNodeDataOps_RelayTypedBrokerError(t *testing.T) {
 }
 
 // The executing node records the broker's HTTP error as the envelope on the
-// failed row, keeps the row's error text unchanged, and records no result
-// for a failure that is not a broker HTTP answer.
+// failed row, records the row's error text as dispatchFailureText (the
+// broker's code and filtered message, never its body), and records no
+// result for a failure that is not a broker HTTP answer.
 func TestReconcile_FailedDispatchRecordsBrokerErrorEnvelope(t *testing.T) {
 	run := func(t *testing.T, ownerErr error) *store.BrokerDispatch {
 		t.Helper()
@@ -275,7 +277,8 @@ func TestReconcile_FailedDispatchRecordsBrokerErrorEnvelope(t *testing.T) {
 
 	t.Run("broker HTTP error", func(t *testing.T) {
 		got := run(t, typedSkillError())
-		assert.Equal(t, "dispatch start: "+typedSkillError().Error(), got.Error, "error text is unchanged")
+		assert.Equal(t, "dispatch start: "+typedSkillError().Error()+": "+brokerErrorGenericMessage, got.Error,
+			"the code is recorded; the message holds a path separator, so the generic text replaces it")
 		var env dispatchFailureEnvelope
 		require.NoError(t, json.Unmarshal([]byte(got.Result), &env), got.Result)
 		require.NotNil(t, env.BrokerError)
@@ -654,6 +657,25 @@ func TestDispatchFailureError_HubSentinels(t *testing.T) {
 		var missing *ErrEnvStillMissing
 		assert.ErrorAs(t, err, &missing)
 		assert.NotErrorIs(t, err, store.ErrDeleteInProgress)
+	})
+
+	t.Run("pre-send start sentinels and dial failure round trip", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			exec error
+			want error
+		}{
+			{"broker not connected", fmt.Errorf("broker b1 not connected: %w", errStartBrokerNotConnected), errStartBrokerNotConnected},
+			{"request not sent", fmt.Errorf("failed to send: %w (%w)", context.DeadlineExceeded, errStartRequestNotSent), errStartRequestNotSent},
+			{"run not begun", fmt.Errorf("%w: %w", errStartRunNotBegun, errors.New("store down")), errStartRunNotBegun},
+			{"bare dial OpError", fmt.Errorf("failed to send: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}), errStartRequestNotSent},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := dispatchFailureError(row(dispatchFailureResult(tc.exec)))
+				assert.ErrorIs(t, err, tc.want)
+				assert.Equal(t, startReleased, startOutcomeOf(err))
+			})
+		}
 	})
 }
 

@@ -976,11 +976,17 @@ func TestProjectRoles_AttachAndPortAccessLockIn(t *testing.T) {
 	// R6/R6/R5 added artifact.read and artifact.create; R8/R7 added agent
 	// delegation grant management for project-bounded grants; R9/R8 added
 	// project.manage_visitors; owner R10 added artifact.steward;
-	// R11/R9/R6 added project.chat_post.
+	// R11/R9/R6 added project.chat_post; R12/R10/R7 added github_trigger.{comment,configure};
+	// R13/R11/R8 added trigger.* and webhook_endpoint.* (ptone/scion#8028);
+	// R14/R12/R9 added message policy permissions (ptone/scion#8047);
+	// R15/R13 added webhook_endpoint.update (ptone/scion#8060);
+	// R16/R14/R10 added webhook_endpoint.send (ptone/scion#8061);
+	// R17/R15 added project.manage_system_one_instances (ptone/scion#8045);
+	// R18/R16/R11 added artifact.request_review (ptone/scion#9296).
 	revisions := map[string]int{
-		store.ProjectRoleOwner:  11,
-		store.ProjectRoleAdmin:  9,
-		store.ProjectRoleMember: 6,
+		store.ProjectRoleOwner:  18,
+		store.ProjectRoleAdmin:  16,
+		store.ProjectRoleMember: 11,
 	}
 	portAccess := map[string]bool{
 		store.ProjectRoleOwner: true,

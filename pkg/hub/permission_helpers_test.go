@@ -159,8 +159,12 @@ var nonRouteCallSites = map[string][]permissionCallSite{
 	},
 	"project.clone":       {{"project_clone.go", "Server.handleProjectClone"}},
 	"agent.status_update": {{"handlers_agent_lifecycle.go", "Server.updateAgentStatus"}},
-	"project.secret_read": {{"material_runtime.go", "Server.materialRuntimePrecheck"}},
-	"agent.notify":        {{"handlers_notifications.go", "checkAgentNotifyScope"}},
+	"project.secret_read": {
+		{"material_runtime.go", "Server.materialRuntimePrecheckAllowViewer"},
+		{"handlers_env_secrets.go", "checkAgentProjectSecretReadScope"},
+		{"handlers_env_secrets.go", "agentLacksProjectSecretReadScope"},
+	},
+	"agent.notify": {{"handlers_notifications.go", "checkAgentNotifyScope"}},
 	"agent.token_refresh": {
 		{"handlers_agents_core.go", "Server.handleAgentTokenRefresh"},
 		{"handlers_agent_messaging.go", "Server.handleAgentGitHubTokenRefresh"},
@@ -169,12 +173,18 @@ var nonRouteCallSites = map[string][]permissionCallSite{
 		{"port_forward_handlers.go", "Server.authorizePortRegistration"},
 		{"conduit_agent_check.go", "conduitAgentScopeCheck"},
 	},
-	"agent.identity_token": {{"handlers_oidc.go", "Server.handleAgentIdentityToken"}},
+	// The OIDC handler denies on OIDCCallerAgent.CanRequestIdentityToken,
+	// which the hub adapter evaluates from the agent's identity-token scope.
+	"agent.identity_token": {{"deps_oidckeys.go", "oidcDeps.CallerAgent"}},
 	// Both GCP token mint endpoints decide it through authorizeAgentGCPMint;
 	// the GCS link proxy decides it for the stored sending agent.
 	"gcp_service_account.use": {
 		{"handlers_gcp_identity_mint_authority.go", "Server.authorizeAgentGCPMint"},
 		{"authz_resource_parent_ceiling.go", "AuthzService.decideStoredAgentServiceAccountUse"},
+	},
+	"github_trigger.comment": {
+		{"trigger_authz.go", "Server.authorizeGitHubCommentAuthoringPermission"},
+		{"action_github_comment.go", "Server.authorizeGitHubCommentFire"},
 	},
 }
 

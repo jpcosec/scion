@@ -16,9 +16,9 @@ package stagedsecrets
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/dirfd"
@@ -68,87 +68,21 @@ func TestWriteFileSecrets(t *testing.T) {
 	}
 }
 
-func TestWriteVariableSecrets(t *testing.T) {
+func TestWriteIgnoresLegacyVariableSecretsInJSON(t *testing.T) {
 	homeDir := t.TempDir()
-	staged := &Staged{VariableSecrets: map[string]string{
-		"config": `{"a":"b"}`,
-		"token":  "abc123",
-	}}
-
+	// A legacy blob containing variable_secrets decodes cleanly and never
+	// writes ~/.scion/secrets.json.
+	raw := `{"variable_secrets":{"config":"{\"a\":\"b\"}","token":"abc123"}}`
+	encoded := base64.StdEncoding.EncodeToString([]byte(raw))
+	staged, err := Decode(encoded)
+	if err != nil {
+		t.Fatalf("Decode failed: %v", err)
+	}
 	if err := Write(homeDir, staged); err != nil {
 		t.Fatalf("Write failed: %v", err)
 	}
-
-	secretsPath := filepath.Join(homeDir, ".scion", "secrets.json")
-	data, err := os.ReadFile(secretsPath)
-	if err != nil {
-		t.Fatalf("read secrets.json: %v", err)
-	}
-	var vars map[string]string
-	if err := json.Unmarshal(data, &vars); err != nil {
-		t.Fatalf("unmarshal secrets.json: %v", err)
-	}
-	if len(vars) != 2 || vars["config"] != `{"a":"b"}` || vars["token"] != "abc123" {
-		t.Errorf("variable secrets = %#v", vars)
-	}
-
-	info, err := os.Stat(secretsPath)
-	if err != nil {
-		t.Fatalf("stat secrets.json: %v", err)
-	}
-	if info.Mode().Perm() != 0600 {
-		t.Errorf("file mode = %o, want 600", info.Mode().Perm())
-	}
-}
-
-func TestWriteNoVariables(t *testing.T) {
-	homeDir := t.TempDir()
-	if err := Write(homeDir, &Staged{}); err != nil {
-		t.Fatalf("Write failed: %v", err)
-	}
 	if _, err := os.Stat(filepath.Join(homeDir, ".scion", "secrets.json")); !os.IsNotExist(err) {
-		t.Error("secrets.json was created without variable secrets")
-	}
-}
-
-// TestWrite_RefusesSymlinkAtVariableSecretsPath proves a symlink planted at
-// <homeDir>/.scion/secrets.json (e.g. left over from a previous run on a
-// persisted home, or planted ahead of a restart) is refused rather than
-// written or chowned through: Write must return an error, and the symlink's
-// target file must be untouched.
-func TestWrite_RefusesSymlinkAtVariableSecretsPath(t *testing.T) {
-	homeDir := t.TempDir()
-	scionDir := filepath.Join(homeDir, ".scion")
-	if err := os.MkdirAll(scionDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	victim := filepath.Join(homeDir, "victim")
-	if err := os.WriteFile(victim, []byte("untouched"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	secretsPath := filepath.Join(scionDir, "secrets.json")
-	if err := os.Symlink(victim, secretsPath); err != nil {
-		t.Fatal(err)
-	}
-
-	staged := &Staged{VariableSecrets: map[string]string{"token": "abc123"}}
-	if err := Write(homeDir, staged); err == nil {
-		t.Fatal("Write() = nil error, want a refusal for a symlinked secrets.json")
-	}
-
-	link, err := os.Readlink(secretsPath)
-	if err != nil {
-		t.Fatalf("secrets.json is no longer a symlink after the refused write: %v", err)
-	}
-	if link != victim {
-		t.Errorf("secrets.json symlink target = %q, want %q (unchanged)", link, victim)
-	}
-	content, err := os.ReadFile(victim)
-	if err != nil {
-		t.Fatalf("read victim: %v", err)
-	}
-	if string(content) != "untouched" {
-		t.Errorf("victim content = %q, want %q (unchanged)", content, "untouched")
+		t.Error("secrets.json must never be created")
 	}
 }
 
@@ -194,7 +128,7 @@ func TestWrite_RefusesSymlinkAtFileSecretTarget(t *testing.T) {
 }
 
 // TestWriteAs_SymlinkedScionDirRefusedBeforeChown proves that when
-// <homeDir>/.scion itself (not just secrets.json under it) is a symlink —
+// <homeDir>/.scion itself is a symlink —
 // e.g. left over from a previous run on a persisted home, or planted ahead
 // of a restart — Write refuses before ever creating, writing, or chowning
 // anything through it, and the symlink's target directory (including its
@@ -213,7 +147,9 @@ func TestWriteAs_SymlinkedScionDirRefusedBeforeChown(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	staged := &Staged{VariableSecrets: map[string]string{"token": "abc123"}}
+	staged := &Staged{FileSecrets: []FileSecret{
+		{Name: "TOKEN", Target: filepath.Join(homeDir, ".scion", "token.txt"), Value: base64.StdEncoding.EncodeToString([]byte("abc123"))},
+	}}
 	if err := writeAs(homeDir, staged, os.Getuid(), os.Getgid()); err == nil {
 		t.Fatal("writeAs() = nil error, want a refusal for a symlinked .scion directory")
 	}
@@ -225,8 +161,8 @@ func TestWriteAs_SymlinkedScionDirRefusedBeforeChown(t *testing.T) {
 	if gotInfo.Mode() != wantInfo.Mode() {
 		t.Errorf("victim mode changed: got %v, want %v", gotInfo.Mode(), wantInfo.Mode())
 	}
-	if _, err := os.Stat(filepath.Join(victim, "secrets.json")); !os.IsNotExist(err) {
-		t.Errorf("secrets.json was written through the symlinked .scion directory")
+	if _, err := os.Stat(filepath.Join(victim, "token.txt")); !os.IsNotExist(err) {
+		t.Errorf("token.txt was written through the symlinked .scion directory")
 	}
 }
 
@@ -674,4 +610,115 @@ func TestWriteAs_RejectsDotAndDotDotTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWrite_ScionSecretsSubdirAndUnwritableTargetDiagnostic covers file
+// secrets targeting ~/.scion/secrets/<file> (including nested paths) and
+// verifies that when a target directory or parent mount is unwritable (such
+// as a read-only mount or 0500 directory), Write fails with a secret-free
+// error naming both the secret and the target path.
+func TestWrite_ScionSecretsSubdirAndUnwritableTargetDiagnostic(t *testing.T) {
+	const canary = "fake-secret-canary-7866-never-log"
+
+	t.Run("writable ~/.scion/secrets targets succeed", func(t *testing.T) {
+		homeDir := t.TempDir()
+		direct := filepath.Join(homeDir, ".scion", "secrets", "api-key")
+		nested := filepath.Join(homeDir, ".scion", "secrets", "nested", "sa.json")
+		staged := &Staged{
+			FileSecrets: []FileSecret{
+				{Name: "API_KEY", Target: direct, Value: base64.StdEncoding.EncodeToString([]byte("v1"))},
+				{Name: "SA_JSON", Target: nested, Value: base64.StdEncoding.EncodeToString([]byte("v2"))},
+			},
+		}
+		if err := Write(homeDir, staged); err != nil {
+			t.Fatalf("Write() = %v, want nil", err)
+		}
+		for p, want := range map[string]string{direct: "v1", nested: "v2"} {
+			got, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("read %s: %v", p, err)
+			}
+			if string(got) != want {
+				t.Errorf("%s = %q, want %q", p, got, want)
+			}
+			fi, err := os.Lstat(p)
+			if err != nil {
+				t.Fatalf("lstat %s: %v", p, err)
+			}
+			if !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+				t.Errorf("%s mode = %v, want regular 0600", p, fi.Mode())
+			}
+		}
+	})
+
+	t.Run("unwritable targets report secret name and target path without secret value", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses 0500 directory permissions")
+		}
+		restore := dirfd.SetTrustedAncestorOwnerUIDForTest(os.Getuid())
+		defer restore()
+
+		homeDir := t.TempDir()
+		roHomeSub := filepath.Join(homeDir, ".scion", "secrets")
+		if err := os.MkdirAll(roHomeSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roHomeSub, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roHomeSub, 0o700) })
+
+		outsideBase := t.TempDir()
+		if err := os.Chmod(outsideBase, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		roOutside := filepath.Join(outsideBase, "ro")
+		if err := os.Mkdir(roOutside, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roOutside, 0o755) })
+
+		cases := []struct {
+			name   string
+			secret string
+			target string
+		}{
+			{
+				name:   "direct leaf in unwritable ~/.scion/secrets",
+				secret: "DIRECT_KEY",
+				target: filepath.Join(roHomeSub, "key.pem"),
+			},
+			{
+				name:   "nested subdir under unwritable ~/.scion/secrets",
+				secret: "NESTED_KEY",
+				target: filepath.Join(roHomeSub, "sub", "key.pem"),
+			},
+			{
+				name:   "nested subdir under unwritable outside-home mount",
+				secret: "OUTSIDE_KEY",
+				target: filepath.Join(roOutside, "sub", "cert.pem"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				enc := base64.StdEncoding.EncodeToString([]byte(canary))
+				err := writeAs(homeDir, &Staged{
+					FileSecrets: []FileSecret{{Name: tc.secret, Target: tc.target, Value: enc}},
+				}, os.Getuid(), os.Getgid())
+				if err == nil {
+					t.Fatalf("writeAs(%s) = nil, want error on unwritable target", tc.target)
+				}
+				msg := err.Error()
+				if !filepath.IsAbs(tc.target) {
+					t.Fatalf("target %q must be absolute", tc.target)
+				}
+				if !strings.Contains(msg, tc.secret) || !strings.Contains(msg, tc.target) {
+					t.Errorf("error %q must name both secret %q and target %q", msg, tc.secret, tc.target)
+				}
+				if strings.Contains(msg, canary) || strings.Contains(msg, enc) {
+					t.Errorf("error leaked secret material: %q", msg)
+				}
+			})
+		}
+	})
 }

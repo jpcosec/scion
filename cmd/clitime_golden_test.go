@@ -105,12 +105,12 @@ func runRootGolden(t *testing.T, args ...string) (string, error) {
 	restoreAllSilenceUsage(t)
 	origProject, origFormat := projectPath, outputFormat
 	origTZ, origUTC := displayTZ, displayUTC
-	origShowAll, origMsgJSON := messagesShowAll, messagesJSON
+	origShowAll, origMsgJSON, origMsgLimit, origMsgAll := messagesIncludeRead, messagesJSON, messagesLimit, messagesAll
 	origSecretJSON, origSecretProject, origSecretBroker := secretOutputJSON, secretProjectScope, secretBrokerScope
 	t.Cleanup(func() {
 		projectPath, outputFormat = origProject, origFormat
 		displayTZ, displayUTC = origTZ, origUTC
-		messagesShowAll, messagesJSON = origShowAll, origMsgJSON
+		messagesIncludeRead, messagesJSON, messagesLimit, messagesAll = origShowAll, origMsgJSON, origMsgLimit, origMsgAll
 		secretOutputJSON, secretProjectScope, secretBrokerScope = origSecretJSON, origSecretProject, origSecretBroker
 		rootCmd.SetArgs(nil)
 		rootCmd.SetErr(nil)
@@ -121,7 +121,7 @@ func runRootGolden(t *testing.T, args ...string) (string, error) {
 	resetTimeZoneFlagsChanged(t)
 	t.Cleanup(func() { resetTimeZoneFlagsChanged(t) })
 	displayTZ, displayUTC, outputFormat = "", false, ""
-	messagesShowAll, messagesJSON, secretOutputJSON = false, false, false
+	messagesIncludeRead, messagesJSON, messagesLimit, messagesAll, secretOutputJSON = false, false, 50, false, false
 
 	var stderr bytes.Buffer
 	rootCmd.SetErr(&stderr)
@@ -147,9 +147,11 @@ func TestGoldenCLITimes(t *testing.T) {
 
 	messagesHeader := "ID            AGENT           TYPE            TIME                    MESSAGE\n" +
 		"------------  --------------  --------------  ----------------------  -------\n"
+	// User scope: the table has a STATE column; a Hub answering without
+	// the merged list shows every secret approved.
 	secretsHeader := "Secrets (scope: user):\n" +
-		"KEY                             TYPE          PROGENY   VERSION   UPDATED\n" +
-		"------------------------------  ------------  --------  --------  -----------------------\n"
+		"KEY                             STATE     TYPE          PROGENY   VERSION   UPDATED\n" +
+		"------------------------------  --------  ------------  --------  --------  -----------------------\n"
 
 	tests := []struct {
 		name string
@@ -178,19 +180,19 @@ func TestGoldenCLITimes(t *testing.T) {
 			name: "hub secret list local zone",
 			args: []string{"hub", "secret", "list"},
 			want: secretsHeader +
-				"API_KEY                         environment   -         v3        2026-01-03 08:30:00 JST\n",
+				"API_KEY                         approved  environment   -         v3        2026-01-03 08:30:00 JST\n",
 		},
 		{
 			name: "hub secret list --tz America/New_York",
 			args: []string{"--tz", "America/New_York", "hub", "secret", "list"},
 			want: secretsHeader +
-				"API_KEY                         environment   -         v3        2026-01-02 18:30:00 EST\n",
+				"API_KEY                         approved  environment   -         v3        2026-01-02 18:30:00 EST\n",
 		},
 		{
 			name: "hub secret list --utc",
 			args: []string{"--utc", "hub", "secret", "list"},
 			want: secretsHeader +
-				"API_KEY                         environment   -         v3        2026-01-02 23:30:00 UTC\n",
+				"API_KEY                         approved  environment   -         v3        2026-01-02 23:30:00 UTC\n",
 		},
 	}
 	for _, tc := range tests {

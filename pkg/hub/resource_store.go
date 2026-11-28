@@ -28,6 +28,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
@@ -63,10 +64,11 @@ type ResourceRecord struct {
 	StoragePath   string
 	// Layout is the storage layout (store.Template.Layout,
 	// store.HarnessConfig.Layout).
-	Layout    string
-	Files     []store.TemplateFile
-	Status    string
-	SourceURL string
+	Layout       string
+	Files        []store.TemplateFile
+	Status       string
+	SourceURL    string
+	SourceCommit string
 }
 
 // Resource lifecycle states. Templates and harness-configs use identical string
@@ -179,6 +181,13 @@ type ResourceStore struct {
 	// it collected to be that subdirectory of within's root.
 	within     *collectedDir
 	withinPath string
+	// createOnly, when true, refuses to overwrite an existing resource in
+	// Bootstrap's existing-row branch (used for agent-initiated template
+	// imports).
+	createOnly bool
+	// sourceCommit is the validated 40-char git commit SHA attested by a
+	// GitHub import/refresh caller; empty for non-GitHub or local sources.
+	sourceCommit string
 }
 
 // templateStore returns a ResourceStore for templates.
@@ -197,8 +206,9 @@ func (s *Server) harnessConfigStore(harness string) *ResourceStore {
 	}
 }
 
-// afterCollectHook, when set (tests only), runs between the collection of a
-// resource directory and the opening of its root.
+// afterCollectHook, when set (tests only), runs in collectFiles between the
+// collection (through the root) and the check that dir still names the
+// directory the root was opened at.
 var afterCollectHook atomic.Pointer[func(dir string)]
 
 // requireConfigName makes the harness-config persistence check that the
@@ -213,43 +223,68 @@ func (rs *ResourceStore) requireConfigName() {
 	}
 }
 
-// collectFiles collects the files of a resource directory, applying the
-// kind's exclude patterns on top of transfer.DefaultExcludePatterns, and
-// opens an os.Root at dir through which every later read of a collected file
-// goes. dir must be a directory, not a link, and the root must be opened at
-// the same directory that was collected (compared by os.SameFile before the
-// collection and after the open); a directory replaced in between fails the
+// setCreateOnly restricts Bootstrap to creating new resources only: existing
+// resources and templates bundling already-existing harness-configs are
+// refused without writing.
+func (rs *ResourceStore) setCreateOnly(scope, scopeID string) {
+	rs.createOnly = true
+	if p, ok := rs.pers.(*templatePersistence); ok {
+		p.createOnly = true
+		p.createOnlyScope = scope
+		p.createOnlyScopeID = scopeID
+	}
+}
+
+// setSourceCommit sets the validated source commit SHA for this Bootstrap call.
+func (rs *ResourceStore) setSourceCommit(commit string) {
+	rs.sourceCommit = validateSourceCommit(commit)
+}
+
+// collectFiles opens an os.Root at dir (openRealDirRoot) and collects the
+// files of the resource directory through it, applying the kind's exclude
+// patterns on top of transfer.DefaultExcludePatterns; every later read of a
+// collected file goes through the same root. dir must be a directory, not a
+// link, and must still name the directory the root was opened at after the
+// collection (os.SameFile); a directory replaced in between fails the
 // operation. With rs.within set, the root must also be the directory
 // within's root has at rs.withinPath, reached without following a link.
 // The caller must close the root (cd.root).
 func (rs *ResourceStore) collectFiles(dir string) (*collectedDir, error) {
-	before, err := os.Lstat(dir)
+	return rs.openAndCollect(dir, false)
+}
+
+// normalizeAndCollect is collectFiles with the line-ending normalization
+// first: the directory's text files are normalized in place through the same
+// root (transfer.NormalizeRoot) before they are collected, so neither step
+// reopens the directory or a file by path.
+func (rs *ResourceStore) normalizeAndCollect(dir string) (*collectedDir, error) {
+	return rs.openAndCollect(dir, true)
+}
+
+func (rs *ResourceStore) openAndCollect(dir string, normalize bool) (*collectedDir, error) {
+	root, at, err := openRealDirRoot(dir)
 	if err != nil {
 		return nil, err
 	}
-	if before.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s is a link, not a directory", dir)
+	if normalize {
+		if err := transfer.NormalizeRoot(root); err != nil {
+			_ = root.Close()
+			return nil, fmt.Errorf("normalize dir: %w", err)
+		}
 	}
-	if !before.IsDir() {
-		return nil, fmt.Errorf("%s is not a directory", dir)
-	}
-	files, err := transfer.CollectFiles(dir, rs.excludePatterns)
+	// The collection walks, stats and hashes through the root, so the
+	// directory is not reopened by path.
+	files, err := transfer.CollectFilesFromRoot(root, dir, rs.excludePatterns)
 	if err != nil {
+		_ = root.Close()
 		return nil, err
 	}
 	if hook := afterCollectHook.Load(); hook != nil {
 		(*hook)(dir)
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open collected dir: %w", err)
-	}
-	at, err := root.Stat(".")
-	if err != nil {
-		_ = root.Close()
-		return nil, fmt.Errorf("stat collected dir: %w", err)
-	}
-	if !os.SameFile(before, at) {
+	// dir must still name the directory that was collected.
+	now, err := os.Lstat(dir)
+	if err != nil || !os.SameFile(now, at) {
 		_ = root.Close()
 		return nil, fmt.Errorf("%s %w", dir, errCollectedDirChanged)
 	}
@@ -260,6 +295,65 @@ func (rs *ResourceStore) collectFiles(dir string) (*collectedDir, error) {
 		}
 	}
 	return newCollectedDir(dir, root, files), nil
+}
+
+// afterDirLstatHook, when set (tests only), runs between openRealDirRoot's
+// Lstat and its open.
+var afterDirLstatHook atomic.Pointer[func(dir string)]
+
+// openRealDirRoot opens an os.Root at dir, which must be a directory and not
+// a link (os.Lstat). The parent and then the directory (os.Root.OpenRoot)
+// are opened with a trailing path separator, so the kernel resolves each as
+// a directory: a FIFO or other non-directory swapped in after the Lstat fails
+// with ENOTDIR without being opened, so it cannot block. (Neither os.OpenRoot
+// nor Root.OpenRoot passes O_DIRECTORY or O_NONBLOCK for the last component.)
+// The trailing separator also makes the kernel follow a link swapped in for
+// the directory, so the root must be the directory the Lstat saw (os.SameFile
+// with root.Stat(".")); otherwise errCollectedDirChanged. It returns the
+// root, which the caller must close, and the directory's FileInfo as seen
+// through the root.
+func openRealDirRoot(dir string) (*os.Root, os.FileInfo, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	before, err := os.Lstat(abs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if before.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("%s is a link, not a directory", dir)
+	}
+	if !before.IsDir() {
+		return nil, nil, fmt.Errorf("%s is not a directory", dir)
+	}
+	parentDir, base := filepath.Dir(abs), filepath.Base(abs)
+	if base == string(filepath.Separator) {
+		return nil, nil, fmt.Errorf("%s: no parent directory to open it through", dir)
+	}
+	sep := string(filepath.Separator)
+	if hook := afterDirLstatHook.Load(); hook != nil {
+		(*hook)(dir)
+	}
+	parent, err := os.OpenRoot(parentDir + sep)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open parent of %s: %w", dir, err)
+	}
+	defer func() { _ = parent.Close() }()
+	root, err := parent.OpenRoot(base + sep)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open dir root %s: %w", dir, err)
+	}
+	at, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("stat dir root %s: %w", dir, err)
+	}
+	if !os.SameFile(before, at) {
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("%s %w", dir, errCollectedDirChanged)
+	}
+	return root, at, nil
 }
 
 // checkWithin requires got (the directory dir, as stat'ed) to be the
@@ -292,11 +386,12 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 		return false, fmt.Errorf("storage backend is not configured")
 	}
 
+	var cd *collectedDir
 	if rs.within != nil {
 		// A harness-config bundled in a template: it must be the template's
 		// own subdirectory before anything reads or writes it. It is not
-		// normalized again by path: the template's bootstrap normalized the
-		// whole tree before collecting it.
+		// normalized again: the template's bootstrap normalized the whole
+		// tree before collecting it.
 		got, err := os.Lstat(dir)
 		if err != nil {
 			return false, err
@@ -304,25 +399,28 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 		if err := rs.checkWithin(got, dir); err != nil {
 			return false, err
 		}
-	} else if err := transfer.NormalizeDir(dir); err != nil {
-		return false, fmt.Errorf("normalize dir: %w", err)
-	}
-	cd, err := rs.collectFiles(dir)
-	if err != nil {
-		return false, err
+		if cd, err = rs.collectFiles(dir); err != nil {
+			return false, err
+		}
+	} else {
+		var err error
+		if cd, err = rs.normalizeAndCollect(dir); err != nil {
+			return false, err
+		}
 	}
 	defer func() { _ = cd.root.Close() }()
 	files, root := cd.files, cd.root
 
-	// Pre-upload content check: a refusal writes nothing (no row, no
-	// storage change).
-	if err := rs.checkDir(ctx, name, cd); err != nil {
-		return false, err
-	}
-
 	slug := api.Slugify(name)
 	existing, err := p.GetBySlug(ctx, slug, scope, scopeID)
 	if err != nil {
+		return false, err
+	}
+
+	// Pre-upload content check: runs after GetBySlug so templatePersistence
+	// sees the existing row's manifest (change-only validation per D1/D3) and
+	// before Create/upload so a refusal writes nothing.
+	if err := rs.checkDir(ctx, name, cd); err != nil {
 		return false, err
 	}
 
@@ -341,6 +439,7 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 			StorageBucket: stor.Bucket(),
 			StorageURI:    storage.ResourceStorageURI(rs.hubID, stor.Bucket(), kind, scope, scopeID, slug),
 			SourceURL:     sourceURL,
+			SourceCommit:  rs.sourceCommit,
 		}
 		if err := p.Create(ctx, rec, cd); err != nil {
 			return false, err
@@ -363,9 +462,15 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 		return true, nil
 	}
 
+	// Existing resource — refuse under createOnly (agent template import).
+	if rs.createOnly {
+		return false, errors.New("template exists; agents can only create new templates")
+	}
+
 	// Existing resource — short-circuit on unchanged content unless forced.
 	if !force {
 		if rs.srv.computeContentHash(toResourceFiles(files)) == existing.ContentHash {
+			existing.SourceCommit = rs.sourceCommit
 			return p.OnHashMatch(ctx, existing, cd)
 		}
 	}
@@ -392,6 +497,7 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 	if sourceURL != "" {
 		existing.SourceURL = sourceURL
 	}
+	existing.SourceCommit = rs.sourceCommit
 	// Activate the record now that the upload succeeded. This also recovers a
 	// record left in "pending" by a prior bootstrap that failed mid-upload: the
 	// retry re-syncs and flips it to active rather than leaving it stuck.
@@ -414,12 +520,19 @@ type templatePersistence struct {
 	// written lists the blob objects UploadFiles wrote, which the commit in
 	// Update does not check again.
 	written map[string]bool
+	// createOnly, when true, refuses templates that bundle a harness-config
+	// whose slug already exists in the target scope (CheckDir) and never
+	// overwrites existing bundled harness-configs in PostFinalize.
+	createOnly        bool
+	createOnlyScope   string
+	createOnlyScopeID string
 }
 
 func (p *templatePersistence) Kind() storage.ResourceKind { return storage.ResourceKindTemplate }
 func (p *templatePersistence) Label() string              { return "template bootstrap" }
 
 func (p *templatePersistence) GetBySlug(ctx context.Context, slug, scope, scopeID string) (*ResourceRecord, error) {
+	p.model = nil
 	t, err := p.s.store.GetTemplateBySlug(ctx, slug, scope, scopeID)
 	if err == store.ErrNotFound {
 		return nil, nil
@@ -432,6 +545,11 @@ func (p *templatePersistence) GetBySlug(ctx context.Context, slug, scope, scopeI
 }
 
 func (p *templatePersistence) Create(ctx context.Context, rec *ResourceRecord, _ *collectedDir) error {
+	// Import and sync may not create a project template that shadows a
+	// global or built-in template (checkTemplateNotGlobal).
+	if err := p.s.checkTemplateNotGlobal(ctx, rec.Scope, rec.Name, rec.Slug); err != nil {
+		return err
+	}
 	t := &store.Template{
 		ID:            rec.ID,
 		Name:          rec.Name,
@@ -442,6 +560,7 @@ func (p *templatePersistence) Create(ctx context.Context, rec *ResourceRecord, _
 		Status:        rec.Status,
 		StorageBucket: rec.StorageBucket,
 		SourceURL:     rec.SourceURL,
+		SourceCommit:  rec.SourceCommit,
 	}
 	// New templates are created in the blob layout, with a row-unique
 	// storage path (ptone/scion#4221).
@@ -452,10 +571,17 @@ func (p *templatePersistence) Create(ctx context.Context, rec *ResourceRecord, _
 	rec.StorageURI = t.StorageURI
 	// For user-scoped templates imported via the resource pipeline, set
 	// OwnerID and CreatedBy from the scope ID (which IS the user ID for
-	// user scope). This mirrors handleCreateTemplate's behavior.
-	if rec.Scope == store.TemplateScopeUser && rec.ScopeID != "" {
+	// user scope). Global-scoped templates record CreatedBy from the caller
+	// for audit without stamping OwnerID, so the owner relationship never
+	// creates residual write authority on global catalog records.
+	switch {
+	case rec.Scope == store.TemplateScopeUser && rec.ScopeID != "":
 		t.OwnerID = rec.ScopeID
 		t.CreatedBy = rec.ScopeID
+	case rec.Scope == store.TemplateScopeGlobal:
+		if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
+			t.CreatedBy = userIdent.ID()
+		}
 	}
 	// The pending row carries no files and no derived fields: the Update
 	// that follows the upload commits both through commitTemplateFiles.
@@ -480,7 +606,13 @@ func (p *templatePersistence) Update(ctx context.Context, rec *ResourceRecord, c
 		p.ensureStoragePath(t)
 	}
 	apply(t)
-	err := p.s.commitTemplateFiles(ctx, t, rec.Files, commitOpts{collected: cd, written: p.written})
+	opts := commitOpts{
+		collected:       cd,
+		written:         p.written,
+		sourceCommit:    rec.SourceCommit,
+		setSourceCommit: true,
+	}
+	err := p.s.commitTemplateFiles(ctx, t, rec.Files, opts)
 	if errors.Is(err, store.ErrTemplateConflict) {
 		// Another commit changed the row since it was read: re-read it and
 		// commit the directory's files once more against the fresh row
@@ -491,7 +623,7 @@ func (p *templatePersistence) Update(ctx context.Context, rec *ResourceRecord, c
 		fresh, err = p.rereadAfterConflict(ctx, t)
 		if err == nil {
 			apply(fresh)
-			if err = p.s.commitTemplateFiles(ctx, fresh, rec.Files, commitOpts{collected: cd, written: p.written}); err == nil {
+			if err = p.s.commitTemplateFiles(ctx, fresh, rec.Files, opts); err == nil {
 				p.model = fresh
 				t = fresh
 			}
@@ -529,12 +661,19 @@ func (p *templatePersistence) OnHashMatch(ctx context.Context, rec *ResourceReco
 	if err != nil {
 		return false, fmt.Errorf("%s: failed to re-derive template %q: %w", p.Label(), t.Name, err)
 	}
-	if templateIndexMatches(t, idx) {
+	indexMatches := templateIndexMatches(t, idx)
+	commitMatches := t.SourceCommit == rec.SourceCommit
+	if indexMatches && commitMatches {
 		return false, nil
 	}
 	prevStoragePath := t.StoragePath
 	p.ensureStoragePath(t)
-	err = p.s.commitTemplateFiles(ctx, t, t.Files, commitOpts{collected: cd})
+	opts := commitOpts{
+		collected:       cd,
+		sourceCommit:    rec.SourceCommit,
+		setSourceCommit: true,
+	}
+	err = p.s.commitTemplateFiles(ctx, t, t.Files, opts)
 	if errors.Is(err, store.ErrTemplateConflict) {
 		var fresh *store.Template
 		fresh, err = p.rereadAfterConflict(ctx, t)
@@ -546,7 +685,7 @@ func (p *templatePersistence) OnHashMatch(ctx context.Context, rec *ResourceReco
 				return false, nil
 			}
 			p.ensureStoragePath(fresh)
-			if err = p.s.commitTemplateFiles(ctx, fresh, fresh.Files, commitOpts{collected: cd}); err == nil {
+			if err = p.s.commitTemplateFiles(ctx, fresh, fresh.Files, opts); err == nil {
 				p.model = fresh
 				t = fresh
 			}
@@ -556,10 +695,12 @@ func (p *templatePersistence) OnHashMatch(ctx context.Context, rec *ResourceReco
 		t.StoragePath = prevStoragePath
 		return false, fmt.Errorf("%s: failed to re-derive template %q: %w", p.Label(), t.Name, err)
 	}
-	p.s.importTemplateHarnessConfigs(ctx, cd, t.Scope, t.ScopeID)
-	p.s.templateLog.Info(p.Label()+": re-derived template index",
-		"template", t.Name, "harness", t.Harness, "defaultHarnessConfig", t.DefaultHarnessConfig)
-	return false, nil
+	if !indexMatches {
+		p.s.importTemplateHarnessConfigs(ctx, cd, t.Scope, t.ScopeID)
+		p.s.templateLog.Info(p.Label()+": re-derived template index",
+			"template", t.Name, "harness", t.Harness, "defaultHarnessConfig", t.DefaultHarnessConfig)
+	}
+	return !commitMatches, nil
 }
 
 // UploadFiles writes the directory's files as blobs under the template's
@@ -674,11 +815,41 @@ func blobPathSet(written map[string]bool) map[string]struct{} {
 }
 
 // CheckDir refuses a template directory that bundles a harness-config with
-// an unusable provisioner, before the shared store uploads anything. The
-// commit path runs the same check again (defence in depth).
-func (p *templatePersistence) CheckDir(ctx context.Context, _ string, cd *collectedDir) error {
-	if err := checkBundledHarnessConfigs(ctx, cd.fileReader(), toResourceFiles(cd.files)); err != nil {
+// an unusable provisioner or (when hub.template_config_validation is enabled)
+// has a schema-invalid agent config, before the shared store uploads anything.
+// Under createOnly (agent imports), it also refuses the whole template if any
+// bundled harness-config slug already exists in the target scope. The commit
+// path runs the provisioner and schema checks again (defence in depth) and
+// handles warn-logging when the experiment is off.
+func (p *templatePersistence) CheckDir(ctx context.Context, name string, cd *collectedDir) error {
+	manifest := toResourceFiles(cd.files)
+	if err := checkBundledHarnessConfigs(ctx, cd.fileReader(), manifest); err != nil {
 		return fmt.Errorf("%s: template in %q not imported: %w", p.Label(), cd.base(), err)
+	}
+	if p.s != nil && p.s.experimentEnabled(experiments.TemplateConfigValidation) {
+		var prevFiles []store.TemplateFile
+		if p.model != nil {
+			prevFiles = p.model.Files
+		}
+		if err := p.s.checkTemplateAgentConfig(ctx, name, cd.fileReader(), prevFiles, manifest); err != nil {
+			return err
+		}
+	}
+	if p.createOnly {
+		hcScope := store.HarnessConfigScopeGlobal
+		if p.createOnlyScope == string(store.TemplateScopeProject) {
+			hcScope = store.HarnessConfigScopeProject
+		}
+		for _, hcName := range cd.subdirs("harness-configs") {
+			slug := api.Slugify(hcName)
+			existing, err := p.s.store.GetHarnessConfigBySlug(ctx, slug, hcScope, p.createOnlyScopeID)
+			if err != nil && err != store.ErrNotFound {
+				return fmt.Errorf("%s: failed to check bundled harness-config %q: %w", p.Label(), hcName, err)
+			}
+			if existing != nil {
+				return fmt.Errorf("bundled harness-config %q already exists; agents can only create new templates and bundled harness configs", hcName)
+			}
+		}
 	}
 	return nil
 }
@@ -710,7 +881,7 @@ func templateIndexMatches(t *store.Template, idx templateIndex) bool {
 }
 
 func (p *templatePersistence) PostFinalize(ctx context.Context, rec *ResourceRecord, cd *collectedDir) {
-	p.s.importTemplateHarnessConfigs(ctx, cd, rec.Scope, rec.ScopeID)
+	p.s.importTemplateHarnessConfigsWithOptions(ctx, cd, rec.Scope, rec.ScopeID, p.createOnly)
 }
 
 func templateToRecord(t *store.Template) *ResourceRecord {
@@ -733,6 +904,7 @@ func templateToRecord(t *store.Template) *ResourceRecord {
 		Files:         t.Files,
 		Status:        t.Status,
 		SourceURL:     t.SourceURL,
+		SourceCommit:  t.SourceCommit,
 	}
 }
 
@@ -772,11 +944,16 @@ func (p *harnessConfigPersistence) GetBySlug(ctx context.Context, slug, scope, s
 	return harnessConfigToRecord(hc), nil
 }
 
-// Create writes the pending row. It carries no files and no derived Config:
+// Create writes the pending row. On a hosted hub a project-scope row cannot
+// take the slug or name of a global harness config (checkHarnessConfigNotGlobal).
+// It carries no files and no derived Config:
 // the Update that follows the upload commits both through
 // commitHarnessConfigFiles. Harness is set because the column is non-empty;
 // the commit replaces it with the derived value.
 func (p *harnessConfigPersistence) Create(ctx context.Context, rec *ResourceRecord, cd *collectedDir) error {
+	if err := p.s.checkHarnessConfigNotGlobal(ctx, rec.Scope, rec.Name, rec.Slug); err != nil {
+		return err
+	}
 	harnessType := p.harness
 	if idx := deriveHarnessConfigIndexFromCollected(cd, rec.Name); idx.Harness != "" {
 		harnessType = idx.Harness

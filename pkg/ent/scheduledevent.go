@@ -10,6 +10,7 @@ import (
 	"entgo.io/ent"
 	"entgo.io/ent/dialect/sql"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/scheduledevent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/scheduledexecrun"
 	"github.com/google/uuid"
 )
 
@@ -62,9 +63,34 @@ type ScheduledEvent struct {
 	Error string `json:"error,omitempty"`
 	// ScheduleID holds the value of the "schedule_id" field.
 	ScheduleID string `json:"schedule_id,omitempty"`
+	// Manual holds the value of the "manual" field.
+	Manual bool `json:"manual,omitempty"`
 	// Created holds the value of the "created" field.
-	Created      time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created,omitempty"`
+	// Edges holds the relations/edges for other nodes in the graph.
+	// The values are being populated by the ScheduledEventQuery when eager-loading is set.
+	Edges        ScheduledEventEdges `json:"edges"`
 	selectValues sql.SelectValues
+}
+
+// ScheduledEventEdges holds the relations/edges for other nodes in the graph.
+type ScheduledEventEdges struct {
+	// ExecRun holds the value of the exec_run edge.
+	ExecRun *ScheduledExecRun `json:"exec_run,omitempty"`
+	// loadedTypes holds the information for reporting if a
+	// type was loaded (or requested) in eager-loading or not.
+	loadedTypes [1]bool
+}
+
+// ExecRunOrErr returns the ExecRun value or an error if the edge
+// was not loaded in eager-loading, or loaded but was not found.
+func (e ScheduledEventEdges) ExecRunOrErr() (*ScheduledExecRun, error) {
+	if e.ExecRun != nil {
+		return e.ExecRun, nil
+	} else if e.loadedTypes[0] {
+		return nil, &NotFoundError{label: scheduledexecrun.Label}
+	}
+	return nil, &NotLoadedError{edge: "exec_run"}
 }
 
 // scanValues returns the types for scanning values from sql.Rows.
@@ -72,6 +98,8 @@ func (*ScheduledEvent) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
+		case scheduledevent.FieldManual:
+			values[i] = new(sql.NullBool)
 		case scheduledevent.FieldAttributionVersion, scheduledevent.FieldAuthorizationRevision, scheduledevent.FieldAuthorityCeilingVersion:
 			values[i] = new(sql.NullInt64)
 		case scheduledevent.FieldInitiatorPrincipalKind, scheduledevent.FieldInitiatorPrincipalID, scheduledevent.FieldInitiatorCredentialKind, scheduledevent.FieldInitiatorCredentialID, scheduledevent.FieldInitiatorCredentialSnapshot, scheduledevent.FieldAuthorityCeilingKind, scheduledevent.FieldAuthorityCeilingPermissionIds, scheduledevent.FieldAuthorityCeilingBoundaryKind, scheduledevent.FieldAuthorityCeilingBoundaryProjectID, scheduledevent.FieldEventType, scheduledevent.FieldPayload, scheduledevent.FieldStatus, scheduledevent.FieldCreatedBy, scheduledevent.FieldError, scheduledevent.FieldScheduleID:
@@ -243,6 +271,12 @@ func (_m *ScheduledEvent) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ScheduleID = value.String
 			}
+		case scheduledevent.FieldManual:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field manual", values[i])
+			} else if value.Valid {
+				_m.Manual = value.Bool
+			}
 		case scheduledevent.FieldCreated:
 			if value, ok := values[i].(*sql.NullTime); !ok {
 				return fmt.Errorf("unexpected type %T for field created", values[i])
@@ -260,6 +294,11 @@ func (_m *ScheduledEvent) assignValues(columns []string, values []any) error {
 // This includes values selected through modifiers, order, etc.
 func (_m *ScheduledEvent) Value(name string) (ent.Value, error) {
 	return _m.selectValues.Get(name)
+}
+
+// QueryExecRun queries the "exec_run" edge of the ScheduledEvent entity.
+func (_m *ScheduledEvent) QueryExecRun() *ScheduledExecRunQuery {
+	return NewScheduledEventClient(_m.config).QueryExecRun(_m)
 }
 
 // Update returns a builder for updating this ScheduledEvent.
@@ -370,6 +409,9 @@ func (_m *ScheduledEvent) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("schedule_id=")
 	builder.WriteString(_m.ScheduleID)
+	builder.WriteString(", ")
+	builder.WriteString("manual=")
+	builder.WriteString(fmt.Sprintf("%v", _m.Manual))
 	builder.WriteString(", ")
 	builder.WriteString("created=")
 	builder.WriteString(_m.Created.Format(time.ANSIC))

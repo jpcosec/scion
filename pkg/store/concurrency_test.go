@@ -109,6 +109,18 @@ func TestAdvisoryLockKeys_NonOverlapping(t *testing.T) {
 		LockTestIdentityIssuance,
 		LockTestIdentityReaper,
 		LockAgentDelegatedCredentialPurge,
+		LockChatRetention,
+		LockInvitedHubRoleGuard,
+		LockPendingSecretExpiry,
+		LockSecretRequestExpiry,
+		LockScheduledExecRunSweep,
+		LockScheduledExecPollClaim,
+		LockAgentIdleSuspend,
+		LockNFSOrphanScan,
+		LockAuditRecordCleanup,
+		LockReleaseAutoUpdate,
+		LockCommandRunSweep,
+		LockDecisionRetention,
 	}
 
 	seen := make(map[AdvisoryLockKey]bool, len(singletonKeys)+2)
@@ -122,6 +134,13 @@ func TestAdvisoryLockKeys_NonOverlapping(t *testing.T) {
 	// Per-object class IDs must not collide with singletons or each other.
 	classIDs := []AdvisoryLockKey{
 		LockQuotaEnforcement,
+		LockNeverSuspendQuota,
+		LockPendingSecretOwnerWrite,
+		LockScheduledEventQuota,
+		LockScheduledExecOverlap,
+		LockTriggerQuota,
+		LockTriggerSubjectOverlap,
+		LockTriggerOfflineQueue,
 		testLockClassID,
 	}
 	for _, k := range classIDs {
@@ -208,6 +227,26 @@ func TestAdvisoryLockKeys_AllUnique(t *testing.T) {
 		{"LockTestIdentityIssuance", LockTestIdentityIssuance},
 		{"LockTestIdentityReaper", LockTestIdentityReaper},
 		{"LockAgentDelegatedCredentialPurge", LockAgentDelegatedCredentialPurge},
+		{"LockChatRetention", LockChatRetention},
+		{"LockInvitedHubRoleGuard", LockInvitedHubRoleGuard},
+		{"LockHubSettingsGuardedBatch", LockHubSettingsGuardedBatch},
+		{"LockPendingSecretExpiry", LockPendingSecretExpiry},
+		{"LockSecretRequestExpiry", LockSecretRequestExpiry},
+		{"LockScheduledExecRunSweep", LockScheduledExecRunSweep},
+		{"LockScheduledExecPollClaim", LockScheduledExecPollClaim},
+		{"LockAgentIdleSuspend", LockAgentIdleSuspend},
+		{"LockNFSOrphanScan", LockNFSOrphanScan},
+		{"LockAuditRecordCleanup", LockAuditRecordCleanup},
+		{"LockReleaseAutoUpdate", LockReleaseAutoUpdate},
+		{"LockCommandRunSweep", LockCommandRunSweep},
+		{"LockDecisionRetention", LockDecisionRetention},
+		{"LockPendingSecretOwnerWrite", LockPendingSecretOwnerWrite},
+		{"LockScheduledEventQuota", LockScheduledEventQuota},
+		{"LockScheduledExecOverlap", LockScheduledExecOverlap},
+		{"LockTriggerQuota", LockTriggerQuota},
+		{"LockTriggerSubjectOverlap", LockTriggerSubjectOverlap},
+		{"LockTriggerOfflineQueue", LockTriggerOfflineQueue},
+		{"LockNeverSuspendQuota", LockNeverSuspendQuota},
 	}
 
 	// --- Check 1: value uniqueness ---

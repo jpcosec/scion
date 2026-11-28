@@ -193,107 +193,6 @@ func TestListMessagesExcludeTypeAndSkipCount(t *testing.T) {
 	assert.Empty(t, next.NextCursor)
 }
 
-func TestPurgeOldMessages(t *testing.T) {
-	s := newTestMessageStore(t)
-	ctx := context.Background()
-	projectID := uuid.NewString()
-
-	oldRead := newTestMessage(projectID, "agent-1")
-	oldRead.Read = true
-	oldRead.CreatedAt = time.Now().Add(-72 * time.Hour).UTC().Truncate(time.Second)
-	require.NoError(t, s.CreateMessage(ctx, oldRead))
-
-	oldUnread := newTestMessage(projectID, "agent-1")
-	oldUnread.CreatedAt = time.Now().Add(-72 * time.Hour).UTC().Truncate(time.Second)
-	require.NoError(t, s.CreateMessage(ctx, oldUnread))
-
-	recent := newTestMessage(projectID, "agent-1")
-	require.NoError(t, s.CreateMessage(ctx, recent))
-
-	// readCutoff 24h ago purges oldRead; unreadCutoff 96h ago keeps oldUnread.
-	readCutoff := time.Now().Add(-24 * time.Hour)
-	unreadCutoff := time.Now().Add(-96 * time.Hour)
-	n, err := s.PurgeOldMessages(ctx, readCutoff, unreadCutoff)
-	require.NoError(t, err)
-	assert.Equal(t, 1, n)
-
-	_, err = s.GetMessage(ctx, oldRead.ID)
-	assert.ErrorIs(t, err, store.ErrNotFound)
-	_, err = s.GetMessage(ctx, oldUnread.ID)
-	require.NoError(t, err)
-	_, err = s.GetMessage(ctx, recent.ID)
-	require.NoError(t, err)
-}
-
-func TestPurgeFailedMessages(t *testing.T) {
-	s := newTestMessageStore(t)
-	ctx := context.Background()
-	projectID := uuid.NewString()
-
-	oldFailed := newTestMessage(projectID, "agent-1")
-	oldFailed.DispatchState = store.MessageDispatchFailed
-	oldFailed.CreatedAt = time.Now().Add(-10 * 24 * time.Hour).UTC().Truncate(time.Second)
-	require.NoError(t, s.CreateMessage(ctx, oldFailed))
-
-	recentFailed := newTestMessage(projectID, "agent-1")
-	recentFailed.DispatchState = store.MessageDispatchFailed
-	require.NoError(t, s.CreateMessage(ctx, recentFailed))
-
-	// A dispatched (successfully delivered) message old enough to be purged
-	// by PurgeOldMessages semantics, but must survive PurgeFailedMessages
-	// since it filters strictly on dispatch_state=failed.
-	oldDelivered := newTestMessage(projectID, "agent-1")
-	oldDelivered.DispatchState = store.MessageDispatchDispatched
-	oldDelivered.CreatedAt = time.Now().Add(-10 * 24 * time.Hour).UTC().Truncate(time.Second)
-	require.NoError(t, s.CreateMessage(ctx, oldDelivered))
-
-	cutoff := time.Now().Add(-7 * 24 * time.Hour)
-	n, err := s.PurgeFailedMessages(ctx, cutoff)
-	require.NoError(t, err)
-	assert.Equal(t, 1, n, "only the old failed message is purged")
-
-	_, err = s.GetMessage(ctx, oldFailed.ID)
-	assert.ErrorIs(t, err, store.ErrNotFound)
-	_, err = s.GetMessage(ctx, recentFailed.ID)
-	require.NoError(t, err, "recent failed message is within the retention window")
-	_, err = s.GetMessage(ctx, oldDelivered.ID)
-	require.NoError(t, err, "delivered message history is never purged by this sweep")
-}
-
-// TestPurgeFailedMessages_SkipsUserRecipients is a regression test for
-// nc-promote-busy round 2 (R1): only a message addressed to an agent can
-// have genuinely and irrecoverably failed dispatch. A "user:" recipient row
-// reaching dispatch_state "failed" only ever got there because
-// ExpireStuckPendingMessages swept a writer bug that left it "pending"
-// (nc-promote-busy); hard-deleting it here would destroy real chat history
-// the user never saw fail.
-func TestPurgeFailedMessages_SkipsUserRecipients(t *testing.T) {
-	s := newTestMessageStore(t)
-	ctx := context.Background()
-	projectID := uuid.NewString()
-
-	oldFailedUser := newTestMessage(projectID, "user-alice")
-	oldFailedUser.Recipient = "user:alice"
-	oldFailedUser.DispatchState = store.MessageDispatchFailed
-	oldFailedUser.CreatedAt = time.Now().Add(-10 * 24 * time.Hour).UTC().Truncate(time.Second)
-	require.NoError(t, s.CreateMessage(ctx, oldFailedUser))
-
-	oldFailedAgent := newTestMessage(projectID, "agent-1")
-	oldFailedAgent.DispatchState = store.MessageDispatchFailed
-	oldFailedAgent.CreatedAt = time.Now().Add(-10 * 24 * time.Hour).UTC().Truncate(time.Second)
-	require.NoError(t, s.CreateMessage(ctx, oldFailedAgent))
-
-	cutoff := time.Now().Add(-7 * 24 * time.Hour)
-	n, err := s.PurgeFailedMessages(ctx, cutoff)
-	require.NoError(t, err)
-	assert.Equal(t, 1, n, "only the agent-recipient failed message is purged")
-
-	_, err = s.GetMessage(ctx, oldFailedUser.ID)
-	require.NoError(t, err, "user-recipient failed row must survive — it is never a real dispatch failure")
-	_, err = s.GetMessage(ctx, oldFailedAgent.ID)
-	assert.ErrorIs(t, err, store.ErrNotFound)
-}
-
 // fakePublisher records PublishUserMessage calls to verify the LISTEN/NOTIFY
 // design-in hook fires on create.
 type fakePublisher struct {
@@ -550,4 +449,99 @@ func TestMessageDelegationAttribution_RoundTrip(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, attributed)
+}
+
+func TestCreateMessage_BumpsConversationLastActivityAt(t *testing.T) {
+	client := enttest.NewClient(t)
+	cs := NewCompositeStore(client)
+	ctx := context.Background()
+	projectID := uuid.NewString()
+
+	base := time.Now().UTC().Truncate(time.Microsecond)
+	oldTime := base.Add(-2 * time.Hour)
+	newerTime := base.Add(-1 * time.Hour)
+
+	convOld := &store.Conversation{
+		ID:             uuid.NewString(),
+		ProjectID:      &projectID,
+		Kind:           "group",
+		Surface:        "native",
+		ExternalRef:    "thread:" + projectID + ":old",
+		DisplayName:    "old-thread",
+		LastActivityAt: oldTime,
+	}
+	convNew := &store.Conversation{
+		ID:             uuid.NewString(),
+		ProjectID:      &projectID,
+		Kind:           "group",
+		Surface:        "native",
+		ExternalRef:    "thread:" + projectID + ":new",
+		DisplayName:    "new-thread",
+		LastActivityAt: newerTime,
+	}
+	require.NoError(t, cs.CreateConversation(ctx, convOld))
+	require.NoError(t, cs.CreateConversation(ctx, convNew))
+
+	// Initially convNew sorts ahead of convOld.
+	list, err := cs.ListConversations(ctx, store.ConversationFilter{ProjectID: projectID}, store.ListOptions{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, list.Items, 2)
+	assert.Equal(t, convNew.ID, list.Items[0].ID)
+	assert.Equal(t, convOld.ID, list.Items[1].ID)
+
+	// Persisting a message into convOld must advance its last_activity_at and move it to the top.
+	msg := newTestMessage(projectID, "agent-1")
+	msg.ConversationID = convOld.ID
+	require.NoError(t, cs.CreateMessage(ctx, msg))
+
+	gotOld, err := cs.GetConversation(ctx, convOld.ID)
+	require.NoError(t, err)
+	assert.True(t, gotOld.LastActivityAt.After(newerTime),
+		"expected convOld.LastActivityAt (%s) to advance past newerTime (%s)", gotOld.LastActivityAt, newerTime)
+	assert.False(t, gotOld.LastActivityAt.Before(msg.CreatedAt.Truncate(time.Microsecond)),
+		"expected convOld.LastActivityAt (%s) >= msg.CreatedAt (%s)", gotOld.LastActivityAt, msg.CreatedAt)
+
+	list, err = cs.ListConversations(ctx, store.ConversationFilter{ProjectID: projectID}, store.ListOptions{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, list.Items, 2)
+	assert.Equal(t, convOld.ID, list.Items[0].ID, "convOld must now sort first after receiving a message")
+	assert.Equal(t, convNew.ID, list.Items[1].ID)
+
+	// A backdated message must not regress last_activity_at backward.
+	afterFirst := gotOld.LastActivityAt
+	backdated := newTestMessage(projectID, "agent-1")
+	backdated.ConversationID = convOld.ID
+	backdated.CreatedAt = base.Add(-3 * time.Hour)
+	require.NoError(t, cs.CreateMessage(ctx, backdated))
+
+	gotOld, err = cs.GetConversation(ctx, convOld.ID)
+	require.NoError(t, err)
+	assert.True(t, gotOld.LastActivityAt.Equal(afterFirst),
+		"backdated message must not regress last_activity_at: got %s, want %s", gotOld.LastActivityAt, afterFirst)
+
+	// CreateMessage inside WithTx (inTx == true) must also advance last_activity_at.
+	futureTime := base.Add(1 * time.Hour)
+	err = cs.WithTx(ctx, func(tx store.Store) error {
+		txMsg := newTestMessage(projectID, "agent-1")
+		txMsg.ConversationID = convOld.ID
+		txMsg.CreatedAt = futureTime
+		return tx.CreateMessage(ctx, txMsg)
+	})
+	require.NoError(t, err)
+
+	gotOld, err = cs.GetConversation(ctx, convOld.ID)
+	require.NoError(t, err)
+	assert.True(t, gotOld.LastActivityAt.Equal(futureTime),
+		"in-tx CreateMessage must advance last_activity_at: got %s, want %s", gotOld.LastActivityAt, futureTime)
+
+	// SetMessageConversationID (backfill/migration) must not bump last_activity_at to now.
+	unlinked := newTestMessage(projectID, "agent-1")
+	unlinked.CreatedAt = base.Add(-4 * time.Hour)
+	require.NoError(t, cs.CreateMessage(ctx, unlinked))
+	require.NoError(t, cs.SetMessageConversationID(ctx, unlinked.ID, convNew.ID))
+
+	gotNew, err := cs.GetConversation(ctx, convNew.ID)
+	require.NoError(t, err)
+	assert.True(t, gotNew.LastActivityAt.Equal(newerTime),
+		"SetMessageConversationID must not alter last_activity_at: got %s, want %s", gotNew.LastActivityAt, newerTime)
 }

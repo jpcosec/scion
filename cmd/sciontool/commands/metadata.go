@@ -17,6 +17,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/hub"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/metadata"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/netcap"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/rootexec"
 )
 
@@ -42,6 +43,33 @@ Exit code 0 means all critical checks passed; non-zero means at least one failed
 func init() {
 	rootCmd.AddCommand(metadataCmd)
 	metadataCmd.AddCommand(metadataStatusCmd)
+}
+
+// Seams for runMetadataStatus's iptables section. Tests replace them to
+// reach the root branch without root; the defaults check the real process.
+var (
+	metadataStatusGetuid         = os.Getuid
+	metadataStatusNetAdminUsable = netcap.Usable
+	metadataStatusIPTablesCheck  = checkMetadataIPTablesRedirect
+)
+
+// checkMetadataIPTablesRedirect prints whether the metadata REDIRECT rule
+// for port is present. It needs CAP_NET_ADMIN to read the nat table.
+func checkMetadataIPTablesRedirect(portStr string) {
+	iptablesPath, err := rootexec.Resolve("iptables")
+	if err != nil {
+		fmt.Printf("[WARN] could not resolve a trusted iptables binary: %v\n", err)
+		return
+	}
+	cmd := exec.Command(iptablesPath, "-t", "nat", "-C", "OUTPUT",
+		"-d", "169.254.169.254", "-p", "tcp", "--dport", "80",
+		"-j", "REDIRECT", "--to-port", portStr)
+	cmd.Env = rootexec.Env()
+	if err := cmd.Run(); err != nil {
+		fmt.Printf("[WARN] iptables REDIRECT rule not found (port %s)\n", portStr)
+	} else {
+		fmt.Printf("[ OK ] iptables REDIRECT rule present (169.254.169.254:80 -> localhost:%s)\n", portStr)
+	}
 }
 
 func runMetadataStatus() int {
@@ -167,26 +195,22 @@ func runMetadataStatus() int {
 		}
 	}
 
-	// iptables check (best-effort, requires root)
+	// iptables check. When the runtime owns network-namespace setup
+	// (SCION_METADATA_INTERCEPTION=required with SOURCE=runtime), the rules
+	// were installed by the short-lived setup container and verified by
+	// sciontool init's redirect probe before the workload started; the agent
+	// container itself has no CAP_NET_ADMIN.
 	fmt.Println("\n=== iptables ===")
-	if os.Getuid() != 0 {
+	if cfg.InterceptionRequired && cfg.InterceptionSource == metadata.InterceptionSourceRuntime {
+		fmt.Println("[INFO] iptables rules installed by runtime; verified by probe")
+	} else if metadataStatusGetuid() != 0 {
 		fmt.Println("[INFO] Not running as root — skipping iptables check")
+	} else if usable, err := metadataStatusNetAdminUsable(); err != nil {
+		fmt.Printf("[WARN] skipping the iptables check: %v\n", err)
+	} else if !usable {
+		fmt.Printf("[INFO] iptables rule not verifiable: %s is not usable by this process\n", netcap.CapabilityName)
 	} else {
-		portStr := strconv.Itoa(cfg.Port)
-		iptablesPath, err := rootexec.Resolve("iptables")
-		if err != nil {
-			fmt.Printf("[WARN] could not resolve a trusted iptables binary: %v\n", err)
-		} else {
-			cmd := exec.Command(iptablesPath, "-t", "nat", "-C", "OUTPUT",
-				"-d", "169.254.169.254", "-p", "tcp", "--dport", "80",
-				"-j", "REDIRECT", "--to-port", portStr)
-			cmd.Env = rootexec.Env()
-			if err := cmd.Run(); err != nil {
-				fmt.Printf("[WARN] iptables REDIRECT rule not found (port %s)\n", portStr)
-			} else {
-				fmt.Printf("[ OK ] iptables REDIRECT rule present (169.254.169.254:80 -> localhost:%s)\n", portStr)
-			}
-		}
+		metadataStatusIPTablesCheck(strconv.Itoa(cfg.Port))
 	}
 
 	if failed {

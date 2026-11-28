@@ -44,7 +44,7 @@ func testExperiment(name string, def bool, layers ...experiments.Layer) experime
 func routeRegistrationExperiments(t *testing.T) []experiments.Experiment {
 	t.Helper()
 	var out []experiments.Experiment
-	for _, name := range []string{experiments.FederationProjectVisitors} {
+	for _, name := range []string{experiments.FederationProjectVisitors, experiments.SecretRotation, experiments.WelcomeProject, experiments.GitHubTriggers, experiments.EffectivePermissions, experiments.AccessConstraints} {
 		exp, ok := experiments.Default().Lookup(name)
 		if !ok {
 			t.Fatalf("experiment %q is not in the production registry", name)
@@ -59,8 +59,10 @@ func routeRegistrationExperiments(t *testing.T) []experiments.Experiment {
 // (server-only, default on, so a test asserting web-layer filtering has a
 // name that must NOT appear in a web-facing result), per ptone/scion#2217,
 // plus routeRegistrationExperiments (the production definitions, default
-// off; federation.project_visitors has both layers) so a server built by
-// New() with this registry can register its routes.
+// off; federation.project_visitors, hub.welcome_project,
+// hub.github_triggers, and hub.effective_permissions have both layers,
+// server.secret_rotation the server layer only) so a server built by New()
+// with this registry can register its routes.
 func testRegistry(t *testing.T) *experiments.Registry {
 	t.Helper()
 	reg, err := experiments.NewRegistry(append([]experiments.Experiment{
@@ -90,4 +92,23 @@ func productionRegistryWithFixture(t *testing.T) *experiments.Registry {
 		t.Fatalf("NewRegistry: %v", err)
 	}
 	return reg
+}
+
+// setServerExperimentDefault flips one experiment's compiled default on srv's
+// registry via setExperimentRegistry without touching OperationalSettings.
+func setServerExperimentDefault(t *testing.T, srv *Server, name string, on bool) {
+	t.Helper()
+	cur := srv.experimentRegistry()
+	var active []experiments.Experiment
+	for _, e := range cur.All() {
+		if e.Name == name {
+			e.Default = on
+		}
+		active = append(active, e)
+	}
+	reg, err := experiments.NewRegistry(active, cur.Retired())
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	srv.setExperimentRegistry(reg)
 }

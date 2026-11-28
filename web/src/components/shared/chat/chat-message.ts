@@ -54,7 +54,14 @@ import {
   ARTIFACT_REF_PATTERN,
   buildArtifactLinkElement,
 } from '../../../utils/chat-file-links.js';
-import { isFeatureEnabled } from '../../../utils/feature-flags.js';
+import {
+  agentSecretsEnabled,
+  codeSpanMentionsEnabled,
+  commandRequestsEnabled,
+  decisionsEnabled,
+  FEATURE_FLAGS_CHANGED_EVENT,
+  isFeatureEnabled,
+} from '../../../utils/feature-flags.js';
 import {
   ARTIFACTS_FLAG,
   orderArtifactRefs,
@@ -64,6 +71,57 @@ import './chat-file-preview.js';
 import type { PreviewTarget } from './chat-file-preview.js';
 import '../code-editor.js';
 import '../markdown-preview.js';
+import {
+  parseCodeSpanMention,
+  toMentionSlug,
+  userMentionSlug,
+  type MentionRosterAgent,
+} from './prose-mentions.js';
+import './chat-decisions.js';
+import './chat-decision-response.js';
+import './chat-secret-request.js';
+import './chat-command-request.js';
+import {
+  fetchSecretRequestCard,
+  type SecretRequestCardResponse,
+} from '../../../client/secret-requests.js';
+import {
+  fetchCommandRequestDetail,
+  type CommandRequestDetailResponse,
+} from '../../../client/command-requests.js';
+import { ANSWERABLE } from '../../../client/decision-prompts.js';
+import type { AskerAnswerability } from '../../../client/decision-prompts.js';
+import type {
+  DecisionAnswerMode,
+  DecisionResponseSetView,
+  DecisionResponseView,
+  DecisionView,
+} from '../../../shared/types.js';
+import { copyToClipboard, showCopyFailedToast } from '../../../utils/clipboard.js';
+
+/** Tooltip shown on a failed message whose target agent was deleted. */
+export const DELETED_AGENT_TOOLTIP = 'Mention a live agent with @ to resend.';
+
+/**
+ * Whether a failed message's reason/code indicates an unreachable deleted agent.
+ * Matches both explicit `agent_unreachable` codes and history rows without a code.
+ */
+export function isDeletedUnreachableReason(
+  reason: string | null | undefined,
+  code?: string
+): boolean {
+  if (!reason) return false;
+  const isUnreachable =
+    code === 'agent_unreachable' || (!code && reason.startsWith('Agent unreachable'));
+  return isUnreachable && reason.endsWith('(deleted)');
+}
+
+/** Label and toast text for a message that failed because the target agent was deleted. */
+export function formatDeletedAgentLabel(agentSlug: string): string {
+  return agentSlug
+    ? `Not delivered — @${agentSlug} was deleted`
+    : 'Not delivered — agent was deleted';
+}
 
 /** Structured attachment reference from the W7 API. */
 export interface AttachmentRefInfo {
@@ -75,6 +133,146 @@ export interface AttachmentRefInfo {
   width?: number;
   /** Pixel height of an image attachment, when the server knows it. */
   height?: number;
+}
+
+/** Roster entry used to resolve `@<email>` and code-span `@<slug>` mentions (ptone/scion#8133, ptone/scion#8783). */
+export interface ChatMessageMember {
+  name?: string;
+  displayName?: string;
+  email?: string;
+  kind?: string;
+  slug?: string;
+}
+
+/** Detail emitted when a highlighted `@mention` requests its context menu. */
+export interface MentionContextMenuDetail {
+  slug: string;
+  mentionEl: HTMLElement;
+  clientX: number;
+  clientY: number;
+  fromKeyboard: boolean;
+  originalEvent?: MouseEvent | undefined;
+}
+
+/** Detail emitted on `pointerdown` over a highlighted `@mention` (for touch long-press). */
+export interface MentionPointerDownDetail {
+  slug: string;
+  mentionEl: HTMLElement;
+  originalEvent: PointerEvent;
+}
+
+/** How long a press-time selection snapshot stays valid for the ensuing `contextmenu`. */
+const CONTEXT_PRESS_WINDOW_MS = 1000;
+
+type ComposedSelection = Selection & {
+  getComposedRanges?: (options: { shadowRoots: ShadowRoot[] }) => StaticRange[];
+};
+
+function hasRangeSelection(sel: Selection | null | undefined): sel is Selection {
+  return !!sel && sel.type === 'Range';
+}
+
+function ancestorShadowRoots(node: Node): ShadowRoot[] {
+  const roots: ShadowRoot[] = [];
+  let cur: Node | null = node;
+  while (cur) {
+    const root = cur.getRootNode();
+    if (root instanceof ShadowRoot) {
+      roots.push(root);
+      cur = root.host;
+    } else {
+      break;
+    }
+  }
+  return roots;
+}
+
+function staticRangeCoversNode(sr: StaticRange, target: Node): boolean {
+  if (sr.collapsed) return false;
+  const startRoot = sr.startContainer.getRootNode();
+  const endRoot = sr.endContainer.getRootNode();
+  let node: Node | null = target;
+  while (node) {
+    const root = node.getRootNode();
+    if (startRoot === root || endRoot === root) {
+      const range = document.createRange();
+      if (startRoot === root) {
+        range.setStart(sr.startContainer, sr.startOffset);
+      } else {
+        range.setStart(root, 0);
+      }
+      if (endRoot === root) {
+        range.setEnd(sr.endContainer, sr.endOffset);
+      } else {
+        range.setEnd(root, root.childNodes.length);
+      }
+      return !range.collapsed && range.intersectsNode(node);
+    }
+    if (root instanceof ShadowRoot) {
+      node = root.host;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+function selectionRangesCoverNode(sel: Selection | null | undefined, target: Node): boolean {
+  if (!hasRangeSelection(sel)) return false;
+  const targetRoot = target.getRootNode();
+  for (let i = 0; i < sel.rangeCount; i++) {
+    const range = sel.getRangeAt(i);
+    if (range.collapsed) continue;
+    if (range.startContainer.getRootNode() === targetRoot && range.intersectsNode(target)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether an active non-empty text selection covers or intersects `target`.
+ * Uses `Selection.getComposedRanges` across `target`'s enclosing shadow roots
+ * when available, falling back to `ShadowRoot.getSelection` and
+ * `window.getSelection`.
+ */
+export function selectionCoversNode(target?: EventTarget | null): boolean {
+  if (!(target instanceof Node) || typeof window === 'undefined') return false;
+  const sel: ComposedSelection | null =
+    typeof window.getSelection === 'function' ? window.getSelection() : null;
+  if (sel && typeof sel.getComposedRanges === 'function') {
+    // A collapsed Caret inside an unrelated shadow tree (for example after
+    // clicking in a sibling header component) is re-targeted by
+    // getComposedRanges to a non-collapsed StaticRange wrapping the shadow
+    // host. Only a non-collapsed Range selection can cover `target`.
+    if (!hasRangeSelection(sel)) return false;
+    const roots = ancestorShadowRoots(target);
+    return sel
+      .getComposedRanges({ shadowRoots: roots })
+      .some((sr) => staticRangeCoversNode(sr, target));
+  }
+  const root: ShadowRoot & { getSelection?: () => Selection | null } =
+    target.getRootNode() as ShadowRoot;
+  if (
+    typeof root.getSelection === 'function' &&
+    selectionRangesCoverNode(root.getSelection(), target)
+  ) {
+    return true;
+  }
+  return selectionRangesCoverNode(sel, target);
+}
+
+/**
+ * A reply preview: the message a reply quotes. `unavailable` is set when
+ * that message no longer exists (for example removed by the hub's chat
+ * retention policy); `content` is then a placeholder and `senderName` is
+ * empty.
+ */
+export interface ReplyPreviewInfo {
+  messageId: string;
+  senderName: string;
+  content: string;
+  unavailable?: boolean;
 }
 
 /** The largest box an inline image thumbnail is drawn in, in CSS px. */
@@ -261,13 +459,12 @@ function replaceMatches(
  * Run one link pass over the text nodes under `root`. An element `skip`
  * matches is stepped over together with everything inside it. `linkify`
  * returns the pieces that replace a text node's text, or null to leave it.
- * Returns whether anything changed.
  */
 function linkifyTextNodes(
   root: DocumentFragment,
   skip: (el: Element) => boolean,
   linkify: (text: string) => LinkPiece[] | null
-): boolean {
+): void {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
     acceptNode: (node) => {
       if (node.nodeType !== Node.ELEMENT_NODE) return NodeFilter.FILTER_ACCEPT;
@@ -277,14 +474,11 @@ function linkifyTextNodes(
   // Collect first: replacing a node while walking would move the walker.
   const texts: Text[] = [];
   for (let node = walker.nextNode(); node; node = walker.nextNode()) texts.push(node as Text);
-  let changed = false;
   for (const node of texts) {
     const pieces = linkify(node.data);
     if (!pieces) continue;
     node.replaceWith(...pieces.filter((p) => p !== ''));
-    changed = true;
   }
-  return changed;
 }
 
 /** A skip test for elements with any of these (lowercase) local names. */
@@ -325,11 +519,11 @@ const ENTITY_PATTERNS: EntityPattern[] = [
   // Bare UUIDs preceded by "session" (case-insensitive)
   {
     regex:
-      /\bsession\s+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b/gi,
+      /(\bsession\s+)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b/gi,
     linkBuilder: (m) => {
-      const uuid = m[1];
+      const [, prefix, uuid] = m;
       return [
-        'session ',
+        prefix,
         linkElement(
           {
             class: 'entity-link',
@@ -343,11 +537,11 @@ const ENTITY_PATTERNS: EntityPattern[] = [
   },
   // Commit SHAs: "commit" followed by 7-40 hex chars
   {
-    regex: /\bcommit\s+([0-9a-fA-F]{7,40})\b/gi,
+    regex: /(\bcommit\s+)([0-9a-fA-F]{7,40})\b/gi,
     linkBuilder: (m) => {
-      const sha = m[1];
+      const [, prefix, sha] = m;
       return [
-        'commit ',
+        prefix,
         linkElement(
           {
             class: 'entity-link',
@@ -386,18 +580,29 @@ const ENTITY_PATTERNS: EntityPattern[] = [
 ];
 
 /**
- * gs:// object link pattern, appended only for a message that is eligible
- * per the gate below (the `web.gcs_links` experiment and agent-sent) —
- * never for a user-sent message. Leftmost-wins in `styleEntityLinksInText`
- * means this still beats a `path-link` match starting later in the same
- * match (e.g. `gs://bkt/workspace/x.md`, where the file-path pattern would
- * otherwise match the `/workspace/x.md` tail): both patterns are tried and
- * the one that starts earliest wins, and the gs:// match always starts at
- * or before the `/workspace/...` substring it contains.
+ * Raw-text blocker for `styleEntityLinksInText` when `gs://` linking is on.
+ * Accepted `gs://` URIs are already wrapped in `<a>` by `styleGcsLinksInText`
+ * and stepped over by the entity pass; only rejected `gs://` URIs (e.g. a
+ * `?`/`#`/`&` continuation or trailing `/`) reach `styleEntityLinksInText`,
+ * where leftmost-wins claims their span as plain text so an inner
+ * `/workspace/...` or `sess_...` tail cannot be linked as a separate entity.
  */
-const GCS_ENTITY_PATTERN: EntityPattern = {
+const GCS_ENTITY_BLOCKER: EntityPattern = {
   regex: GCS_URI_PATTERN,
-  linkBuilder: (m) => {
+  linkBuilder: (m) => [m[0]],
+};
+
+/**
+ * Turn `gs://` object references in one text node into links. Only run for an
+ * agent-sent message — never for a user-sent message. Runs before `@mentions` and
+ * other entity links so `@` inside an object name (e.g. `gs://bkt/a:@b`)
+ * stays part of the link instead of being split off as a mention. Accepted
+ * matches are wrapped in `<a>` (and added to `built` so `@mentions` step over
+ * them); rejected matches stay plain text and are shielded from entity tail
+ * linking by {@link GCS_ENTITY_BLOCKER}.
+ */
+function styleGcsLinksInText(text: string, built: WeakSet<Element>): LinkPiece[] | null {
+  return replaceMatches(text, GCS_URI_PATTERN, (m) => {
     const boundary = m[1];
     const bucket = m[2];
     const resolved = resolveGcsMatch(m);
@@ -405,9 +610,11 @@ const GCS_ENTITY_PATTERN: EntityPattern = {
     // the fragment/query/param continuation rule) — leave the raw matched
     // text unchanged rather than linking a truncated name.
     if (!resolved) return [m[0]];
-    return [boundary, buildGcsLinkElement(bucket, resolved.object), resolved.suffix];
-  },
-};
+    const link = buildGcsLinkElement(bucket, resolved.object);
+    built.add(link);
+    return [boundary, link, resolved.suffix];
+  });
+}
 
 /**
  * Turn scion://artifact/ references in one text node into links. Only run
@@ -435,16 +642,15 @@ function styleArtifactLinksInText(text: string, built: WeakSet<Element>): LinkPi
  * This is intentionally simple: it scans linearly and does not try to
  * handle overlapping matches from different patterns.
  *
- * `includeGcs` appends {@link GCS_ENTITY_PATTERN} for this call only — the
- * gate (the web.gcs_links experiment && the real sender is an agent) is
- * evaluated once per render by the caller, not baked into a shared, mutable
- * pattern list.
+ * When `includeGcs` is true, appends {@link GCS_ENTITY_BLOCKER} so any
+ * `gs://` URI rejected by `styleGcsLinksInText` still claims its span as
+ * plain text instead of letting a later entity pattern link its tail.
  */
 function styleEntityLinksInText(text: string, includeGcs: boolean): LinkPiece[] | null {
   // Collect all matches from all patterns, then sort by position.
   const replacements: { start: number; end: number; pieces: LinkPiece[] }[] = [];
 
-  const patterns = includeGcs ? [...ENTITY_PATTERNS, GCS_ENTITY_PATTERN] : ENTITY_PATTERNS;
+  const patterns = includeGcs ? [...ENTITY_PATTERNS, GCS_ENTITY_BLOCKER] : ENTITY_PATTERNS;
   for (const pattern of patterns) {
     // Clone the regex so each call starts from index 0.
     // Ensure the global flag is always set so re.exec() advances lastIndex
@@ -552,59 +758,490 @@ function styleGithubRefsInText(text: string): LinkPiece[] | null {
   });
 }
 
+const MENTION_NON_BOUNDARY_PREV_RE = /[\p{L}\p{N}.@+/`-]/u;
+
+function prevCharBefore(text: string, index: number): { ch: string; start: number } | null {
+  if (index <= 0) return null;
+  const low = text.charCodeAt(index - 1);
+  if (low >= 0xdc00 && low <= 0xdfff && index >= 2) {
+    const high = text.charCodeAt(index - 2);
+    if (high >= 0xd800 && high <= 0xdbff) {
+      return { ch: text.slice(index - 2, index), start: index - 2 };
+    }
+  }
+  return { ch: text.charAt(index - 1), start: index - 1 };
+}
+
+function isValidMentionStart(text: string, atIndex: number): boolean {
+  let pos = atIndex;
+  while (pos > 0 && text.charCodeAt(pos - 1) === 0x5f /* '_' */) {
+    pos--;
+  }
+  const prev = prevCharBefore(text, pos);
+  return !prev || !MENTION_NON_BOUNDARY_PREV_RE.test(prev.ch);
+}
+
+function isAsciiWordOrUnderscore(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f
+  );
+}
+
+function isMentionSlugContinue(code: number): boolean {
+  return isAsciiWordOrUnderscore(code) || code === 0x2e /* '.' */ || code === 0x2d /* '-' */;
+}
+
+function isEmailLocalContinue(code: number): boolean {
+  return isMentionSlugContinue(code) || code === 0x2b /* '+' */;
+}
+
+function trimTrailingDots(text: string, start: number, end: number): number {
+  let cur = end;
+  while (cur > start && text.charCodeAt(cur - 1) === 0x2e /* '.' */) {
+    cur--;
+  }
+  return cur;
+}
+
+function mentionSpan(slug: string): HTMLSpanElement {
+  const span = document.createElement('span');
+  span.setAttribute('class', 'mention clickable');
+  span.setAttribute('data-mention', slug);
+  span.textContent = `@${slug}`;
+  return span;
+}
+
 /**
- * Wrap @mentions in one text node in styled, clickable spans. The slug is
- * limited to `[\w.-]`, with an optional `@project` part.
+ * Wrap @mentions in one text node in styled, clickable spans (ptone/scion#8133):
+ * - Non-email `@<slug>` tokens at a valid mention boundary render as `@<slug>` mentions.
+ * - `@<email>` tokens render as that user's canonical mention only when `<email>`
+ *   resolves to a known Scion user in `knownUsersByEmail`; unknown `@<email>` tokens
+ *   are left as literal plain text.
+ * - Plain `user@example.com` tokens (without a leading `@` at a mention boundary)
+ *   are left untouched.
+ *
+ * Uses explicit index scanning rather than regex lookbehind so older Safari
+ * (<16.4) engines never fail module parsing.
  */
-function styleMentionsInText(text: string): LinkPiece[] | null {
-  return replaceMatches(text, /@([\w.-]+(?:@[\w.-]+)?)/g, (m) => {
-    const span = document.createElement('span');
-    span.setAttribute('class', 'mention clickable');
-    span.setAttribute('data-mention', m[1]);
-    span.textContent = `@${m[1]}`;
-    return [span];
-  });
+function styleMentionsInText(
+  text: string,
+  knownUsersByEmail: ReadonlyMap<string, string>
+): LinkPiece[] | null {
+  if (!text.includes('@')) return null;
+
+  const pieces: LinkPiece[] = [];
+  let lastEmitted = 0;
+  let cursor = 0;
+  let matched = false;
+
+  while (cursor < text.length) {
+    const atIndex = text.indexOf('@', cursor);
+    if (atIndex < 0) break;
+
+    if (!isValidMentionStart(text, atIndex)) {
+      cursor = atIndex + 1;
+      continue;
+    }
+
+    const tokenStart = atIndex + 1;
+    if (tokenStart >= text.length || !isAsciiWordOrUnderscore(text.charCodeAt(tokenStart))) {
+      cursor = tokenStart;
+      continue;
+    }
+
+    let localEnd = tokenStart + 1;
+    while (localEnd < text.length && isEmailLocalContinue(text.charCodeAt(localEnd))) {
+      localEnd++;
+    }
+
+    if (localEnd < text.length && text.charCodeAt(localEnd) === 0x40 /* '@' */) {
+      // Candidate `@<local>@<domain>` email mention.
+      const domainStart = localEnd + 1;
+      if (domainStart >= text.length || !isAsciiWordOrUnderscore(text.charCodeAt(domainStart))) {
+        cursor = domainStart;
+        continue;
+      }
+      let domainEnd = domainStart + 1;
+      while (domainEnd < text.length && isMentionSlugContinue(text.charCodeAt(domainEnd))) {
+        domainEnd++;
+      }
+      if (domainEnd < text.length && text.charCodeAt(domainEnd) === 0x40 /* '@' */) {
+        // Multi-`@` sequence (e.g. `@a@b@c`) — not a valid mention or email.
+        while (
+          domainEnd < text.length &&
+          (isEmailLocalContinue(text.charCodeAt(domainEnd)) ||
+            text.charCodeAt(domainEnd) === 0x40) /* '@' */
+        ) {
+          domainEnd++;
+        }
+        cursor = domainEnd;
+        continue;
+      }
+
+      const trimmedDomainEnd = trimTrailingDots(text, domainStart, domainEnd);
+      if (trimmedDomainEnd <= domainStart) {
+        cursor = domainEnd;
+        continue;
+      }
+
+      const email = text.slice(tokenStart, trimmedDomainEnd).toLowerCase();
+      const resolvedSlug = knownUsersByEmail.get(email);
+      if (resolvedSlug) {
+        matched = true;
+        pieces.push(text.slice(lastEmitted, atIndex), mentionSpan(resolvedSlug));
+        lastEmitted = trimmedDomainEnd;
+        cursor = trimmedDomainEnd;
+      } else {
+        // Unknown email: leave `@<email>` as literal plain text.
+        cursor = domainEnd;
+      }
+      continue;
+    }
+
+    // Non-email `@<slug>` mention (`[\w.-]+`, without trailing sentence dots).
+    let slugEnd = tokenStart + 1;
+    while (slugEnd < text.length && isMentionSlugContinue(text.charCodeAt(slugEnd))) {
+      slugEnd++;
+    }
+    const trimmedSlugEnd = trimTrailingDots(text, tokenStart, slugEnd);
+    if (trimmedSlugEnd <= tokenStart) {
+      cursor = slugEnd;
+      continue;
+    }
+
+    const slug = text.slice(tokenStart, trimmedSlugEnd);
+    matched = true;
+    pieces.push(text.slice(lastEmitted, atIndex), mentionSpan(slug));
+    lastEmitted = trimmedSlugEnd;
+    cursor = trimmedSlugEnd;
+  }
+
+  if (!matched) return null;
+  pieces.push(text.slice(lastEmitted));
+  return pieces;
+}
+
+function isMailtoLink(el: Element): boolean {
+  return el.localName.toLowerCase() === 'a' && /^mailto:/i.test(el.getAttribute('href') ?? '');
+}
+
+/**
+ * `marked`'s GFM autolinker splits `@user@example.com` into a text node ending
+ * with `@` followed by `<a href="mailto:user@example.com">user@example.com</a>`.
+ * Merge those GFM-autolinked `@<email>` sequences back into plain text before
+ * the mention pass so known-user `@<email>` mentions render as mentions and
+ * unknown `@<email>` tokens remain plain text as entered, while bare
+ * `user@example.com` in prose keeps its ordinary `mailto:` link (ptone/scion#8133).
+ */
+function unwrapLeadingAtMailtoLinks(root: DocumentFragment): void {
+  const anchors = Array.from(root.querySelectorAll('a[href]'));
+  for (const a of anchors) {
+    if (a.closest('pre, code')) continue;
+    const href = a.getAttribute('href') ?? '';
+    if (!/^mailto:/i.test(href)) continue;
+    const rawAddr = href.slice(7);
+    if (!rawAddr || rawAddr.includes('?')) continue;
+    if (a.childNodes.length !== 1 || a.firstChild?.nodeType !== Node.TEXT_NODE) continue;
+    const linkText = a.textContent ?? '';
+    if (linkText.toLowerCase() !== rawAddr.toLowerCase()) continue;
+
+    const prev = a.previousSibling;
+    if (!prev || prev.nodeType !== Node.TEXT_NODE) continue;
+    const prevText = prev as Text;
+    if (!prevText.data.endsWith('@')) continue;
+    if (!isValidMentionStart(prevText.data, prevText.data.length - 1)) continue;
+
+    let merged = prevText.data + linkText;
+    const next = a.nextSibling;
+    if (next && next.nodeType === Node.TEXT_NODE) {
+      merged += (next as Text).data;
+      next.remove();
+    }
+    prevText.data = merged;
+    a.remove();
+  }
+}
+
+/** Build a lowercase-email -> canonical-mention-slug map for known Scion users. */
+export function buildKnownUsersByEmail(
+  members: readonly ChatMessageMember[],
+  currentUserId: string
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  for (const m of members) {
+    if (m.kind === 'agent') continue;
+    const email = m.email?.trim().toLowerCase() ?? '';
+    if (!email || map.has(email)) continue;
+    const slug = userMentionSlug({ name: m.name || m.displayName || '', email });
+    if (slug) {
+      map.set(email, slug);
+    }
+  }
+  if (currentUserId) {
+    const self = peekUser(currentUserId);
+    const selfEmail = self?.email?.trim().toLowerCase() ?? '';
+    if (self && selfEmail && !map.has(selfEmail)) {
+      const slug = userMentionSlug({ name: self.displayName || '', email: selfEmail });
+      if (slug) {
+        map.set(selfEmail, slug);
+      }
+    }
+  }
+  return map;
+}
+
+/** Deterministic content key for a `knownUsersByEmail` map so unchanged human rosters skip markdown re-renders. */
+export function knownUsersByEmailKey(map: ReadonlyMap<string, string>): string {
+  if (map.size === 0) return '';
+  return [...map.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([email, slug]) => `${email}\0${slug}`)
+    .join('\n');
+}
+
+/** Shared empty set for memoized `knownMentionSlugs` props. */
+export const EMPTY_KNOWN_MENTION_SLUGS: ReadonlySet<string> = new Set<string>();
+
+/**
+ * Build a set of lowercased known mention slugs (project agents and human
+ * members) used to roster-gate inline code-span mention promotion
+ * (ptone/scion#8783). Only tokens resolving to a known project agent or human
+ * member are promoted from inline `<code>@token</code>` to mention pills;
+ * unknown tokens like `` `@state` `` stay plain code.
+ */
+export function buildKnownMentionSlugs(
+  members: readonly ChatMessageMember[],
+  agentMembers: readonly MentionRosterAgent[] = [],
+  currentUserId = ''
+): ReadonlySet<string> {
+  const slugs = new Set<string>();
+  const add = (value: string | undefined): void => {
+    const trimmed = value?.trim().toLowerCase() ?? '';
+    if (trimmed) slugs.add(trimmed);
+  };
+  for (const a of agentMembers) {
+    add(a.slug);
+    add(a.name);
+    add(a.displayName);
+    if (a.slug) add(toMentionSlug(a.slug));
+    if (a.name) add(toMentionSlug(a.name));
+    if (a.displayName) add(toMentionSlug(a.displayName));
+  }
+  for (const m of members) {
+    if (m.kind === 'agent') {
+      add(m.slug);
+      add(m.name);
+      add(m.displayName);
+      if (m.slug) add(toMentionSlug(m.slug));
+      if (m.name) add(toMentionSlug(m.name));
+      if (m.displayName) add(toMentionSlug(m.displayName));
+      continue;
+    }
+    const name = (m.name || m.displayName || '').trim();
+    const email = (m.email || '').trim().toLowerCase();
+    if (name) {
+      add(name);
+      add(toMentionSlug(name));
+    }
+    if (email) {
+      add(userMentionSlug({ name, email }));
+      const at = email.indexOf('@');
+      if (at > 0) add(email.slice(0, at));
+    }
+  }
+  if (currentUserId) {
+    const self = peekUser(currentUserId);
+    const selfName = self?.displayName?.trim() ?? '';
+    const selfEmail = self?.email?.trim().toLowerCase() ?? '';
+    if (selfName) {
+      add(selfName);
+      add(toMentionSlug(selfName));
+    }
+    if (selfEmail) {
+      add(userMentionSlug({ name: selfName, email: selfEmail }));
+      const at = selfEmail.indexOf('@');
+      if (at > 0) add(selfEmail.slice(0, at));
+    }
+  }
+  return slugs;
+}
+
+/** Deterministic content key for a `knownMentionSlugs` set so unchanged rosters skip markdown re-renders. */
+export function knownMentionSlugsKey(set: ReadonlySet<string>): string {
+  if (set.size === 0) return '';
+  return [...set].sort().join('\n');
+}
+
+const CODE_SPAN_BOUNDARY_WORD_RE = /[\p{L}\p{N}_-]/u;
+
+const BLOCK_BOUNDARY_TAGS = new Set([
+  'p',
+  'div',
+  'li',
+  'pre',
+  'blockquote',
+  'td',
+  'th',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'dd',
+  'dt',
+]);
+
+function getAdjacentBoundaryText(code: Element, direction: 'prev' | 'next'): string {
+  let cur: Element | null = code;
+  while (cur) {
+    let sibling = direction === 'prev' ? cur.previousSibling : cur.nextSibling;
+    while (sibling && sibling.nodeType === Node.TEXT_NODE && (sibling as Text).data.length === 0) {
+      sibling = direction === 'prev' ? sibling.previousSibling : sibling.nextSibling;
+    }
+    if (sibling) {
+      return sibling.nodeType === Node.TEXT_NODE ? (sibling as Text).data : '';
+    }
+    const parent: Element | null = cur.parentElement;
+    if (!parent || BLOCK_BOUNDARY_TAGS.has(parent.localName.toLowerCase())) {
+      break;
+    }
+    cur = parent;
+  }
+  return '';
+}
+
+function hasAdjacentWordChar(code: Element): boolean {
+  const prevText = getAdjacentBoundaryText(code, 'prev');
+  if (prevText.length > 0) {
+    const last = prevText.charAt(prevText.length - 1);
+    if (CODE_SPAN_BOUNDARY_WORD_RE.test(last) || last === '@') {
+      return true;
+    }
+  }
+  const nextText = getAdjacentBoundaryText(code, 'next');
+  if (nextText.length > 0) {
+    const first = nextText.charAt(0);
+    if (CODE_SPAN_BOUNDARY_WORD_RE.test(first) || first === '@') {
+      return true;
+    }
+  }
+  return false;
+}
+
+const SKIP_CODE_SPAN_ANCESTORS = new Set(['pre', 'blockquote', 'a']);
+
+function hasAncestorTag(el: Element, tags: ReadonlySet<string>): boolean {
+  for (let cur: Element | null = el.parentElement; cur; cur = cur.parentElement) {
+    if (tags.has(cur.localName.toLowerCase())) return true;
+  }
+  return false;
+}
+
+/**
+ * Promote standalone inline `<code>@token</code>` elements (outside `<pre>`,
+ * `<blockquote>`, and `<a>`) to clickable mention pills when `token` matches
+ * the exact single-mention grammar AND resolves to a known project agent or
+ * human member (ptone/scion#8783). Unknown tokens (e.g. `` `@state` ``) and
+ * multi-token spans stay plain `<code>`.
+ */
+function promoteCodeSpanMentions(
+  root: DocumentFragment,
+  knownUsersByEmail: ReadonlyMap<string, string>,
+  knownMentionSlugs: ReadonlySet<string>
+): void {
+  const codes = Array.from(root.querySelectorAll('code'));
+  for (const code of codes) {
+    if (hasAncestorTag(code, SKIP_CODE_SPAN_ANCESTORS)) continue;
+    if (code.childNodes.length !== 1 || code.firstChild?.nodeType !== Node.TEXT_NODE) continue;
+    if (hasAdjacentWordChar(code)) continue;
+
+    const token = parseCodeSpanMention(code.textContent ?? '');
+    if (!token) continue;
+
+    const lower = token.toLowerCase();
+    if (token.includes('@')) {
+      const resolvedSlug = knownUsersByEmail.get(lower);
+      if (resolvedSlug) {
+        code.replaceWith(mentionSpan(resolvedSlug));
+      }
+      continue;
+    }
+
+    if (knownMentionSlugs.has(lower)) {
+      code.replaceWith(mentionSpan(token));
+    }
+  }
 }
 
 /**
  * Turn references in rendered, sanitized markdown into links, in this
- * order: artifact references (when `artifacts`), @mentions, entity
- * references (gs:// objects too when `gcs`), then GitHub shortform refs.
+ * order: artifact references (when `artifacts`), `gs://` object references
+ * (when `gcs`), @mentions, entity references, then GitHub shortform refs.
  * What each pass steps over:
  *
  * - Artifact references: code (`<pre>`, `<code>`) and existing links.
- * - @mentions: code, and the artifact links just built. Existing links are
- *   not stepped over, so an `@name` in a link's text is still styled.
+ * - `gs://` object references: `<pre>` fences and existing links. Inline
+ *   `<code>` is not stepped over, so a `gs://` path inside backticks still
+ *   links.
+ * - @mentions: code, `mailto:` links, and the artifact / `gs://` links just
+ *   built. Non-`mailto:` markdown links are not stepped over, so an `@name`
+ *   in a markdown link's text is still styled. When `codeSpanMentions` is
+ *   enabled, standalone inline `<code>@token</code>` elements whose token
+ *   resolves against `knownMentionSlugs` / `knownUsersByEmail` are also
+ *   promoted to mention pills.
  * - Entity references: `<pre>` fences and existing links. Inline `<code>`
  *   is not stepped over, so a file path inside backticks still links.
  * - GitHub refs: code and existing links; a ref inside backticks is
  *   literal text.
  *
- * Returns the input unchanged when nothing was linked.
+ * Works in place on the nodes the markdown renderer returned, with DOM calls
+ * only: link text is set as text, never parsed as markup.
  */
-function linkifyRenderedHtml(htmlStr: string, opts: { artifacts: boolean; gcs: boolean }): string {
-  const tpl = document.createElement('template');
-  tpl.innerHTML = htmlStr;
-  const root = tpl.content;
-  const isCode = elementsNamed('pre', 'code');
-  let changed = false;
-  const artifactLinks = new WeakSet<Element>();
-  if (opts.artifacts) {
-    changed =
-      linkifyTextNodes(root, elementsNamed('pre', 'code', 'a'), (text) =>
-        styleArtifactLinksInText(text, artifactLinks)
-      ) || changed;
+function linkifyRenderedFragment(
+  root: DocumentFragment,
+  opts: {
+    artifacts: boolean;
+    gcs: boolean;
+    knownUsersByEmail: ReadonlyMap<string, string>;
+    codeSpanMentions: boolean;
+    knownMentionSlugs: ReadonlySet<string>;
   }
-  changed =
-    linkifyTextNodes(root, (el) => isCode(el) || artifactLinks.has(el), styleMentionsInText) ||
-    changed;
-  changed =
+): void {
+  const isCode = elementsNamed('pre', 'code');
+  const protectedLinks = new WeakSet<Element>();
+  if (opts.artifacts) {
+    linkifyTextNodes(root, elementsNamed('pre', 'code', 'a'), (text) =>
+      styleArtifactLinksInText(text, protectedLinks)
+    );
+  }
+  if (opts.gcs) {
     linkifyTextNodes(root, elementsNamed('pre', 'a'), (text) =>
-      styleEntityLinksInText(text, opts.gcs)
-    ) || changed;
-  changed =
-    linkifyTextNodes(root, elementsNamed('pre', 'a', 'code'), styleGithubRefsInText) || changed;
-  return changed ? tpl.innerHTML : htmlStr;
+      styleGcsLinksInText(text, protectedLinks)
+    );
+  }
+  unwrapLeadingAtMailtoLinks(root);
+  linkifyTextNodes(
+    root,
+    (el) => isCode(el) || protectedLinks.has(el) || isMailtoLink(el),
+    (text) => styleMentionsInText(text, opts.knownUsersByEmail)
+  );
+  if (opts.codeSpanMentions) {
+    promoteCodeSpanMentions(root, opts.knownUsersByEmail, opts.knownMentionSlugs);
+  }
+  for (const el of root.querySelectorAll('.mention[data-mention]')) {
+    if (!el.closest('a, button')) {
+      el.setAttribute('tabindex', '0');
+      el.setAttribute('role', 'button');
+    }
+  }
+  linkifyTextNodes(root, elementsNamed('pre', 'a'), (text) =>
+    styleEntityLinksInText(text, opts.gcs)
+  );
+  linkifyTextNodes(root, elementsNamed('pre', 'a', 'code'), styleGithubRefsInText);
 }
 
 /** True when the file is a Markdown document. */
@@ -705,7 +1342,7 @@ export class ScionChatMessage extends LitElement {
   fromAgent = false;
 
   /**
-   * Whether the viewer starred this message (web.chat_starred_messages).
+   * Whether the viewer starred this message.
    * Shows a small, noninteractive filled star in the message meta; the
    * Star/Unstar toggle lives in the message menu.
    */
@@ -713,11 +1350,11 @@ export class ScionChatMessage extends LitElement {
   starred = false;
 
   /**
-   * Show the message's More actions button (web.chat_starred_messages):
+   * Show the message's More actions button:
    * the keyboard entry to the message menu. The thread makes one message's
    * button the list's single tab stop (`actionsTabIndex` 0, the others
-   * -1) and moves it with the arrow keys; it shows on hover and while
-   * focus is in the message.
+   * -1) and moves it with the arrow keys. It is always visible: bare dots
+   * in the upper-right corner inside the bubble.
    */
   @property({ type: Boolean })
   actionsEnabled = false;
@@ -798,6 +1435,34 @@ export class ScionChatMessage extends LitElement {
   @property()
   dispatchState = '';
 
+  /** A decision prompt's decisions (web.decisions; absent while off). */
+  @property({ type: Array })
+  decisions: DecisionView[] | undefined = undefined;
+
+  /** A decision prompt's intro, shown instead of the body when the card renders. */
+  @property()
+  decisionIntro: string | undefined = undefined;
+
+  /** A decision prompt's answer mode. */
+  @property()
+  answerMode: DecisionAnswerMode | undefined = undefined;
+
+  /** Whether the viewer can answer the prompt's asker (design §4.5). */
+  @property({ attribute: false })
+  answerability: AskerAnswerability | undefined = undefined;
+
+  /** Display label of the conversation (e.g. `#release` or `your DM`), forwarded to decision cards. */
+  @property()
+  conversationLabel = '';
+
+  /** A decision-response's one-click answer (web.decisions; absent while off). */
+  @property({ attribute: false })
+  decisionResponse: DecisionResponseView | undefined = undefined;
+
+  /** A decision-response's set submit (web.decisions; absent while off). */
+  @property({ attribute: false })
+  decisionResponseSet: DecisionResponseSetView | undefined = undefined;
+
   /** Reason for dispatch failure. */
   @property()
   dispatchFailureReason = '';
@@ -842,7 +1507,7 @@ export class ScionChatMessage extends LitElement {
 
   /** Reply preview data: the message this one is replying to. */
   @property({ type: Object })
-  replyPreview: { messageId: string; senderName: string; content: string } | null = null;
+  replyPreview: ReplyPreviewInfo | null = null;
 
   /** When set, indicates the message was edited at this timestamp. */
   @property()
@@ -876,8 +1541,39 @@ export class ScionChatMessage extends LitElement {
   @property()
   currentUserId = '';
 
+  /**
+   * Known roster members on the thread/hub, used to resolve `@<email>` mentions
+   * to known Scion users while leaving unknown emails unstyled (ptone/scion#8133).
+   */
+  @property({ type: Array })
+  members: readonly ChatMessageMember[] = [];
+
+  /**
+   * Pre-computed lowercase-email -> canonical-mention-slug map supplied by
+   * `<scion-chat-thread>` (memoized on human entries so agent-only roster
+   * snapshots do not re-render every bubble's markdown). When null, derived
+   * from `members` and `currentUserId`.
+   */
+  @property({ attribute: false })
+  knownUsersByEmail: ReadonlyMap<string, string> | null = null;
+
+  /**
+   * Pre-computed lowercased known-mention-slug set (agents + human members)
+   * supplied by `<scion-chat-thread>` to roster-gate inline code-span mention
+   * promotion when `hub.code_span_mentions` is enabled. When null, derived
+   * from `members` and `currentUserId`.
+   */
+  @property({ attribute: false })
+  knownMentionSlugs: ReadonlySet<string> | null = null;
+
+  /**
+   * The rendered body: a `.md-content` element holding the markdown
+   * renderer's nodes, or null to show the body as plain text. Built once per
+   * body, and kept as one element so later renders move it rather than
+   * rebuild it.
+   */
   @state()
-  private renderedHtml = '';
+  private renderedContent: HTMLElement | null = null;
 
   /** Preview load state per attachment ID. Replaced, never mutated. */
   @state()
@@ -964,6 +1660,113 @@ export class ScionChatMessage extends LitElement {
       position: relative;
     }
 
+    /* A decision-response or secret-response is a compact line in the responder's lane (design §4.6). */
+    .decision-response-row,
+    .secret-response-row {
+      display: flex;
+      padding: 0.25rem 1rem;
+    }
+
+    .decision-response-row.own,
+    .secret-response-row.own {
+      justify-content: flex-end;
+    }
+
+    .decision-response-row.other,
+    .secret-response-row.other {
+      justify-content: flex-start;
+      padding-left: 3.5rem;
+    }
+
+    .secret-response-line {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.45rem;
+      max-width: 640px;
+      padding: 0.35rem 0.65rem;
+      border-radius: var(--scion-radius);
+      background: var(--scion-bg);
+      border: 1px solid var(--scion-border);
+      font-size: var(--chat-fs-sm, 0.875rem);
+      color: var(--scion-text-secondary);
+      line-height: 1.5;
+    }
+
+    .secret-response-line sl-icon {
+      flex-shrink: 0;
+      margin-top: 0.2rem;
+      color: var(--scion-primary);
+    }
+
+    .secret-response-body {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .secret-response-body .md-content p:first-child {
+      margin-top: 0;
+    }
+
+    .secret-response-body .md-content p:last-child {
+      margin-bottom: 0;
+    }
+
+    .secret-request-status {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.65rem 0.85rem;
+      border: 1px solid var(--scion-border);
+      border-radius: var(--scion-radius-lg);
+      background: var(--scion-surface);
+      font-size: var(--chat-fs-sm, 0.875rem);
+      color: var(--scion-text-secondary);
+    }
+
+    .secret-request-status.error {
+      background: var(--scion-error-bg);
+      color: var(--scion-error-text);
+    }
+
+    .secret-request-status sl-icon {
+      flex-shrink: 0;
+    }
+
+    .command-request-intro {
+      margin: 0 0 0.5rem;
+      color: var(--scion-text);
+      font-size: var(--chat-fs-base, 0.9375rem);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .command-request-status {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.65rem 0.85rem;
+      border: 1px solid var(--scion-border);
+      border-radius: var(--scion-radius-lg);
+      background: var(--scion-surface);
+      font-size: var(--chat-fs-sm, 0.875rem);
+      color: var(--scion-text-secondary);
+    }
+
+    .command-request-status.error {
+      background: var(--scion-error-bg);
+      color: var(--scion-error-text);
+    }
+
+    .command-request-status sl-icon {
+      flex-shrink: 0;
+    }
+
+    /* A choice card needs room for its buttons (design §4.1). */
+    .bubble.decision {
+      max-width: min(100%, 640px);
+      width: 100%;
+    }
+
     .bubble-header {
       display: flex;
       align-items: center;
@@ -1002,13 +1805,13 @@ export class ScionChatMessage extends LitElement {
       color: var(--sl-color-success-700, #15803d);
       background: var(--sl-color-success-50, #f0fdf4);
       padding: 0 0.375rem;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
       white-space: nowrap;
     }
 
     .bubble-content {
       padding: 0.5rem 0.75rem;
-      border-radius: 0.75rem;
+      border-radius: var(--scion-radius-lg);
       line-height: 1.5;
       font-size: var(--chat-fs-lg);
       word-break: break-word;
@@ -1017,13 +1820,13 @@ export class ScionChatMessage extends LitElement {
     .from-agent .bubble-content {
       background: var(--scion-bg-subtle, #f1f5f9);
       color: var(--scion-text, #1e293b);
-      border-top-left-radius: 0.25rem;
+      border-top-left-radius: var(--scion-radius-sm);
     }
 
     .from-user .bubble-content {
-      background: var(--scion-primary-50, #eff6ff);
+      background: var(--scion-primary-tint, #eff6ff);
       color: var(--scion-text, #1e293b);
-      border-top-right-radius: 0.25rem;
+      border-top-right-radius: var(--scion-radius-sm);
     }
 
     .from-user .bubble-header {
@@ -1088,7 +1891,7 @@ export class ScionChatMessage extends LitElement {
       font-size: 0.8125em;
       background: var(--scion-bg-subtle, #f1f5f9);
       padding: 0.1em 0.3em;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
       border: 1px solid var(--scion-border, #e2e8f0);
     }
 
@@ -1096,7 +1899,7 @@ export class ScionChatMessage extends LitElement {
       position: relative;
       background: var(--scion-bg-subtle, #f1f5f9);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       padding: 0.75rem;
       overflow-x: auto;
       margin: 0.5em 0;
@@ -1116,7 +1919,7 @@ export class ScionChatMessage extends LitElement {
       max-height: 400px;
       overflow: auto;
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
     }
 
     .copy-btn {
@@ -1128,7 +1931,7 @@ export class ScionChatMessage extends LitElement {
       font-family: inherit;
       line-height: var(--chat-lh-tight);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
       background: var(--scion-bg-subtle, #f1f5f9);
       color: var(--scion-text-muted, #64748b);
       cursor: pointer;
@@ -1163,10 +1966,10 @@ export class ScionChatMessage extends LitElement {
 
     /* @mention pills */
     .md-content .mention {
-      background: rgba(59, 130, 246, 0.15);
-      color: #60a5fa;
+      background: color-mix(in srgb, var(--scion-primary, #3b82f6) 10%, transparent);
+      color: var(--scion-primary, #60a5fa);
       padding: 0 4px;
-      border-radius: 3px;
+      border-radius: calc(var(--scion-radius-sm) * 0.75);
       font-weight: 500;
     }
 
@@ -1175,8 +1978,17 @@ export class ScionChatMessage extends LitElement {
     }
 
     .md-content .mention.clickable:hover {
-      background: rgba(59, 130, 246, 0.25);
+      background: color-mix(in srgb, var(--scion-primary, #3b82f6) 18%, transparent);
       text-decoration: underline;
+    }
+
+    .md-content .mention.clickable:focus {
+      outline: none;
+    }
+
+    .md-content .mention.clickable:focus-visible {
+      outline: 2px solid var(--scion-primary, #3b82f6);
+      outline-offset: 1px;
     }
 
     /* A wide table scrolls sideways inside its own box rather than
@@ -1234,7 +2046,7 @@ export class ScionChatMessage extends LitElement {
     .badge {
       display: inline-block;
       padding: 0 0.375rem;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
       font-size: var(--chat-fs-xs);
       font-weight: 600;
       text-transform: uppercase;
@@ -1272,7 +2084,7 @@ export class ScionChatMessage extends LitElement {
       padding: 0.125rem 0.5rem;
       background: var(--scion-bg-subtle, #f1f5f9);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       font-size: var(--chat-fs-sm);
       color: var(--scion-text-muted, #64748b);
       cursor: default;
@@ -1305,7 +2117,7 @@ export class ScionChatMessage extends LitElement {
       display: flex;
       gap: 0.125rem;
       padding: 0.0625rem;
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       background: rgba(15, 23, 42, 0.65);
       opacity: 0;
       transition: opacity 0.15s ease;
@@ -1343,7 +2155,7 @@ export class ScionChatMessage extends LitElement {
       border: none;
       background: none;
       cursor: pointer;
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
     }
 
     .image-expand:focus-visible {
@@ -1360,7 +2172,7 @@ export class ScionChatMessage extends LitElement {
       max-width: 100%;
       height: auto;
       box-sizing: border-box;
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       border: 1px solid var(--scion-border, #e2e8f0);
       cursor: pointer;
       object-fit: contain;
@@ -1388,7 +2200,7 @@ export class ScionChatMessage extends LitElement {
       padding: 0.25rem 0.625rem;
       background: var(--scion-surface, #fff);
       border: 1px solid var(--scion-border, #cbd5e1);
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       font: inherit;
       font-size: var(--chat-fs-sm);
       color: var(--scion-text, #0f172a);
@@ -1431,7 +2243,7 @@ export class ScionChatMessage extends LitElement {
       padding: 0.375rem 0.625rem;
       background: var(--scion-bg-subtle, #f1f5f9);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       font-size: var(--chat-fs-base);
       color: var(--scion-text, #1e293b);
       cursor: pointer;
@@ -1465,7 +2277,7 @@ export class ScionChatMessage extends LitElement {
     .attachment-preview {
       margin-top: 0.375rem;
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       overflow: hidden;
       background: var(--scion-surface, #ffffff);
     }
@@ -1596,7 +2408,7 @@ export class ScionChatMessage extends LitElement {
 
     .trace-block details {
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       background: var(--scion-bg-subtle, #f8fafc);
       max-width: min(80%, 700px);
     }
@@ -1646,7 +2458,8 @@ export class ScionChatMessage extends LitElement {
       color: var(--scion-text-muted, #94a3b8);
     }
 
-    .delivery-state.dispatched sl-icon {
+    .delivery-state.dispatched sl-icon,
+    .delivery-state.delivered sl-icon {
       color: var(--scion-success-500, #22c55e);
     }
 
@@ -1689,22 +2502,35 @@ export class ScionChatMessage extends LitElement {
       padding: 0.25rem 0.5rem;
       margin-bottom: 0.25rem;
       border-left: 3px solid var(--scion-primary-400, #60a5fa);
-      background: var(--scion-surface-50, #f8fafc);
-      border-radius: 0 0.25rem 0.25rem 0;
+      background: var(--scion-bg, #f8fafc);
+      border-radius: 0 var(--scion-radius-sm) var(--scion-radius-sm) 0;
       cursor: pointer;
       font-size: var(--chat-fs-base);
-      color: var(--scion-neutral-500, #64748b);
+      color: var(--scion-text-muted, #64748b);
       max-width: 100%;
       overflow: hidden;
     }
 
     .reply-preview:hover {
-      background: var(--scion-surface-100, #f1f5f9);
+      background: var(--scion-bg-subtle, #f1f5f9);
     }
 
+    .reply-preview.unavailable {
+      cursor: default;
+      border-left-color: var(--scion-border, #e2e8f0);
+      color: var(--scion-neutral-400, #94a3b8);
+      font-style: italic;
+    }
+
+    .reply-preview.unavailable:hover {
+      background: var(--scion-bg, #f8fafc);
+    }
+
+    /* primary-600 in the light theme and primary-300 in the dark one, so the
+       name keeps AA contrast on the reply background in both. */
     .reply-preview .reply-sender {
       font-weight: 600;
-      color: var(--scion-primary-600, #2563eb);
+      color: var(--scion-primary-hover, #2563eb);
       white-space: nowrap;
     }
 
@@ -1720,47 +2546,52 @@ export class ScionChatMessage extends LitElement {
       color: var(--scion-neutral-400, #94a3b8);
     }
 
-    /* ---- More actions button: the keyboard entry to the message menu ---- */
+    /* ---- More actions button: the keyboard entry to the message menu ----
+       Always visible: bare dots in the upper-right corner inside the text
+       bubble. The bubble reserves a right-hand column for them, so they
+       never sit over the message text. An attachment-only message has no
+       text bubble: its bubble reserves the same column beside the
+       attachments. */
+    .bubble-content.has-actions,
+    .bubble.actions-corner {
+      position: relative;
+      padding-right: 2rem;
+    }
+
     .msg-actions {
       position: absolute;
-      bottom: 0;
-      right: calc(100% + 0.25rem);
+      top: 0.25rem;
+      right: 0.25rem;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 1.75rem;
-      height: 1.75rem;
+      /* The touch target; the glyph inside is smaller. */
+      width: 1.5rem;
+      height: 1.5rem;
       padding: 0;
-      border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
-      background: var(--scion-surface, #ffffff);
+      border: none;
+      border-radius: var(--scion-radius-sm);
+      background: none;
       color: var(--scion-text-muted, #64748b);
       font-size: 0.875rem;
+      line-height: 1;
       cursor: pointer;
-      /* Hidden until hovered or focused, but still focusable. */
-      opacity: 0;
     }
 
-    .from-agent .msg-actions {
-      right: auto;
-      left: calc(100% + 0.25rem);
+    /* The reserved column counts toward the bubble's max-width, so an
+       attachment-only bubble is no wider than its text neighbours. */
+    .bubble.actions-corner {
+      box-sizing: border-box;
     }
 
-    /* A headerless starred row keeps its gutter star next to the bubble:
-       the button moves one step further out, so neither covers the other. */
-    .bubble.has-star-meta .msg-actions {
-      right: calc(100% + 1.25rem);
+    .bubble.actions-corner > .msg-actions {
+      top: 0;
     }
 
-    .from-agent .bubble.has-star-meta .msg-actions {
-      right: auto;
-      left: calc(100% + 1.25rem);
-    }
-
-    .message-wrapper:hover .msg-actions,
-    .message-wrapper:focus-within .msg-actions,
-    .msg-actions[aria-expanded='true'] {
-      opacity: 1;
+    @media (hover: hover) {
+      .msg-actions:hover {
+        color: var(--scion-text, #1e293b);
+      }
     }
 
     .msg-actions:focus {
@@ -1769,7 +2600,7 @@ export class ScionChatMessage extends LitElement {
 
     .msg-actions:focus-visible {
       outline: 2px solid var(--scion-primary, #3b82f6);
-      outline-offset: 1px;
+      outline-offset: 0;
     }
 
     /* The message whose action button has keyboard focus. */
@@ -1785,13 +2616,6 @@ export class ScionChatMessage extends LitElement {
       overflow: hidden;
       clip: rect(0 0 0 0);
       white-space: nowrap;
-    }
-
-    @media (hover: none) {
-      /* Touch opens the action sheet with a tap; no floating button. */
-      .msg-actions {
-        display: none;
-      }
     }
 
     /* ---- Starred indicator (shape plus accent, never colour alone) ---- */
@@ -1861,7 +2685,7 @@ export class ScionChatMessage extends LitElement {
       line-height: 1.5;
       background: var(--scion-bg-subtle, #f1f5f9);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       padding: 0.75rem;
       overflow-x: auto;
       margin: 0.5em 0;
@@ -1873,17 +2697,17 @@ export class ScionChatMessage extends LitElement {
     }
 
     .diff-block .diff-add {
-      background: rgba(34, 197, 94, 0.15);
+      background: color-mix(in srgb, var(--scion-status-success, #22c55e) 15%, transparent);
       color: var(--scion-success-700, #15803d);
     }
 
     .diff-block .diff-remove {
-      background: rgba(239, 68, 68, 0.15);
+      background: color-mix(in srgb, var(--scion-status-danger, #ef4444) 15%, transparent);
       color: var(--scion-danger-700, #b91c1c);
     }
 
     .diff-block .diff-hunk {
-      background: rgba(59, 130, 246, 0.1);
+      background: color-mix(in srgb, var(--scion-primary, #3b82f6) 10%, transparent);
       color: var(--scion-primary-600, #2563eb);
       font-weight: 500;
     }
@@ -1916,7 +2740,7 @@ export class ScionChatMessage extends LitElement {
       padding: 0.25rem 0.75rem;
       border: 1px solid var(--scion-border, #e2e8f0);
       border-top: none;
-      border-radius: 0 0 0.375rem 0.375rem;
+      border-radius: 0 0 calc(var(--scion-radius) * 0.75) calc(var(--scion-radius) * 0.75);
       background: var(--scion-bg-subtle, #f1f5f9);
       color: var(--sl-color-primary-600, #2563eb);
       font-size: var(--chat-fs-base);
@@ -1936,7 +2760,7 @@ export class ScionChatMessage extends LitElement {
       line-height: 1.5;
       background: var(--scion-bg-subtle, #f1f5f9);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       padding: 0.75rem;
       overflow-x: auto;
       margin: 0.5em 0;
@@ -1979,28 +2803,199 @@ export class ScionChatMessage extends LitElement {
         padding-right: 0.5rem;
       }
 
+      .decision-response-row,
+      .secret-response-row {
+        padding-left: 0.5rem;
+        padding-right: 0.5rem;
+      }
+
+      .decision-response-row.other,
+      .secret-response-row.other {
+        padding-left: 3rem;
+      }
+
       .bubble-content {
         padding: 0.625rem 0.75rem;
       }
     }
   `;
 
+  /** Selection coverage captured at context-menu press start (`pointerdown`). */
+  private _contextPress: { target: Node; covered: boolean; at: number } | null = null;
+
+  private readonly boundRecordContextPress: EventListener = (e: Event): void => {
+    this.recordContextPress(e);
+  };
+
+  private readonly boundHostContextPress: EventListener = (e: Event): void => {
+    if (e.composedPath()[0] === this) {
+      this.recordContextPress(e);
+    }
+  };
+
+  /** Loaded secret-request card metadata/rows for `messageType === 'secret-request'`. */
+  @state()
+  private secretRequestCard: SecretRequestCardResponse | null = null;
+
+  @state()
+  private secretRequestLoading = false;
+
+  @state()
+  private secretRequestError = '';
+
+  @state()
+  private secretRequestErrorStatus = 0;
+
+  private secretRequestAbort: AbortController | null = null;
+  private secretRequestLoadedMsgId = '';
+
+  /** Loaded command-request detail for `messageType === 'command-request'`. */
+  @state()
+  private commandRequestDetail: CommandRequestDetailResponse | null = null;
+
+  @state()
+  private commandRequestLoading = false;
+
+  @state()
+  private commandRequestError = '';
+
+  @state()
+  private commandRequestErrorStatus = 0;
+
+  private commandRequestAbort: AbortController | null = null;
+  private commandRequestLoadedMsgId = '';
+
+  private readonly handleFeatureFlagsChanged = (): void => {
+    const codeSpans = codeSpanMentionsEnabled();
+    const cardMode =
+      this.showsDecisionCard || this.showsSecretRequestCard || this.showsCommandRequestCard;
+    this.syncSecretRequestCard();
+    this.syncCommandRequestCard();
+    if (codeSpans !== this.renderedCodeSpanMentions || cardMode !== this.renderedCardMode) {
+      this.renderedCodeSpanMentions = codeSpans;
+      this.renderedCardMode = cardMode;
+      this.renderedKnownMentionSlugsKey = codeSpans
+        ? knownMentionSlugsKey(this.effectiveKnownMentionSlugs())
+        : '';
+      void this.renderContent();
+    }
+    if (
+      this.messageType === 'secret-request' ||
+      this.messageType === 'secret-response' ||
+      this.messageType === 'command-request'
+    ) {
+      this.requestUpdate();
+    }
+  };
+
   override connectedCallback(): void {
     super.connectedCallback();
+    this.renderRoot.addEventListener('pointerdown', this.boundRecordContextPress, true);
+    this.addEventListener('pointerdown', this.boundHostContextPress, true);
+    window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.handleFeatureFlagsChanged);
+    this.renderedCardMode =
+      this.showsDecisionCard || this.showsSecretRequestCard || this.showsCommandRequestCard;
+    this.renderedCodeSpanMentions = codeSpanMentionsEnabled();
+    this.renderedKnownUsersKey = knownUsersByEmailKey(this.effectiveKnownUsersByEmail());
+    this.renderedKnownMentionSlugsKey = this.renderedCodeSpanMentions
+      ? knownMentionSlugsKey(this.effectiveKnownMentionSlugs())
+      : '';
+    this.syncSecretRequestCard();
+    this.syncCommandRequestCard();
     void this.renderContent();
   }
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    this.renderRoot.removeEventListener('pointerdown', this.boundRecordContextPress, true);
+    this.removeEventListener('pointerdown', this.boundHostContextPress, true);
+    this._contextPress = null;
+    window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.handleFeatureFlagsChanged);
+    this.secretRequestAbort?.abort();
+    this.secretRequestAbort = null;
+    this.secretRequestLoadedMsgId = '';
+    this.commandRequestAbort?.abort();
+    this.commandRequestAbort = null;
+    this.commandRequestLoadedMsgId = '';
     this.previewObserver?.disconnect();
     this.previewObserver = null;
     this.observedPreviews = new WeakSet();
+  }
+
+  private recordContextPress(e: Event): void {
+    // Only record presses that can initiate a context menu: secondary button,
+    // macOS Ctrl+click, or touch long-press. Plain primary-button presses
+    // start drag-selections and clear any earlier press snapshot without
+    // masking the selection the drag creates.
+    const pe = e as Partial<PointerEvent>;
+    if (pe.button !== 2 && pe.pointerType !== 'touch' && !(pe.button === 0 && pe.ctrlKey)) {
+      this._contextPress = null;
+      return;
+    }
+    const origin = e.composedPath()[0];
+    if (!(origin instanceof Node)) return;
+    const mentionEl =
+      (origin instanceof Element ? origin : origin.parentElement)?.closest<HTMLElement>(
+        '.mention[data-mention]'
+      ) ?? null;
+    const pressTarget = mentionEl ?? origin;
+    this._contextPress = {
+      target: pressTarget,
+      covered: selectionCoversNode(pressTarget),
+      at: Date.now(),
+    };
+  }
+
+  private matchingContextPress(
+    target: Node
+  ): { target: Node; covered: boolean; at: number } | null {
+    const press = this._contextPress;
+    if (
+      press &&
+      Date.now() - press.at <= CONTEXT_PRESS_WINDOW_MS &&
+      (press.target === target || target.contains(press.target))
+    ) {
+      return press;
+    }
+    return null;
+  }
+
+  /**
+   * Whether `target` was covered by an active text selection when the
+   * context-menu press started (ignoring any word selection the browser
+   * creates between `pointerdown` and `contextmenu`, as on macOS and
+   * Android). Falls back to live `selectionCoversNode(target)` when no
+   * matching press was recorded (e.g. synthetic `contextmenu` events).
+   */
+  hasSelectionForContextMenu(target?: EventTarget | null): boolean {
+    if (!(target instanceof Node)) return false;
+    const press = this.matchingContextPress(target);
+    return press ? press.covered : selectionCoversNode(target);
+  }
+
+  /**
+   * Clear a selection that the browser created on `target` between
+   * `pointerdown` and `contextmenu` (e.g. macOS right-click word selection
+   * or touch long-press selection) once a custom menu opens. Pre-existing
+   * selections (`press.covered === true`) and selections outside `target`
+   * are preserved.
+   */
+  clearContextPressSelection(target?: EventTarget | null): void {
+    if (!(target instanceof Node) || typeof window === 'undefined') return;
+    const press = this.matchingContextPress(target);
+    if (press && !press.covered && selectionCoversNode(target)) {
+      window.getSelection()?.removeAllRanges();
+    }
   }
 
   override willUpdate(changed: Map<string, unknown>): void {
     super.willUpdate(changed);
     if (changed.has('authorizingUserId')) {
       this.resolveAuthorizer();
+    }
+    if (changed.has('messageType') || changed.has('messageId') || changed.has('deletedAt')) {
+      this.syncSecretRequestCard();
+      this.syncCommandRequestCard();
     }
   }
 
@@ -2032,10 +3027,31 @@ export class ScionChatMessage extends LitElement {
   }
 
   override updated(changed: Map<string, unknown>): void {
-    if (changed.has('body') || changed.has('plain')) {
+    const cardMode =
+      this.showsDecisionCard || this.showsSecretRequestCard || this.showsCommandRequestCard;
+    const codeSpans = codeSpanMentionsEnabled();
+    const knownUsersKey = knownUsersByEmailKey(this.effectiveKnownUsersByEmail());
+    const knownMentionSlugsKeyNow = codeSpans
+      ? knownMentionSlugsKey(this.effectiveKnownMentionSlugs())
+      : '';
+    if (
+      changed.has('body') ||
+      changed.has('plain') ||
+      changed.has('decisionIntro') ||
+      changed.has('secretRequestCard') ||
+      changed.has('secretRequestError') ||
+      knownUsersKey !== this.renderedKnownUsersKey ||
+      codeSpans !== this.renderedCodeSpanMentions ||
+      knownMentionSlugsKeyNow !== this.renderedKnownMentionSlugsKey ||
+      cardMode !== this.renderedCardMode
+    ) {
+      this.renderedCardMode = cardMode;
+      this.renderedCodeSpanMentions = codeSpans;
+      this.renderedKnownUsersKey = knownUsersKey;
+      this.renderedKnownMentionSlugsKey = knownMentionSlugsKeyNow;
       void this.renderContent();
     }
-    if (changed.has('renderedHtml')) {
+    if (changed.has('renderedContent')) {
       this.wrapTables();
       this.injectCopyButtons();
       this.injectSyntaxHighlighting();
@@ -2135,14 +3151,19 @@ export class ScionChatMessage extends LitElement {
       btn.textContent = 'Copy';
       btn.addEventListener('click', () => {
         const code = pre.querySelector('code')?.textContent ?? pre.textContent ?? '';
-        void navigator.clipboard.writeText(code);
-        btn.textContent = 'Copied!';
-        const prev = (btn as CopyButton)._copyTimer;
-        if (prev) clearTimeout(prev);
-        (btn as CopyButton)._copyTimer = setTimeout(() => {
-          if (!this.isConnected) return;
-          btn.textContent = 'Copy';
-        }, 1500);
+        void copyToClipboard(code).then((ok) => {
+          if (!ok) {
+            showCopyFailedToast();
+            return;
+          }
+          btn.textContent = 'Copied!';
+          const prev = (btn as CopyButton)._copyTimer;
+          if (prev) clearTimeout(prev);
+          (btn as CopyButton)._copyTimer = setTimeout(() => {
+            if (!this.isConnected) return;
+            btn.textContent = 'Copy';
+          }, 1500);
+        });
       });
       pre.appendChild(btn);
     });
@@ -2329,25 +3350,281 @@ export class ScionChatMessage extends LitElement {
     });
   }
 
+  /** The card mode the rendered body was built for. */
+  private renderedCardMode = false;
+
+  /** Content key of the `knownUsersByEmail` map the rendered body was built for. */
+  private renderedKnownUsersKey = '';
+
+  /** Whether `hub.code_span_mentions` was enabled when the rendered body was built. */
+  private renderedCodeSpanMentions = false;
+
+  /** Content key of the `knownMentionSlugs` set the rendered body was built for. */
+  private renderedKnownMentionSlugsKey = '';
+
+  private effectiveKnownUsersByEmail(): ReadonlyMap<string, string> {
+    return this.knownUsersByEmail ?? buildKnownUsersByEmail(this.members, this.currentUserId);
+  }
+
+  private effectiveKnownMentionSlugs(): ReadonlySet<string> {
+    return this.knownMentionSlugs ?? buildKnownMentionSlugs(this.members, [], this.currentUserId);
+  }
+
+  /**
+   * Whether this message renders as a choice card (design §4.1): a
+   * decision-prompt with decisions, and the browser flag on. The hub omits
+   * the fields while the experiment is off; the flag gates presentation.
+   */
+  private get showsDecisionCard(): boolean {
+    const d = this.decisions;
+    return this.messageType === 'decision-prompt' && !!d && d.length > 0 && decisionsEnabled();
+  }
+
+  /**
+   * Whether this message renders as an inline secret-request card (design §4.6):
+   * `messageType === 'secret-request'` with `hub.agent_secrets` enabled.
+   */
+  private get showsSecretRequestCard(): boolean {
+    return (
+      this.messageType === 'secret-request' &&
+      Boolean(this.messageId) &&
+      !this.deletedAt &&
+      agentSecretsEnabled()
+    );
+  }
+
+  /**
+   * Whether this message renders as a compact secret-response line (design §4.6):
+   * `messageType === 'secret-response'` with `hub.agent_secrets` enabled.
+   */
+  private get showsSecretResponse(): boolean {
+    return this.messageType === 'secret-response' && agentSecretsEnabled();
+  }
+
+  /**
+   * Whether this message renders as an inline command-request card (design §4.11):
+   * `messageType === 'command-request'` with `hub.command_requests` enabled.
+   */
+  private get showsCommandRequestCard(): boolean {
+    return (
+      this.messageType === 'command-request' &&
+      Boolean(this.messageId) &&
+      !this.deletedAt &&
+      commandRequestsEnabled()
+    );
+  }
+
+  private syncCommandRequestCard(force = false): void {
+    if (!this.showsCommandRequestCard) {
+      this.commandRequestAbort?.abort();
+      this.commandRequestAbort = null;
+      this.commandRequestDetail = null;
+      this.commandRequestLoading = false;
+      this.commandRequestError = '';
+      this.commandRequestErrorStatus = 0;
+      this.commandRequestLoadedMsgId = '';
+      return;
+    }
+    if (!force && this.commandRequestLoadedMsgId === this.messageId) {
+      return;
+    }
+    this.commandRequestAbort?.abort();
+    const controller = new AbortController();
+    this.commandRequestAbort = controller;
+    const msgId = this.messageId;
+    this.commandRequestLoadedMsgId = msgId;
+    this.commandRequestLoading = true;
+    this.commandRequestError = '';
+    this.commandRequestErrorStatus = 0;
+    this.commandRequestDetail = null;
+
+    void fetchCommandRequestDetail(msgId, { signal: controller.signal }).then((res) => {
+      if (controller.signal.aborted || this.messageId !== msgId) return;
+      this.commandRequestLoading = false;
+      if (!res.ok) {
+        this.commandRequestError = res.message;
+        this.commandRequestErrorStatus = res.status;
+        return;
+      }
+      this.commandRequestDetail = res.detail;
+    });
+  }
+
+  private syncSecretRequestCard(force = false): void {
+    if (!this.showsSecretRequestCard) {
+      this.secretRequestAbort?.abort();
+      this.secretRequestAbort = null;
+      this.secretRequestCard = null;
+      this.secretRequestLoading = false;
+      this.secretRequestError = '';
+      this.secretRequestErrorStatus = 0;
+      this.secretRequestLoadedMsgId = '';
+      return;
+    }
+    if (!force && this.secretRequestLoadedMsgId === this.messageId) {
+      return;
+    }
+    this.secretRequestAbort?.abort();
+    const controller = new AbortController();
+    this.secretRequestAbort = controller;
+    const msgId = this.messageId;
+    this.secretRequestLoadedMsgId = msgId;
+    this.secretRequestLoading = true;
+    this.secretRequestError = '';
+    this.secretRequestErrorStatus = 0;
+    this.secretRequestCard = null;
+
+    void fetchSecretRequestCard(msgId, { signal: controller.signal }).then((res) => {
+      if (controller.signal.aborted || this.messageId !== msgId) return;
+      this.secretRequestLoading = false;
+      if (!res.ok) {
+        this.secretRequestError = res.message;
+        this.secretRequestErrorStatus = res.status;
+        return;
+      }
+      this.secretRequestCard = res.card;
+    });
+  }
+
+  /** The text the bubble renders: the intro alone under an action card, or fallback body on secret-request load error.
+   * For command requests (audit L4), the intro is never rendered as Markdown — it is rendered as plain text inside `renderCommandRequestCard()`. */
+  private get displayBody(): string {
+    if (this.showsCommandRequestCard) return '';
+    if (this.showsDecisionCard) return this.decisionIntro ?? '';
+    if (this.showsSecretRequestCard) {
+      if (this.secretRequestError) return this.body;
+      return this.secretRequestCard?.intro ?? '';
+    }
+    return this.body;
+  }
+
   private async renderContent(): Promise<void> {
-    if (!this.body || this.plain) {
-      this.renderedHtml = '';
+    const body = this.displayBody;
+    if (!body || this.plain) {
+      this.renderedContent = null;
       return;
     }
     const taskId = ++this.renderTaskId;
     try {
       const renderer = await getMarkdownRenderer();
       if (taskId !== this.renderTaskId) return;
-      // gs:// links are gated on the server-reported feature flag AND the
-      // message being agent-sent — a user-sent message never links, however
-      // the body happens to be spelled.
-      this.renderedHtml = linkifyRenderedHtml(renderer.render(this.body), {
+      const fragment = renderer.renderFragment(body);
+      // gs:// links are gated on the message being agent-sent — a user-sent
+      // message never links, however the body happens to be spelled.
+      const codeSpans = codeSpanMentionsEnabled();
+      linkifyRenderedFragment(fragment, {
         artifacts: isFeatureEnabled(ARTIFACTS_FLAG),
-        gcs: this.senderIsAgent && isFeatureEnabled('web.gcs_links'),
+        gcs: this.senderIsAgent,
+        knownUsersByEmail: this.effectiveKnownUsersByEmail(),
+        codeSpanMentions: codeSpans,
+        knownMentionSlugs: codeSpans
+          ? this.effectiveKnownMentionSlugs()
+          : EMPTY_KNOWN_MENTION_SLUGS,
       });
+      this.renderedContent = fragment.hasChildNodes() ? this.contentElement(fragment) : null;
     } catch {
       if (taskId !== this.renderTaskId) return;
-      this.renderedHtml = '';
+      this.renderedContent = null;
+    }
+  }
+
+  /** Wraps rendered nodes in the clickable `.md-content` element. */
+  private contentElement(fragment: DocumentFragment): HTMLElement {
+    const content = document.createElement('div');
+    content.className = 'md-content';
+    content.addEventListener('click', (e) => this.handleContentClick(e));
+    content.addEventListener('auxclick', (e) => this.handleContentAuxClick(e));
+    content.addEventListener('pointerdown', (e) => this.handleContentPointerDown(e));
+    content.addEventListener('contextmenu', (e) => this.handleContentContextMenu(e));
+    content.addEventListener('keydown', (e) => this.handleContentKeydown(e));
+    content.append(fragment);
+    return content;
+  }
+
+  private handleContentPointerDown(e: PointerEvent): void {
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('.mention[data-mention]');
+    if (!target) return;
+    const slug = target.getAttribute('data-mention');
+    if (!slug) return;
+    if (this.hasSelectionForContextMenu(target)) return;
+    this.dispatchEvent(
+      new CustomEvent<MentionPointerDownDetail>('mention-pointerdown', {
+        bubbles: true,
+        composed: true,
+        detail: { slug, mentionEl: target, originalEvent: e },
+      })
+    );
+  }
+
+  private handleContentContextMenu(e: MouseEvent): void {
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('.mention[data-mention]');
+    if (!target) return;
+    const slug = target.getAttribute('data-mention');
+    if (!slug) return;
+
+    const fromKeyboard =
+      (e.clientX === 0 && e.clientY === 0) ||
+      (typeof PointerEvent !== 'undefined' && e instanceof PointerEvent && e.pointerType === '');
+    if (!fromKeyboard && this.hasSelectionForContextMenu(target)) return;
+
+    const ev = new CustomEvent<MentionContextMenuDetail>('mention-contextmenu', {
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      detail: {
+        slug,
+        mentionEl: target,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        fromKeyboard,
+        originalEvent: e,
+      },
+    });
+    if (!this.dispatchEvent(ev)) {
+      this.clearContextPressSelection(target);
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
+
+  private handleContentKeydown(e: KeyboardEvent): void {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('.mention[data-mention]');
+    if (!target) return;
+    const slug = target.getAttribute('data-mention');
+    if (!slug) return;
+
+    if ((e.key === 'Enter' || e.key === ' ') && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.dispatchEvent(
+        new CustomEvent('mention-click', {
+          bubbles: true,
+          composed: true,
+          detail: { slug },
+        })
+      );
+      return;
+    }
+
+    if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+      const r = target.getBoundingClientRect();
+      const ev = new CustomEvent<MentionContextMenuDetail>('mention-contextmenu', {
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+        detail: {
+          slug,
+          mentionEl: target,
+          clientX: r.left,
+          clientY: r.bottom,
+          fromKeyboard: true,
+        },
+      });
+      if (!this.dispatchEvent(ev)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
     }
   }
 
@@ -2471,7 +3748,15 @@ export class ScionChatMessage extends LitElement {
   /** Render the reply preview block above the bubble content. */
   private renderReplyPreview() {
     if (!this.replyPreview) return nothing;
-    const { messageId, senderName, content } = this.replyPreview;
+    const { messageId, senderName, content, unavailable } = this.replyPreview;
+    if (unavailable) {
+      // The quoted message is gone: a muted quote with nothing to jump to.
+      return html`
+        <div class="reply-preview unavailable">
+          <span class="reply-content">${content || '[no longer available]'}</span>
+        </div>
+      `;
+    }
     return html`
       <div class="reply-preview" @click=${() => this.handleScrollToMessage(messageId)}>
         <span class="reply-sender">${senderName}</span>
@@ -2491,14 +3776,23 @@ export class ScionChatMessage extends LitElement {
   }
 
   override render() {
+    if (this.showsDecisionResponse && !this.deletedAt) return this.renderDecisionResponse();
+    if (this.showsSecretResponse && !this.deletedAt) return this.renderSecretResponse();
     const dirClass = this.fromAgent ? 'from-agent' : 'from-user';
     const groupClass = !this.showHeader ? ' grouped' : '';
     const isDeleted = !!this.deletedAt;
     // An attachment-only message (ptone/scion#6146) has no text: its
     // attachments render without an empty text bubble above them.
+    const decisionCard = this.showsDecisionCard;
+    const secretRequestCard = this.showsSecretRequestCard && !isDeleted;
+    const commandRequestCard = this.showsCommandRequestCard && !isDeleted;
+    const hasActionCard = decisionCard || secretRequestCard || commandRequestCard;
     const attachmentOnly =
+      !hasActionCard &&
       !(this.body ?? '').trim() &&
       ((this.attachmentRefs?.length ?? 0) > 0 || (this.attachments?.length ?? 0) > 0);
+    // The More actions dots sit inside the text bubble, in a reserved corner.
+    const contentActions = this.actionsEnabled ? ' has-actions' : '';
 
     return html`
       <div
@@ -2513,7 +3807,11 @@ export class ScionChatMessage extends LitElement {
           : this.fromAgent
             ? html`<div class="avatar-spacer"></div>`
             : nothing}
-        <div class="bubble${this.showsStarMeta() ? ' has-star-meta' : ''}">
+        <div
+          class="bubble${attachmentOnly && !isDeleted && this.actionsEnabled
+            ? ' actions-corner'
+            : ''}${hasActionCard && !isDeleted ? ' decision' : ''}"
+        >
           ${this.showHeader && this.fromAgent
             ? html`
                 <div class="bubble-header">
@@ -2546,17 +3844,30 @@ export class ScionChatMessage extends LitElement {
             : nothing}
           ${this.renderAuthorizedBy()} ${this.replyPreview ? this.renderReplyPreview() : nothing}
           ${isDeleted
-            ? html`<div class="bubble-content">
+            ? html`<div class="bubble-content${contentActions}">
                 <span class="deleted-message">This message was deleted</span>
+                ${this.renderActionsButton()}
               </div>`
             : attachmentOnly
               ? nothing
-              : html`<div class="bubble-content">${this.renderBody()}</div>`}
+              : html`<div class="bubble-content${contentActions}">
+                  ${hasActionCard && !this.displayBody.trim()
+                    ? nothing
+                    : this.renderBody()}${decisionCard
+                    ? this.renderDecisionCard()
+                    : secretRequestCard
+                      ? this.renderSecretRequestCard()
+                      : commandRequestCard
+                        ? this.renderCommandRequestCard()
+                        : nothing}${this.renderActionsButton()}
+                </div>`}
           ${isDeleted ? nothing : this.renderAttachments()}
           ${isDeleted ? nothing : this.renderArtifactChips()}
           ${isDeleted ? nothing : this.renderBadges()}
           ${isDeleted ? nothing : this.renderDeliveryState()}
-          ${this.showsStarMeta() ? this.renderStarMeta() : nothing} ${this.renderActionsButton()}
+          ${this.showsStarMeta() ? this.renderStarMeta() : nothing}
+          ${attachmentOnly && !isDeleted ? this.renderActionsButton() : nothing}
+          ${this.renderActionsHelp()}
         </div>
       </div>
       ${this.renderFullPreview()}
@@ -2581,29 +3892,36 @@ export class ScionChatMessage extends LitElement {
     const label = `More actions, message from ${who}, ${this.formatTime()}`;
     const active = this.actionsTabIndex === 0;
     return html`<button
-        type="button"
-        class="msg-actions"
-        tabindex=${this.actionsTabIndex}
-        aria-label=${label}
-        aria-haspopup="menu"
-        aria-expanded=${this.actionsExpanded ? 'true' : 'false'}
-        aria-describedby=${active ? 'actions-help' : nothing}
-        @click=${this.handleActionsClick}
-        @keydown=${this.handleActionsKeydown}
-        @focus=${(): void => {
-          this.actionsFocused = true;
-        }}
-        @blur=${(): void => {
-          this.actionsFocused = false;
-        }}
-      >
-        <sl-icon name="three-dots-vertical" aria-hidden="true"></sl-icon></button
-      >${active
-        ? html`<span class="actions-help" id="actions-help"
-            >Up and Down arrows move between messages. Shift+F10 also opens the menu. Tab leaves the
-            messages.</span
-          >`
-        : nothing}`;
+      type="button"
+      class="msg-actions"
+      tabindex=${this.actionsTabIndex}
+      aria-label=${label}
+      aria-haspopup="menu"
+      aria-expanded=${this.actionsExpanded ? 'true' : 'false'}
+      aria-describedby=${active ? 'actions-help' : nothing}
+      @click=${this.handleActionsClick}
+      @keydown=${this.handleActionsKeydown}
+      @focus=${(): void => {
+        this.actionsFocused = true;
+      }}
+      @blur=${(): void => {
+        this.actionsFocused = false;
+      }}
+    >
+      <sl-icon name="three-dots-vertical" aria-hidden="true"></sl-icon>
+    </button>`;
+  }
+
+  /**
+   * The tab stop's usage hint (the button's aria-describedby). It renders
+   * outside the text bubble so the bubble's text stays the message alone.
+   */
+  private renderActionsHelp(): TemplateResult | typeof nothing {
+    if (!this.actionsEnabled || this.actionsTabIndex !== 0) return nothing;
+    return html`<span class="actions-help" id="actions-help"
+      >Up and Down arrows move between messages. Shift+F10 also opens the menu. Tab leaves the
+      messages.</span
+    >`;
   }
 
   private handleActionsClick = (e: MouseEvent): void => {
@@ -2669,15 +3987,31 @@ export class ScionChatMessage extends LitElement {
 
   /** Render delivery state indicator for outbound (user-sent) messages. */
   private renderDeliveryState() {
-    // Only show on user-sent messages with a dispatch state.
-    if (this.fromAgent || !this.dispatchState) return nothing;
+    if (!this.dispatchState) return nothing;
+    // Failed delivery states are shown to every human participant in the
+    // conversation, not only the sender (where `fromAgent` means "not my
+    // message" in v2). Agent-sent messages never render delivery states.
+    if (this.dispatchState === 'failed') {
+      if (this.senderIsAgent || this.sender?.startsWith('agent:')) return nothing;
+    } else if (this.fromAgent) {
+      return nothing;
+    }
 
     switch (this.dispatchState) {
       case 'pending':
         return html`
           <div class="delivery-state pending">
             <sl-icon name="clock"></sl-icon>
-            Sending
+            Sending…
+          </div>
+        `;
+      case 'resuming':
+        // ptone/scion#9015: client-only state while the hub auto-resumes an
+        // idle- or stalled-suspended agent before dispatching the message.
+        return html`
+          <div class="delivery-state pending resuming">
+            <sl-icon name="hourglass-split"></sl-icon>
+            Resuming agent…
           </div>
         `;
       case 'waking':
@@ -2705,6 +4039,23 @@ export class ScionChatMessage extends LitElement {
               <div class="delivery-state dispatched">
                 <sl-icon name="check2"></sl-icon>
                 Accepted
+              </div>
+            `;
+      case 'delivered':
+        // ptone/scion#9015: the broker confirmed session injection succeeded
+        // (or conduit deliver-message finished). "Seen" still takes precedence
+        // once the read watermark passes this message.
+        return this.seen
+          ? html`
+              <div class="delivery-state seen">
+                <sl-icon name="check2-all"></sl-icon>
+                Seen
+              </div>
+            `
+          : html`
+              <div class="delivery-state delivered">
+                <sl-icon name="check2"></sl-icon>
+                Delivered
               </div>
             `;
       case 'deferred':
@@ -2744,6 +4095,38 @@ export class ScionChatMessage extends LitElement {
         const isUnreachable =
           this.dispatchFailureCode === 'agent_unreachable' ||
           (!this.dispatchFailureCode && this.dispatchFailureReason.startsWith('Agent unreachable'));
+        // ptone/scion#7405 / ptone/scion#8678: pending-TTL expiry and
+        // unknown-outcome finalization both mean dispatch confirmation was
+        // lost or never completed — delivery may already have occurred, so show
+        // "Delivery unconfirmed" rather than claiming a definite failure.
+        const isUnconfirmed =
+          this.dispatchFailureCode === 'delivery_unconfirmed' ||
+          (!this.dispatchFailureCode &&
+            (this.dispatchFailureReason === 'expired: stuck in pending state beyond TTL' ||
+              this.dispatchFailureReason === 'dispatch outcome unknown'));
+        if (isUnconfirmed) {
+          return html`
+            <sl-tooltip
+              content="Delivery unconfirmed: it may have been delivered; check before resending"
+              hoist
+            >
+              <div class="delivery-state failed">
+                <sl-icon name="exclamation-triangle"></sl-icon>
+                Delivery unconfirmed
+              </div>
+            </sl-tooltip>
+          `;
+        }
+        if (isDeletedUnreachableReason(this.dispatchFailureReason, this.dispatchFailureCode)) {
+          return html`
+            <sl-tooltip content=${DELETED_AGENT_TOOLTIP} hoist>
+              <div class="delivery-state failed">
+                <sl-icon name="exclamation-triangle"></sl-icon>
+                ${formatDeletedAgentLabel(this.routedTo)}
+              </div>
+            </sl-tooltip>
+          `;
+        }
         return html`
           <sl-tooltip content=${this.dispatchFailureReason || 'Delivery failed'} hoist>
             <div class="delivery-state failed">
@@ -2758,16 +4141,149 @@ export class ScionChatMessage extends LitElement {
     }
   }
 
-  private renderBody() {
-    if (this.plain || !this.renderedHtml) {
-      return html`<div class="plain-text">${this.body}</div>`;
+  private renderDecisionCard(): TemplateResult {
+    return html`<scion-chat-decisions
+      .messageId=${this.messageId}
+      .decisions=${this.decisions ?? []}
+      .answerMode=${this.answerMode}
+      .currentUserId=${this.currentUserId}
+      .answerability=${this.answerability ?? ANSWERABLE}
+      .createdAt=${this.timestamp}
+      .conversationLabel=${this.conversationLabel}
+    ></scion-chat-decisions>`;
+  }
+
+  private renderSecretRequestCard(): TemplateResult {
+    if (this.secretRequestLoading) {
+      return html`<div class="secret-request-status" role="status">
+        <sl-spinner></sl-spinner>
+        <span>Loading secret request…</span>
+      </div>`;
     }
-    return html`<div
-      class="md-content"
-      @click=${this.handleContentClick}
-      @auxclick=${(e: MouseEvent) => this.handleContentAuxClick(e)}
-      .innerHTML=${this.renderedHtml}
-    ></div>`;
+    if (this.secretRequestError || !this.secretRequestCard) {
+      return html`<div class="secret-request-status error" role="alert">
+        <sl-icon name="exclamation-circle" aria-hidden="true"></sl-icon>
+        <span>${this.secretRequestError || 'Unable to load secret request.'}</span>
+        ${this.secretRequestErrorStatus !== 403 && this.secretRequestErrorStatus !== 404
+          ? html`<sl-button size="small" @click=${(): void => this.syncSecretRequestCard(true)}>
+              Retry
+            </sl-button>`
+          : nothing}
+      </div>`;
+    }
+    const card = this.secretRequestCard;
+    return html`<scion-chat-secret-request
+      .messageId=${card.messageId}
+      .rows=${card.rows}
+      .agentName=${card.agentName}
+      .projectName=${card.projectName ?? ''}
+      .threadId=${card.threadId ?? ''}
+      .currentUserId=${this.currentUserId}
+      .canRespond=${card.canRespond}
+      .reason=${card.reason ?? ''}
+      surface="native"
+      @secret-request-refreshed=${(e: CustomEvent<{ card: SecretRequestCardResponse }>): void => {
+        if (e.detail?.card) {
+          this.secretRequestCard = e.detail.card;
+        }
+      }}
+    ></scion-chat-secret-request>`;
+  }
+
+  private renderCommandRequestCard(): TemplateResult {
+    if (this.commandRequestLoading) {
+      return html`<div class="command-request-status" role="status">
+        <sl-spinner></sl-spinner>
+        <span>Loading command request…</span>
+      </div>`;
+    }
+    if (this.commandRequestError || !this.commandRequestDetail) {
+      return html`<div class="command-request-status error" role="alert">
+        <sl-icon name="exclamation-circle" aria-hidden="true"></sl-icon>
+        <span>${this.commandRequestError || 'Unable to load command request.'}</span>
+        ${this.commandRequestErrorStatus !== 403 && this.commandRequestErrorStatus !== 404
+          ? html`<sl-button size="small" @click=${(): void => this.syncCommandRequestCard(true)}>
+              Retry
+            </sl-button>`
+          : nothing}
+      </div>`;
+    }
+    const detail = this.commandRequestDetail;
+    return html`${detail.intro
+        ? html`<p class="command-request-intro" data-testid="command-request-intro">
+            ${detail.intro}
+          </p>`
+        : nothing}<scion-chat-command-request
+        .detail=${detail}
+        .currentUserId=${this.currentUserId}
+        surface="native"
+      ></scion-chat-command-request>`;
+  }
+
+  private renderSecretResponse(): TemplateResult {
+    const own = Boolean(
+      this.currentUserId && this.senderId && this.senderId === this.currentUserId
+    );
+    const lane = own ? 'own' : 'other';
+    return html`<div class="secret-response-row ${lane}" data-testid="secret-response-row">
+      <div class="secret-response-line">
+        <sl-icon name="shield-lock" aria-hidden="true"></sl-icon>
+        <div class="secret-response-body">${this.renderBody()}</div>
+        ${this.timestamp
+          ? html`<span class="msg-time" title=${this.formatTimeTitle()}>${this.formatTime()}</span>`
+          : nothing}
+      </div>
+    </div>`;
+  }
+
+  /**
+   * Whether this message renders as a compact decision-response line
+   * (design §4.6): a decision-response carrying its view, and the browser
+   * flag on (double gate, as for the card).
+   */
+  private get showsDecisionResponse(): boolean {
+    return (
+      this.messageType === 'decision-response' &&
+      !!(this.decisionResponse || this.decisionResponseSet) &&
+      decisionsEnabled()
+    );
+  }
+
+  /**
+   * The response line in the answerer's lane (or the left lane for an
+   * agent-sent interpreted response), attributed by `answeredByUserId`
+   * rather than message sender (ptone/scion#7775).
+   */
+  private renderDecisionResponse(): TemplateResult {
+    const first = this.decisionResponse ?? this.decisionResponseSet?.answers?.[0];
+    const answeredByUserId = first?.answeredByUserId ?? '';
+    const answeredByName = first?.answeredByName ?? '';
+    const provenance = first?.provenance ?? '';
+    const own = Boolean(this.currentUserId && answeredByUserId === this.currentUserId);
+    const interpreted = provenance === 'agent_interpreted';
+    const lane = !interpreted && own ? 'own' : 'other';
+    const fallbackAnswerer = !interpreted && !this.senderIsAgent ? this.senderName : '';
+    const answererName = own ? 'you' : answeredByName || fallbackAnswerer || 'Someone';
+    const agentName = interpreted ? (this.senderName || this.sender).replace(/^agent:/, '') : '';
+    return html`<div class="decision-response-row ${lane}">
+      <scion-chat-decision-response
+        lane=${lane}
+        .response=${this.decisionResponse}
+        .responseSet=${this.decisionResponseSet}
+        .isOwnAnswerer=${own}
+        answererName=${answererName}
+        agentName=${agentName}
+        timestamp=${this.timestamp}
+        dispatchState=${this.dispatchState}
+      ></scion-chat-decision-response>
+    </div>`;
+  }
+
+  private renderBody() {
+    if (this.plain || !this.renderedContent) {
+      return html`<div class="plain-text">${this.displayBody}</div>`;
+    }
+    return this.renderedContent;
   }
 
   private renderBadges() {
@@ -2965,24 +4481,23 @@ export class ScionChatMessage extends LitElement {
   private async copyAttachmentText(id: string): Promise<void> {
     const state = this.previews.get(id);
     if (!state || state.status !== 'ready' || !state.text) return;
-    try {
-      await navigator.clipboard.writeText(state.text);
-      const next = new Set(this.copiedIds);
-      next.add(id);
-      this.copiedIds = next;
-      const existing = this.copyTimers.get(id);
-      if (existing) clearTimeout(existing);
-      const timer = setTimeout(() => {
-        if (!this.isConnected) return;
-        const after = new Set(this.copiedIds);
-        after.delete(id);
-        this.copiedIds = after;
-        this.copyTimers.delete(id);
-      }, 1500);
-      this.copyTimers.set(id, timer);
-    } catch {
-      // Clipboard write may fail in insecure contexts; silently ignore.
+    if (!(await copyToClipboard(state.text))) {
+      showCopyFailedToast();
+      return;
     }
+    const next = new Set(this.copiedIds);
+    next.add(id);
+    this.copiedIds = next;
+    const existing = this.copyTimers.get(id);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      if (!this.isConnected) return;
+      const after = new Set(this.copiedIds);
+      after.delete(id);
+      this.copiedIds = after;
+      this.copyTimers.delete(id);
+    }, 1500);
+    this.copyTimers.set(id, timer);
   }
 
   /** Rendered markdown body for a markdown attachment preview. */

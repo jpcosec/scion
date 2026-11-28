@@ -22,6 +22,7 @@ import (
 	"math/rand/v2"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,6 +59,9 @@ func (r *DockerRuntime) ExecUser() string {
 }
 
 func (r *DockerRuntime) Run(ctx context.Context, config RunConfig) (string, error) {
+	if err := checkFirewallWithoutMetadataInterception(config); err != nil {
+		return "", err
+	}
 	if err := prepareContainerSecretEnv(&config); err != nil {
 		return "", err
 	}
@@ -106,6 +110,9 @@ func (r *DockerRuntime) Run(ctx context.Context, config RunConfig) (string, erro
 	if err := hooks.checkpoint(ctx, CheckpointStepLaunching); err != nil {
 		return "", err
 	}
+	if config.MetadataInterception {
+		checkImageNetnsSetupSupport(ctx, r.Command, config.Image)
+	}
 	out, err := runSimpleCommand(ctx, r.Command, newArgs...)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -115,21 +122,65 @@ func (r *DockerRuntime) Run(ctx context.Context, config RunConfig) (string, erro
 			rollbackCancelledCreate(r.Command, config.Name, config.Labels[api.LabelRunID])
 			return "", ctx.Err()
 		}
-		return "", fmt.Errorf("container run failed: %w (output: %s)", err, out)
+		runErr := fmt.Errorf("container run failed: %w (output: %s)", err, out)
+		if code, step := classifyDockerRunError(out, err); code != "" {
+			if step == api.LaunchStepImagePull {
+				hooks.progress(api.LaunchStepImagePull)
+			}
+			return "", newLaunchFailure(code, step, "", runErr)
+		}
+		return "", runErr
 	}
 
 	// Run returns the whole trimmed output, as before; only the launch
 	// handle is restricted to a well-formed container ID line.
 	id := strings.TrimSpace(out)
+	if config.MetadataInterception {
+		if err := runNetnsSetup(ctx, r.Command, id, config); err != nil {
+			removeNetnsSetupContainers(ctx, r.Command, id)
+			if rmErr := removeCreatedContainer(r.Command, id); rmErr != nil {
+				return "", fmt.Errorf("metadata network setup failed: %w (container cleanup also failed: %v)", err, rmErr)
+			}
+			return "", fmt.Errorf("metadata network setup failed: %w", err)
+		}
+	}
 	reportContainerCreated(hooks, config.Name, out)
 	return id, nil
+}
+
+// defaultContainerStopTimeout is how long docker and podman stop wait after
+// SIGTERM before they kill the container, when the RunRef sets no
+// StopTimeout. The engines default to 10s, the same as sciontool init's
+// default grace period, which would kill init before it could end the child,
+// report the final status to the Hub (up to 5s) and exit. 30s covers init's
+// default 10s grace period and that report when the agent runs no sidecar
+// services. It does not cover a grace period raised with SCION_GRACE_PERIOD
+// or --grace-period, nor the sidecar shutdown, which init bounds by a second
+// grace period.
+const defaultContainerStopTimeout = 30 * time.Second
+
+// stopTimeoutArgs returns the stop timeout flag for docker and podman stop:
+// -t with whole seconds, rounded up. Both engines accept -t.
+func stopTimeoutArgs(ref RunRef) []string {
+	d := ref.StopTimeout
+	if d <= 0 {
+		d = defaultContainerStopTimeout
+	}
+	// Divide first, then round up: d + time.Second - 1 overflows for a d
+	// within a second of the largest Duration.
+	secs := int64(d / time.Second)
+	if d%time.Second > 0 {
+		secs++
+	}
+	return []string{"-t", strconv.FormatInt(secs, 10)}
 }
 
 // Stop stops the container ref.ID. As with Delete, the engine container ID
 // is already unique per run, so ref.RunID needs no further check here; run
 // targeting is enforced by the caller resolving the ID from List.
 func (r *DockerRuntime) Stop(ctx context.Context, ref RunRef) error {
-	out, err := runSimpleCommand(ctx, r.Command, "stop", ref.ID)
+	args := append([]string{"stop"}, stopTimeoutArgs(ref)...)
+	out, err := runSimpleCommand(ctx, r.Command, append(args, ref.ID)...)
 	if err != nil && out != "" {
 		// Include runtime's stderr output in the error so callers can match
 		// on messages like "not running" or "No such container".
@@ -138,10 +189,12 @@ func (r *DockerRuntime) Stop(ctx context.Context, ref RunRef) error {
 	return err
 }
 
-// Delete removes the container ref.ID. The engine container ID is already
+// Delete removes the container ref.ID and best-effort removes any leftover
+// netns-setup containers labelled for it. The engine container ID is already
 // unique per run, so ref.RunID needs no further check here; run targeting is
 // enforced by the caller resolving the ID from List.
 func (r *DockerRuntime) Delete(ctx context.Context, ref RunRef) error {
+	removeNetnsSetupContainers(ctx, r.Command, ref.ID)
 	_, err := runSimpleCommand(ctx, r.Command, "rm", "-f", ref.ID)
 	return err
 }
@@ -309,7 +362,7 @@ func (r *DockerRuntime) execListWithRetry(ctx context.Context) ([]byte, error) {
 }
 
 func (r *DockerRuntime) GetLogs(ctx context.Context, id string) (string, error) {
-	return runSimpleCommand(ctx, r.Command, "logs", id)
+	return runCombinedCommand(ctx, r.Command, "logs", id)
 }
 
 func (r *DockerRuntime) Attach(ctx context.Context, id string) error {
@@ -326,7 +379,7 @@ func (r *DockerRuntime) Attach(ctx context.Context, id string) error {
 
 	// Check if running
 	if agent.Phase != string(state.PhaseRunning) {
-		return fmt.Errorf("agent '%s' is not running (status: %s), use 'scion start %s' to resume it", id, agent.ContainerStatus, id)
+		return fmt.Errorf("agent '%s' is not running (status: %s), use 'scion resume %s' to resume it", id, agent.ContainerStatus, id)
 	}
 
 	// Ensure tmux uses the latest client's terminal size so the session
@@ -379,7 +432,13 @@ func (r *DockerRuntime) ImageExists(ctx context.Context, image string) (bool, er
 		if isImageNotFoundOutput(out) {
 			return false, nil
 		}
+		if ctx.Err() == nil && isDockerDaemonConnectError(out) {
+			return false, newLaunchFailure(api.LaunchCodeRuntimeUnavailable, api.LaunchStepLaunching, "", err)
+		}
 		return false, err
+	}
+	if ctx.Err() == nil && isRuntimeBinaryNotFound(err) {
+		return false, newLaunchFailure(api.LaunchCodeRuntimeUnavailable, api.LaunchStepLaunching, "", err)
 	}
 	return false, err
 }
@@ -398,12 +457,21 @@ func (r *DockerRuntime) RemoveImage(ctx context.Context, image string) error {
 }
 
 func (r *DockerRuntime) PullImage(ctx context.Context, image string) error {
+	reportLaunchProgress(ctx, api.LaunchStepImagePull)
 	out, err := runSimpleCommand(ctx, r.Command, "pull", image)
 	if err != nil {
+		var pullErr error
 		if trimmed := strings.TrimSpace(out); trimmed != "" {
-			return fmt.Errorf("pull %q: %w\n%s", image, err, trimmed)
+			pullErr = fmt.Errorf("pull %q: %w\n%s", image, err, trimmed)
+		} else {
+			pullErr = fmt.Errorf("pull %q: %w", image, err)
 		}
-		return fmt.Errorf("pull %q: %w", image, err)
+		if ctx.Err() == nil {
+			if code := classifyDockerPullError(image, out, err); code != "" {
+				return newLaunchFailure(code, api.LaunchStepImagePull, "", pullErr)
+			}
+		}
+		return pullErr
 	}
 	return nil
 }
@@ -431,11 +499,13 @@ func (r *DockerRuntime) Sync(ctx context.Context, id string, direction SyncDirec
 func (r *DockerRuntime) Exec(ctx context.Context, id string, cmd []string) (string, error) {
 	// Resolve slug/name to actual container ID (container names include the
 	// project prefix, e.g. "myproject--agent", so the bare slug won't match).
-	if agents, err := r.List(ctx, nil); err == nil {
-		id = resolveContainerID(agents, id)
+	if !resolvedContainerID(ctx) {
+		if agents, err := r.List(ctx, nil); err == nil {
+			id = resolveContainerID(agents, id)
+		}
 	}
 	args := append([]string{"exec", "--user", "scion", id}, cmd...)
-	out, err := runSimpleCommand(ctx, r.Command, args...)
+	out, err := runCombinedCommand(ctx, r.Command, args...)
 	// A container removed after the lookup above must surface as
 	// ErrContainerNotFound, not as the command's exit (ptone/scion#3655).
 	return out, dockerExecNotFound.classifyExecErr(ctx, err, out, id, r.List)
@@ -446,8 +516,10 @@ func (r *DockerRuntime) Exec(ctx context.Context, id string, cmd []string) (stri
 // without it, data written to stdin never reaches the container even though
 // os/exec has a Stdin set on the outer `docker` process. See #1355.
 func (r *DockerRuntime) ExecWithStdin(ctx context.Context, id string, cmd []string, stdin io.Reader) (string, error) {
-	if agents, err := r.List(ctx, nil); err == nil {
-		id = resolveContainerID(agents, id)
+	if !resolvedContainerID(ctx) {
+		if agents, err := r.List(ctx, nil); err == nil {
+			id = resolveContainerID(agents, id)
+		}
 	}
 	args := append([]string{"exec", "-i", "--user", "scion", id}, cmd...)
 	return runSimpleCommandWithStdin(ctx, stdin, r.Command, args...)

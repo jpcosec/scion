@@ -58,6 +58,9 @@ const (
 	// super-admins): it makes them stewards of the artifacts agents own in
 	// that project (design D25). It is never agent-callable.
 	PermissionSteward = "artifact.steward"
+	// PermissionRequestReview allows requesting reviews on artifacts
+	// (ptone/scion#9296).
+	PermissionRequestReview = "artifact.request_review"
 )
 
 // Host is the service's only view of the system it runs in. It answers
@@ -123,6 +126,15 @@ type ScopeChecker interface {
 	ScopesExist(ctx context.Context, refs []string) (map[string]bool, error)
 }
 
+// ScopeResolver is an optional extension of Host. The artifact list asks it
+// to resolve a project slug or ID from a filter query `project:` term to a
+// project scope ref within the caller's authorized scope. An unknown or
+// unauthorized value must return ("", nil) so the lookup never acts as an
+// existence oracle. A host without it resolves only canonical UUIDs.
+type ScopeResolver interface {
+	ResolveScope(ctx context.Context, slugOrID string) (string, error)
+}
+
 // messageRefPrefix marks a message ref in a ScopesExist question. Project
 // ids are UUIDs, so the two kinds of ref never collide.
 const messageRefPrefix = ScopeKindMessage + ":"
@@ -183,40 +195,25 @@ type ScopeExplainer interface {
 	MissingScope(ctx context.Context, permission string) string
 }
 
-// ReviewGrantAuthority is an optional extension of Host (design D24,
-// ptone/scion#4014). For an artifact owned by an agent, the agent cannot
-// administer it (sharing is user-only), so without this extension no one
-// but an admin grantee can give a human review access. With it, the
-// service lets two more users give a user a review grant, and nothing else:
-// the owning agent's delegating user and an admin of the artifact's home
-// project. A host without it allows neither (fail closed).
-type ReviewGrantAuthority interface {
-	// MayGrantReview reports whether the caller of ctx, a user, may give a
-	// user a review grant on an artifact owned by agent ownerAgentID and
-	// homed in project homeScope: the caller is the user at the root of the
-	// agent's live, recorded delegation chain, or holds project
-	// administration in homeScope. Any lookup failure answers false.
-	MayGrantReview(ctx context.Context, ownerAgentID, homeScope string) bool
+// GrantNotifier is an optional extension of Host for Ask for review
+// (ptone/scion#5145): a grant with notify may tell its user subject. A host
+// without it sends nothing, and the response says notifySkipped
+// "unavailable" (fail closed).
+type GrantNotifier interface {
+	// MayNotifyGrant: the whole send authorization, synchronous, writes nothing.
+	// ok=false, err=nil -> "not_permitted"; err != nil -> "unavailable".
+	MayNotifyGrant(ctx context.Context, subjectUserID string) (ok bool, err error)
+	// NotifyGrant: after commit, synchronous, best effort; returns the write error.
+	NotifyGrant(ctx context.Context, n GrantNotice) error
 }
 
-// Review grant clauses, as ReviewGrantClauser names them.
-const (
-	ReviewClauseProjectAdmin   = "project_admin"
-	ReviewClauseDelegatingUser = "delegating_user"
-)
-
-// ReviewGrantClauser is an optional host interface that replaces
-// ReviewGrantAuthority when a host has it (ptone/scion#5120): the service
-// asks it instead of MayGrantReview. It makes the same decision as
-// MayGrantReview, in the same single evaluation, and names the clause that
-// allowed it, so the decision log can record it without asking the host a
-// second question.
-type ReviewGrantClauser interface {
-	// ReviewGrantClause answers like MayGrantReview: ReviewClauseProjectAdmin
-	// when the caller holds project administration in homeScope,
-	// ReviewClauseDelegatingUser when it is the delegating user of agent
-	// ownerAgentID, or "" when MayGrantReview would answer false.
-	ReviewGrantClause(ctx context.Context, ownerAgentID, homeScope string) string
+// GrantNotice describes a committed grant whose subject is to be told. It
+// carries ids and enums only: no title and no free text (K14/K19).
+type GrantNotice struct {
+	ArtifactID, HomeScope, SubjectUserID, Permission string
+	// ActorKind, ActorRef and Authority are the granter's, as its event
+	// records them. The hub refuses ActorKind != user in this phase.
+	ActorKind, ActorRef, Authority string
 }
 
 // PrincipalChecker is an optional extension of Host (ptone/scion#4529).
@@ -252,9 +249,10 @@ const (
 	// StewardClauseProjectOwner: the caller holds artifact.steward in the
 	// artifact's home project (its owners, and super-admins).
 	StewardClauseProjectOwner = "project_owner"
-	// StewardClauseDelegator: the caller is the user at the root of the
-	// owning agent's live delegation chain and reads in the home project
-	// through a role.
+	// StewardClauseDelegator: the caller is the owning agent's delegating
+	// user (the user recorded on the artifact at creation, or for an
+	// artifact with nothing recorded the root of the agent's live
+	// delegation chain) and reads in the home project through a role.
 	StewardClauseDelegator = "delegator"
 )
 
@@ -271,9 +269,71 @@ type Stewardship interface {
 	// satisfies for an artifact owned by agent ownerAgentID and homed in
 	// project homeScope: StewardClauseProjectOwner,
 	// StewardClauseDelegator, or "" for none. sponsorRef and orphaned come
-	// from the artifact row (sponsorRef is "" until sponsors are recorded).
-	// A grant on the artifact never makes the caller a steward: the clauses
-	// are decided from roles and the delegation chain only. Any lookup
-	// failure answers "".
+	// from the artifact row: sponsorRef is the delegating user recorded at
+	// creation (Artifact.SponsorRef), which decides the delegator clause
+	// when set, with the agent's live delegation chain consulted only when
+	// it is ""; orphaned is not consulted yet. A grant on the artifact
+	// never makes the caller a steward: the clauses are decided from
+	// roles, the recorded delegating user and the delegation chain only.
+	// Any lookup failure answers "".
 	StewardClause(ctx context.Context, ownerAgentID, homeScope, sponsorRef string, orphaned bool) string
+}
+
+// InboxNotifier is an optional extension of Host. The service calls it after a
+// committed mutation that can change a user's pending-reviews inbox (a publish
+// that clears a pending review, an artifact delete, or a user grant
+// revocation). A host without it sends no hints.
+type InboxNotifier interface {
+	// InboxHintsActive reports whether inbox invalidation hints are currently
+	// enabled on the host, so the service can skip extra reads (such as
+	// checking the prior version kind on publish) when hints are inactive.
+	InboxHintsActive(ctx context.Context) bool
+	// InboxChanged tells the host that userID's artifact-reviews inbox may
+	// have changed. Best effort, called after commit.
+	InboxChanged(ctx context.Context, userID string)
+}
+
+// ReviewRequestNotifier is an optional extension of Host for durable artifact
+// review requests (ptone/scion#9296). A host without it sends no notifications
+// and reports notifySkipped "unavailable" (fail closed).
+type ReviewRequestNotifier interface {
+	// MayNotifyReviewer checks whether the calling user may see and notify
+	// reviewerUserID (anti-spam user visibility). ok=false, err=nil means the
+	// reviewer is unavailable/not visible; err != nil means a lookup fault.
+	MayNotifyReviewer(ctx context.Context, reviewerUserID string) (ok bool, err error)
+
+	// NotifyReviewRequest writes an in-app ARTIFACT_REVIEW_REQUESTED notice to
+	// the reviewer after a request is created or reminded. Best effort.
+	NotifyReviewRequest(ctx context.Context, n ReviewRequestNotice) error
+
+	// NotifyRequestDismissed writes an in-app ARTIFACT_REVIEW_DISMISSED notice
+	// to the requester (and artifact owner if different) after a request is
+	// dismissed. Best effort.
+	NotifyRequestDismissed(ctx context.Context, n ReviewRequestDismissNotice) error
+}
+
+// ReviewRequestNotice describes a committed review request or reminder.
+type ReviewRequestNotice struct {
+	ArtifactID     string
+	ArtifactTitle  string
+	HomeScope      string
+	RequestedSeq   int
+	ReviewerUserID string
+	RequesterKind  string
+	RequesterRef   string
+	Note           string
+}
+
+// ReviewRequestDismissNotice describes a committed review request dismissal.
+type ReviewRequestDismissNotice struct {
+	ArtifactID    string
+	ArtifactTitle string
+	HomeScope     string
+	OwnerKind     string
+	OwnerRef      string
+	RequesterKind string
+	RequesterRef  string
+	ReviewerKind  string
+	ReviewerRef   string
+	ResponseNote  string
 }

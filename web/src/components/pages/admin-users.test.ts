@@ -23,7 +23,13 @@
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
 
 import type { AdminUser } from '../../shared/types.js';
+import { clearAdminStatus } from '../../client/admin-status.js';
+import { stateManager } from '../../client/state.js';
+import type { AdminStatus } from '../../lib/admin-permissions.js';
 import { requestBodyText, requestUrl } from '../../client/__fixtures__/request-url.js';
+
+vi.mock('../../utils/toast.js', () => ({ showToast: vi.fn() }));
+const { showToast } = await import('../../utils/toast.js');
 
 const SELF_ID = 'u-self';
 
@@ -55,6 +61,15 @@ function createFetchHandler(users: AdminUser[]) {
     if (path.includes('/auth/me')) {
       return Promise.resolve(jsonResponse({ id: SELF_ID, role: 'admin' }));
     }
+    if (path.includes('/api/v1/auth/admin-status')) {
+      return Promise.resolve(
+        jsonResponse({
+          isAdmin: true,
+          isSuperAdmin: true,
+          permissions: ['user.read', 'user.invite'],
+        } satisfies AdminStatus)
+      );
+    }
     if (method === 'PATCH' && path.includes('/api/v1/users/')) {
       const body = JSON.parse(requestBodyText(init?.body ?? '{}')) as { role?: string };
       const id = path.split('/api/v1/users/')[1];
@@ -74,6 +89,7 @@ function createFetchHandler(users: AdminUser[]) {
 let mod: any;
 
 async function createComponent(users: AdminUser[]) {
+  clearAdminStatus();
   vi.stubGlobal('fetch', vi.fn(createFetchHandler(users)));
   const el = document.createElement('scion-page-admin-users') as HTMLElement & {
     updateComplete: Promise<boolean>;
@@ -378,7 +394,7 @@ describe('scion-page-admin-users — invited users and role filter', () => {
     expect(roleAfter.getAttribute('value')).toBe('all');
   });
 
-  it('invite dialog explains the role is assigned at first sign-in, with no role picker', async () => {
+  it('invite dialog explains the role is assigned at first sign-in, with no hub role picker', async () => {
     element = (await createComponent([makeUser()])) as PageEl;
     const inviteBtn = Array.from(element.shadowRoot!.querySelectorAll('sl-button')).find(
       (b) => b.textContent?.trim() === 'Invite User'
@@ -387,7 +403,12 @@ describe('scion-page-admin-users — invited users and role filter', () => {
     inviteBtn.click();
     await element.updateComplete;
 
-    const dialog = element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]');
+    const inviteComp = element.shadowRoot!.querySelector('scion-invite-users-dialog') as
+      | (HTMLElement & { updateComplete: Promise<boolean> })
+      | null;
+    expect(inviteComp).not.toBeNull();
+    await inviteComp!.updateComplete;
+    const dialog = inviteComp!.shadowRoot!.querySelector('sl-dialog');
     expect(dialog).not.toBeNull();
     expect(
       dialog!.querySelector('.invite-role-hint')?.textContent?.replace(/\s+/g, ' ').trim()
@@ -579,7 +600,11 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     const base = createFetchHandler([makeUser()]);
     return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const path = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
-      if (init?.method === 'POST' && path.endsWith('/api/v1/admin/users/invite')) {
+      if (
+        init?.method === 'POST' &&
+        (path.endsWith('/api/v1/admin/users/invite/bulk') ||
+          path.endsWith('/api/v1/admin/users/invite'))
+      ) {
         return Promise.resolve(inviteRes());
       }
       if (init?.method === 'POST' && path.endsWith('/api/v1/users')) {
@@ -587,6 +612,11 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
       }
       return base(url, init);
     };
+  }
+
+  function getInviteDialog(el: PageEl): HTMLElement | null {
+    const comp = el.shadowRoot!.querySelector('scion-invite-users-dialog');
+    return comp?.shadowRoot?.querySelector('sl-dialog') ?? null;
   }
 
   async function openDialogAndSubmit(
@@ -598,22 +628,31 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     ) as HTMLElement;
     inviteBtn.click();
     await el.updateComplete;
-    const dialog = el.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')!;
+    const comp = el.shadowRoot!.querySelector('scion-invite-users-dialog') as HTMLElement & {
+      updateComplete: Promise<boolean>;
+    };
+    await comp.updateComplete;
+    const dialog = comp.shadowRoot!.querySelector('sl-dialog')!;
+    const ta = dialog.querySelector('sl-textarea[label="Email addresses"]') as HTMLTextAreaElement;
+    expect(ta, 'Email addresses').not.toBeNull();
+    ta.value = fields.email;
+    ta.dispatchEvent(new Event('sl-input'));
+    await comp.updateComplete;
     const setInput = (label: string, value: string) => {
       const input = dialog.querySelector(`sl-input[label="${label}"]`) as HTMLInputElement;
       expect(input, label).not.toBeNull();
       input.value = value;
       input.dispatchEvent(new Event('sl-input'));
     };
-    setInput('Email address', fields.email);
     if (fields.displayName !== undefined) setInput('Display name (optional)', fields.displayName);
     if (fields.note !== undefined) setInput('Note (optional)', fields.note);
-    await el.updateComplete;
+    await comp.updateComplete;
     const submit = Array.from(dialog.querySelectorAll('sl-button')).find(
       (b) => b.textContent?.trim() === 'Invite User'
     ) as HTMLElement;
     submit.click();
     await new Promise((resolve) => setTimeout(resolve, 20));
+    await comp.updateComplete;
     await el.updateComplete;
   }
 
@@ -642,20 +681,40 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     ) as HTMLElement;
     inviteBtn.click();
     await element.updateComplete;
-    const input = element.shadowRoot!.querySelector(
-      'sl-dialog[label="Invite User"] sl-input[label="Display name (optional)"]'
-    );
+    const comp = element.shadowRoot!.querySelector('scion-invite-users-dialog') as HTMLElement & {
+      updateComplete: Promise<boolean>;
+    };
+    await comp.updateComplete;
+    const input = comp.shadowRoot!.querySelector('sl-input[label="Display name (optional)"]');
     expect(input).not.toBeNull();
     expect(input!.hasAttribute('required')).toBe(false);
   });
 
-  it('without a display name, submits to the invite endpoint as before', async () => {
+  it('without a display name, submits to the bulk invite endpoint and shows per-address results', async () => {
     element = (await createComponent([makeUser()])) as PageEl;
     vi.stubGlobal(
       'fetch',
       vi.fn(
         withSubmitResponses(
-          () => jsonResponse({ id: 'u1', email: 'a@example.com', status: 'invited' }, 201),
+          () =>
+            jsonResponse({
+              batchId: 'b1',
+              invited: 1,
+              skipped: 0,
+              total: 1,
+              complete: true,
+              counts: {
+                created: 1,
+                already_invited: 0,
+                already_active: 0,
+                suspended: 0,
+                invalid: 0,
+                duplicate: 0,
+                failed: 0,
+                membership_failed: 0,
+              },
+              results: [{ index: 0, email: 'a@example.com', status: 'created', userId: 'u1' }],
+            }),
           () => jsonResponse({}, 500)
         )
       )
@@ -663,10 +722,11 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     await openDialogAndSubmit(element, { email: 'A@Example.com', displayName: '   ', note: 'n' });
     const posts = postCalls();
     expect(posts).toHaveLength(1);
-    expect(posts[0].path).toContain('/api/v1/admin/users/invite');
-    expect(posts[0].body).toEqual({ email: 'a@example.com', note: 'n' });
-    expect(feedback(element)).toEqual({ variant: 'success', text: 'Invited a@example.com.' });
-    expect(element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')).toBeNull();
+    expect(posts[0].path).toContain('/api/v1/admin/users/invite/bulk');
+    expect(posts[0].body).toEqual({ emails: [{ email: 'A@Example.com', note: 'n' }] });
+    const dialog = getInviteDialog(element);
+    expect(dialog).not.toBeNull();
+    expect(dialog!.querySelector('scion-invite-batch-results')).not.toBeNull();
   });
 
   it('with a display name, submits to POST /api/v1/users without a role', async () => {
@@ -690,7 +750,7 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     expect(posts[0].path).toMatch(/\/api\/v1\/users$/);
     expect(posts[0].body).toEqual({ email: 'a@example.com', displayName: 'Alice' });
     expect(feedback(element)).toEqual({ variant: 'success', text: 'Invited a@example.com.' });
-    expect(element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')).toBeNull();
+    expect(getInviteDialog(element)).toBeNull();
   });
 
   it('shows provisioning warnings as a non-blocking notice', async () => {
@@ -717,7 +777,7 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     expect(fb.variant).toBe('warning');
     expect(fb.text).toContain('Invited a@other.example.');
     expect(fb.text).toContain("outside the hub's authorized domains");
-    expect(element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')).toBeNull();
+    expect(getInviteDialog(element)).toBeNull();
   });
 
   it('renders a 200 created:false replay as a notice, not an error', async () => {
@@ -761,7 +821,7 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
       );
       await openDialogAndSubmit(element, { email: 'a@example.com', displayName: 'A' });
       expect(feedback(element)).toEqual({ variant: 'danger', text: message });
-      expect(element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')).not.toBeNull();
+      expect(getInviteDialog(element)).not.toBeNull();
     });
   }
 
@@ -778,7 +838,7 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     );
     await openDialogAndSubmit(element, { email: 'a@example.com', displayName: 'A' });
     expect(feedback(element)).toEqual({ variant: 'danger', text: 'User already exists.' });
-    expect(element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')).not.toBeNull();
+    expect(getInviteDialog(element)).not.toBeNull();
   });
 
   it('sets the alert duration: warnings stay open, other notices close after 5 seconds', async () => {
@@ -864,7 +924,7 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
 
     vi.useFakeTimers();
     try {
-      const dialog = element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')!;
+      const dialog = getInviteDialog(element)!;
       const submit = Array.from(dialog.querySelectorAll('sl-button')).find(
         (b) => b.textContent?.trim() === 'Invite User'
       ) as HTMLElement;
@@ -984,8 +1044,15 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     ) as HTMLElement;
     inviteBtn.click();
     await element.updateComplete;
-    const dialog = element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')!;
-    for (const label of ['Email address', 'Display name (optional)', 'Note (optional)']) {
+    const comp = element.shadowRoot!.querySelector('scion-invite-users-dialog') as HTMLElement & {
+      updateComplete: Promise<boolean>;
+    };
+    await comp.updateComplete;
+    const dialog = comp.shadowRoot!.querySelector('sl-dialog')!;
+    expect(
+      (dialog.querySelector('sl-textarea[label="Email addresses"]') as HTMLTextAreaElement).value
+    ).toBe('');
+    for (const label of ['Display name (optional)', 'Note (optional)']) {
       const input = dialog.querySelector(`sl-input[label="${label}"]`) as HTMLInputElement;
       expect(input.value, label).toBe('');
     }
@@ -1017,7 +1084,7 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
       variant: 'danger',
       text: 'displayName must not contain control characters',
     });
-    expect(element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')).not.toBeNull();
+    expect(getInviteDialog(element)).not.toBeNull();
   });
 
   it('shows a network failure and keeps the dialog open', async () => {
@@ -1032,7 +1099,7 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     );
     await openDialogAndSubmit(element, { email: 'a@example.com', displayName: 'A' });
     expect(feedback(element)).toEqual({ variant: 'danger', text: 'network down' });
-    expect(element.shadowRoot!.querySelector('sl-dialog[label="Invite User"]')).not.toBeNull();
+    expect(getInviteDialog(element)).not.toBeNull();
   });
 
   it('reports success when a 2xx body is not JSON', async () => {
@@ -1057,9 +1124,11 @@ describe('scion-page-admin-users — invite dialog display name and submit routi
     ) as HTMLElement;
     inviteBtn.click();
     await element.updateComplete;
-    const input = element.shadowRoot!.querySelector(
-      'sl-dialog[label="Invite User"] sl-input[label="Display name (optional)"]'
-    );
+    const comp = element.shadowRoot!.querySelector('scion-invite-users-dialog') as HTMLElement & {
+      updateComplete: Promise<boolean>;
+    };
+    await comp.updateComplete;
+    const input = comp.shadowRoot!.querySelector('sl-input[label="Display name (optional)"]');
     expect(input!.getAttribute('help-text')).toBe(
       'Replaced at first sign-in by the name from the sign-in provider, if it supplies one.'
     );
@@ -1840,5 +1909,656 @@ describe('scion-page-admin-users — forced delete and deletion panel', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('scion-page-admin-users — copy invite link (ptone/scion#7555)', () => {
+  type InvitePage = HTMLElement & {
+    updateComplete: Promise<boolean>;
+    createdInviteResult: { inviteUrl: string } | null;
+    inviteCopied: boolean;
+    copyInviteLink(): Promise<void>;
+  };
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+  let element: InvitePage | null = null;
+
+  beforeAll(async () => {
+    vi.stubGlobal('fetch', vi.fn(createFetchHandler([])));
+    mod = await import('./admin-users.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    else delete (navigator as unknown as Record<string, unknown>).clipboard;
+    if (originalExecCommand) Object.defineProperty(document, 'execCommand', originalExecCommand);
+    else delete (document as unknown as Record<string, unknown>).execCommand;
+    vi.mocked(showToast).mockClear();
+  });
+
+  async function pageWithInvite(): Promise<InvitePage> {
+    const el = (await createComponent([])) as InvitePage;
+    element = el;
+    el.createdInviteResult = { inviteUrl: 'https://hub.example.test/invite/CODE' };
+    vi.mocked(showToast).mockClear();
+    return el;
+  }
+
+  function setExecCommand(result: boolean): ReturnType<typeof vi.fn> {
+    const exec = vi.fn(() => result);
+    Object.defineProperty(document, 'execCommand', { value: exec, configurable: true });
+    return exec;
+  }
+
+  it('copies with the Clipboard API and marks the link copied, with no toast', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const el = await pageWithInvite();
+    await el.copyInviteLink();
+    expect(writeText).toHaveBeenCalledWith('https://hub.example.test/invite/CODE');
+    expect(el.inviteCopied).toBe(true);
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('falls back to execCommand when the clipboard is unavailable, with no toast', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    const exec = setExecCommand(true);
+    const el = await pageWithInvite();
+    await el.copyInviteLink();
+    expect(exec).toHaveBeenCalledWith('copy');
+    expect(el.inviteCopied).toBe(true);
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('shows one "Could not copy" toast when the clipboard and the fallback both fail', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    setExecCommand(false);
+    const el = await pageWithInvite();
+    await expect(el.copyInviteLink()).resolves.toBeUndefined();
+    expect(el.inviteCopied).toBe(false);
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith('Could not copy', 'danger');
+  });
+});
+
+describe('admin-users Roles menu item (D4a–D4c)', () => {
+  let el: (HTMLElement & { updateComplete: Promise<boolean> }) | null = null;
+
+  beforeAll(async () => {
+    mod = await import('./admin-users.js');
+  });
+
+  afterEach(() => {
+    el?.remove();
+    el = null;
+    clearAdminStatus();
+    vi.unstubAllGlobals();
+  });
+
+  async function mountWithPermissions(users: AdminUser[], permissions: string[] | null) {
+    clearAdminStatus();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+        if (path.includes('/auth/me')) {
+          return Promise.resolve(jsonResponse({ id: SELF_ID, role: 'admin' }));
+        }
+        if (path.includes('/api/v1/auth/admin-status')) {
+          if (permissions === null) {
+            return Promise.resolve(jsonResponse({ error: { message: 'fail' } }, 500));
+          }
+          return Promise.resolve(
+            jsonResponse({
+              isAdmin: permissions.length > 0,
+              isSuperAdmin: false,
+              permissions,
+            })
+          );
+        }
+        if (path.includes('/api/v1/users')) {
+          return Promise.resolve(
+            jsonResponse({ users, totalCount: users.length, _capabilities: { actions: ['list'] } })
+          );
+        }
+        return Promise.resolve(jsonResponse([]));
+      })
+    );
+
+    const page = document.createElement('scion-page-admin-users') as HTMLElement & {
+      updateComplete: Promise<boolean>;
+    };
+    document.body.appendChild(page);
+    await page.updateComplete;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await page.updateComplete;
+    el = page;
+    return page;
+  }
+
+  function rowForEmail(page: HTMLElement, email: string): HTMLTableRowElement {
+    const rows = Array.from(page.shadowRoot?.querySelectorAll('tbody tr') ?? []);
+    const row = rows.find((r) => r.textContent?.includes(email)) as HTMLTableRowElement | undefined;
+    expect(row, `expected row for ${email}`).toBeDefined();
+    return row!;
+  }
+
+  function topLevelMenuLabels(row: HTMLTableRowElement): string[] {
+    const menu = row.querySelector('.actions-cell > sl-dropdown > sl-menu');
+    if (!menu) return [];
+    return Array.from(menu.children)
+      .filter((child) => child.tagName.toLowerCase() === 'sl-menu-item')
+      .map((item) => item.textContent?.replace(/\s+/g, ' ').trim() ?? '');
+  }
+
+  it('D4a: shows "Roles" for role_binding.read holders even without user.* mutation capabilities', async () => {
+    const target = makeUser({
+      id: 'u-readonly',
+      email: 'readonly@example.com',
+      status: 'active',
+      _capabilities: { actions: ['read'] },
+    });
+    const page = await mountWithPermissions([target], ['role_binding.read']);
+    const row = rowForEmail(page, 'readonly@example.com');
+
+    expect(topLevelMenuLabels(row)).toEqual(['Roles']);
+    expect(row.querySelector('.actions-cell sl-divider')).toBeNull();
+  });
+
+  it('D4a: omits "Roles" across all row types when caller lacks role_binding.read', async () => {
+    const users = [
+      makeUser({ id: SELF_ID, email: 'self@example.com', status: 'active' }),
+      makeUser({
+        id: 'u-active-full',
+        email: 'active-full@example.com',
+        status: 'active',
+        _capabilities: { actions: ['read', 'update', 'promote', 'suspend', 'delete'] },
+      }),
+      makeUser({
+        id: 'u-active-update-only',
+        email: 'active-update@example.com',
+        status: 'active',
+        _capabilities: { actions: ['read', 'update'] },
+      }),
+      makeUser({
+        id: 'u-susp',
+        email: 'susp@example.com',
+        status: 'suspended',
+        _capabilities: { actions: ['read', 'suspend', 'delete'] },
+      }),
+      makeUser({
+        id: 'u-inv',
+        email: 'inv@example.com',
+        status: 'invited',
+        _capabilities: { actions: ['read', 'delete'] },
+      }),
+      makeUser({
+        id: 'u-del',
+        email: 'del@example.com',
+        status: 'deleting',
+        _capabilities: { actions: ['read', 'delete'] },
+      }),
+    ];
+    const page = await mountWithPermissions(users, ['user.read']);
+
+    expect(
+      rowForEmail(page, 'self@example.com').querySelector('.actions-cell sl-dropdown')
+    ).toBeNull();
+    expect(
+      rowForEmail(page, 'active-update@example.com').querySelector('.actions-cell sl-dropdown')
+    ).toBeNull();
+
+    const activeFullRow = rowForEmail(page, 'active-full@example.com');
+    const activeLabels = topLevelMenuLabels(activeFullRow);
+    expect(activeLabels).not.toContain('Roles');
+    expect(activeLabels).not.toContain('View Roles');
+    // First child of sl-menu should not be an orphan divider.
+    const firstChildTag = activeFullRow
+      .querySelector('.actions-cell > sl-dropdown > sl-menu')
+      ?.firstElementChild?.tagName.toLowerCase();
+    expect(firstChildTag).toBe('sl-menu-item');
+
+    expect(topLevelMenuLabels(rowForEmail(page, 'susp@example.com'))).toEqual([
+      'Reactivate',
+      'Delete',
+    ]);
+    expect(topLevelMenuLabels(rowForEmail(page, 'inv@example.com'))).toEqual(['Remove']);
+    expect(topLevelMenuLabels(rowForEmail(page, 'del@example.com'))).toEqual(['Deletion status']);
+  });
+
+  it('D4b: renders a minimal Roles-only menu on the caller self row and opens the Roles dialog', async () => {
+    const selfUser = makeUser({
+      id: SELF_ID,
+      email: 'self@example.com',
+      displayName: 'Self Admin',
+      status: 'active',
+      _capabilities: { actions: ['read', 'update', 'promote', 'suspend', 'delete'] },
+    });
+    const page = await mountWithPermissions([selfUser], ['role_binding.read']);
+    const row = rowForEmail(page, 'self@example.com');
+
+    expect(topLevelMenuLabels(row)).toEqual(['Roles']);
+    expect(row.querySelector('.actions-cell sl-divider')).toBeNull();
+
+    const rolesItem = row.querySelector<HTMLElement>('.actions-cell sl-menu-item');
+    expect(rolesItem).not.toBeNull();
+    rolesItem!.click();
+    await page.updateComplete;
+
+    const dialog = page.shadowRoot?.querySelector('sl-dialog.roles-dialog');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.getAttribute('label')).toBe('Roles — Self Admin');
+  });
+
+  it('D4c: shows "Roles" on suspended, invited, and deleting rows with or without user.* actions', async () => {
+    const users = [
+      makeUser({
+        id: 'u-susp-actions',
+        email: 'susp-actions@example.com',
+        status: 'suspended',
+        _capabilities: { actions: ['read', 'suspend', 'delete'] },
+      }),
+      makeUser({
+        id: 'u-susp-ro',
+        email: 'susp-ro@example.com',
+        status: 'suspended',
+        _capabilities: { actions: ['read'] },
+      }),
+      makeUser({
+        id: 'u-inv-actions',
+        email: 'inv-actions@example.com',
+        status: 'invited',
+        _capabilities: { actions: ['read', 'delete'] },
+      }),
+      makeUser({
+        id: 'u-inv-ro',
+        email: 'inv-ro@example.com',
+        status: 'invited',
+        _capabilities: { actions: ['read'] },
+      }),
+      makeUser({
+        id: 'u-del-actions',
+        email: 'del-actions@example.com',
+        status: 'deleting',
+        _capabilities: { actions: ['read', 'delete'] },
+      }),
+      makeUser({
+        id: 'u-del-ro',
+        email: 'del-ro@example.com',
+        status: 'deleting',
+        _capabilities: { actions: ['read'] },
+      }),
+    ];
+    const page = await mountWithPermissions(users, ['role_binding.read']);
+
+    const suspActions = rowForEmail(page, 'susp-actions@example.com');
+    expect(topLevelMenuLabels(suspActions)).toEqual(['Roles', 'Reactivate', 'Delete']);
+    expect(suspActions.querySelectorAll('.actions-cell sl-divider').length).toBe(2);
+
+    const suspRo = rowForEmail(page, 'susp-ro@example.com');
+    expect(topLevelMenuLabels(suspRo)).toEqual(['Roles']);
+    expect(suspRo.querySelector('.actions-cell sl-divider')).toBeNull();
+
+    const invActions = rowForEmail(page, 'inv-actions@example.com');
+    expect(topLevelMenuLabels(invActions)).toEqual(['Roles', 'Remove']);
+    expect(invActions.querySelectorAll('.actions-cell sl-divider').length).toBe(1);
+
+    const invRo = rowForEmail(page, 'inv-ro@example.com');
+    expect(topLevelMenuLabels(invRo)).toEqual(['Roles']);
+    expect(invRo.querySelector('.actions-cell sl-divider')).toBeNull();
+
+    const delActions = rowForEmail(page, 'del-actions@example.com');
+    expect(topLevelMenuLabels(delActions)).toEqual(['Roles', 'Deletion status']);
+    expect(delActions.querySelectorAll('.actions-cell sl-divider').length).toBe(1);
+
+    const delRo = rowForEmail(page, 'del-ro@example.com');
+    expect(topLevelMenuLabels(delRo)).toEqual(['Roles']);
+    expect(delRo.querySelector('.actions-cell sl-divider')).toBeNull();
+  });
+});
+
+describe('scion-page-admin-users — Invite User / Import CSV permission gating (ptone/scion#8179)', () => {
+  let element: HTMLElement | null = null;
+
+  beforeAll(async () => {
+    vi.stubGlobal('fetch', vi.fn(createFetchHandler([])));
+    mod = await import('./admin-users.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    clearAdminStatus();
+    vi.restoreAllMocks();
+  });
+
+  function buttonLabels(el: HTMLElement): string[] {
+    return Array.from(el.shadowRoot?.querySelectorAll('sl-button') ?? []).map(
+      (b) => b.textContent?.trim() ?? ''
+    );
+  }
+
+  async function mountWithStatus(
+    users: AdminUser[],
+    adminStatusResponse: () => Response,
+    authMeRole = 'member'
+  ): Promise<HTMLElement> {
+    clearAdminStatus();
+    const base = createFetchHandler(users);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = requestUrl(url);
+        if (path.includes('/auth/me')) {
+          return Promise.resolve(jsonResponse({ id: SELF_ID, role: authMeRole }));
+        }
+        if (path.includes('/api/v1/auth/admin-status')) {
+          return Promise.resolve(adminStatusResponse());
+        }
+        return base(url, init);
+      })
+    );
+    const el = document.createElement('scion-page-admin-users') as HTMLElement & {
+      updateComplete: Promise<boolean>;
+    };
+    document.body.appendChild(el);
+    await el.updateComplete;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await el.updateComplete;
+    return el;
+  }
+
+  it('hides Invite User and Import CSV in the toolbar for a hub member without user.invite', async () => {
+    element = await mountWithStatus([makeUser({ _capabilities: { actions: ['read'] } })], () =>
+      jsonResponse({
+        isAdmin: false,
+        isSuperAdmin: false,
+        permissions: ['user.read'],
+      } satisfies AdminStatus)
+    );
+
+    const labels = buttonLabels(element);
+    expect(labels).not.toContain('Invite User');
+    expect(labels).not.toContain('Import CSV');
+  });
+
+  it('hides Invite User in the empty state for a hub member without user.invite', async () => {
+    element = await mountWithStatus([], () =>
+      jsonResponse({
+        isAdmin: false,
+        isSuperAdmin: false,
+        permissions: ['user.read'],
+      } satisfies AdminStatus)
+    );
+
+    const labels = buttonLabels(element);
+    expect(labels).not.toContain('Invite User');
+    expect(element.shadowRoot?.querySelector('.empty-state p')?.textContent?.trim()).toBe(
+      'There are no users registered in the system.'
+    );
+  });
+
+  it('shows Invite User and Import CSV when the viewer holds user.invite (even with isAdmin=false)', async () => {
+    element = await mountWithStatus([makeUser({ _capabilities: { actions: ['read'] } })], () =>
+      jsonResponse({
+        isAdmin: false,
+        isSuperAdmin: false,
+        permissions: ['user.read', 'user.invite'],
+      } satisfies AdminStatus)
+    );
+
+    const labels = buttonLabels(element);
+    expect(labels).toContain('Invite User');
+    expect(labels).toContain('Import CSV');
+  });
+
+  it('shows Invite User in the empty state when the viewer holds user.invite', async () => {
+    element = await mountWithStatus([], () =>
+      jsonResponse({
+        isAdmin: true,
+        isSuperAdmin: false,
+        permissions: ['user.read', 'user.invite'],
+      } satisfies AdminStatus)
+    );
+
+    expect(buttonLabels(element)).toContain('Invite User');
+  });
+
+  it('fails closed when admin-status fails', async () => {
+    element = await mountWithStatus(
+      [makeUser()],
+      () => jsonResponse({ error: 'unavailable' }, 500),
+      'admin'
+    );
+
+    const labels = buttonLabels(element);
+    expect(labels).not.toContain('Invite User');
+    expect(labels).not.toContain('Import CSV');
+  });
+});
+
+describe('scion-page-admin-users — Invite Codes tab permission gating (ptone/scion#8345)', () => {
+  type TabPage = HTMLElement & {
+    updateComplete: Promise<boolean>;
+    activeTab: 'users' | 'invites';
+    loadInvites(): Promise<void>;
+  };
+  let element: TabPage | null = null;
+
+  beforeAll(async () => {
+    vi.stubGlobal('fetch', vi.fn(createFetchHandler([])));
+    mod = await import('./admin-users.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    clearAdminStatus();
+    vi.restoreAllMocks();
+  });
+
+  async function mountWithStatus(
+    adminStatusResponse: () => Response,
+    authMeRole = 'member',
+    invitesResponse: () => Response = () => jsonResponse({ items: [], totalCount: 0 })
+  ): Promise<TabPage> {
+    clearAdminStatus();
+    const base = createFetchHandler([makeUser({ _capabilities: { actions: ['read'] } })]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = requestUrl(url);
+        if (path.includes('/auth/me')) {
+          return Promise.resolve(jsonResponse({ id: SELF_ID, role: authMeRole }));
+        }
+        if (path.includes('/api/v1/auth/admin-status')) {
+          return Promise.resolve(adminStatusResponse());
+        }
+        if (path.includes('/api/v1/admin/invites')) {
+          return Promise.resolve(invitesResponse());
+        }
+        return base(url, init);
+      })
+    );
+    const el = document.createElement('scion-page-admin-users') as TabPage;
+    document.body.appendChild(el);
+    await el.updateComplete;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await el.updateComplete;
+    return el;
+  }
+
+  function inviteRequests(): string[] {
+    return vi
+      .mocked(fetch)
+      .mock.calls.map(([url]) => requestUrl(url))
+      .filter((u) => u.includes('/api/v1/admin/invites'));
+  }
+
+  function inviteCodesTab(el: HTMLElement): HTMLElement | null {
+    return (
+      el.shadowRoot?.querySelector<HTMLElement>('.tab-btn[aria-controls="panel-invites"]') ?? null
+    );
+  }
+
+  it('hides the Invite Codes tab and makes no invite request for a read-only user (user.read only)', async () => {
+    element = await mountWithStatus(
+      () =>
+        jsonResponse({
+          isAdmin: false,
+          isSuperAdmin: false,
+          permissions: ['user.read'],
+        } satisfies AdminStatus),
+      'member',
+      () => jsonResponse({ error: { code: 'forbidden', message: 'forbidden' } }, 403)
+    );
+
+    expect(inviteCodesTab(element)).toBeNull();
+    expect(inviteRequests()).toEqual([]);
+  });
+
+  it('shows the Invite Codes tab and loads invites when the viewer holds user.invite (even with isAdmin=false)', async () => {
+    element = await mountWithStatus(
+      () =>
+        jsonResponse({
+          isAdmin: false,
+          isSuperAdmin: false,
+          permissions: ['user.read', 'user.invite'],
+        } satisfies AdminStatus),
+      'member',
+      () =>
+        jsonResponse({
+          items: [
+            {
+              id: 'inv-1',
+              codePrefix: 'scn_abc',
+              createdBy: SELF_ID,
+              createdAt: '2026-01-01T00:00:00Z',
+              expiresAt: '2099-01-01T00:00:00Z',
+              maxUses: 5,
+              useCount: 1,
+              revoked: false,
+              note: 'team invite',
+            },
+          ],
+          totalCount: 1,
+        })
+    );
+
+    const tab = inviteCodesTab(element);
+    expect(tab).not.toBeNull();
+    expect(inviteRequests()).toEqual([]);
+
+    tab!.click();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await element.updateComplete;
+
+    expect(inviteRequests()).toHaveLength(1);
+    expect(element.shadowRoot?.textContent).toContain('scn_abc...');
+    expect(element.shadowRoot?.textContent).toContain('1 invite code');
+  });
+
+  it('shows the Invite Codes tab for a super-admin even with an empty permissions array', async () => {
+    element = await mountWithStatus(
+      () =>
+        jsonResponse({
+          isAdmin: true,
+          isSuperAdmin: true,
+          permissions: [],
+        } satisfies AdminStatus),
+      'admin'
+    );
+
+    const tab = inviteCodesTab(element);
+    expect(tab).not.toBeNull();
+    tab!.click();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await element.updateComplete;
+
+    expect(inviteRequests()).toHaveLength(1);
+    expect(element.shadowRoot?.textContent).toContain('No Invite Codes');
+  });
+
+  it('fails closed when admin-status fails', async () => {
+    element = await mountWithStatus(() => jsonResponse({ error: 'unavailable' }, 500), 'admin');
+
+    expect(inviteCodesTab(element)).toBeNull();
+    expect(inviteRequests()).toEqual([]);
+  });
+
+  it('does not render the invites panel or fetch invites if invoked without user.invite', async () => {
+    element = await mountWithStatus(() =>
+      jsonResponse({
+        isAdmin: false,
+        isSuperAdmin: false,
+        permissions: ['user.read'],
+      } satisfies AdminStatus)
+    );
+
+    element.activeTab = 'invites';
+    await element.loadInvites();
+    await element.updateComplete;
+
+    expect(inviteRequests()).toEqual([]);
+    expect(element.shadowRoot?.textContent).not.toContain('Create Invite Code');
+  });
+
+  it('ignores a stale admin-status response from a previous user after /auth/me resolves a different user', async () => {
+    clearAdminStatus();
+    vi.spyOn(stateManager, 'getCurrentUserId').mockReturnValue('u-previous');
+
+    let resolvePreviousStatus!: (res: Response) => void;
+    let adminStatusCallCount = 0;
+    const base = createFetchHandler([makeUser({ _capabilities: { actions: ['read'] } })]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = requestUrl(url);
+        if (path.includes('/auth/me')) {
+          return Promise.resolve(jsonResponse({ id: SELF_ID, role: 'member' }));
+        }
+        if (path.includes('/api/v1/auth/admin-status')) {
+          adminStatusCallCount++;
+          if (adminStatusCallCount === 1) {
+            return new Promise<Response>((resolve) => {
+              resolvePreviousStatus = resolve;
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({
+              isAdmin: false,
+              isSuperAdmin: false,
+              permissions: ['user.read', 'user.invite'],
+            } satisfies AdminStatus)
+          );
+        }
+        return base(url, init);
+      })
+    );
+
+    element = document.createElement('scion-page-admin-users') as TabPage;
+    document.body.appendChild(element);
+    await element.updateComplete;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await element.updateComplete;
+
+    expect(adminStatusCallCount).toBe(2);
+    expect(inviteCodesTab(element)).not.toBeNull();
+
+    // Now resolve the earlier user's superseded request; it must not clobber SELF_ID's permission.
+    resolvePreviousStatus(
+      jsonResponse({
+        isAdmin: false,
+        isSuperAdmin: false,
+        permissions: ['user.read'],
+      } satisfies AdminStatus)
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await element.updateComplete;
+
+    expect(inviteCodesTab(element)).not.toBeNull();
   });
 });

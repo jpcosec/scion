@@ -21,6 +21,15 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
+// AgentEffectiveConfigView carries the broker-reported effective run limits
+// from store.AgentEffectiveConfig for the single-agent GET response.
+type AgentEffectiveConfigView struct {
+	MaxTurns        int      `json:"maxTurns,omitempty"`
+	MaxModelCalls   int      `json:"maxModelCalls,omitempty"`
+	MaxDuration     string   `json:"maxDuration,omitempty"`
+	LimitsClampedBy []string `json:"limitsClampedBy,omitempty"`
+}
+
 // AgentWithCapabilities wraps a store.Agent with capability annotations.
 type AgentWithCapabilities struct {
 	store.Agent
@@ -42,6 +51,9 @@ type AgentWithCapabilities struct {
 	// config applied (AppliedConfig ⊕ pendingConfig), set on the
 	// single-agent GET with ?view=edit only.
 	EffectiveNextRun *store.AgentAppliedConfig `json:"effectiveNextRun,omitempty"`
+	// EffectiveConfig carries the broker-reported effective run limits for the
+	// current run, set on the single-agent GET only when recorded.
+	EffectiveConfig *AgentEffectiveConfigView `json:"effectiveConfig,omitempty"`
 	// SSHHostKey is the authorized_keys line of the agent's SSH host key,
 	// set on the single-agent GET only (agentSSHHostKey).
 	SSHHostKey string `json:"sshHostKey,omitempty"`
@@ -53,6 +65,11 @@ type AgentWithCapabilities struct {
 	// Pointers, so "" still reaches the wire while unset means omitted.
 	ResolvedTimezone *string `json:"resolvedTimezone,omitempty"`
 	TimezoneSource   *string `json:"timezoneSource,omitempty"`
+	// Authority is the agent's authority state (agent_authority_state.go):
+	// set on the single-agent GET, and on full-view list items when the
+	// request carries include=authority; never for a request made with an
+	// agent delegated credential.
+	Authority *api.AgentAuthority `json:"authority,omitempty"`
 }
 
 // MarshalJSON implements custom marshaling to avoid shadowing of fields by the embedded store.Agent.
@@ -69,9 +86,11 @@ func (a AgentWithCapabilities) MarshalJSON() ([]byte, error) {
 		ModelSize           string                           `json:"modelSize,omitempty"`
 		Editability         *AgentEditability                `json:"editability,omitempty"`
 		EffectiveNextRun    *store.AgentAppliedConfig        `json:"effectiveNextRun,omitempty"`
+		EffectiveConfig     *AgentEffectiveConfigView        `json:"effectiveConfig,omitempty"`
 		SSHHostKey          string                           `json:"sshHostKey,omitempty"`
 		ResolvedTimezone    *string                          `json:"resolvedTimezone,omitempty"`
 		TimezoneSource      *string                          `json:"timezoneSource,omitempty"`
+		Authority           *api.AgentAuthority              `json:"authority,omitempty"`
 	}{
 		AgentAlias:          AgentAlias(a.Agent),
 		Cap:                 a.Cap,
@@ -83,9 +102,11 @@ func (a AgentWithCapabilities) MarshalJSON() ([]byte, error) {
 		ModelSize:           a.ModelSize,
 		Editability:         a.Editability,
 		EffectiveNextRun:    a.EffectiveNextRun,
+		EffectiveConfig:     a.EffectiveConfig,
 		SSHHostKey:          a.SSHHostKey,
 		ResolvedTimezone:    a.ResolvedTimezone,
 		TimezoneSource:      a.TimezoneSource,
+		Authority:           a.Authority,
 	})
 }
 
@@ -104,9 +125,11 @@ func (a *AgentWithCapabilities) UnmarshalJSON(data []byte) error {
 		ModelSize           string                           `json:"modelSize,omitempty"`
 		Editability         *AgentEditability                `json:"editability,omitempty"`
 		EffectiveNextRun    *store.AgentAppliedConfig        `json:"effectiveNextRun,omitempty"`
+		EffectiveConfig     *AgentEffectiveConfigView        `json:"effectiveConfig,omitempty"`
 		SSHHostKey          string                           `json:"sshHostKey,omitempty"`
 		ResolvedTimezone    *string                          `json:"resolvedTimezone,omitempty"`
 		TimezoneSource      *string                          `json:"timezoneSource,omitempty"`
+		Authority           *api.AgentAuthority              `json:"authority,omitempty"`
 	}
 	var wrapper WrapperFields
 	if err := json.Unmarshal(data, &wrapper); err != nil {
@@ -121,9 +144,11 @@ func (a *AgentWithCapabilities) UnmarshalJSON(data []byte) error {
 	a.ModelSize = wrapper.ModelSize
 	a.Editability = wrapper.Editability
 	a.EffectiveNextRun = wrapper.EffectiveNextRun
+	a.EffectiveConfig = wrapper.EffectiveConfig
 	a.SSHHostKey = wrapper.SSHHostKey
 	a.ResolvedTimezone = wrapper.ResolvedTimezone
 	a.TimezoneSource = wrapper.TimezoneSource
+	a.Authority = wrapper.Authority
 	return nil
 }
 
@@ -336,6 +361,10 @@ type RuntimeBrokerWithCapabilities struct {
 	// version: match, mismatch or unknown (see brokerVersionStatus).
 	// Omitted for a plugin record.
 	VersionStatus string `json:"versionStatus,omitempty"`
+	// PolicyEligible reports whether this broker is eligible under
+	// broker_policy.admin_managed_only (isAdminManagedBroker when the policy
+	// is on, or true when the policy is off; ptone/scion#7829 §4.2).
+	PolicyEligible bool `json:"policyEligible"`
 }
 
 // MarshalJSON implements custom marshaling to avoid shadowing of fields by the embedded store.RuntimeBroker.
@@ -349,6 +378,7 @@ func (b RuntimeBrokerWithCapabilities) MarshalJSON() ([]byte, error) {
 		AgentLimitSource   string        `json:"agentLimitSource,omitempty"`
 		HostedByThisServer bool          `json:"hostedByThisServer,omitempty"`
 		VersionStatus      string        `json:"versionStatus,omitempty"`
+		PolicyEligible     bool          `json:"policyEligible"`
 	}{
 		BrokerAlias:        BrokerAlias(b.RuntimeBroker),
 		Cap:                b.Cap,
@@ -357,6 +387,7 @@ func (b RuntimeBrokerWithCapabilities) MarshalJSON() ([]byte, error) {
 		AgentLimitSource:   b.AgentLimitSource,
 		HostedByThisServer: b.HostedByThisServer,
 		VersionStatus:      b.VersionStatus,
+		PolicyEligible:     b.PolicyEligible,
 	})
 }
 
@@ -371,6 +402,7 @@ func (b *RuntimeBrokerWithCapabilities) UnmarshalJSON(data []byte) error {
 		AgentLimitSource   string        `json:"agentLimitSource,omitempty"`
 		HostedByThisServer bool          `json:"hostedByThisServer,omitempty"`
 		VersionStatus      string        `json:"versionStatus,omitempty"`
+		PolicyEligible     bool          `json:"policyEligible"`
 	}{
 		BrokerAlias: (*BrokerAlias)(&b.RuntimeBroker),
 	}
@@ -383,5 +415,6 @@ func (b *RuntimeBrokerWithCapabilities) UnmarshalJSON(data []byte) error {
 	b.AgentLimitSource = aux.AgentLimitSource
 	b.HostedByThisServer = aux.HostedByThisServer
 	b.VersionStatus = aux.VersionStatus
+	b.PolicyEligible = aux.PolicyEligible
 	return nil
 }

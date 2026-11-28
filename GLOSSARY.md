@@ -6,6 +6,10 @@ Scion is a container-based orchestration platform for running multiple LLM "deep
 
 ## Orchestration
 
+**Lead**:
+An agent that carries continuity for a project or workstream from its initial request through closure, including non-code and non-repository work. The first agent, an agent coordinating that workstream, or a human-designated lead is protected regardless of its starting template. Only a human may authorize deletion of that lead. A bounded delegated supervisor is not automatically a lead; workflow-specific role mappings belong to that workflow.
+_Avoid_: initiator (for the agent role; unrelated to the `initiatorPrincipal` provenance concept).
+
 **Agent**:
 An isolated worker: one LLM-plus-harness loop in its own container with its own identity, credentials, and workspace. The fundamental unit of execution in Scion.
 _Avoid_: worker, bot, instance, process
@@ -13,6 +17,11 @@ _Avoid_: worker, bot, instance, process
 **Sub-agent**:
 An agent spawned by another agent; "sub" only from the orchestrating user's view, since it is a full agent in capability.
 _Avoid_: helper, thread, worker thread
+
+**Execution container**:
+Any agent running the reserved built-in `shell` harness-config (no LLM harness). Users log into CLI tools inside it manually so credentials stay in the container's `$HOME` (never in `/workspace`) and are never exposed to LLM agents, and may register one in their user profile as their *default execution container* for approved commands.
+_Avoid_: shell agent, execution environment, exec profile
+_See also_: Agent, Harness-config, Agent home
 
 **Reincarnation**:
 Migrating an existing agent to a new *generation*: the Hub re-resolves its template, image, and harness-config, then starts it again with the same agent ID and slug and a handoff as its first task. Done with `scion reincarnate`. Distinct from *restart* (same config) and *resume* (same harness session).
@@ -98,7 +107,7 @@ A workspace sharing mode where one workspace directory is mounted into every age
 _Avoid_: shared mount, plain workspace
 
 **Worktree-per-agent**:
-A workspace sharing mode where each agent gets its own git worktree over a shared checkout, isolating working trees while sharing one clone's history (with the shared `.git` root mounted read-only into each container). Supported on repositories linked to the local workstation Hub (registered with this mode automatically; the worktrees are of your own checkout) and on Hub-managed git projects created with `worktree-per-agent` (see "Linked git projects" in the docs); not supported on Kubernetes.
+A workspace sharing mode where each agent gets its own git worktree over a shared checkout, isolating working trees while sharing one clone's history (with the shared `.git` root mounted read-only into each container). Supported on repositories linked to the local workstation Hub (registered with this mode automatically; the worktrees are of your own checkout) and on Hub-managed git projects created with `worktree-per-agent` (see "Linked git projects" in the docs); not supported on Kubernetes or Cloud Run Instances (`cloudrun-sandbox` is unaffected).
 _Avoid_: worktree mode, shared checkout
 
 **Clone-per-agent**:
@@ -222,10 +231,25 @@ _Avoid_: service, module, role
 A server process running both the Hub and Runtime Broker components together (the default in workstation mode).
 _Avoid_: hub-broker, all-in-one, standalone, monolith
 
+**Console** (web UI mode):
+The management view in the web UI's three-way header mode switcher (**Console**, **Chat**, **Terminals**), holding the left-hand navigation and the overview, project, agent, Runtime Broker, and admin pages. Distinct from **Dashboard**, which is the overview landing page (`/`) inside Console's left-hand navigation.
+_Avoid_: Dashboard (when naming the mode-switcher option rather than the `/` overview page)
+_See also_: Native Web Chat
+
 **Secret**:
-A credential made available to an agent at runtime (e.g. API keys, tokens). A harness-config's `secrets` field *declares* which secrets an agent needs; the **Secret Backend** — a pluggable store (local SQLite for development, GCP Secret Manager in production, selected via `SCION_SERVER_SECRETS_BACKEND`) — *stores and resolves* them, scoped by user, project, runtime broker, or hub, and injects them into the container. Also holds the Hub's signing keys.
+A credential made available to an agent at runtime (e.g. API keys, tokens). A harness-config's `secrets` field *declares* which secrets an agent needs; the **Secret Backend** — a pluggable store (local SQLite for development, GCP Secret Manager in production, selected via `SCION_SERVER_SECRETS_BACKEND`) — *stores and resolves* them, scoped by runtime broker, hub, project, user, or (with `hub.agent_secrets`) agent, and injects deliverable types (`environment` and `file`) into the container (while `on_demand` secrets are fetched explicitly by agents via CLI). Also holds the Hub's signing keys and `internal` integration credentials.
 _Avoid_: credential, vault, secret store, env secret
-_See also_: Harness-config, Profile
+_See also_: On-demand secret, Agent Scope, Secret Request, Harness-config, Profile
+
+**On-demand secret**:
+A secret of type `on_demand`, allowed only at **project** and **agent** scope, that is never delivered to an agent container at start, restart, or during harness credential gathering (and has no `target` or `always` injection mode). Agents discover available keys with `scion secret list` and read values explicitly via `scion secret get --value KEY` (or `POST /api/v1/agent/secrets`). An on-demand secret shadows lower-scope secrets with the same name or effective environment target (plain environment variables are not shadowed). Hub- and Runtime Broker-side consumers (System One, the Hub's own project clone token, and `gh://` skill provision credentials) remain exempt. Replaces the retired `variable` secret type.
+_Avoid_: variable secret, secrets.json, lazy secret
+_See also_: Secret, Agent Scope, Secret Request
+
+**Agent Scope** (agent-scoped secret):
+A secret scope (`scope=agent`, keyed by the agent's stable UUID) that binds a secret to one agent. No API returns an agent-scope value to anyone but the bound agent's token; for humans, agent-scoped secrets are write-only (managed with `agent.read` for metadata and `agent.update` for writes, with no reveal), while the bound agent manages its own with `scion secret list|get|set --scope agent` (and `sciontool secret delete --scope agent`). Agent scope sits at the top of the secret precedence ladder (`runtime_broker < hub < project < user < agent`), applies to secrets only (not plain environment variables), never propagates to progeny (`allowProgeny` is rejected), persists across stop, suspend, restart, reincarnation, and soft delete, and is deleted when the agent is hard-deleted or purged. Gated by the `hub.agent_secrets` experiment.
+_Avoid_: private agent env, per-agent profile, agent-only credential
+_See also_: Secret, On-demand secret, Secret Request
 
 **Port Forwarding**:
 The feature that allows users, developers, and external systems to access HTTP services running inside agent containers securely via the Hub's reverse proxy. Requests are routed over a persistent, authenticated outbound WebSocket connection from the container to the Hub.
@@ -256,33 +280,22 @@ A short-lived, single-use token the Hub issues when a user creates or re-registe
 _Avoid_: registration token, bootstrap secret
 _See also_: Runtime Broker, User Access Token (UAT) (a different credential)
 
+**Deliverable**:
+A general work product, such as a code change, design, report or document. Use **File / Document** for concrete content and **Artifact** for a resource published through Scion's artifact system. Not every deliverable needs artifact-system publication.
+_See also_: File / Document, Artifact, Durability
+
+**File / Document**:
+Concrete content, including a file in a scratchpad. A file remains a file whether or not it is published as a Scion artifact. Its existence alone does not make it durable.
+_See also_: Deliverable, Artifact, Durability
+
+**Durability**:
+The property of a deliverable being reachable by someone else after its producing agent's container has been deleted. A verified shared-volume document or pushed remote ref can be durable without artifact-system publication. Publication alone does not guarantee retention: published content may expire or be deleted.
+_See also_: Deliverable, File / Document, Artifact
+
 **Artifact**:
 A published file or folder (a bundle) stored by the Hub, with numbered immutable versions and a stable reference `scion://artifact/<id>[@<seq>]` that works from any Runtime Broker and in the web UI. Owned by the publishing agent or user and homed in a project. Gated by the `hub.artifacts` experiment. Not a build output or a chat attachment.
 _Avoid_: attachment, upload, build artifact
-_See also_: Project
-
-## Users & Access
-
-**Access Boundary**:
-The user-facing term and UI representation of an underlying **AccessConstraint**. It defines a monotonic maximum-permissions boundary (permission ceiling) for users, group closures, or all principals. Admins can view, create, and manage access boundaries via a guided authoring workflow, previewing and dry-running changes using the built-in preview engine and effective-access integration before committing. It is not a User Access Token's boundary (the single project or the hub a UAT is bound to).
-_Avoid_: access ceiling, permission boundary, role constraint
-_See also_: AccessConstraint, Group, RoleBinding, User Access Token (UAT)
-
-**Agent Authorization Role**:
-A named authority tier (one of `none`, `readonly`, `baseline`, or `full`) assigned to an agent that governs the API scopes granted in its Hub-issued JWT. At creation, the requested or default role is capped by the project maximum and, for sub-agents, the parent agent's role. Live delegation checks separately verify the caller's authority.
-_Avoid_: raw template scopes, agent scopes
-_See also_: User Access Token (UAT)
-
-**Group**:
-A named collection of Hub users, agents and nested groups used by the Hub permissions system to assign access. This is the primary meaning of "group" in Scion.
-_Avoid_: team, org, role
-_See also_: Message Group (different concept — message recipients, not users), Thread Group (different concept — a project's threads, not users)
-
-**User Access Token (UAT)**:
-A scoped, revocable bearer token (prefixed with `scion_pat_`) linked to a user account and used for non-interactive Hub authentication (e.g., CLI, CI/CD pipelines, desktop app integration). Every UAT has a boundary, either a single project or (for a hub-bound token, minted through the API) the hub, and carries a specific list of action permissions (scopes). The token boundary is not an **Access Boundary**.
-_Avoid_: personal access token (PAT), API key, secret token
-_See also_: Hub
-
+_See also_: Project, Deliverable, File / Document, Durability
 
 **Quota System**:
 An advisory-lock-based enforcement system that governs resource consumption at agent and project creation. It uses fail-closed semantics and prevents reservation leaks, operating on schemas including LimitDefinition, EntitlementBinding, and UsageReservation.
@@ -308,15 +321,56 @@ _See also_: Inventory target key, Flat Runtime Broker
 The `auxiliaryRuntimeIdentity` string (runtime name, plus context and namespace on Kubernetes) that heartbeats, start claims and recovery use to name the runtime an agent was observed on. It appears as `appliedConfig.runtimeTarget`/`runtimeTargetCandidate`, `hubclient.AgentHeartbeat.RuntimeTarget` and the Hub-side heartbeat agent type. It is not a runtime target ID.
 _See also_: Runtime target ID
 
+## Users & Access
+
+**Access Boundary**:
+The user-facing term and UI representation of an underlying **AccessConstraint**. It defines a monotonic maximum-permissions boundary (permission ceiling) for users, group closures, or all principals. Admins can view, create, and manage access boundaries via a guided authoring workflow, previewing and dry-running changes using the built-in preview engine and effective-access integration before committing. It is not a User Access Token's boundary (the single project or the hub a UAT is bound to).
+_Avoid_: access ceiling, permission boundary, role constraint
+_See also_: AccessConstraint, Group, RoleBinding, User Access Token (UAT)
+
+**Agent Authorization Role**:
+A named authority tier (one of `none`, `readonly`, `baseline`, or `full`) assigned to an agent that governs the API scopes granted in its Hub-issued JWT. At creation, the requested or default role is capped by the project maximum and, for sub-agents, the parent agent's role. Live delegation checks separately verify the caller's authority.
+_Avoid_: raw template scopes, agent scopes
+_See also_: User Access Token (UAT)
+
+**Group**:
+A named collection of Hub users, agents and nested groups used by the Hub permissions system to assign access. This is the primary meaning of "group" in Scion.
+_Avoid_: team, org, role
+_See also_: Message Group (different concept — message recipients, not users), Thread Group (different concept — a project's threads, not users)
+
+**User Access Token (UAT)**:
+A scoped, revocable bearer token (prefixed with `scion_pat_`) linked to a user account and used for non-interactive Hub authentication (e.g., CLI, CI/CD pipelines, desktop app integration). Every user access token has a boundary and carries a specific list of action permissions (scopes). Each request is allowed only when the token carries the scope and the user currently has that access. The token boundary is not an **Access Boundary**.
+_Token boundary_: the reach of a user access token, chosen when it is created in the web UI, the CLI or the API: a single project (a project token), or the hub (a hub token), which works in every project the user can currently access and is the only boundary that can carry hub-level scopes.
+_Avoid_: personal access token (PAT), API key, secret token
+_See also_: Hub
+
 ## Messaging
 
-**Branch mode** (message mode):
-A message mode that permits messaging from ancestry users (like lineage) plus the agent's direct parent and child agents. Project owners can pierce branch mode.
-_Avoid_: tree mode, family mode
+**Creation tree**:
+The set of same-project agents rooted at a single **Owner-created root** — the owner-created root agent itself plus all of its direct and transitive descendants, identified in O(1) via their immutable `Ancestry` snapshot (`Ancestry[1]`, or the agent's own ID when `len(Ancestry) == 1`). Two agents created directly by the same user are roots of separate creation trees.
+_See also_: Owner-created root, Tree mode
 
-**Lineage mode** (message mode):
-A message mode that restricts messaging to users in the agent's ancestry chain — the creating user and their ancestors. No agent-to-agent messaging is permitted for lineage-mode agents. Project owners can pierce lineage mode.
-_Avoid_: ancestry mode, parent-only mode
+**Direct mode** (message mode; UI label: **Direct plus owner**):
+A message mode (`direct`) that permits messaging from the agent's origin owner plus its direct parent and direct child agents (when the counterpart is in `direct` or `tree` mode). Siblings, grandparents, and grandchildren are denied. Project owners can pierce direct mode.
+_Avoid_: branch mode (retired), parent-child mode
+_See also_: Message Mode, Tree mode, Owner (messaging)
+
+**Owner (messaging)**:
+The **origin user** recorded at `Ancestry[0]` when an agent is created. Written once by the Hub and immutable. Distinct from the mutable `agents.owner_id` column and from the **project-owner** role.
+_See also_: Ancestry chain, Owner mode, Owner-created root
+
+**Owner-created root**:
+The top-level agent created directly by a human user at the root of a creation tree: `Ancestry[1]` for any descendant agent, or the agent itself when created directly by a user (`len(Ancestry) == 1`).
+_See also_: Creation tree, Tree mode
+
+**Owner mode** (message mode):
+A message mode (`owner`) that restricts messaging to the agent's origin owner (`Ancestry[0]`). No agent-to-agent messaging is permitted in either direction. Project owners can pierce owner mode.
+_Avoid_: lineage mode (retired), ancestry mode, parent-only mode
+_See also_: Message Mode, Owner (messaging)
+
+**Tree mode** (message mode; UI label: **Tree plus owner**):
+A message mode (`tree`) that permits messaging from the agent's origin owner plus same-project agents in the same **creation tree** that are in `tree`, `project`, or `hub` mode, or in `direct` mode when they are a direct parent or child. Symmetric so replies work in both directions. Project owners can pierce tree mode.
+_See also_: Creation tree, Owner-created root, Message Mode
 
 **Message Group**:
 A set of recipients addressed by a single send, correlated by a shared `group_id`, as opposed to a direct message to one recipient or a broadcast to all agents in a project.
@@ -324,9 +378,9 @@ _Avoid_: group, set, group chat, room, thread
 _See also_: Group (different concept — hub users, not recipients), Thread Group (different concept — a project's threads, not recipients)
 
 **Message Mode**:
-A per-agent setting that controls which actors (users and agents) can send messages to that agent. One of five values: **none**, **lineage**, **branch**, **project** (the default), or **hub**. Set by the agent's owner or a project admin via the `set_message_mode` action; changeable at any time with immediate effect. Stored on the agent record as `message_mode`.
+A per-agent setting that controls which actors (users and agents) can send messages to that agent. One of six values: **none**, **owner**, **direct**, **tree**, **project** (the built-in default unless the operator sets `server.hub.default_message_mode`), or **hub**. Set by the agent's owner, a project owner, a super-admin, or a same-project full-role agent via the `set_message_mode` action; changeable at any time with immediate effect. Stored on the agent record as `message_mode`.
 _Avoid_: messaging mode, communication mode, access mode
-_See also_: Ancestry chain, Piercing, Hub mode
+_See also_: Ancestry chain, Piercing, Owner mode, Direct mode, Tree mode, Hub mode
 
 **Hub mode** (message mode):
 A message mode that behaves like Project mode within the agent's own project and additionally permits the agent to send direct messages across project boundaries (when cross-project messaging is enabled at the Hub and receiving-project level). A project-mode agent can receive a cross-project DM but cannot reply until granted Hub mode. Hub mode is subject to a non-escalation grant guard: an agent can only grant it to another agent if the granting agent is itself in Hub mode and has the `full` authorization role.
@@ -351,22 +405,57 @@ A message mode that seals the agent from all messaging except system-plane notic
 _Avoid_: sealed, quarantined (informal usage acceptable in UI confirmation dialogs, not in technical docs)
 
 **Notification**:
-An event delivered when an agent reaches a tracked trigger activity (e.g. `completed`, `waiting_for_input`, `limits_exceeded`). Recipients register a **Subscription** — scoped to a single agent or to a whole project, naming which trigger activities fire it and whether an agent or a user receives it. Backs `scion notifications` and the `--notify` flag on `scion message`.
-_Avoid_: alert, event (for the notification), watch (for the subscription)
-_See also_: Activity (notifications fire on activity values)
+An event delivered when an agent reaches a tracked trigger activity (e.g. `completed`, `waiting_for_input`, `limits_exceeded`). Recipients register a **Subscription** — scoped to a single agent or to a whole project, naming which trigger activities fire it and whether an agent or a user receives it. Backs `scion notifications` and the `--notify` flag on `scion message`. Note that a notification's *trigger activity* is distinct from an event **Trigger** (under [Triggers](#triggers)).
+_Avoid_: alert, event (for the notification), watch (for the subscription), trigger (bare, when referring to a notification's trigger activity — write *trigger activity* or *notification trigger*)
+_See also_: Activity (notifications fire on activity values), Trigger (distinct concept, same word)
 
 **Piercing** (message authorization):
-The ability of a privileged user to bypass an agent's message mode restrictions. Super-admins pierce all modes including none. Project owners pierce lineage and branch modes. Piercing applies only to user identities — it is never inherited by an owner's agents.
+The ability of a privileged user to bypass an agent's message mode restrictions. Super-admins pierce all modes including none. Project owners pierce owner, direct, and tree modes. Piercing applies only to user identities — it is never inherited by an owner's agents.
 _Avoid_: override, bypass (too generic)
 
 **Project mode** (message mode):
-The default message mode. Any user with the `agent:message` permission in the project scope can message the agent, and any same-project agent in project or branch mode can message it. The most permissive mode.
+The built-in default message mode (unless the operator sets `server.hub.default_message_mode`). Any user with the `agent:message` permission in the project scope can message the agent, and any same-project agent in `project` or `hub` mode (or in `tree` mode within the same creation tree) can message it.
 _Avoid_: open mode, public mode
 
 **Thread Group**:
 A named set of a project's group conversations (threads), owned by the project and shared by every project member, user or agent. A thread is in at most one thread group; adding it to another moves it. Membership is shared, while each user keeps their own sidebar order. Served at `/api/v1/thread-groups` and managed with `scion conversation group` (ptone/scion#4424). It is not a permissions **Group** and not a **Message Group**. The older per-user groups in a user's chat preferences are *personal groups*.
 _Avoid_: group (bare), folder, channel, conversation group, thread folder
 _See also_: Group (hub users, not threads), Message Group (recipients of one send, not threads), Native Web Chat
+
+**Decision** (decisions):
+One thing an agent needs a human to decide, posted in a decision prompt. It has a per-agent **key** (one the agent picks, such as `D234`, which has at least one non-digit, or a number the Hub assigns from a per-agent counter, such as `17`), **versions** (reposting the key with `--update` adds one), and a **status**: `pending`, `decided` or `replaced`. It is named across versions by `<asker-agent-uuid>/<key>`, and one version by `<asker-agent-uuid>/<key>@<version>`. The feature as a whole is called **Decisions** (the `web.decisions` experiment).
+_Avoid_: prompt (for the decision), poll, ticket, request
+_See also_: Question, Choice, Answer, Decision prompt
+
+**Question** (decisions):
+The text of a decision: a markdown field the agent writes.
+_Avoid_: prompt, title
+_See also_: Decision
+
+**Choice** (decisions):
+One of the options offered for a decision: an id (agent-supplied or `1..N` by position), a plain-text label, and an optional description.
+_Avoid_: option, button (for the data; acceptable for the UI control)
+_See also_: Decision, Answer
+
+**Answer** (decisions):
+The choice recorded for a decision. It is **direct** (a user's click) or **interpreted** (recorded by the asking agent from a user's free-text reply), and a direct answer may **confirm** or **override** an interpreted one. The answer comes back to the agent as a `decision-response` message.
+_Avoid_: decision (for the answer), vote, selection, response (for the record)
+_See also_: Decision, Decision log
+
+**Decision prompt**:
+The message (type `decision-prompt`) that carries one or more decisions. Its text also holds a markdown copy of them, so surfaces that cannot show the cards still show the decisions.
+_Avoid_: choice prompt, choices message, poll, question message
+_See also_: Decision, Answer
+
+**Decision log**:
+The list of answers, append-only and kept forever, each with the question and label snapshots, who answered, the surface and the provenance (direct or interpreted).
+_Avoid_: answer history, audit log (the audit log is a different record)
+_See also_: Answer, Decision
+
+**Secret Request**:
+A structured agent-to-human message (`secret-request`) asking a human to supply one to ten **agent-scoped** secrets for the asking agent without pasting values into chat. Each requested key is versioned per agent (`--update` replaces a pending version), expires after 7 days, can be withdrawn by the agent (`scion secret request withdraw`) or dismissed by an eligible responder, and transitions through `pending`, `fulfilling` (shown as `submitting`), `fulfilled`, `replaced`, `withdrawn`, `dismissed`, or `expired`. In native web chat it renders as an interactive masked form; non-native surfaces receive a Markdown fallback with a link to the standalone Hub form at `/secret-requests/<messageId>`. Only a signed-in human recipient with `agent.attach` on the asking agent can fulfill or dismiss a request (user access tokens are refused). Secret request rows never store secret values. Gated by the `hub.agent_secrets` experiment.
+_Avoid_: secret prompt, credential ask, secret form message
+_See also_: Agent Scope, Secret, Decision prompt
 
 ## Identity & State
 
@@ -384,9 +473,9 @@ _Avoid_: status, stage, lifecycle state
 _See also_: Activity (what the agent is *doing*, vs. its container stage)
 
 **Activity**:
-What a running agent is currently doing, such as `thinking`, `executing`, `waiting_for_input`, or `blocked`. Distinct from phase.
+What a running agent is currently doing, such as `thinking`, `executing`, `waiting_for_input`, `blocked`, or `harness_error`. Distinct from phase.
 _Avoid_: status, state, mode
-_See also_: Phase (the container stage), Blocked (a specific activity value)
+_See also_: Phase (the container stage), Blocked and Harness error (specific activity values)
 
 **Blocked**:
 The activity an agent assigns to itself when intentionally waiting for an expected event, so it is not mistaken for stalled.
@@ -394,14 +483,29 @@ _Avoid_: stalled, stuck, idle, waiting
 _See also_: Activity (Blocked is one of its values)
 
 **Stalled**:
-A platform-set activity for a `running` agent whose heartbeat is still arriving (the process is alive) but that has produced no activity events within the stall threshold (`server.hub.stalled_threshold`, default 5 minutes; a value under 2 minutes falls back to the default). Indicates a hung agent. Agents whose activity is `blocked`, `waiting_for_input`, `completed`, `limits_exceeded` or `offline` are excluded. Distinct from `offline`, which means no heartbeat for over 2 minutes.
+A platform-set activity for a `running` agent whose heartbeat is still arriving (the process is alive) but that has produced no activity events within the stall threshold (`server.hub.stalled_threshold`, default 5 minutes; a value under 2 minutes falls back to the default). Indicates a hung agent. Agents whose activity is `blocked`, `idle`, `waiting_for_input`, `completed`, `limits_exceeded`, `harness_error` or `offline` are excluded, and so is an agent whose container reported live work within the threshold. A stalled agent whose container then reports live work gets its previous activity back. A tool call stops holding off the stall after 60 minutes, or after 10 minutes without progress, but its agent is still never auto-suspended. A stalled notification says how long the agent has had no activity. Distinct from `offline`, which means no heartbeat for over 2 minutes.
 _Avoid_: stuck, hung (as a state name), offline
-_See also_: Activity, Blocked, Auto-Suspend
+_See also_: Activity, Blocked, Harness error, Auto-Suspend, Live work
+
+**Harness error**:
+The `harness_error` activity of a `running` agent whose harness process is alive at its prompt but reported that a model, API or auth error ended its turn (for example a 400 from the model provider). The reason is in the agent's message, as `<source>: <text>` (for example `model API: APIError (status 400)`), redacted and at most 300 characters. Shown as `harness error` in `scion list` and the web UI; notifies the `HARNESS_ERROR` trigger, which is in the default triggers. Cleared by the harness's next turn-progress event (a new prompt, model call or tool call), so a new message to the agent retries. Excluded from stall detection; still marked `offline` when heartbeats stop. Distinct from the `error` phase, which means the harness process is dead, and from the `ERROR` trigger, which matches only that phase.
+_Avoid_: error (for a live agent), crashed, failed
+_See also_: Activity, Phase, Stalled
+
+**Live work**:
+Work in an agent's container that emits no activity events, such as a build, a test run or a background job the agent is waiting on. `sciontool init` samples `/proc` on each 30-second Hub heartbeat. It reports a tool call in flight: while the activity is `executing`, a process the harness started after the tool call began, whatever its CPU use. It also reports a process doing CPU work (at least 1% of one core since the previous sample). The tmux server, the pane shells, the harness's own process, sciontool and its services don't count. The Hub records it as `lastLiveWorkAt` and `lastLiveProcessAt`. An agent with live work is not marked `stalled` and is not auto-suspended. A tool call holds off the stall for at most 60 minutes, and for only 10 minutes when its processes make no progress (no change in their set, CPU time or I/O). Detection never sets an activity, except to restore the one a stall replaced. While live work runs, `sciontool init`'s API-error watchdog also holds off reporting a swallowed model API error as `harness_error`: the turn is not over.
+_Avoid_: busy (as a state name)
+_See also_: Stalled, Auto-Suspend
 
 **Auto-Suspend**:
-A Hub behavior, off by default (`server.hub.auto_suspend_stalled`), that suspends an agent when it is marked `stalled`, reclaiming its container. Agents whose harness does not support session resume are skipped. A message sent with wake (`scion message --wake`, or accepting the web UI's wake prompt) resumes the agent and then delivers it; a message without wake is not delivered (`scion message` gets `409 agent_not_running`).
+A Hub behavior, off by default (`server.hub.auto_suspend_stalled`), that suspends an agent when it is marked `stalled`, reclaiming its container. Agents whose harness does not support session resume are skipped, and so are agents whose container reported live work in the last 90 seconds. A message sent with wake (`scion message --wake`, or accepting the web UI's wake prompt) resumes the agent and then delivers it; a message without wake is not delivered (`scion message` gets `409 agent_not_running`).
 _Avoid_: idle timeout, auto-stop
-_See also_: Stalled, Phase
+_See also_: Stalled, Phase, Never suspend
+
+**Never suspend**:
+A per-agent suspend policy (`suspend_policy`, values `auto` | `never`, API field `suspendPolicy`, gated by `lifecycle.never_suspend`) that exempts an agent from automatic idle and stalled suspension so standing leads, listeners, and service agents stay running. Distinct from stopping or deleting an agent (`stop`, `delete`, `limits_exceeded`, and membership-loss holds still apply).
+_Avoid_: pinned (taken by `pinned_runtime_broker_id`), never stop, keepalive
+_See also_: Auto-Suspend, Stalled, Phase
 
 **Run intent**:
 Whether the Hub has been asked to keep an agent running (`running`) or stopped (`stopped`). It is recorded when a lifecycle request (start, restart, wake, create-and-start, stop, suspend or delete) is accepted, before dispatch to the Runtime Broker, so it reflects the request even when the dispatch is queued or fails. Kept separately from phase and not shown in the agent's API record.
@@ -468,9 +572,40 @@ The Hub handing an agent lifecycle command to the appropriate runtime broker for
 _Avoid_: schedule, route, assign, delegate
 
 **Schedule**:
-A time-based trigger that fires an action — sending a message or dispatching (starting) an agent from a template — either once (a one-shot *scheduled event*, via `--at <time>` or `--in <duration>`) or repeatedly (a recurring *schedule* on a 5-field cron expression). Backs `scion schedule` and the `--at`/`--in` flags on `scion message`.
+A time-based schedule that fires an **Action** — sending a message, dispatching (starting) an agent from a template, or running a command (`exec`) — either once (a one-shot *scheduled event*, via `--at <time>` or `--in <duration>`) or repeatedly (a recurring *schedule* on a 5-field cron expression). Backs `scion schedule` and the `--at`/`--in` flags on `scion message`. Shares the Hub's fire core with **Trigger**.
 _Avoid_: cron job (recurring only), scheduled message (too narrow), reminder, timer
-_See also_: Dispatch
+_See also_: Dispatch, Trigger, Action, Fire
+
+## Triggers
+
+Event-driven automation gated by the `hub.triggers` experiment (`scion trigger`). An external **Source** delivers an **Event** into the Hub's durable inbox; matching **Trigger** definitions evaluate rules and execute an **Action**, recording each attempt as a **Fire**.
+
+> **Disambiguation rule:** "Trigger" is overloaded across three Scion concepts. In the event-automation system below, **Trigger** is the canonical project-scoped rule resource (`triggers` table, `scion trigger`). In **Notifications**, always qualify the activity that fires a subscription as a *trigger activity* (or *notification trigger*). In container/harness **Lifecycle Hooks** (such as **Pre-Start Hook** or harness hook events), say *hook point* or *lifecycle hook event*, never bare "trigger".
+
+**Source** (triggers):
+An origin that emits **Events** into a project's trigger inbox, identified by `(source_kind, source_id)`. In Stage 1, a source is a project-owned **Webhook endpoint** (`source_kind: "webhook"`, managed with `scion trigger webhook`, receiving signed `POST /api/v1/hooks/{id}` requests); Stage 3 adds GitHub App repository sources (`source_kind: "github"`). Deleting a webhook endpoint automatically pauses dependent triggers with `status_reason: "source_deleted"`.
+_Avoid_: producer, provider, webhook (when naming the abstract source concept rather than the `webhook` source kind)
+_See also_: Event, Trigger
+
+**Event** (triggers):
+An immutable durable inbox record (`trigger_events`) captured when a **Source** delivers a payload (for example, an HMAC-verified `POST /api/v1/hooks/{id}`). Carries a canonical `type` (such as `webhook.received` or `webhook.<name>`), a `subject`, a `dedup_key` for idempotent delivery, structured `attributes`, allow-listed `headers`, and a bounded JSON `payload`, and is processed asynchronously through the Hub's durable queue (`trigger.event`). Distinct from the internal **Event Bus** (live SSE change feed) and from a one-shot *scheduled event*.
+_Avoid_: message (for the inbound event), payload (when referring to the whole envelope/record), webhook call
+_See also_: Source, Trigger, Fire, Event Bus (distinct concept)
+
+**Trigger**:
+A project-scoped automation rule (`triggers`, managed with `scion trigger`) attached to a **Source** that matches incoming **Events** (by `match_types` and optional ordered rules) and executes an **Action** under the authoring principal's recorded authority. A trigger has a status (`active` or `paused`) and may be paused by the Hub with a structured `status_reason` (`creator_deleted`, `target_deleted`, or `source_deleted`). Distinct from a **Notification** *trigger activity* and from a **Pre-Start Hook** / lifecycle hook point.
+_Avoid_: webhook rule, automation, hook, listener
+_See also_: Source, Event, Action, Fire, Schedule, Notification (distinct — "trigger activity"), Pre-Start Hook (distinct — lifecycle hook point)
+
+**Action** (triggers / schedules):
+The Hub-executed operation a **Trigger** or **Schedule** performs when it fires, sharing one fire core and recorded-authority check. Built-in action types are `message` (deliver an event envelope to an agent, optionally waking or interrupting it), `dispatch_agent` (headless agent creation from a template), and `exec` (run a command over Conduit). Stage 1 triggers authorize `message` actions; `dispatch_agent` and `exec` are enabled for schedules and reserved for later trigger stages.
+_Avoid_: handler, job, step, task
+_See also_: Trigger, Fire, Schedule
+
+**Fire** (triggers / schedules):
+One execution attempt of a **Trigger** for a specific **Event** (stored as a `trigger_fires` row, unique per `(event_id, trigger_id)` for idempotency), or one execution of a **Schedule**. Moves from `firing` (with a leased horizon reaped on Hub restart) to a terminal status: `fired`, `skipped` (with a bounded reason such as rule evaluation failure or subject policy), `failed`, or `refused` (standing or authority check failed). Visible via `scion trigger history`.
+_Avoid_: run (for triggers; "run" is used for schedules and agent Run IDs), execution, invocation, delivery
+_See also_: Trigger, Event, Action, Run ID (distinct concept)
 
 ## Observability
 
@@ -510,5 +645,4 @@ Terms that recur in the codebase and may warrant canonical entries, but are **no
 - **Content Hash / Manifest** — SHA-based identity for template and harness-config content, used for cache validation and transfer between Hub and runtime brokers.
 - **Transfer** — the signed-URL mechanism that moves templates and harness-configs between the Hub and runtime brokers.
 - **Service Account** — a GCP identity an agent can assume for Google Cloud auth, registered with the Hub.
-- **Webhook / GitHub App** — external event triggers (e.g. GitHub webhooks) that can dispatch agents.
 - **OAuth provider** — a configurable identity provider (Google, GitHub) for CLI and web authentication.

@@ -76,11 +76,14 @@ func loadSettingsView(projectPath string, ignoreEnvProjectID bool) (*Settings, e
 // the same layer conversion as the settings loaders (a legacy-format file
 // becomes the v1 shape), so the view's fields mean what they mean in
 // LoadSettings. A missing file is an empty view.
-func loadSingleDirSettingsView(dir string) (*Settings, error) {
+func loadSingleDirSettingsView(dir string, projectTier bool) (*Settings, error) {
 	k := koanf.New(".")
 	legacy := &legacyLayerState{}
-	if _, err := loadSettingsFileConverting(k, dir, legacy); err != nil {
+	if _, err := loadSettingsFileConverting(k, dir, legacy, projectTier); err != nil {
 		return nil, err
+	}
+	if projectTier {
+		stripDeniedProjectRoots(k, settingsHierarchySources(dir))
 	}
 	res := &versionedLoadResult{
 		k:                         k,
@@ -116,7 +119,8 @@ type viewOptions struct {
 // a file) are left empty.
 //
 // The two project IDs keep their legacy meaning:
-//   - ProjectID is the project's own ID: SCION_HUB_PROJECT_ID, then the
+//   - ProjectID is the project's own ID: SCION_HUB_PROJECT_ID, then (in
+//     agent/container mode, see ptone/scion#8302) SCION_PROJECT_ID, then the
 //     project-id file, then hub.project_id in the settings files (not when
 //     it comes from a legacy file's hub.projectId, which named the hub
 //     project only), then SCION_PROJECT_ID, then a top-level project_id in
@@ -138,9 +142,16 @@ func settingsViewOf(vs *VersionedSettings, res *versionedLoadResult, opts viewOp
 	}
 
 	s.ProjectID = vs.ProjectID
+	envProjectID := ""
+	if !ignoreEnvProjectID {
+		envProjectID = projectkeys.ProjectIDFromEnv(os.Getenv)
+	}
+	inAgentContainer := !ignoreEnvProjectID && (IsAgentContainerContext() || (vs.CLI != nil && vs.CLI.Mode == "agent"))
 	switch {
 	case res.hubEnvProjectID != "":
 		s.ProjectID = res.hubEnvProjectID
+	case inAgentContainer && envProjectID != "":
+		s.ProjectID = envProjectID
 	case res.idFileProjectID != "":
 		s.ProjectID = res.idFileProjectID
 	case res.fileHubProjectID != "" && !res.fileHubProjectIDFromCamel:

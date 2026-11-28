@@ -26,6 +26,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/registry"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/relay"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/authctx"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 )
 
@@ -42,9 +43,8 @@ func init() {
 	hubInternalOps[relay.HubAdmitPath] = (*Server).hubAdmit
 }
 
-// conduitRelayAdmitRemoteAddr is the remote address of a forwarded
-// handshake: a documentation address that no trusted-proxy rule matches,
-// so proxy identity is never taken from a relay.
+// conduitRelayAdmitRemoteAddr is the sentinel remote address of a forwarded
+// handshake. relay.ForwardCredentialHeaders never forwards X-Forwarded-For.
 const conduitRelayAdmitRemoteAddr = "192.0.2.1:0"
 
 // maxRelaySessionIDLen bounds a relay-chosen session id.
@@ -129,9 +129,16 @@ func (s *Server) hubAdmit(w http.ResponseWriter, r *http.Request, peer string, b
 // before the middleware chain does (tests).
 var conduitRelayAdmitObserve func(*http.Request)
 
+// conduitRelayAdmissionObserve, when set, sees each admitted request as
+// writeRelayAdmission receives it, after the middleware chain (tests).
+var conduitRelayAdmissionObserve func(*http.Request)
+
 // writeRelayAdmission answers an admitted dialer: its principal and the
 // admission token for the relay's session.
 func (s *Server) writeRelayAdmission(w http.ResponseWriter, r *http.Request, a conduitAdmission, req relay.HubAdmitRequest, peer string) {
+	if h := conduitRelayAdmissionObserve; h != nil {
+		h(r)
+	}
 	now := conduitRelayNow()
 	p := a.principal
 	c := conduitAdmissionClaims{
@@ -155,6 +162,16 @@ func (s *Server) writeRelayAdmission(w http.ResponseWriter, r *http.Request, a c
 		// these credential kinds can be rebuilt.
 		writeError(w, http.StatusForbidden, ErrCodeForbidden, "This credential cannot open sessions held by a separate relay", nil)
 		return
+	}
+	if p.Kind == registry.PrincipalUser && c.AuthType == AuthTypeJWT {
+		// The session generation of the replayed handshake, which every
+		// later re-check of this session compares with the user row.
+		gen, ok := authctx.SessionGeneration(r.Context())
+		if !ok {
+			refuseConduitUncapturedSessionGeneration(w)
+			return
+		}
+		c.SessionGen = gen
 	}
 	if c.AuthType == AuthTypeProxy && !s.relayIAPPinned() {
 		// A relay-forwarded proxy credential is accepted only as a Google
@@ -212,6 +229,9 @@ func (s *Server) writeRelayAdmission(w http.ResponseWriter, r *http.Request, a c
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+	if p.Kind == registry.PrincipalAgent {
+		s.scheduleExternalRelayAgentAdmissionNudge(p.ID)
+	}
 }
 
 // relayUserAuthTypes are the user credential kinds a separate relay's

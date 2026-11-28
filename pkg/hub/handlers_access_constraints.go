@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/auditevent"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
@@ -407,9 +408,8 @@ type deleteResponse struct {
 	// event only: it is not retrievable through any API and is not backed by
 	// history (the constraint's history is deleted with it). A non-empty value
 	// does not guarantee the event was written: a dispatch failure is logged
-	// with this event_id, and the event is silently dropped when the process
-	// log level is above info. Empty if the event could not be built or no
-	// sink is configured.
+	// with this event_id. Empty if the event could not be built or no sink is
+	// configured.
 	AuditID string `json:"auditId"`
 }
 
@@ -1922,6 +1922,14 @@ func governanceErrorStatus(code string) int {
 		return http.StatusConflict
 	case ErrCodeInvalidRequest:
 		return http.StatusBadRequest
+	case ErrCodePreviewTokenExpired, ErrCodePreviewTokenReplay,
+		ErrCodePreviewActorMismatch, ErrCodePreviewOperationMismatch,
+		ErrCodePreviewConstraintMismatch, ErrCodePreviewDraftModified,
+		ErrCodePreviewRevisionMismatch, ErrCodePreviewStateMismatch,
+		ErrCodePreviewTokenInvalid:
+		// A preview-token refusal carried by a governance error answers
+		// the same status as on the token error path.
+		return tokenErrorStatus(code)
 	default:
 		return http.StatusInternalServerError
 	}
@@ -1937,6 +1945,8 @@ func tokenErrorStatus(code string) int {
 	case ErrCodePreviewActorMismatch:
 		return http.StatusForbidden
 	case ErrCodePreviewOperationMismatch:
+		return http.StatusBadRequest
+	case ErrCodePreviewConstraintMismatch:
 		return http.StatusBadRequest
 	case ErrCodePreviewDraftModified:
 		return http.StatusConflict
@@ -2085,10 +2095,10 @@ func parseIntOr(s string, defaultVal int) int {
 // shared asynchronous audit writer (s.auditWriter, built by
 // initDecisionAuditLog). Records through it are async and best-effort, not
 // persisted records: queue-full, oversize and closed-writer rejections are
-// counted, but a record is silently not emitted (and not counted) when the
-// process log level is above info. It is not gated by the decision-audit
-// experiment, which applies only to decision records. Nil when the writer
-// was not initialized.
+// counted, and the writer bypasses the process-wide level filter so raising
+// SCION_LOG_LEVEL above info does not drop audit events. It is not gated by
+// the decision-audit experiment, which applies only to decision records. Nil
+// when the writer was not initialized.
 func (s *Server) sharedAuditLogSink() auditevent.Sink {
 	if s.auditWriter == nil || s.decisionAuditLogger == nil || s.decisionAuditLogger.sink == nil {
 		return nil
@@ -2120,4 +2130,27 @@ func (s *Server) initBoundaryServices() {
 	eventBus.Subscribe("conduit-stream-authz", nil, func(InvalidationEvent) {
 		s.publishConduitAuthzChanged(conduitAuthzMatch{})
 	}, true)
+}
+
+// WarnStoredAccessConstraintsExperimentOff logs a startup warning when one or
+// more access constraints are stored in the database while the
+// hub.access_constraints experiment is off. Stored constraints remain
+// unconditionally enforced regardless of the flag, so admins need to know to
+// enable the experiment to view or manage them.
+func (s *Server) WarnStoredAccessConstraintsExperimentOff(ctx context.Context) {
+	if s == nil || s.store == nil || s.experimentEnabled(experiments.AccessConstraints) {
+		return
+	}
+	count, err := s.store.CountAccessConstraints(ctx)
+	if err != nil {
+		slog.Warn("failed to check stored access constraints at startup while experiment is off",
+			"experiment", experiments.AccessConstraints,
+			"error", err)
+		return
+	}
+	if count > 0 {
+		slog.Warn("access constraints are stored and any active ones remain enforced while experiment hub.access_constraints is off — enable hub.access_constraints to view or manage them",
+			"count", count,
+			"experiment", experiments.AccessConstraints)
+	}
 }

@@ -29,6 +29,9 @@
 
 import { showConfirm } from '../confirm-dialog.js';
 import { chatDraftStorageKey } from '../../../client/chat-drafts.js';
+import type { WakeOffer } from '../../../client/wake-offer.js';
+export { wakeOfferFromErrorBody } from '../../../client/wake-offer.js';
+export type { WakeOffer } from '../../../client/wake-offer.js';
 
 /** Client-only dispatch state shown on the optimistic bubble while waking. */
 export const WAKING_DISPATCH_STATE = 'waking';
@@ -73,31 +76,6 @@ export const WAKE_RETRY_DELAY_MS = 3_000;
 export const WAKE_OUTCOME_UNKNOWN_MESSAGE =
   'Could not confirm whether the message was delivered. Check the conversation before sending it again.';
 
-/** The agent a send offered to wake. */
-export interface WakeOffer {
-  agentId: string;
-  agentSlug: string;
-}
-
-/**
- * Reads a wake offer from a parsed error response body. Returns null unless
- * the hub explicitly said the caller may wake the agent: a permission gate
- * fails closed.
- */
-export function wakeOfferFromErrorBody(data: unknown): WakeOffer | null {
-  if (!data || typeof data !== 'object') return null;
-  const err = (data as { error?: unknown }).error;
-  if (!err || typeof err !== 'object') return null;
-  const { code, details } = err as { code?: unknown; details?: unknown };
-  if (code !== 'agent_not_running' || !details || typeof details !== 'object') return null;
-  const d = details as Record<string, unknown>;
-  if (d.canWake !== true) return null;
-  return {
-    agentId: typeof d.agentId === 'string' ? d.agentId : '',
-    agentSlug: typeof d.agentSlug === 'string' ? d.agentSlug : '',
-  };
-}
-
 /** The error message of a parsed error response body, or the fallback. */
 export function errorMessageFromBody(data: unknown, fallback: string): string {
   if (data && typeof data === 'object') {
@@ -122,21 +100,82 @@ export function isChatPostDeniedBody(data: unknown): boolean {
   return (err as { code?: unknown }).code === CHAT_POST_DENIED_CODE;
 }
 
+/**
+ * Why a caller that reads a thread may not post in it: `read_only` (the
+ * account lacks project.chat_post) or `token_scope` (the access token in
+ * use may not write chat in the project). Empty when unknown.
+ */
+export type ChatPostDeniedReason = 'read_only' | 'token_scope' | '';
+
+function asPostDeniedReason(value: unknown): ChatPostDeniedReason {
+  return value === 'read_only' || value === 'token_scope' ? value : '';
+}
+
+/** The details.reason of a chat_post_denied error body, or ''. */
+export function chatPostDeniedReason(data: unknown): ChatPostDeniedReason {
+  if (!isChatPostDeniedBody(data)) return '';
+  const details: unknown = (data as { error: { details?: unknown } }).error.details;
+  if (!details || typeof details !== 'object') return '';
+  return asPostDeniedReason((details as { reason?: unknown }).reason);
+}
+
+/** The chat capabilities a thread response carries (`_capabilities`). */
+export interface ChatCapabilities {
+  actions: string[];
+  reason?: string;
+}
+
+/**
+ * Whether the caller may post, and why not, from a thread history
+ * response: `_capabilities` decides when present; otherwise the legacy
+ * `canPost` alias; otherwise nothing is known (undefined).
+ */
+export function postStateFromHistory(data: {
+  _capabilities?: ChatCapabilities;
+  canPost?: boolean;
+}): { canPost: boolean; reason: ChatPostDeniedReason } | undefined {
+  const caps = data._capabilities;
+  if (caps && Array.isArray(caps.actions)) {
+    const canPost = caps.actions.includes('post');
+    return { canPost, reason: canPost ? '' : asPostDeniedReason(caps.reason) };
+  }
+  if (typeof data.canPost === 'boolean') {
+    return { canPost: data.canPost, reason: '' };
+  }
+  return undefined;
+}
+
+/** Text of the notice shown in place of the composer of a read-only thread. */
+export function readOnlyNoticeText(reason: ChatPostDeniedReason): string {
+  if (reason === 'token_scope') {
+    return "You can read this thread, but the access token you're using can't post in it.";
+  }
+  return "You can read this thread, but you don't have permission to post in it.";
+}
+
 /** Body text of the wake confirmation dialog. */
 export function wakeConfirmMessage(offer: WakeOffer): string {
   const name = offer.agentSlug ? `@${offer.agentSlug}` : 'This agent';
   return `${name} is suspended. Wake it and send this message as its first input?`;
 }
 
+/** Optional text overrides for confirmWake when reused outside chat. */
+export interface ConfirmWakeOptions {
+  message?: string;
+  title?: string;
+  confirmText?: string;
+  cancelText?: string;
+}
+
 /**
- * Asks the user whether to wake the agent. Resolves true for "Wake and
- * send", false for Cancel (or Escape).
+ * Asks the user whether to wake the agent. Resolves true for confirm
+ * ("Wake and send" by default), false for Cancel (or Escape).
  */
-export function confirmWake(offer: WakeOffer): Promise<boolean> {
-  return showConfirm(wakeConfirmMessage(offer), {
-    title: 'Agent is suspended',
-    confirmText: 'Wake and send',
-    cancelText: 'Cancel',
+export function confirmWake(offer: WakeOffer, options?: ConfirmWakeOptions): Promise<boolean> {
+  return showConfirm(options?.message ?? wakeConfirmMessage(offer), {
+    title: options?.title ?? 'Agent is suspended',
+    confirmText: options?.confirmText ?? 'Wake and send',
+    cancelText: options?.cancelText ?? 'Cancel',
     variant: 'primary',
   });
 }

@@ -15,6 +15,7 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,11 +24,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/version"
 	yamlv3 "gopkg.in/yaml.v3"
@@ -51,7 +54,7 @@ type ServerConfigResponse struct {
 	ImageRegistry        string                               `json:"image_registry,omitempty"`
 	WorkspacePath        string                               `json:"workspace_path,omitempty"`
 	Server               *config.V1ServerConfig               `json:"server,omitempty"`
-	Telemetry            *config.V1TelemetryConfig            `json:"telemetry,omitempty"`
+	Telemetry            *opsettings.TelemetrySettings        `json:"telemetry,omitempty"`
 	Runtimes             map[string]config.V1RuntimeConfig    `json:"runtimes,omitempty"`
 	HarnessConfigs       map[string]config.HarnessConfigEntry `json:"harness_configs,omitempty"`
 	Profiles             map[string]config.V1ProfileConfig    `json:"profiles,omitempty"`
@@ -96,6 +99,9 @@ type ServerConfigResponse struct {
 	// AgentSecrets controls hub-level policy for secrets written by agents.
 	AgentSecrets *config.AgentSecretsSettings `json:"agent_secrets,omitempty"`
 
+	// BrokerPolicy controls hub-level policy for Runtime Brokers.
+	BrokerPolicy *config.BrokerPolicySettings `json:"broker_policy,omitempty"`
+
 	// Federation holds the federation authentication config for the admin API.
 	Federation *config.V1FederationConfig `json:"federation,omitempty"`
 
@@ -120,12 +126,29 @@ type ServerConfigResponse struct {
 	// Additive: EnvOverrides is unchanged.
 	EnvValues map[string]EnvKeyValue `json:"env_values,omitempty"`
 
+	// RunningValues maps the server keys that start-up sets after the
+	// settings load (a workstation default or a command-line flag) to the
+	// value this node runs with, where it differs from the value shown
+	// (ptone/scion#3722). Read-only; a secret key never has an entry. See
+	// startupRunningValues.
+	RunningValues map[string]RunningKeyValue `json:"running_values,omitempty"`
+
 	// StorageOverrideErrors lists, read-only, the removed per-runtime or
 	// per-profile storage overrides the settings file (as read at startup)
 	// or the stored settings still carry, one message per source with the
 	// keys and the migration (ptone/scion#6371). Agents of those profiles
 	// are refused at start. There is no request field for it.
 	StorageOverrideErrors []string `json:"storage_override_errors,omitempty"`
+
+	// DefaultUserRoleWarning is populated, read-only, when
+	// server.auth.default_user_role names a custom role that cannot currently
+	// be applied and is falling back to "member" (ptone/scion#8288).
+	DefaultUserRoleWarning *DefaultUserRoleWarning `json:"default_user_role_warning,omitempty"`
+
+	// EligibleDefaultRoles lists, read-only, custom system-scope role
+	// definitions eligible for server.auth.default_user_role when the
+	// hub.custom_default_user_role experiment is enabled (ptone/scion#8288).
+	EligibleDefaultRoles []EligibleDefaultRole `json:"eligible_default_roles,omitempty"`
 }
 
 // ServerConfigUpdateRequest is the payload for updating settings.
@@ -137,7 +160,7 @@ type ServerConfigUpdateRequest struct {
 	ImageRegistry        *string                              `json:"image_registry,omitempty"`
 	WorkspacePath        *string                              `json:"workspace_path,omitempty"`
 	Server               *config.V1ServerConfig               `json:"server,omitempty"`
-	Telemetry            *config.V1TelemetryConfig            `json:"telemetry,omitempty"`
+	Telemetry            *opsettings.TelemetrySettings        `json:"telemetry,omitempty"`
 	Runtimes             map[string]config.V1RuntimeConfig    `json:"runtimes,omitempty"`
 	HarnessConfigs       map[string]config.HarnessConfigEntry `json:"harness_configs,omitempty"`
 	Profiles             map[string]config.V1ProfileConfig    `json:"profiles,omitempty"`
@@ -180,6 +203,9 @@ type ServerConfigUpdateRequest struct {
 
 	// AgentSecrets controls hub-level policy for secrets written by agents.
 	AgentSecrets *config.AgentSecretsSettings `json:"agent_secrets,omitempty"`
+
+	// BrokerPolicy controls hub-level policy for Runtime Brokers.
+	BrokerPolicy *config.BrokerPolicySettings `json:"broker_policy,omitempty"`
 
 	// Federation holds the federation authentication config update.
 	Federation *config.V1FederationConfig `json:"federation,omitempty"`
@@ -301,11 +327,24 @@ func (s *Server) handleAdminServerConfigSectionReset(w http.ResponseWriter, r *h
 			"use DELETE /api/v1/admin/experiments", nil)
 		return
 	}
+	// The "chat_retention" section is written only through PUT
+	// /api/v1/admin/chat-retention, which is gated on hub.chat_retention,
+	// compare-and-sets the revision and writes the mutation audit record.
+	// This route does none of that, so it must not be a second write path.
+	if sectionName == opsettings.ChatRetentionSectionName {
+		writeError(w, http.StatusBadRequest, "validation_failed",
+			"use PUT /api/v1/admin/chat-retention with explicit nulls to reset its fields", nil)
+		return
+	}
+	if sectionName == opsettings.DecisionRetentionSectionName {
+		writeError(w, http.StatusBadRequest, "validation_failed",
+			"use PUT /api/v1/admin/decision-retention with explicit nulls to reset its fields", nil)
+		return
+	}
 	// While the test admin tier is on, federation settings are refused on
 	// every write path, resets included (G8).
 	if sectionName == "federation" && s.testAdminTierOn() {
-		writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-			errTestAdminFederationRefused.Error(), map[string]interface{}{"keys": []string{"federation"}})
+		writeFederationRefused(w, errTestAdminFederationRefused.Error())
 		return
 	}
 
@@ -313,6 +352,13 @@ func (s *Server) handleAdminServerConfigSectionReset(w http.ResponseWriter, r *h
 	if sec == nil {
 		writeError(w, http.StatusNotFound, ErrCodeNotFound,
 			"Unknown section: "+sectionName, nil)
+		return
+	}
+
+	// Resetting access returns it to the bootstrap values; like a save, it
+	// may not leave access settings that refuse sign-in for the account
+	// making it (ptone/scion#6000).
+	if sectionName == "access" && s.rejectAccessResetLockout(r.Context(), w, ops) {
 		return
 	}
 
@@ -346,10 +392,12 @@ func (s *Server) handleAdminServerConfigSectionReset(w http.ResponseWriter, r *h
 	// before the reset like a GCP permission-check change, and the reset is
 	// not made if the record cannot be written. A seeded row holds no saved
 	// value, so resetting it records nothing.
-	publicURLBefore := ""
+	// A failure records every change already recorded as not applied
+	// (endpointURLAudits).
+	endpointAudits := &endpointURLAudits{s: s, ctx: r.Context(), surface: gcpIAMSurfaceReset}
 	if sectionName == "endpoints" {
-		if publicURLBefore = storedManagedPublicURL(ops); publicURLBefore != "" {
-			if err := s.auditPublicURLChange(r.Context(), gcpIAMSurfaceReset, publicURLBefore, ""); err != nil {
+		if publicURLBefore := storedManagedPublicURL(ops); publicURLBefore != "" {
+			if err := endpointAudits.record(config.PublicURLKey, publicURLBefore, ""); err != nil {
 				slog.Error("Failed to record public URL change", "error", err)
 				writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 					"Failed to reset section", nil)
@@ -358,9 +406,47 @@ func (s *Server) handleAdminServerConfigSectionReset(w http.ResponseWriter, r *h
 		}
 	}
 
-	err := ops.DeleteSection(r.Context(), sectionName)
-	if publicURLBefore != "" && err != nil {
-		s.auditPublicURLNotApplied(r.Context(), gcpIAMSurfaceReset, publicURLBefore, "", err)
+	// It changes the content host in effect when the row sets one other
+	// than the bootstrap value: recorded before the reset in the same way
+	// (ptone/scion#7107 phase A).
+	if sectionName == "endpoints" {
+		contentURLBefore, contentURLAfter := ops.Snapshot().ContentURL, ops.bootstrapContentURL()
+		if contentURLBefore != contentURLAfter {
+			if err := endpointAudits.record(config.ContentURLKey, contentURLForAudit(contentURLBefore), contentURLForAudit(contentURLAfter)); err != nil {
+				slog.Error("Failed to record content URL change", "error", err)
+				writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+					"Failed to reset section", nil)
+				return
+			}
+		}
+	}
+
+	// So does a change to the same-site override in effect (phase B item 1).
+	if sectionName == "endpoints" {
+		allowSameSiteBefore := strconv.FormatBool(ops.Snapshot().ContentURLAllowSameSite)
+		allowSameSiteAfter := strconv.FormatBool(ops.bootstrapContentURLAllowSameSite())
+		if allowSameSiteBefore != allowSameSiteAfter {
+			if err := endpointAudits.record(config.ContentURLAllowSameSiteKey, allowSameSiteBefore, allowSameSiteAfter); err != nil {
+				slog.Error("Failed to record content URL same-site override change", "error", err)
+				writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+					"Failed to reset section", nil)
+				return
+			}
+		}
+	}
+
+	var err error
+	if sectionName == "runtimes" || sectionName == "profiles" {
+		// The pair the reset leaves is validated and the delete guarded
+		// (resetPlacementSection); it writes its own error responses.
+		if !s.resetPlacementSection(r.Context(), w, ops, sectionName) {
+			return
+		}
+	} else {
+		err = ops.DeleteSection(r.Context(), sectionName)
+	}
+	if err != nil {
+		endpointAudits.notApplied(err)
 	}
 	if gcpIAMChange {
 		// The approval covers only this reset's own self-apply.
@@ -401,6 +487,7 @@ func (s *Server) handleGetServerConfig(w http.ResponseWriter) {
 		return
 	}
 	resp.StorageOverrideErrors = s.removedStorageOverrideErrors()
+	s.populateDefaultUserRoleView(context.Background(), resp)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -432,6 +519,7 @@ func buildServerConfigFileResponse(startup *config.V1ServerConfig) (*ServerConfi
 				resp.EnvOverrides = envOverrides
 			}
 			resp.EnvValues = fileTierEnvValues(envK, resp.EnvOverrides, startup, nil)
+			resp.RunningValues = startupRunningValues(envK, startup, &resp)
 			return &resp, nil
 		}
 		return nil, &serverConfigReadError{"Failed to read settings file", err}
@@ -462,6 +550,8 @@ func buildServerConfigFileResponse(startup *config.V1ServerConfig) (*ServerConfi
 		resp.EnvOverrides = envOverrides
 	}
 	resp.EnvValues = fileTierEnvValues(envK, resp.EnvOverrides, startup, stored)
+	// Compared with the unmasked view, so before the masking below.
+	resp.RunningValues = startupRunningValues(envK, startup, &resp)
 
 	maskSensitiveFields(&resp)
 	return &resp, nil
@@ -532,14 +622,14 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	// validated before anything is written.
 	instancesPresent, instances, err := brokerInstancesInBody(rawBody)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil)
+		writeServerConfigFileError(w, err)
 		return
 	}
 	// Any other key the typed decode drops (unknown, misspelt, or a flat
 	// dotted "server.hub.x" key) is rejected with 422 before anything is
 	// written, unless it echoes the GET view (ptone/scion#3463). A key
 	// inside server.broker.instances was already decoded strictly above.
-	if rejectUnknownFileConfigKeys(w, rawBody, s.config.StartupServerSettings) {
+	if s.rejectUnknownFileConfigKeys(r.Context(), w, rawBody) {
 		return
 	}
 	if rejectInvalidThinkingLevel(w, req.DefaultThinkingLevel) {
@@ -558,7 +648,7 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	if req.Server != nil && req.Server.Hub != nil && req.Server.Hub.AgentEndpoint != "" {
 		normalized, err := config.ValidateAgentEndpoint(req.Server.Hub.AgentEndpoint)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil)
+			writeSettingsFieldError(w, "server.hub.agent_endpoint", err.Error())
 			return
 		}
 		req.Server.Hub.AgentEndpoint = normalized
@@ -569,27 +659,17 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	if !validateMonitoringDashboardURLRequest(w, &req) {
 		return
 	}
-
-	// server.auth.default_user_role must be one of the schema enum values
-	// (design D6). The DB path validates section docs against the schema;
-	// file mode has no schema pass, so validate this key against the same
-	// access-section schema here rather than writing garbage to settings.yaml.
-	if req.Server != nil && req.Server.Auth != nil && req.Server.Auth.DefaultUserRole != "" {
-		doc, err := json.Marshal(opsettings.AccessSettings{DefaultUserRole: req.Server.Auth.DefaultUserRole})
-		if err == nil {
-			if errs := opsettings.Validate("access", doc); len(errs) > 0 {
-				writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest,
-					fmt.Sprintf("invalid server.auth.default_user_role %q: must be \"member\" or \"viewer\"", req.Server.Auth.DefaultUserRole), nil)
-				return
-			}
-		}
+	// The content host: the same check as the DB path, against the running
+	// agent endpoint and the one this save sends (S2).
+	if !validateContentURLRequest(w, &req, s.HubEndpoints().Public, contentURLAllowSameSiteAfter(&req, s.contentURLAllowSameSiteLiveValue()), s.config.AgentEndpoint, requestAgentEndpoint(&req)) {
+		return
 	}
 
 	// shared_dir_size on runtime and profile entries must be a Kubernetes
 	// quantity; reject a bad value here, naming its key, rather than writing
 	// it to settings.yaml where it would fail every agent start.
 	if errs := config.ValidateSharedDirSizes(req.Runtimes, req.Profiles); len(errs) > 0 {
-		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, errs[0].Error(), nil)
+		writeSettingsValidationErrors(w, errs)
 		return
 	}
 
@@ -598,14 +678,33 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	// overrides), and the storage blocks in the request must resolve to
 	// one server.project_storage.
 	if errs := config.RemovedStorageOverrideErrors(req.Runtimes, req.Profiles, nil); len(errs) > 0 {
-		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, errs[0].Error(), nil)
+		writeSettingsValidationErrors(w, errs)
+		return
+	}
+
+	// Resource quantities (ptone/scion#6581): a value that is not a
+	// Kubernetes quantity, memory or disk below 1Mi ("16" is 16 bytes) or a
+	// request above its limit is rejected, naming its key; a unitless byte
+	// count or low memory is accepted with a warning.
+	qErrs, qWarnings := config.ValidateResourceQuantities(req.DefaultResources, req.Profiles)
+	if len(qErrs) > 0 {
+		writeSettingsValidationErrors(w, qErrs)
 		return
 	}
 	if req.Server != nil {
 		if _, _, err := config.SynthesizeProjectStorage(req.Server.ProjectStorage, req.Server.WorkspaceStorage, req.Server.SharedDirStorage, req.Server.HomeStorage); err != nil {
-			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil)
+			writeSettingsValidation(w, err.Error(), projectStorageEntries(err), nil)
 			return
 		}
+	}
+
+	// A save that sends authorized_domains or admin_emails may not leave
+	// access settings that refuse sign-in for the saving account
+	// (ptone/scion#6000). In file mode (one node) a domain list
+	// SCION_SERVER_* sets stays in effect after the reload, so sending it
+	// alone is not checked.
+	if s.rejectFileAccessLockout(w, r, rawBody, &req) {
+		return
 	}
 
 	globalDir, err := config.GetGlobalDir()
@@ -634,14 +733,76 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 
 	// Load existing settings to merge with updates
 	var raw map[string]interface{}
+	// The stored runtimes and profiles, typed, for the placement and
+	// identity save checks below (RuntimeSaveChecks).
+	var stored struct {
+		Runtimes map[string]config.V1RuntimeConfig `yaml:"runtimes"`
+		Profiles map[string]config.V1ProfileConfig `yaml:"profiles"`
+		Server   *struct {
+			Auth *struct {
+				DefaultUserRole string `yaml:"default_user_role"`
+			} `yaml:"auth"`
+		} `yaml:"server"`
+		BrokerPolicy *config.BrokerPolicySettings `yaml:"broker_policy"`
+	}
+	// The file as read, before the merge: the content URL audit below
+	// compares its content_url with the merged file's (S1).
+	var settingsBefore []byte
 	if data, err := os.ReadFile(settingsPath); err == nil {
+		settingsBefore = data
 		if err := yamlv3.Unmarshal(data, &raw); err != nil {
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to parse existing settings", nil)
 			return
 		}
+		_ = yamlv3.Unmarshal(data, &stored)
 	}
 	if raw == nil {
 		raw = make(map[string]interface{})
+	}
+
+	// image_tag is refused while its experiment is off, as on the database
+	// path: a save that sets or changes a profile's image_tag against the
+	// stored settings.yaml gets 412 experiment_disabled (ptone/scion#6625).
+	// An echo of the stored value, or a clear, passes.
+	if req.Profiles != nil && !s.experimentEnabled(experiments.ImageTagSetting) && profileMapsSetImageTag(req.Profiles, stored.Profiles) {
+		writeImageTagExperimentDisabled(w)
+		return
+	}
+
+	// server.auth.default_user_role: built-in values ("", "member", "viewer")
+	// and echoes of an already-stored custom value always pass; setting or
+	// changing to a custom role requires hub.custom_default_user_role,
+	// eligibility validation, and CanDelegate (ptone/scion#8288).
+	if req.Server != nil && req.Server.Auth != nil && req.Server.Auth.DefaultUserRole != "" {
+		storedRole := ""
+		if stored.Server != nil && stored.Server.Auth != nil {
+			storedRole = stored.Server.Auth.DefaultUserRole
+		}
+		if !s.validateDefaultUserRoleSave(w, r, req.Server.Auth.DefaultUserRole, storedRole) {
+			return
+		}
+	}
+
+	// broker_policy.admin_managed_only=true requires hub.admin_managed_brokers
+	// (ptone/scion#7829). Echoing an already-stored true value or clearing it
+	// passes so other settings on the page can still be saved.
+	if req.BrokerPolicy != nil && req.BrokerPolicy.AdminManagedOnly != nil && *req.BrokerPolicy.AdminManagedOnly && !s.experimentEnabled(experiments.AdminManagedBrokers) {
+		storedEnabled := stored.BrokerPolicy != nil && stored.BrokerPolicy.AdminManagedOnly != nil && *stored.BrokerPolicy.AdminManagedOnly
+		if !storedEnabled {
+			writeBrokerPolicyExperimentDisabled(w)
+			return
+		}
+	}
+
+	// telemetry.enforced is opsettings-only (database-backed hubs) and gated by
+	// experiment agent_policy.telemetry_enforcement (ptone/scion#9370).
+	if req.Telemetry != nil && req.Telemetry.Enforced {
+		if !s.experimentEnabled(experiments.AgentPolicyTelemetryEnforcement) {
+			writeTelemetryEnforcementExperimentDisabled(w)
+			return
+		}
+		writeSettingsFieldError(w, "telemetry.enforced", "telemetry.enforced is only supported on database-backed hubs")
+		return
 	}
 
 	// GET masks secrets and clients send the GET body back on save: restore
@@ -661,14 +822,14 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	// telemetry.cloud.headers values are masked in GET too: a masked echo
 	// keeps the stored header.
-	if len(maskedTelemetryHeaderNames(req.Telemetry)) > 0 {
+	if req.Telemetry != nil && len(maskedTelemetryHeaderNames(&req.Telemetry.V1TelemetryConfig)) > 0 {
 		stored, err := telemetryConfigFromRaw(raw)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to parse existing settings", nil)
 			return
 		}
-		unchanged := telemetryCloudUnchangedFile(raw, req.Telemetry, rawRequestObject(rawBody, "Telemetry"), stored)
-		if err := restoreMaskedTelemetryHeaders(req.Telemetry, stored, unchanged); err != nil {
+		unchanged := telemetryCloudUnchangedFile(raw, &req.Telemetry.V1TelemetryConfig, rawRequestObject(rawBody, "Telemetry"), stored)
+		if err := restoreMaskedTelemetryHeaders(&req.Telemetry.V1TelemetryConfig, stored, unchanged); err != nil {
 			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil)
 			return
 		}
@@ -678,9 +839,11 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	// server object tells the merge which server fields were sent.
 	// server.broker.instances is kept unless the body set it explicitly.
 	storedInstances := storedBrokerInstances(raw)
+	storedSecretNames := storedSystemOneSecretNames(raw)
 	rawServer := rawServerObject(rawBody)
-	applySettingsUpdatesFromBody(raw, &req, rawBody)
+	runtimeMergeWarnings := applySettingsUpdatesFromBody(raw, &req, rawBody)
 	carryOverBrokerInstances(raw, storedInstances, instancesPresent, instances)
+	carryOverSystemOneSecretNames(raw, storedSecretNames)
 	// default_thinking_level is cleared by an explicit null, which the typed
 	// decode leaves as a nil pointer (indistinguishable from an omitted key).
 	if top, err := parseFieldPresence(rawBody); err == nil {
@@ -693,8 +856,22 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	// only in part is validated again as merged with the stored fields.
 	if req.Server != nil {
 		if err := validateMergedServerSections(raw, rawServer); err != nil {
-			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil)
+			if errors.Is(err, errServerSectionUnreadable) {
+				writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil)
+				return
+			}
+			var fieldErr *serverConfigFileFieldError
+			if errors.As(err, &fieldErr) {
+				writeSettingsFieldError(w, fieldErr.field, fieldErr.Error())
+				return
+			}
+			writeSettingsValidation(w, err.Error(), projectStorageEntries(err), nil)
 			return
+		}
+		if len(sectionBodyPresence(opsettings.BrandingSectionName, rawBody).sentKeys()) > 0 {
+			if !validateFileModeMergedBranding(w, raw) {
+				return
+			}
 		}
 	}
 
@@ -707,23 +884,36 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 			tls = req.Telemetry.Cloud.TLS
 		}
 		if err := config.ValidateV1TelemetryTLS(tls); err != nil {
-			writeError(w, http.StatusBadRequest, ErrCodeValidationError, err.Error(), nil)
+			writeSettingsFieldError(w, "telemetry.cloud.tls", err.Error())
 			return
 		}
 	}
 
-	// Validate the effective hub default GCP identity (the merged result, so
-	// a PUT that changes only one of the pair is checked against the other's
-	// stored value). Same checks as the DB-mode handler.
-	if req.DefaultGCPIdentityMode != nil || req.DefaultGCPIdentityServiceAccountID != nil {
-		mode, _ := raw["default_gcp_identity_mode"].(string)
-		saID, _ := raw["default_gcp_identity_service_account_id"].(string)
-		if !s.validateHubDefaultGCPIdentity(w, r.Context(), opsettings.AgentDefaultsSettings{
-			DefaultGCPIdentityMode:             mode,
-			DefaultGCPIdentityServiceAccountID: saID,
-		}) {
+	// Start-claim timing (server.hub.start_*): the same check, ranges and 422
+	// as the DB-mode handler (validateStartClaimSettingStrings, against the
+	// startup value), on the merged settings.yaml values, whenever the save
+	// sends any of the keys. Without it an out-of-range value would be
+	// written and listed as applied while the hub keeps the default
+	// (ptone/scion#3925).
+	if startClaimKeysSent(rawBody) {
+		if err := validateStartClaimSettingStrings(s.config.StartClaim, fileStartClaimLifecycle(raw)); err != nil {
+			writeSettingsFieldError(w, startClaimErrorField(err), err.Error())
 			return
 		}
+	}
+
+	// Validate the effective hub default GCP identity: the merged result, so
+	// a PUT that changes only one of the pair is checked against the other's
+	// stored value, with each key the environment sets taken from the
+	// environment, because in this mode the environment value is the one in
+	// effect (ptone/scion#3071). Same checks as the DB-mode handler.
+	var gcpIdentityWarning string
+	if req.DefaultGCPIdentityMode != nil || req.DefaultGCPIdentityServiceAccountID != nil {
+		envK := config.LoadEnvKoanf()
+		if !s.validateHubDefaultGCPIdentity(w, r.Context(), effectiveFileGCPIdentity(envK, raw)) {
+			return
+		}
+		gcpIdentityWarning = s.storedGCPIdentityPinWarning(r.Context(), envK, raw)
 	}
 
 	// Validate the hub default timezone (IANA name check) before writing.
@@ -733,8 +923,8 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	if req.DefaultTimezone != nil {
 		tz := *req.DefaultTimezone
 		if err := validateDefaultTimezone(tz); err != nil {
-			writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-				fmt.Sprintf("invalid default_timezone %q: %v", tz, err), nil)
+			writeSettingsFieldError(w, "default_timezone",
+				fmt.Sprintf("invalid default_timezone %q: %v", tz, err))
 			return
 		}
 	}
@@ -761,10 +951,59 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if yamlv3.Unmarshal(newData, &merged) == nil {
 			saveWarnings = safeToEvictSaveWarnings(merged.Runtimes, merged.Profiles)
+			// Kubernetes placement and identity fields (ptone/scion#6580):
+			// a problem this save causes is refused, nothing is written; one
+			// already stored that the save does not touch is a warning.
+			pErrs, pWarnings := config.RuntimeSaveChecks(stored.Runtimes, merged.Runtimes, stored.Profiles, merged.Profiles)
+			if len(pErrs) > 0 {
+				writeSettingsValidationErrors(w, pErrs)
+				return
+			}
+			saveWarnings = append(saveWarnings, resourceQuantityWarnings(pWarnings)...)
+			saveWarnings = append(saveWarnings, config.PlacementIgnoredWarnings(merged.Runtimes, merged.Profiles)...)
+			saveWarnings = append(saveWarnings, config.PlacementSettingsWarnings(merged.Runtimes, merged.Profiles)...)
+		}
+	}
+	if req.HarnessConfigs != nil {
+		saveWarnings = append(saveWarnings, harnessArgsIgnoredSaveWarnings(req.HarnessConfigs)...)
+	}
+	saveWarnings = append(saveWarnings, resourceQuantityWarnings(qWarnings)...)
+	saveWarnings = append(saveWarnings, runtimeMergeWarnings...)
+	if gcpIdentityWarning != "" {
+		saveWarnings = append(saveWarnings, gcpIdentityWarning)
+	}
+
+	// A change to the content host in effect is recorded before the write,
+	// as in database mode; if the record cannot be written, nothing is
+	// written (ptone/scion#7107 phase A, SEC-A1).
+	// The values compared are the file's content_url before the merge and
+	// the merged file's, so a clear through null or a "hub": null is
+	// recorded too, whatever the request names (SEC-A2), and a value that
+	// comes only from the environment never looks like a change (S1).
+	// A failure records every change already recorded as not applied
+	// (endpointURLAudits).
+	fileAudits := &endpointURLAudits{s: s, ctx: r.Context(), surface: gcpIAMSurfaceSave}
+	fileContentURLBefore, fileContentURLAfter := contentURLFileChange(settingsBefore, newData)
+	if fileContentURLBefore != fileContentURLAfter {
+		if err := fileAudits.record(config.ContentURLKey, contentURLForAudit(fileContentURLBefore), contentURLForAudit(fileContentURLAfter)); err != nil {
+			slog.Error("PUT server-config: failed to record content URL change", "error", err)
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to write settings file", nil)
+			return
+		}
+	}
+
+	// And the same-site override, compared in the file the same way.
+	fileAllowSameSiteBefore, fileAllowSameSiteAfter := fileContentURLAllowSameSite(settingsBefore), fileContentURLAllowSameSite(newData)
+	if fileAllowSameSiteBefore != fileAllowSameSiteAfter {
+		if err := fileAudits.record(config.ContentURLAllowSameSiteKey, fileAllowSameSiteBefore, fileAllowSameSiteAfter); err != nil {
+			slog.Error("PUT server-config: failed to record content URL same-site override change", "error", err)
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to write settings file", nil)
+			return
 		}
 	}
 
 	if err := config.WriteSettingsFileLocked(settingsLock, settingsPath, newData); err != nil {
+		fileAudits.notApplied(err)
 		writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to write settings file", nil)
 		return
 	}
@@ -793,6 +1032,19 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 // validate. Used by both the file-mode and DB-mode PUT handlers.
 func safeToEvictSaveWarnings(runtimes map[string]config.V1RuntimeConfig, profiles map[string]config.V1ProfileConfig) []string {
 	warnings := config.SafeToEvictIgnoredWarnings(runtimes, profiles)
+	for _, msg := range warnings {
+		slog.Warn("Server config saved with an ignored setting", "warning", msg)
+	}
+	return warnings
+}
+
+// harnessArgsIgnoredSaveWarnings returns, and logs, a warning for each
+// harness_configs entry that sets args for a harness type that ignores
+// settings-level args. The value is saved and ignored at agent start; this is
+// the same rule as config validate and settings load (ptone/scion#8532). Used
+// by both the file-mode and DB-mode PUT handlers.
+func harnessArgsIgnoredSaveWarnings(harnessConfigs map[string]config.HarnessConfigEntry) []string {
+	warnings := config.HarnessArgsIgnoredWarnings(harnessConfigs)
 	for _, msg := range warnings {
 		slog.Warn("Server config saved with an ignored setting", "warning", msg)
 	}
@@ -883,8 +1135,9 @@ func applySettingsUpdates(raw map[string]interface{}, req *ServerConfigUpdateReq
 // body, whose "server", "telemetry" and "federation" objects tell
 // mergeServerSettings and mergeSettingsSection which fields the client
 // sent. A nil rawBody derives that from req.Server, req.Telemetry and
-// req.Federation.
-func applySettingsUpdatesFromBody(raw map[string]interface{}, req *ServerConfigUpdateRequest, rawBody []byte) {
+// req.Federation. It returns the warnings of the runtimes merge
+// (mergeRuntimeEntries).
+func applySettingsUpdatesFromBody(raw map[string]interface{}, req *ServerConfigUpdateRequest, rawBody []byte) []string {
 	if req.SchemaVersion != nil {
 		raw["schema_version"] = *req.SchemaVersion
 	}
@@ -903,10 +1156,14 @@ func applySettingsUpdatesFromBody(raw map[string]interface{}, req *ServerConfigU
 	// send only part of it (the settings page leaves out filter, resource
 	// and cloud headers, tls and batch), and the rest must be kept.
 	if req.Telemetry != nil {
-		mergeSettingsSection(raw, "telemetry", req.Telemetry, rawRequestObject(rawBody, "Telemetry"))
+		mergeSettingsSection(raw, "telemetry", &req.Telemetry.V1TelemetryConfig, rawRequestObject(rawBody, "Telemetry"))
 	}
+	// runtimes: each sent entry is merged key by key on the stored one, so
+	// a stored key the body leaves out is kept (ptone/scion#6580;
+	// mergeRuntimeEntries). An entry the body leaves out is deleted.
+	var runtimeMergeWarnings []string
 	if req.Runtimes != nil {
-		raw["runtimes"] = marshalToMap(req.Runtimes)
+		raw["runtimes"], runtimeMergeWarnings = mergeRuntimesFile(raw["runtimes"], req.Runtimes, sentRuntimesObject(rawBody))
 	}
 	if req.HarnessConfigs != nil {
 		raw["harness_configs"] = marshalToMap(req.HarnessConfigs)
@@ -1012,6 +1269,14 @@ func applySettingsUpdatesFromBody(raw map[string]interface{}, req *ServerConfigU
 			delete(raw, "agent_secrets")
 		}
 	}
+	if req.BrokerPolicy != nil {
+		// Section-generic zero check; see the Quotas block above.
+		if !isZeroStruct(req.BrokerPolicy) {
+			raw["broker_policy"] = marshalToMap(req.BrokerPolicy)
+		} else {
+			delete(raw, "broker_policy")
+		}
+	}
 	if req.Federation != nil {
 		serverMap, ok := raw["server"].(map[string]interface{})
 		if !ok {
@@ -1028,6 +1293,7 @@ func applySettingsUpdatesFromBody(raw map[string]interface{}, req *ServerConfigU
 			delete(raw, "server")
 		}
 	}
+	return runtimeMergeWarnings
 }
 
 // marshalToMap converts a struct to a map[string]interface{} via YAML round-trip.
@@ -1070,9 +1336,8 @@ func rejectInvalidDefaultThinkingLevel(w http.ResponseWriter, field string, leve
 	if level == nil || validDefaultThinkingLevel(*level) {
 		return false
 	}
-	writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
-		fmt.Sprintf("invalid %s %d: must be between 1 and 100; send null to clear it", field, *level),
-		map[string]interface{}{"field": field})
+	writeSettingsFieldError(w, field,
+		fmt.Sprintf("invalid %s %d: must be between 1 and 100; send null to clear it", field, *level))
 	return true
 }
 
@@ -1091,11 +1356,10 @@ func rejectNullFederation(w http.ResponseWriter, rawBody []byte) bool {
 	if v, sent := top.sentFold("federation"); !sent || !isJSONNull(v) {
 		return false
 	}
-	writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
+	writeFederationRefused(w,
 		"federation cannot be null: to restore the bootstrap federation settings use "+
 			"DELETE /api/v1/admin/server-config/sections/federation (database-backed hubs); "+
-			"to clear individual fields send them explicitly (false, [] or \"\")",
-		map[string]interface{}{"keys": []string{"federation"}})
+			"to clear individual fields send them explicitly (false, [] or \"\")")
 	return true
 }
 
@@ -1104,4 +1368,42 @@ func rejectNullFederation(w http.ResponseWriter, rawBody []byte) bool {
 // also accepts 0; a default does not, because 0 used to be sent for "unset".
 func validDefaultThinkingLevel(n int) bool {
 	return n >= 1 && n <= 100
+}
+
+// validateFileModeMergedBranding validates the merged server.hub.branding map
+// in file-mode handlePutServerConfig, failing closed (HTTP 422) if any parent
+// map is malformed or the merged branding value cannot be JSON-encoded.
+func validateFileModeMergedBranding(w http.ResponseWriter, raw map[string]interface{}) bool {
+	srvRaw, exists := raw["server"]
+	if !exists || srvRaw == nil {
+		return true
+	}
+	srvMap, ok := srvRaw.(map[string]interface{})
+	if !ok {
+		writeSettingsFieldError(w, "server", "server section in settings.yaml is not an object")
+		return false
+	}
+	hubRaw, exists := srvMap["hub"]
+	if !exists || hubRaw == nil {
+		return true
+	}
+	hubMap, ok := hubRaw.(map[string]interface{})
+	if !ok {
+		writeSettingsFieldError(w, "server.hub", "server.hub section in settings.yaml is not an object")
+		return false
+	}
+	brandRaw, exists := hubMap["branding"]
+	if !exists || brandRaw == nil {
+		return true
+	}
+	brandDoc, mErr := json.Marshal(brandRaw)
+	if mErr != nil {
+		writeSettingsFieldError(w, config.BrandingSectionKey, fmt.Sprintf("invalid branding settings in settings.yaml: %v", mErr))
+		return false
+	}
+	if errs := opsettings.Validate(opsettings.BrandingSectionName, brandDoc); len(errs) > 0 {
+		writeSettingsValidation(w, "", sectionValidationEntries(opsettings.BrandingSectionName, errs), nil)
+		return false
+	}
+	return true
 }

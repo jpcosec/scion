@@ -372,10 +372,13 @@ func firstJSONLLine(t *testing.T, path string) []byte {
 // documented sessionStart input delivered through the positional event path;
 // opencode is the first record of the real 1.18.33 capture
 // (session.created); muse-code has no capture, so it is a minimal payload
-// with the event name only.
+// with the event name only; pi is the first record of the bridge-generated
+// fixture (harnesses/pi/scion-bridge.test.mjs pins it to the bridge's real
+// output).
 //
-// The copilot, opencode and muse-code cases check the dialect mapping only,
-// not delivery gating: those harnesses use settle mode, so the runtime
+// The copilot, opencode, muse-code and pi cases check the dialect mapping
+// only, not delivery gating: those harnesses use ready strategy delay (the
+// strategies are hook and delay, pkg/agent/state/state.go), so the runtime
 // ignores their marker.
 func TestProcessHookData_DialectSessionStartReadiness(t *testing.T) {
 	type tc struct {
@@ -404,6 +407,9 @@ func TestProcessHookData_DialectSessionStartReadiness(t *testing.T) {
 			return firstJSONLLine(t, repoPath(t, "pkg/sciontool/hooks/dialects/testdata/opencode/hook-payloads-1.18.33.jsonl"))
 		}, true},
 		{"muse-code SessionStart", "muse-code", "harnesses/muse-code/dialect.yaml", raw(`{"hook_event_name":"SessionStart"}`), true},
+		{"pi session_start bridge payload", "pi", "harnesses/pi/dialect.yaml", func(t *testing.T) []byte {
+			return firstJSONLLine(t, repoPath(t, "pkg/sciontool/hooks/dialects/testdata/pi/bridge-payloads.jsonl"))
+		}, true},
 	}
 
 	for _, c := range cases {
@@ -470,6 +476,7 @@ func TestProcessHookData_LocalActivityWrittenBeforeReadyMarker(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
 	scrubScionEnv(t)
+	t.Setenv(envInitialTask, "1")
 	setTestLogPath(t, filepath.Join(tmpDir, "agent.log"))
 	origDialect := hookDialect
 	hookDialect = "claude"
@@ -503,6 +510,43 @@ func TestProcessHookData_LocalActivityWrittenBeforeReadyMarker(t *testing.T) {
 	require.Equal(t, []string{"working"}, atMarker, "local activity must be written before the marker")
 	data, err := os.ReadFile(ready)
 	require.NoError(t, err, "the ready marker is still written")
+	got, ok := state.ParseReadyMarker(string(data))
+	require.True(t, ok)
+	assert.Equal(t, nonce, got)
+}
+
+// On a promptless start (SCION_INITIAL_TASK unset), SessionStart still writes
+// the ready marker while leaving local activity initializing so init's
+// readiness watcher transitions initializing -> idle once settled.
+func TestProcessHookData_PromptlessSessionStartKeepsInitializingAndWritesMarker(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	scrubScionEnv(t)
+	setTestLogPath(t, filepath.Join(tmpDir, "agent.log"))
+	origDialect := hookDialect
+	hookDialect = "claude"
+	t.Cleanup(func() { hookDialect = origDialect })
+
+	initRun, ready := useReadinessPaths(t, t.TempDir())
+	nonce := "fedcba9876543210"
+	require.NoError(t, os.WriteFile(initRun, []byte(state.FormatInitRun(nonce, state.ReadyModeHook)), 0o644))
+
+	statusPath := filepath.Join(tmpDir, "agent-info.json")
+	require.NoError(t, os.WriteFile(statusPath, []byte(`{"phase":"running","activity":"initializing"}`), 0o644))
+
+	payload, _ := json.Marshal(map[string]interface{}{"hook_event_name": "SessionStart", "source": "startup"})
+	require.NoError(t, processHookData(payload))
+
+	var info struct {
+		Activity string `json:"activity"`
+	}
+	raw, err := os.ReadFile(statusPath)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &info))
+	assert.Equal(t, "initializing", info.Activity)
+
+	data, err := os.ReadFile(ready)
+	require.NoError(t, err, "the ready marker must still be written")
 	got, ok := state.ParseReadyMarker(string(data))
 	require.True(t, ok)
 	assert.Equal(t, nonce, got)

@@ -84,10 +84,12 @@ In a multi-user deployment, each user has a hub role: `admin`, `member` or `view
 ```yaml
 server:
   auth:
-    default_user_role: viewer   # member (default) | viewer
+    default_user_role: viewer   # member (default) | viewer | <custom-system-role> (experimental)
 ```
 
-To pre-register a person before their first sign-in (for example, under `invite_only`), use **Invite User** on **Admin > Users**, `scion hub users invite` (`POST /api/v1/admin/users/invite/bulk`, which can invite multiple users and optionally grant them project roles), `scion hub users provision <email>`, or `POST /api/v1/users`. All of them create `invited` records and require the `user.invite` permission, which hub admins hold. The CLI and API accept an interactive sign-in or a hub-boundary user access token carrying `user:invite`; a token whose user lacks `user.invite` is refused. Granting project roles with `scion hub users invite` also needs `user.read` and the authority to grant those roles. `scion hub users provision`, `POST /api/v1/users`, and the dialog when a display name is given are not available while the Hub runs with dev auth (see [Development Authentication](#development-authentication-dev-auth)). An optional display name is stored with `provision`; at first sign-in, a name supplied by the sign-in provider replaces it. The hub role is assigned at first sign-in as described above. You can also add an `invited` user to groups and grant them role bindings ahead of time; those bindings grant authority only once the user signs in and their account becomes `active`. See the [API reference](/scion/reference/api/) and the [CLI reference](/scion/reference/cli/).
+When the `hub.custom_default_user_role` [experiment](/scion/reference/experiments/) is enabled, `server.auth.default_user_role` can also be set to the name of an eligible custom system-scope role definition (selectable from **Admin > Server Config**). A custom default role replaces the built-in `hub-member` grant rather than adding to it; if the configured custom role is missing, becomes ineligible, or the experiment is disabled, new users fall back to `member` with a logged warning and a warning banner in **Admin > Server Config**. See [Hub roles](/scion/hosted/ha/permissions/#hub-roles) for eligibility rules and details.
+
+To pre-register people before their first sign-in (for example, under `invite_only`), use **Invite User** or **Import CSV** on **Admin > Users** (both accept multiple addresses, optionally pre-assign project roles, and display per-address results), `scion hub users invite` (`POST /api/v1/admin/users/invite/bulk`, which can invite multiple users and optionally grant them project roles), `scion hub users provision <email>`, or `POST /api/v1/users`. All of them create `invited` records and require the `user.invite` permission, which hub admins hold. The CLI and API accept an interactive sign-in or a hub-boundary user access token carrying `user:invite`; a token whose user lacks `user.invite` is refused. Granting project roles through the Web UI dialog or `scion hub users invite` also needs `user.read` and the authority to grant those roles. `scion hub users provision`, `POST /api/v1/users`, and the dialog when a display name is given are not available while the Hub runs with dev auth (see [Development Authentication](#development-authentication-dev-auth)). An optional display name is stored with `provision`; at first sign-in, a name supplied by the sign-in provider replaces it. The hub role is assigned at first sign-in as described above: an `invited` user cannot be granted a built-in system Hub role (`super-admin`, `hub-admin`, `hub-member`, `hub-viewer`, or `global-catalog-author`) before signing in — whether through `PATCH /api/v1/users/:id`, `POST /api/v1/admin/role-bindings`, `scion admin promote`, or membership in `hub-members` or any group closure carrying a built-in Hub role (`409` / `422`). You can add an `invited` user to other groups and grant them project role bindings ahead of time; those bindings grant authority only once the user signs in and their account becomes `active`. See the [API reference](/scion/reference/api/) and the [CLI reference](/scion/reference/cli/).
 
 You can also set it from **Admin > Server Config**, or seed it with `SCION_SEED_SERVER_AUTH_DEFAULTUSERROLE=viewer`. Changing it does not affect existing users; change an individual user's role on **Admin > Users**. See [Hub roles](/scion/hosted/ha/permissions/#hub-roles) for what each role allows and how demotion from `admin_emails` works, and the [server configuration reference](/scion/reference/server-config/#authentication-serverauth) for the setting.
 
@@ -95,9 +97,13 @@ You can also set it from **Admin > Server Config**, or seed it with `SCION_SEED_
 
 ### Deleting users
 
-Deleting a user on **Admin > Users** (`DELETE /api/v1/users/{id}`) fails with `409 last_owner` if the user is the only usable owner of any project (an owner is usable when their owner binding is in effect and their account exists and is active; suspended, invited and deleted owners do not count), or holds the last owner binding of any project, even an expired one. The error's `details.projects` lists those projects. Transfer ownership or add another owner on each one, then delete the user again. If someone grants the user a role or changes one of their roles while the delete runs (for example, transfers a project to them) and that change commits first, the delete is aborted with `409 conflict` and nothing is changed; retry it. A concurrent revoke of one of the user's roles does not abort the delete. A grant that commits in the last moments before the delete itself commits is not detected and can leave a stale binding on the deleted user ([ptone/scion#2769](https://github.com/ptone/scion/issues/2769)). It also fails with `409 user_delete_blocked` while any of the user's agents has not been deleted, including a stopped one. The guard counts three kinds of agent as the user's: the agents the user owns, the agents whose ancestry root is the user (agents started by the user's agents, or by those agents' child agents), and the agents started by the user's own schedules. It does not count an agent started by a schedule that an agent created. The error's `details.agents` lists each such agent's `id`, `slug`, `projectId` and `deletionState` (empty, or `deleting`, `finalizing` or `failed` when a delete of that agent is under way or failed), so delete those agents first, including agents started by the user's agents. The same error lists in `details.edges` any active delegation from the user to an agent that exists and is not one of those agents (for example an agent another user owns); delete those agents too. Each list holds at most 50 entries, and `details.truncated` is `true` when there are more. A delegation to an agent that is gone, or to another user, does not block, and a successful delete deactivates every active delegation edge with the user as the delegator. The admin page lists these blockers when you open the delete dialog, and `GET /api/v1/users/{id}/delete-blockers` returns them without deleting. Deleting an agent does not delete the agents it started. An agent created for the user while the delete runs either finishes first, and the delete then fails with this error, or fails (`409 conflict` on the create API; a scheduled start fails and is logged) because the user or agent it belongs to no longer exists. A soft-deleted agent does not block the delete, but once the user is deleted, a soft-deleted agent of any of these three kinds cannot be restored: `POST /api/v1/agents/{id}/restore` fails with `409 conflict` because the user or agent it belongs to no longer exists. The deprecated allow-list delete (`DELETE /api/v1/admin/allow-list/{email}`) applies the same rules.
+Deleting a user on **Admin > Users** (`DELETE /api/v1/users/{id}`) fails with `409 last_owner` if the user is the only usable owner of any project (an owner is usable when their owner binding is in effect and their account exists and is active; suspended, invited and deleted owners do not count), or holds the last owner binding of any project, even an expired one. The error's `details.projects` lists those projects. Transfer ownership or add another owner on each one, then delete the user again. If someone grants the user a role or changes one of their roles while the delete runs (for example, transfers a project to them) and that change commits first, the delete is aborted with `409 conflict` and nothing is changed; retry it. A concurrent revoke of one of the user's roles does not abort the delete. A grant that commits in the last moments before the delete itself commits is not detected and can leave a stale binding on the deleted user ([ptone/scion#2769](https://github.com/ptone/scion/issues/2769)). It also fails with `409 user_delete_blocked` while any of the user's agents has not been deleted, including a stopped one (unless the `hub.user_delete_force_cascade` experiment is on and you use [Force-deleting a user who has agents](#force-deleting-a-user-who-has-agents) below). The guard counts three kinds of agent as the user's: the agents the user owns, the agents whose ancestry root is the user (agents started by the user's agents, or by those agents' child agents), and the agents started by the user's own schedules. It does not count an agent started by a schedule that an agent created. The error's `details.agents` lists each such agent's `id`, `slug`, `projectId` and `deletionState` (empty, or `deleting`, `finalizing` or `failed` when a delete of that agent is under way or failed), so delete those agents first, including agents started by the user's agents. The same error lists in `details.edges` any active delegation from the user to an agent that exists and is not one of those agents (for example an agent another user owns); delete those agents too. Each list holds at most 50 entries, and `details.truncated` is `true` when there are more. A delegation to an agent that is gone, or to another user, does not block, and a successful delete deactivates every active delegation edge with the user as the delegator. The admin page lists these blockers when you open the delete dialog, and `GET /api/v1/users/{id}/delete-blockers` returns them without deleting. Deleting an agent does not delete the agents it started. An agent created for the user while the delete runs either finishes first, and the delete then fails with this error, or fails (`409 conflict` on the create API; a scheduled start fails and is logged) because the user or agent it belongs to no longer exists. A soft-deleted agent does not block the delete, but once the user is deleted, a soft-deleted agent of any of these three kinds cannot be restored: `POST /api/v1/agents/{id}/restore` fails with `409 conflict` because the user or agent it belongs to no longer exists. The deprecated allow-list delete (`DELETE /api/v1/admin/allow-list/{email}`) applies the same rules.
 
 When the deletion succeeds, Scion also removes all of the user's role bindings (project, hub and system). It then removes the user's user-scope secrets and environment variables; this step is best effort, and anything it cannot remove (for example while an external secret backend is unavailable) is removed by a startup sweep once the backend is reachable. The sweep runs in the background after the Hub starts, within a time limit, and does not delay startup. If no secret backend is configured (for example because it failed to start), secrets whose value is stored in the Hub database are still removed; a secret that only references an external backend (GCP Secret Manager) is kept until a sweep can also remove its external value. Bindings left behind by deletions made before this change are not cleaned up. To clear such a binding when it is a project's only owner, add a real owner first, then remove the old binding from the project's members.
+
+Schedules do not block a user delete. Once it succeeds, every active recurring schedule whose recorded authority is the user (the user last created, changed or resumed it; it may have been created by someone else), in any project, is paused with status reason `creator_deleted`, because none of its fires could be authorized. Anyone allowed to resume such a schedule who resumes it records their own authority, and it then runs as them (see [Schedules paused by the Hub](/scion/hosted/user/scheduling/#schedules-paused-by-the-hub)). This step is best effort: a schedule it misses, or one whose user was removed through the deprecated allow-list delete, is paused the next time it comes due. A schedule whose recorded authority is an agent is not affected by the user delete; it is paused when that agent is deleted.
+
+Answers the user gave to agent decision prompts (the `web.decisions` [experiment](/scion/reference/experiments/)) are kept in the decision log after the user is deleted. The delete clears the user's id from each answer, but the **name and email recorded with the answer stay**, so the log still shows who decided. This is personal data the Hub retains on purpose. Chat retention never removes answers; deleting the project they belong to does.
 
 After a user is deleted, that user's tokens stop working immediately. Requests that present a web or CLI sign-in token get `401` with the error code `user_not_found`. Requests that present one of the user's access tokens (`scion_pat_`) are also refused, with `401` and the error code `unauthorized`.
 
@@ -105,11 +111,11 @@ After a user is deleted, that user's tokens stop working immediately. Requests t
 
 Behind the `hub.user_delete_force_cascade` [experiment](/scion/reference/experiments/) (off by default), an admin can delete a user whom agents or delegations depend on, instead of deleting those agents one by one. On **Admin > Users**, the delete dialog of such a user offers **Force delete**, which asks for confirmation naming how many agents it stops; the API is `DELETE /api/v1/users/{id}?force=true`. While the experiment is off, `force=true` is ignored and the delete is refused as described above.
 
-A forced delete needs `user.delete` on the user and, for every one of the user's agents, the same permission an agent delete needs (`agent.delete` on that agent). If you may not delete one or more of them, the request is refused with `403 user_delete_force_forbidden`, `details.agents` lists those agents (`id`, `projectId`), and nothing changes. It needs a sign-in session, like a plain delete. The last super-admin, admin lockout and last-owner guards apply as for a plain delete. If nothing blocks the delete, a forced delete is a plain delete (`204`).
+A forced delete needs `user.delete` on the user and, for every one of the user's agents, the same permission an agent delete needs (`agent.delete` on that agent). If you may not delete one or more of them, the request is refused with `403 user_delete_force_forbidden`, `details.agents` lists those agents (`id`, `projectId`), and nothing changes. Like a plain delete, `GET /api/v1/users/{id}/delete-blockers`, and `GET /api/v1/users/{id}/deletion`, it accepts an interactive sign-in session or a hub-boundary user access token carrying `user:delete` (a token is refused with `403` and `details.reason` `system_role_binding_held` when the target user holds a direct system-scope role binding other than `viewer`; see [Hub-boundary tokens for user administration](/scion/hosted/user/personal-access-tokens/#hub-boundary-tokens-for-user-administration)). The last super-admin, admin lockout and last-owner guards apply as for a plain delete. If nothing blocks the delete, a forced delete is a plain delete (`204`).
 
 Otherwise the delete runs in two steps:
 
-1. **Revoke, at once.** In one transaction, the user's status becomes `deleting`, the user's role bindings are removed, the user's access tokens are revoked, and every active delegation from the user, together with the delegations and service-account assignments of each of the user's agents, is deactivated. The user cannot sign in or use any credential from then on, and the agents keep only the read access every agent has in its project. The request answers `202` with the deletion resource. If an agent of the user appeared after the permission checks, the request is refused with `409 user_delete_blockers_changed` and nothing changes; retry it.
+1. **Revoke, at once.** In one transaction, the user's status becomes `deleting`, the user's role bindings are removed, the user's access tokens are revoked, and every active delegation from the user, together with the delegations and service-account assignments of each of the user's agents, is deactivated. The user cannot sign in or use any credential from then on, and the agents keep only the read access every agent has in its project. The request answers `202` with the deletion resource. Before it answers, the user's schedules are paused with `creator_deleted`, as after a plain delete. If an agent of the user appeared after the permission checks, the request is refused with `409 user_delete_blockers_changed` and nothing changes; retry it.
 2. **Stop, then remove.** The Hub deletes each of the user's agents through the normal agent delete (deepest child agents first), retrying failures with a growing delay, and removes the user once every agent is **stopped** (the agent delete confirmed its runtime was torn down) or **removed** (its record is gone without that confirmation). The user's user-scope secrets and environment variables are then removed as after a plain delete.
 
 While the deletion is in progress:
@@ -118,7 +124,33 @@ While the deletion is in progress:
 - A plain delete, and any change to the user, is refused with `409 user_deletion_in_progress` (with `details.deletionId`). Another forced delete joins the deletion and retries its agents at once (**Retry** in the panel).
 - Creating or restoring an agent for the user (an agent owned by the user, or started by one of the user's agents) is refused with `409 conflict`.
 
-An agent whose Runtime Broker cannot be reached stays `failed`, and the deletion stays in progress, with no timeout: the Hub never reports an agent as stopped unless its teardown was confirmed. To finish, delete that agent from its page with force (`DELETE /api/v1/agents/{id}?force=true`); it is then reported as `removed`, and the completion records how many agents were stopped and how many were removed. Turning the experiment off stops new forced deletes only: a deletion already accepted runs to completion, because the user's authority is already revoked and what remains is stopping the agents the requester was allowed to delete. While the experiment is off, the **Deletion status** panel and `GET /api/v1/users/{id}/deletion` are not available.
+An agent whose Runtime Broker cannot be reached stays `failed`, and the deletion stays in progress, with no timeout: the Hub never reports an agent as stopped unless its teardown was confirmed. To finish, delete that agent from its page with force (`DELETE /api/v1/agents/{id}?force=true`); it is then reported as `removed`, and the completion records how many agents were stopped and how many were removed. An agent whose delete is refused because its saved placement is inconsistent also stays `failed`, and deleting it with force does not remove it: a force delete is refused for the same reason. Its latest error usually starts with `placement conflict:`, followed by the refusal code; if the refusal was recorded on another Hub process, or before the Hub restarted, it is the refusal's message alone, which links to the same section. See [Inconsistent agent placement](/scion/hosted/ha/multi-broker/#inconsistent-agent-placement). Turning the experiment off stops new forced deletes only: a deletion already accepted runs to completion, because the user's authority is already revoked and what remains is stopping the agents the requester was allowed to delete. While the experiment is off, the **Deletion status** panel and `GET /api/v1/users/{id}/deletion` are not available.
+
+### Orphaned and revoked agents
+
+An agent acts under authority delegated to it: by the user who created it, or by the agent that started it, and so on up to a user. The Hub computes each agent's **authority state** from that recorded chain whenever the agent is read, and shows it so you can see which agents cannot act:
+
+| State | Meaning |
+| :--- | :--- |
+| `live` | The chain reaches an active user. |
+| `orphaned` | The agent has an active delegation, but the chain reaches a principal that cannot authorize it. The cause says why: `delegator_deleted` (a user or agent on the chain was deleted, for example a parent agent that was deleted while its children kept running, or a user deleted before deletes were refused), `delegator_inactive` (the user at the root is suspended or being deleted), `delegator_revoked` (a parent agent's own delegation was revoked) or `chain_invalid` (the recorded chain cannot be resolved). |
+| `revoked` | The agent's delegation was deactivated. The cause is the one recorded with it: `user_delete_cascade` for the agents of a [force-deleted](#force-deleting-a-user-who-has-agents) user, `delegator_deleted` for an agent whose delegating user was deleted. |
+| `unrecorded` | The agent's delegation was never recorded (an agent from before delegations were recorded), or its last delegation was deactivated without a recorded cause. It is not reported as orphaned or revoked. |
+
+An orphaned or revoked agent keeps running until it is stopped, but every request that needs its delegation is denied. Where the state shows:
+
+- **Web:** an **Orphaned** or **Revoked** badge on the agent's page and in the project's agent list; its tooltip names the cause and the remediation.
+- **CLI:** `scion list` marks the agent in the PHASE column, for example `running (ORPHANED)`, and `scion look` prints the cause on stderr. Both do so in human CLI mode only.
+- **API:** `authority` on `GET /api/v1/agents/{id}`, and on agent lists with `include=authority`; a request made with an agent delegated credential gets none. The ID of the principal the cause names is shown only to readers who may read that principal; for a user, that is hub admins.
+- **Operators:** `GET /api/v1/admin/orphaned-agents` pages over the hub's non-deleted agents and lists those whose computed state is orphaned or revoked (follow `nextCursor`; a page can be empty). It is an operator diagnostic under `hub.health.read`, the same permission as the admin health summary, and needs a sign-in session; access tokens are refused.
+
+To remediate:
+
+| Who | Action |
+| :--- | :--- |
+| Anyone who may delete the agent (its owner, a project admin, a hub admin) | Stop or delete the agent with the normal agent delete. This is the only remediation; an orphaned agent cannot be given a new delegator. |
+| Hub admin | Find orphaned and revoked agents with `GET /api/v1/admin/orphaned-agents`, then delete them. |
+| Admin of a forced user delete whose agent cannot be stopped | Retry the deletion, or delete the agent with force (`DELETE /api/v1/agents/{id}?force=true`) when its Runtime Broker is gone; it is then reported as `removed`. |
 
 ## OAuth Authentication
 
@@ -134,6 +166,8 @@ export SCION_SERVER_OAUTH_WEB_GOOGLE_CLIENTSECRET="your-client-secret"
 export SCION_SERVER_OAUTH_WEB_GITHUB_CLIENTID="your-client-id"
 export SCION_SERVER_OAUTH_WEB_GITHUB_CLIENTSECRET="your-client-secret"
 ```
+
+On the web server, only `/assets/*`, `/shoelace/*`, `/brand/*` (in-memory decoded `data:` branding assets served with a sandboxed `Content-Security-Policy` and `X-Content-Type-Options: nosniff`), `/manifest.webmanifest` (rendered dynamically from the Hub's active [`server.hub.branding`](/scion/hosted/single-node/branding/) settings, emitting the stock manifest when unconfigured), and the exact static root-level files shipped in `web/public/` (`/apple-touch-icon.png`, `/favicon.ico`, `/favicon.svg`, `/icon-192.png`, `/icon-512.png`, `/icon-maskable-512.png`, and `/scion-notification-icon.png`) skip the web session check so the sign-in page and favicons can render. (The separate maintenance-mode middleware also allows `/brand/*`, app icons, and `/manifest.webmanifest` through so maintenance pages keep custom branding.) Every other root-level path (with or without a file extension, including `/robots.txt` and any path containing a backslash) requires a session, redirecting browsers to the sign-in page and returning `401` to other clients.
 
 ### CLI OAuth Setup
 
@@ -193,7 +227,12 @@ If your identity provider returns an `invalid redirect_uri` error during login, 
 Google, GitHub and external OIDC sign-in accept only an email address that the provider marks as verified. The Hub never falls back to an unverified address.
 
 - **Google and OIDC**: the provider's verified-email claim must be true.
+- **OIDC providers whose userinfo omits `email_verified`** (Microsoft Entra ID never sends it from userinfo, and its userinfo cannot be customised): the Hub checks the ID token from the same sign-in instead. It verifies the token's signature against the provider's `jwks_uri`, its issuer (the discovered issuer, which must equal `issuer_url`), its audience (your `client_id`), its expiry and its subject (the same `sub` as userinfo). The address is accepted only if the ID token carries the **same** email with `email_verified: true` or Microsoft's `xms_edov: true` ("the email domain owner has been verified"). A userinfo `email_verified: false` is always refused, whatever the ID token says.
 - **GitHub**: the Hub always reads the account's full email list (the `user:email` scope) rather than trusting the public profile email. It uses the profile email if the list marks it verified, otherwise the primary verified email, otherwise any verified email.
+
+:::tip[Microsoft Entra ID]
+Register the Hub as a **Web** app (a confidential client with a client secret) with the redirect URI `<hub-base-url>/auth/callback/oidc`. Use the tenant-specific issuer `https://login.microsoftonline.com/<tenant-id>/v2.0`, not `common`, `organizations` or `consumers`. Under **Token configuration**, add the **ID** token optional claims `email` and `xms_edov`. The `email` claim comes from the user's `mail` attribute, so a user without one cannot sign in. Because `mail` is set by the tenant's administrators, they are trusted for every address in the tenant's verified domains: an address the Hub already knows from Google or GitHub sign-in maps to the same Hub user. Test a B2B guest account before inviting guests, and keep `server.auth.authorized_domains` set to your own domains.
+:::
 
 :::caution[Breaking change]
 Users whose only email address is unverified at their provider can no longer sign in. They must verify an address with the provider (for GitHub, under **Settings > Emails**) and sign in again.
@@ -201,30 +240,44 @@ Users whose only email address is unverified at their provider can no longer sig
 
 ## Domain Authorization
 
-You can restrict authentication to specific email domains using the `server.auth.authorized_domains` setting. This provides an additional layer of access control beyond OAuth authentication. See also [Who can sign in](#who-can-sign-in-user-access-mode).
+You can restrict authentication to specific email domains using the `server.auth.authorized_domains` setting. This provides an additional layer of access control beyond OAuth authentication. See also [Who can sign in](#who-can-sign-in-user-access-mode) and [`server.auth.authorized_domains`: environment first](/scion/reference/admin-settings/#serverauthauthorized_domains-environment-first).
 
 ### Configuration
 
-Set the environment variable with a comma-separated list of allowed domains:
-
-```bash
-# Allow only users from these domains
-export SCION_SEED_SERVER_AUTH_AUTHORIZEDDOMAINS="example.com,mycompany.org"
-```
-
-Or configure in `server.yaml`:
+Configure in `settings.yaml`:
 
 ```yaml
-auth:
-  authorizedDomains:
-    - example.com
-    - mycompany.org
+server:
+  auth:
+    authorized_domains:
+      - example.com
+      - mycompany.org
 ```
+
+Or set the seed or environment pin with a comma-separated list of allowed domains:
+
+```bash
+# Seed the initial list when no list is saved in the database
+export SCION_SEED_SERVER_AUTH_AUTHORIZEDDOMAINS="example.com,mycompany.org"
+
+# Or pin the list on this node (overrides any list saved in the database)
+export SCION_SERVER_AUTH_AUTHORIZEDDOMAINS="example.com,mycompany.org"
+```
+
+### Precedence and Live Updates
+
+`server.auth.authorized_domains` resolves in environment-first order so a deployment pin cannot be widened from the UI:
+
+1. **Environment pin (`SCION_SERVER_AUTH_AUTHORIZEDDOMAINS`)**: When set on the node, its list is always enforced on that node; a database save is stored for unpinned nodes, and on the pinned node the save report (`reload`) lists `server.auth.authorized_domains` in `skipped` (not `applied_keys`) with reason `"Saved; a deployment setting on this Hub pins this value."`
+2. **Database (`hub_settings`)**: Otherwise, a list saved through the Web UI (**Admin -> Server Config -> Access Control**), `PUT /api/v1/admin/server-config`, or `scion hub settings set` is loaded at startup and applied live across replicas without a restart. Clearing the saved list (an empty `authorized_domains` in the stored `access` row) uses the startup value (`settings.yaml` and `SCION_SERVER_AUTH_AUTHORIZEDDOMAINS`), so a save never allows more domains than the deployment does.
+3. **File and seed**: Otherwise, the list in `settings.yaml` (`server.auth.authorized_domains`) or `SCION_SEED_SERVER_AUTH_AUTHORIZEDDOMAINS` is used.
+
+A save of `authorized_domains` or `admin_emails` (or a reset of the `access` section via `DELETE /api/v1/admin/server-config/sections/access`) that would leave the saving administrator's own email rejected is refused with `422 validation_error` (`"This authorized_domains list would refuse sign-in for your account. Include your email domain, or add your email to admin_emails."`).
 
 ### Behavior
 
 - **Empty list (default)**: All email domains are allowed.
-- **Non-empty list**: Only emails from listed domains can authenticate.
+- **Non-empty list**: Only emails from listed domains (or addresses in `server.auth.admin_emails`) can authenticate.
 - **Case insensitive**: `Example.COM` matches `example.com`.
 - **Exact match**: Subdomains must be listed explicitly.
 
@@ -255,6 +308,7 @@ When active, the Hub exposes standard OIDC discovery and key endpoints:
 - **Token Signing**: Tokens are RS256-signed using keys generated and managed by the Hub's secrets backend.
 - **Key Rotation**: The Hub rotates signing keys every 24 hours automatically, maintaining a key overlap period to ensure seamless token verification during transitions.
 - **Audience Scope**: Tokens are minted targeting specific external audiences.
+- **Principal Kind Claim (`scion_token_kind`)**: Minted OIDC tokens include the `scion_token_kind` claim set to `"agent"` for agent identity tokens (`POST /api/v1/agent/identity-token`) and `"user"` for user-originated tokens, so relying parties and Workload Identity Federation attribute mappings can distinguish agent workloads from human principals.
 
 ### Agent Identity Token API
 For programmatic or custom integrations where `sciontool` is not available, agents can request OIDC identity tokens directly from the Hub's token endpoint.
@@ -350,8 +404,8 @@ server:
 - **Identity Types**:
   - `hub`: Identifies requests originating from federated partner Hubs. A partner Hub marks each credential it signs with `scion_token_kind`: `agent` for agent identity tokens, `user` for user access credentials. Agent identity tokens, and credentials without the claim from Hubs that predate it, are read as agents, as before. A user access credential is accepted only when the issuer has `accept_user_tokens: true` and the `federation.project_visitors` experiment is on; it must carry a verified email and no agent claims, and must pass `allowed_emails` and `allowed_domains`. Any other `scion_token_kind` value is refused. A refused credential gets the same `401` as any other credential that fails verification.
   - `service_account`: Authenticates automated workloads via GCP Service Accounts.
-  - `user`: Maps OIDC tokens to standard user identities, with domain restrictions using wildcards (e.g. `allowed_emails: ["*@example.com"]`). The `default_role` key is deprecated: it is accepted and has no effect on what a federated user can do (it is also separate from `server.auth.default_user_role`, which applies to users who sign in through OAuth, OIDC login or an auth proxy).
-- **Write limits for federated callers**: A federated caller keeps visitor rights on the resources it has been granted, but the Hub refuses its writes to profile and other non-agent resources: user-scope templates, skills and harness configs, imports, env vars and secrets, chat preferences, presence, and attachments outside a project. Federated callers also cannot redeem invites.
+  - `user`: Maps OIDC tokens to standard user identities, with email and domain restrictions (`allowed_emails` supports wildcards such as `*@example.com`; `allowed_domains` requires an exact, case-insensitive match on the verified email's domain, with no wildcards or subdomain matching, on both the OIDC federation token path and the Google external bearer token path). The `default_role` key is deprecated: it is accepted and has no effect on what a federated user can do (it is also separate from `server.auth.default_user_role`, which applies to users who sign in through OAuth, OIDC login or an auth proxy).
+- **Write limits for federated callers**: A federated caller keeps visitor rights on the resources it has been granted (and may read its own User-scope environment variables and secret metadata), but the Hub refuses its writes to profile and other non-agent resources (user-scope templates, skills and harness configs, imports, env vars and secrets, chat preferences, presence, and attachments outside a project) and refuses all Hub-scope (`scope=hub`) environment variable and secret operations. Federated callers also cannot redeem invites.
 
 ### External Bearer Tokens (Google credential pass-through)
 
@@ -362,7 +416,7 @@ This path activates once a `user`-type trusted issuer for `https://accounts.goog
 | Principal | Google OIDC ID token (JWT) | Google OAuth2 access token (opaque) |
 |---|---|---|
 | **User** | Accepted: `aud` in `expected_audience`, verified email, `allowed_domains` (if set), then the Hub sign-in policy | Accepted: `azp` in `expected_audience`, verified email, `allowed_domains` (if set), then the Hub sign-in policy |
-| **Service account** | Accepted: `aud` in `expected_audience`, verified email, GCP project (parsed from the email) in `allowed_gcp_projects` — unset admits none | **Always rejected** |
+| **Service account** | Accepted: `aud` in `expected_audience`, verified email, GCP project (parsed from the email) in `allowed_gcp_projects` — unset admits none — and, if `allowed_emails` is set, the email matches it | **Always rejected** |
 
 ```yaml
 server:
@@ -388,9 +442,25 @@ server:
         # (parsed from the service account's email) is listed (exact,
         # case-insensitive). Omitting this admits NO service accounts.
         allowed_gcp_projects: ["my-a2a-project"]
+        # Recommended: also require a SERVICE-ACCOUNT principal's email to
+        # match one of these. Without it, every service account in a listed
+        # project is admitted. List exact addresses: a
+        # "*@<project>.iam.gserviceaccount.com" pattern admits the whole
+        # project again. This list is shared with the issuer's other uses
+        # (see below), so keep any user patterns in it.
+        allowed_emails:
+          - "a2a-bridge@my-a2a-project.iam.gserviceaccount.com"
 ```
 
-A verified **user** identity is still resolved through the same sign-in policy as interactive login (`admin_emails`, `authorized_domains`, `user_access_mode`) after the `allowed_domains` check passes — a listed domain narrows *which* users reach that policy, it does not replace it. A verified **service account** identity skips the sign-in policy entirely: membership in `allowed_gcp_projects` **is** the authorization decision for first-time admission. A service account is never subject to `allowed_domains`, and a user is never subject to `allowed_gcp_projects`. Bypassing the sign-in policy does not extend to suspension: a service account that was already provisioned and is later suspended is refused on its next request exactly like a suspended user.
+A verified **user** identity is still resolved through the same sign-in policy as interactive login (`admin_emails`, `authorized_domains`, `user_access_mode`) after the `allowed_domains` check passes — a listed domain narrows *which* users reach that policy, it does not replace it. A verified **service account** identity skips the sign-in policy entirely: membership in `allowed_gcp_projects` (and, when `allowed_emails` is set, a matching email) **is** the authorization decision for first-time admission. Both checks run on every request, so a service account removed from `allowed_emails` is refused on its next request even if it was already provisioned and its token is cached; its Hub user is kept, so suspend or delete it if it should not come back. Bypassing the sign-in policy does not extend to suspension: a service account that was already provisioned and is later suspended is refused on its next request exactly like a suspended user. A service account is never subject to `allowed_domains`, and a user is never subject to `allowed_gcp_projects`. On this path `allowed_emails` applies only to service accounts; users are narrowed by `allowed_domains` and the sign-in policy.
+
+`allowed_emails` matches exactly (case-insensitively), or, for an entry that starts with `*`, as a suffix of the email: `*@example.com` matches any address at `example.com`, and a bare `*` matches every email, which is the same as leaving the list empty.
+
+The issuer has only one `allowed_emails` list. Besides service accounts on this path, it also restricts users from this issuer on the OIDC federation token path, and visitor grants when `allow_visitor_grants` is on. If you rely on those, keep their user patterns (for example `*@example.com`) in the list next to the service-account addresses.
+
+:::caution[Upgrade note]
+Earlier versions ignored `allowed_emails` for service accounts on this path. If your Google issuer sets both `allowed_gcp_projects` and `allowed_emails`, and the list holds only user patterns, every service account is now refused with `401`. The server logs `service account email not allowed`. Add the service-account addresses you want to admit.
+:::
 
 The A2A bridge forwards Google credentials under the `hubBearer` auth scheme (`auth.scheme: hubBearer` in `scion-a2a-bridge.yaml`): it admits a caller by presenting the same token to the Hub's `GET /api/v1/auth/me`, then forwards that token verbatim on every downstream call. The Hub re-verifies the token on each request: a suspended user is refused on the next call. A revoked Google credential stops being accepted once the Hub's verification cache entry expires (at most 5 minutes, and never beyond the credential's own expiry).
 
@@ -400,11 +470,13 @@ The A2A bridge forwards Google credentials under the `hubBearer` auth scheme (`a
 |---|---|---|
 | No Google trust configured, or the token isn't a shape this path recognizes | Falls through unchanged to whichever other authentication check applies to that credential | — |
 | Per-client-IP rate limit exceeded (checked only on a credential-cache miss) | 429, with `Retry-After` | `rate_limited` |
-| Verification failed, unverified email, a service account presented as an access token, or its project/domain isn't listed | 401 | `unauthorized` (message `invalid external bearer token`; the specific reason is logged, never returned) |
-| Google's token-verification endpoints are unreachable | 503 | `upstream_unavailable` |
+| Verification failed, unverified email, a service account presented as an access token, or its project/domain/email isn't listed | 401 | `unauthorized` (message `invalid external bearer token`; the specific reason is logged, never returned) |
+| Google's token-verification endpoints are unreachable or return an undecodable response | 503 | `upstream_unavailable` (message `external identity provider unavailable`; the upstream error is logged once, never returned) |
 | An internal fault while resolving the verified identity to a Hub user (store error) | 503 | `store_error` |
 | The resolved user is suspended | 403 | `user_suspended` |
 | The Hub sign-in policy denies the user, or the identity fails auto-link checks | 403 | `forbidden` |
+
+Upstream response text and decoder errors from Google's `tokeninfo`, `userinfo`, and JWKS endpoints (as well as OAuth token, userinfo, and device-flow endpoints and the Teams token endpoint) are sanitized before reaching error values or server log lines: control, format, and line-separator runes and invalid UTF-8 are replaced with `U+FFFD`, and the rendered text is capped at 512 bytes on a UTF-8 rune boundary (`…` when cut).
 
 :::note[Every unrecognized opaque token is sent to Google]
 Once a Google issuer is trusted, the Hub does not sniff a bearer token's prefix (e.g. `ya29.`) to decide whether it might be a Google access token — that prefix isn't part of Google's contract. Any bearer credential that reaches this path without being a JWT is treated as a candidate Google access token and introspected against Google's `tokeninfo` endpoint. A non-JWT credential intended for some other purpose will still just fail verification (401), but it does cost a Google round trip.
@@ -414,7 +486,7 @@ Once a Google issuer is trusted, the Hub does not sniff a bearer token's prefix 
 A domain-scoped GCP project ID such as `example.com:proj` produces service-account emails whose domain is `proj.example.com.iam.gserviceaccount.com`, which parses to `proj.example.com`. List that parsed form — `proj.example.com`, not `example.com:proj` — in `allowed_gcp_projects`.
 :::
 
-`allowed_domains` and `allowed_gcp_projects` are matched case-insensitively against the verified email; the configured lists themselves are kept exactly as written (not lower-cased or otherwise rewritten when the config loads).
+`allowed_domains`, `allowed_gcp_projects` and `allowed_emails` are matched case-insensitively against the verified email; the configured lists themselves are kept exactly as written (not lower-cased or otherwise rewritten when the config loads).
 
 ---
 
@@ -422,7 +494,7 @@ A domain-scoped GCP project ID such as `example.com:proj` produces service-accou
 
 To minimize friction during local setup, Scion includes a "Dev Auth" mode. When enabled, the Hub auto-generates a token and creates a "Development User" identity.
 
-Dev auth is for a single-user workstation Hub. Pre-registering other users (`POST /api/v1/users`, `scion hub users provision`) is not available while the Hub runs with dev auth, for any caller, and returns `403` with `details.reason: dev_auth_not_supported`.
+Dev auth is for a single-user workstation Hub. A hosted server (`--hosted`, or `server.mode: hosted`) refuses to start with dev auth enabled, from any source, whatever host it listens on; configure OAuth or proxy authentication instead. The only exception is a designated test hub: a hosted server started with `--test-mode` whose test mode startup requirements are all met (a pinned hub id that matches the `--test-mode` binding, `server.hub.class: test` and the test infrastructure marker for that hub id in the Hub database) may run with dev auth. If any requirement is unmet, it refuses to start. Pre-registering other users (`POST /api/v1/users`, `scion hub users provision`) is not available while the Hub runs with dev auth, for any caller, and returns `403` with `details.reason: dev_auth_not_supported`.
 
 ### Enabling Dev Auth
 Start the server with the `--dev-auth` flag or set it in your `settings.yaml`:
@@ -468,14 +540,14 @@ A shared secret is established during the `scion runtime-broker register` flow a
 
 ### Provider Authorization
 
-The Hub enforces a "Provider" model for authorization. Even if a broker is authenticated, it will only receive agent dispatch requests for **Projects** that it has been explicitly registered to provide for. This prevents a compromised broker from accessing projects it shouldn't have access to.
+The Hub enforces a "Provider" model for authorization. Even if a Runtime Broker is authenticated, it will only receive agent dispatch requests for **Projects** that it has been explicitly registered to provide for. This prevents a compromised Runtime Broker from accessing projects it shouldn't have access to.
 
 ### Secret Management
 
-Brokers never store agent secrets (like API keys) on disk.
-1. The Hub resolves secrets from all applicable scopes (user, project, broker) via the configured secrets backend (e.g., GCP Secret Manager).
-2. The Hub includes the resolved secrets in the `CreateAgent` command sent to the Broker over the TLS-secured control channel.
-3. The Broker projects secrets into the agent container based on their type (environment variable, JSON file, or filesystem path).
+Runtime Brokers never store agent secrets (like API keys) on disk.
+1. The Hub resolves secrets from all applicable scopes (user, project, Runtime Broker) via the configured secrets backend (e.g., GCP Secret Manager).
+2. The Hub includes the resolved secrets in the `CreateAgent` command sent to the Runtime Broker over the TLS-secured control channel.
+3. The Runtime Broker projects secrets into the agent container based on their type (environment variable, JSON file, or filesystem path).
 4. When the agent is deleted, the secrets are purged from the host.
 
 For details on configuring and managing secrets, see [Secret Management](/scion/hosted/user/secrets/).
@@ -493,12 +565,12 @@ When creating an agent, you can configure its **GCP Identity Mode**:
   - The agent's `sciontool` sidecar intercepts requests to the metadata server.
   - Token requests are proxied to the Scion Hub, which checks both the calling agent's live `gcp_service_account.use` authority and the recorded assigner's live `gcp_service_account.assign` authority on that Service Account (within the recorded permission ceiling; see [Token-Request Authority](/scion/hosted/ha/permissions/#token-request-authority)) before using its own permissions to generate a short-lived access or identity token (via `iam.serviceAccounts.getAccessToken` or `generateIdToken`).
   - The token is then returned to the agent, allowing it to use standard GCP SDKs (Application Default Credentials) as that specific Service Account.
-- **Passthrough**: Requests are allowed to reach the actual host metadata server. Use with caution as this allows the agent to assume the identity of the underlying node. Security is tightened by restricting GCP identity passthrough to broker owners and admin-role users on embedded (co-located) brokers.
+- **Passthrough**: Requests are allowed to reach the actual host metadata server. Use with caution as this allows the agent to assume the identity of the underlying node. Security is tightened by restricting GCP identity passthrough to Runtime Broker owners and admin-role users on embedded (co-located) Runtime Brokers.
 
 :::caution[Passthrough does not work in Cloud Run Sandboxes]
 GCP identity passthrough mode does not work inside Cloud Run Sandbox (gVisor) runtimes because the real GCE metadata server is unreachable.
 
-While the Hub automatically translates passthrough to assign mode at agent creation and PATCH time (using the broker's host service account), explicitly configuring assign mode is recommended for clarity and consistency.
+While the Hub automatically translates passthrough to assign mode at agent creation and PATCH time (using the Runtime Broker's host service account), explicitly configuring assign mode is recommended for clarity and consistency.
 :::
 
 #### Host networking on Docker and Podman
@@ -526,27 +598,90 @@ Administrators can manage available Service Accounts through the **Service Accou
 
 ### Security & Auditing
 
-- **Iptables Interception**: Scion uses `iptables` (when `NET_ADMIN` capability is available) to redirect traffic from `169.254.169.254:80` to the local sidecar.
+- **Runtime-Managed Metadata Interception (`SCION_METADATA_INTERCEPTION`)**: On Docker and rootful Podman in `block` or `assign` mode (outside `host` networking), agent images advertise `scion.sciontool.capabilities=netns-setup` (the Runtime Broker logs a diagnostic warning if the label is absent, allowing unlabeled images that include `sciontool netns-setup` to run). The Runtime Broker sets `SCION_METADATA_INTERCEPTION=required` and `SCION_METADATA_INTERCEPTION_SOURCE=runtime` on the agent container and grants no `CAP_NET_ADMIN` capability to the agent container itself. Instead, it launches a short-lived setup container (`scion-netns-setup-<id12>`, running `sciontool netns-setup`) sharing the agent's network namespace with reduced capabilities (`--cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --security-opt no-new-privileges`) and cleans it up on exit, error, timeout, or agent deletion. The setup container applies the optional egress firewall (`SCION_INIT_FIREWALL`, resolved across `ResolvedAuth`, agent `Env`—including bare names, where an unset bare name clears an earlier value—and environment-type secrets, and executing `init-firewall.sh` from a root-owned system directory with a 2-minute timeout) and installs the metadata interception rules: when the container network namespace has IPv6 enabled on any non-loopback interface, `ip6tables` installs TCP/80 `REJECT` rules for `fd20:ce::254` (GCE) and `fd00:ec2::254` (AWS) in all intercepted modes (`block` and `assign`), failing closed if the rules cannot be installed; it then installs the IPv4 filter `REJECT` rule (in `block` mode), inserts a narrowly scoped loopback filter `OUTPUT` `ACCEPT` rule (`127.0.0.1:<port>`) so the opt-in egress firewall works alongside `block`/`assign` metadata interception, and installs the IPv4 `REDIRECT` rule (`169.254.169.254:80` to the local metadata server) last so a passing redirect probe guarantees every rule is in place. If the image lacks `sciontool netns-setup`, the Runtime Broker removes the agent container and reports the typed `image_lacks_netns_setup` launch failure. On Docker and Podman, all agent containers also drop `CAP_NET_RAW` (`--cap-drop NET_RAW`) in every metadata and network mode: raw sockets and `cap_net_raw+ep` binaries fail with `EPERM`, while unprivileged ICMP `ping` continues to work where `net.ipv4.ping_group_range` allows. Requesting `SCION_INIT_FIREWALL` on Docker or Podman without runtime-managed metadata interception (`block` or `assign` on Docker or rootful Podman, outside `host` networking—including rootless Podman and `host` networking) is refused before container creation with launch code `firewall_requires_metadata_interception`. Because `SCION_*` is a reserved control-plane prefix, the Hub refuses `SCION_INIT_FIREWALL` via `hub env`, environment-type secrets, and member-written hosted config; operators configure it in Runtime Broker or profile settings. Before writing or staging any credential, `sciontool init` checks that the container does not use `host` networking and either `SCION_METADATA_INTERCEPTION_SOURCE=runtime` is present or, for rolling-upgrade compatibility with older Runtime Brokers that do not set the source marker, `sciontool init` is running as root with usable `CAP_NET_ADMIN`; otherwise it refuses start before credentials are written (`metadata_interception_marker_missing` when the source marker is missing or unrecognized and the legacy fallback cannot run, or `metadata_protection_unavailable` when required metadata protection cannot be set up). On the runtime-managed path, after starting the metadata listener, `sciontool init` verifies that traffic to `169.254.169.254` reaches the emulator via a per-boot random probe path returning a per-boot secret response token (`200 OK`, 210-second deadline exceeding the 3-minute setup timeout) and always runs a negative TCP connect probe against `fd20:ce::254:80` and `fd00:ec2::254:80` (failing closed if either connects) before running workspace git clone, pre-start hooks, sidecar services, or the harness; if verification fails (`metadata_protection_unavailable`), `sciontool init` removes staged transport and hub tokens and exits without starting the harness. On the legacy compatibility fallback path, `sciontool init` runs the optional firewall, installs the IPv4/IPv6 rules in-container, verifies both the token-authenticated redirect probe (10-second deadline) and the IPv6 negative probe, and strips `CAP_NET_ADMIN` from all capability sets across every OS thread before any untrusted code runs, cleaning up staged tokens and failing closed if any step fails. Because the agent container has no `CAP_NET_ADMIN` on the runtime-managed path, `sciontool metadata status` reports the `iptables` rules as installed by the runtime and verified by probe. In `passthrough` mode without `SCION_INIT_FIREWALL`, no setup container runs. For optional host-level `nftables`/`DOCKER-USER` and Kubernetes `NetworkPolicy` defense in depth, see [Metadata Host Hardening](/scion/hosted/single-node/metadata-host-hardening/) and [Security — Credentials Propagation](/scion/reference/security/#45-credentials-propagation).
 - **Authorization Checks**: Administrative actions for GCP Service Account management require `project-owner` (`ActionManage`) permissions to enforce strict authorization boundaries. Every agent token request (`POST /api/v1/agent/gcp-token` and `POST /api/v1/agent/gcp-identity-token`, as well as `gs://` link fetches in chat) also verifies both the agent's live `gcp_service_account.use` authority and the recorded assigner's live `gcp_service_account.assign` authority on the assigned Service Account (see [Token-Request Authority](/scion/hosted/ha/permissions/#token-request-authority)).
 - **Rate Limiting**: Token requests are rate-limited per-agent to prevent abuse.
-- **Audit Logging**: All token issuance events are logged at the Hub level with the requesting `agent_id` and `user_id`.
+- **Audit Logging**: The Hub logs a token request that fails at token generation at WARN level, and writes the token audit event for a successful mint only at DEBUG level (`hub.audit` subsystem), so at the default log level that event is not written. These records carry the `agent_id`, `project_id` and service account. In `enforce` mode the `actAs` check still writes an INFO record on each request, which names the service account and the recorded source but not the agent. Mints that do not pass through the Hub, such as Workload Identity on the Kubernetes runtime in `assign` mode, appear only in Google Cloud's audit logs. See [Token-request logging](/scion/hosted/ha/permissions/#token-request-logging).
 
 ## GitHub App Integration
 
 Scion supports native GitHub App integration for secure, automated agent authentication with GitHub repositories. This provides a robust alternative to static personal access tokens.
+
+To register the App, configure it on the Hub, install it and associate projects step by step, see [GitHub App Setup](/scion/hosted/single-node/github-app/).
 
 ### Features
 - **Native Auth**: Uses JWT-based authentication and automated installation token minting.
 - **Automated Token Refresh**: A background refresh loop ensures long-running agents always have valid git credentials.
 - **Git Credential Helper**: The `sciontool` injects a credential helper into the agent environment, providing fresh tokens to `git` on-demand.
 - **Commit Attribution**: Supports per-project git identity configuration to ensure commits are authored correctly.
-- **Admin Management**: Global monitoring of installations, rate limits, and status via the "GitHub App" tab in the Admin Server Config UI.
+- **Admin Management**: Global monitoring of installations, rate limits, and status via the "GitHub" tab in the Admin → Integrations UI.
 
 ### Project Association
-Projects can be linked to specific GitHub App installations. The system automatically associates GitHub App installations at project creation time, streamlining the authentication flow for private repositories. Project settings provide visual indicators and permission badges for real-time feedback on integration health.
+Projects can be linked to a GitHub App installation only when the association is authorized. The Hub runs the same authorization check when an association is recorded automatically (on project creation, installation webhooks, and `POST /api/v1/github-app/installations/discover`) and on every token mint (agent create, start, restart, token refresh, status checks, Hub-side clones/pulls, skill/resource imports, trigger enrichment, and `github.comment`):
+
+- **Host**: The project's `gitRemote` must parse as `owner/repo` on the configured GitHub host (`github.com`, or the host derived from `github_app.api_base_url`).
+- **Coverage**: The installation must exist in the Hub store, have status `active`, and have `account_login` matching the remote owner (case-insensitive).
+- **Proof** (one of):
+  - **Admin binding**: A Hub user holding project update access and `hub.github_app.update` on the `hub` resource explicitly binds the installation via `PUT /api/v1/projects/{id}/github-installation` (`{"installation_id": <int>}`), recording the server-owned `scion.dev/github-installation-binding` annotation (`installation_id`, normalized `remote`, `bound_by`, and `bound_at`). Admin bindings allow write-capable token permissions.
+  - **Creator GitHub identity**: The project creator's user-scope `GITHUB_TOKEN` secret proves at least `pull` access to `owner/repo` via `GET /repos/{owner}/{repo}` on GitHub (`push` access allows write permissions; `pull`-only proof caps minted tokens to read-only). The App's own installation token is never used as proof.
+- **Fail-closed**: Any inconclusive check (store or secret lookup error, GitHub API error, timeout, or rate limit) refuses with `association_check_failed` and mints no token; definitive failures refuse with `association_unauthorized`. Repeated identical token-mint refusals for the same project, installation, and reason are logged once per state change (logging again if the installation or refusal reason changes, or after a successful authorization).
+
+#### Automation-created projects
+Because auto-association at project creation, on webhooks, and via `POST /api/v1/github-app/installations/discover` enforces the same proof rules, a project with no creator or whose creator has no user-scope `GITHUB_TOKEN` secret with repository access (for example, a project created by a service account or automation) is never auto-associated. Bind these projects explicitly with `PUT /api/v1/projects/{id}/github-installation` from a caller holding project update access and `hub.github_app.update` on the `hub` resource.
+
+#### Re-validation at token mint
+Every token mint re-validates the association live (creator GitHub repository-access checks are cached for 10 minutes on grants and 1 minute on denials, and invalidated whenever the association changes). For an admin binding, minting verifies that the annotation's `installation_id` matches the project's installation, its `remote` still matches the project's normalized `gitRemote`, and the `bound_by` user still exists, has `active` status, and is still granted `hub.github_app.update` on the `hub` resource by the Hub's authorization service (role bindings, not only `User.Role`).
+
+If the binder is deactivated, deleted, or loses `hub.github_app.update`—or if the project's `gitRemote` changes—the admin binding stops validating. Unless the project creator's own user-scope `GITHUB_TOKEN` independently proves repository access, subsequent token mints are refused (`association_unauthorized`), the project's `githubAppStatus` is set to `error` (`association_unauthorized`), and another authorized administrator must re-bind the installation via `PUT /api/v1/projects/{id}/github-installation`.
+
+#### Cross-project token source and auditing existing associations
+On agent create, start, restart, and token refresh, the Hub mints GitHub App installation tokens from the agent's own project, or, when the agent's project has no installation configured, from the project named by the `scion.dev/github-token-source-project` label only when the agent's authoritative source user is active and holds `agent.create` in that source project (and that source project's installation association is authorized).
+
+Associations recorded before association authorization enforcement existed are not migrated; at their next token mint they are re-validated against the rules above and stop yielding tokens if neither an active admin binding nor creator `GITHUB_TOKEN` proof holds. Administrators holding `hub.github_app.read` can audit every associated project across the Hub at `GET /api/v1/github-app/installations/association-report` (cached for 10 minutes; optional `?refresh=true` forces a full rebuild, rate-limited to once per minute with `429` and `Retry-After`). Each entry reports `authorized`, `basis` (`admin_binding`, `creator_push`, or `creator_pull`), `write_allowed`, `error_code`, and `reason`. Administrators can also refresh installations and repositories from GitHub via `POST /api/v1/github-app/installations/discover` (if repository listing fails for an installation, its last known repository list is preserved and the request returns `502` with per-installation error details). To remediate an unauthorized project, bind it via `PUT /api/v1/projects/{id}/github-installation` or have the project creator store a user-scope `GITHUB_TOKEN` secret with access to the repository. Project settings provide visual indicators and permission badges for real-time feedback on integration health.
+
+### Default Token Permissions
+When a project has no stored per-project GitHub token permissions (`PUT /api/v1/projects/{id}/github-permissions`), token minting starts from the default permission set (`contents: write`, `pull_requests: write`, `issues: write`, `metadata: read`) and intersects it with the permissions actually granted to the GitHub App (fetched via `GET /app`, then further capped to read-only for `pull`-only association proofs). Read-only Apps (for example `contents: read`, `metadata: read`) and git-only Apps without `issues` permission can therefore mint scoped installation tokens without requesting ungranted permissions. When the App does not cover the full default set, both token minting and permission sync (`POST /api/v1/github-app/sync-permissions` and periodic health checks) mark the project's GitHub App status as `degraded` (`permission_denied`) until either the App is granted the missing defaults or the project stores an explicit permission set matching the App. If the App's permissions cannot be verified or have no overlap with the defaults, token minting fails closed and marks the project status visibly. Projects with explicit stored permissions continue to request their stored permission set unchanged.
 
 ### Webhook Secret
-GitHub App webhook deliveries must be signed. Set the webhook secret in the "GitHub App" tab of the Admin Server Config UI; the Hub stores it as a hub-scoped secret. Use the same value as the webhook secret in your GitHub App's settings. If no webhook secret is configured, the Hub rejects every webhook event with `503 Service Unavailable` instead of processing it unsigned.
+GitHub App webhook deliveries must be signed. Set the webhook secret in the "GitHub" tab of the Admin → Integrations UI; the Hub stores it as a hub-scoped secret. Use the same value as the webhook secret in your GitHub App's settings. If no webhook secret is configured, the Hub rejects every webhook event with `503 Service Unavailable` instead of processing it unsigned.
+
+Incoming requests to `/api/v1/webhooks/github` are accepted whenever a valid webhook secret is configured. The `webhooks_enabled` setting does not gate webhook reception; it tells the Hub that webhooks are active on GitHub, which switches the background installation health-check interval from 6 hours to 24 hours and contributes to GitHub triggers readiness.
+
+### Private Key Precedence
+The Hub resolves the GitHub App private key in the following order (highest precedence first):
+
+1. **In-memory configuration** (`server.github_app.private_key`, set via config file or environment variable).
+2. **Private key file** (`server.github_app.private_key_path`, set via operational settings, config file, or environment variable).
+3. **Stored hub secret** (`GITHUB_APP_PRIVATE_KEY`, uploaded via the Admin UI).
+
+Uploading a key in the Admin UI stores it as the `GITHUB_APP_PRIVATE_KEY` hub secret and activates it immediately in memory for the running process. After a Hub restart, however, a configured private key or `private_key_path` takes precedence over the stored secret. When this happens, the Hub logs a warning and displays an override notice (along with the active key source) in the Admin UI. Remove the configured private key or `private_key_path` to rely on the UI-uploaded secret.
+
+### Permissions and Events for GitHub Triggers
+
+When GitHub triggers are used (behind the [`hub.github_triggers`](/scion/reference/experiments/#server-experiments-with-notes) experiment), configure your GitHub App with the following baseline settings in addition to standard Git authentication:
+
+- **Webhooks**: Active webhook pointed at `https://<hub-public-url>/api/v1/webhooks/github` with a configured webhook secret and `webhooks_enabled: true` on the Hub.
+- **Repository permissions**:
+  - **Contents**: Read and write
+  - **Pull requests**: Read and write
+  - **Issues**: Read and write (required when triggers are used; `Issues` read access is required for GitHub to deliver `issue_comment` deliveries on both issues and pull request conversations, and write access is required for comment replies)
+  - **Metadata**: Read-only
+- **Subscribed events**:
+  - `installation` and `installation_repositories`
+  - `pull_request`, `issues`, `issue_comment`, `pull_request_review`, and `pull_request_review_comment` (plus `push` if push triggers are used)
+- **App mention identity (`github_app` settings)**: The Hub caches the App's `slug`, `bot_login`, subscribed `events`, and `permissions` from `GET /app` (refreshed on startup, during periodic health checks, via `POST /api/v1/github-app/sync-permissions`, and on `installation.new_permissions_accepted`). Administrators can optionally set `app_slug` (fallback override when `GET /app` is unavailable) and `command_mention_aliases` (additional `@<alias>` handles accepted alongside `@<app-slug>`) in the `github_app` operational settings section.
+- **Primary-project repository routing**: When multiple projects on the same Hub are bound to the same installation and git remote (`owner/repo`), Hub administrators can inspect multi-project repositories and pin a primary project for trigger fan-out (with `hub.github_triggers` enabled) via `GET /api/v1/github-app/repo-routing` (with optional `?installation=<id>`), `PUT /api/v1/github-app/repo-routing/{owner}/{repo}` (`{"installation_id": <id>, "primary_project_id": "<project-id>"}`), and `DELETE /api/v1/github-app/repo-routing/{owner}/{repo}?installation=<id>`. Primary-project fan-out routing takes effect once GitHub trigger ingress lands. If a configured primary project is no longer an active candidate, routing reports `stale_primary` and falls back to all candidate projects rather than dropping events; deleting a project automatically clears its primary-routing entries.
+
+### Upgrading an Existing App for Triggers
+
+To upgrade an existing GitHub App that was originally configured for Git authentication alone:
+
+1. **Enable webhooks** on the GitHub App (`https://<hub-public-url>/api/v1/webhooks/github`) and ensure `webhooks_enabled: true` and the matching webhook secret are configured on the Hub.
+2. **Edit Permissions & events** in your GitHub App settings on GitHub:
+   - Raise **Issues** repository permission to **Read and write** (keeping **Contents: Read and write**, **Pull requests: Read and write**, and **Metadata: Read-only**).
+   - Subscribe to **Pull requests**, **Issues**, **Issue comments**, **Pull request reviews**, and **Pull request review comments** (and **Push** if needed), keeping **Installation** and **Installation repositories** enabled, then save changes.
+3. **Have installation owners accept the new permissions**: Adding events covered by already-granted permissions takes effect immediately, whereas adding or raising a repository permission prompts each installation's organization or account owner on GitHub to accept the updated permissions. Until an installation's owner accepts, installation token mints requesting `issues: write` fail and GitHub withholds the newly added events for that installation. Once accepted, GitHub sends the `installation` webhook with `action: "new_permissions_accepted"`; while `hub.github_triggers` is enabled, this refreshes the Hub's cached App metadata and resets affected projects' GitHub App status from `degraded` (`permission_denied`) back to `unchecked`.
+4. **Verify readiness**: With `hub.github_triggers` enabled, run `POST /api/v1/github-app/sync-permissions` (if webhooks have not already refreshed it) and inspect `GET /api/v1/github-app` to confirm `triggers.ready` is `true` and `triggers.missing_events` and `triggers.missing_permissions` are empty (the `scion trigger github status` CLI command is forthcoming).
 
 
 ## Session Revocation
@@ -556,7 +691,12 @@ Administrators can force any user to re-authenticate by revoking all of their ac
 - **Web Dashboard**: On the Admin Users page, open the actions menu for a user and select **Revoke Sessions**.
 - **API**: `POST /api/v1/users/:id/revoke-sessions` (requires admin privileges).
 
-Revocation takes effect immediately — the user is redirected to the login page on their next request. Agent tokens and User Access Tokens (UATs) are unaffected; revoke those through their own mechanisms ([UATs](/scion/hosted/user/personal-access-tokens/), agent credential reset via [`scion reset-auth`](/scion/reference/cli/#scion-reset-auth)).
+Revocation increments the user's `session_generation` counter and takes effect immediately across every user-authenticated surface:
+- **Cookie-based web sessions**: invalidated on the next HTTP request, redirecting the browser to the login page.
+- **Hub-issued user JWTs (`access`, `refresh`, and `cli` tokens)**: carry the `sg` claim and are checked against the user's stored `session_generation` on token validation and refresh. Any token whose `sg` is absent or does not equal the user's current `session_generation` is rejected with `401` (`session_revoked` when `sg` is behind or absent, or `session_generation_ahead` if `sg` is ahead).
+- **Conduit sessions and user streams**: when a Conduit session or stream is authenticated with a Hub user token, the Hub captures the token's `session_generation` and compares it on the session handshake and on the periodic stream re-check, closing the session or stream (`session revoked`, `4401` on attach streams) as soon as the user's `session_generation` changes.
+
+User Access Tokens (`scion_pat_`), agent tokens, dev tokens, and trusted-proxy sessions are unaffected; revoke those through their own mechanisms ([UATs](/scion/hosted/user/personal-access-tokens/), agent credential reset via [`scion reset-auth`](/scion/reference/cli/#scion-reset-auth)).
 
 ## CLI Authentication
 
@@ -572,6 +712,7 @@ Agents are automatically authenticated. When the Hub dispatches an agent to a Ru
 - The agent uses this token for all calls back to the Hub (e.g., updating status, streaming logs).
 - Tokens are scoped to the specific agent and its project.
 - Tokens have a default expiration (typically 24 hours), but Scion implements an automated token refresh mechanism to ensure long-running agents maintain valid authorization throughout extended tasks.
+- A Hub-dispatched create, start, or restart requires this Hub-issued token: if the Hub issues none, the Runtime Broker removes any previous `~/.scion/scion-token` file and fails the start with `500 runtime_error` (`the hub issued no agent token for this start; check the hub's agent token service`), starting no container (and leaving the agent stopped on a restart). The Runtime Broker never substitutes its own `SCION_AUTH_TOKEN` or `SCION_DEV_TOKEN`, and any `SCION_AUTH_TOKEN` configured in an agent's or harness-config's environment settings is stripped and ignored with a start warning.
 - When `server.keyring_file` is configured (or `server.jwt.emit_version` is `"keyring"`), the Hub signs agent and user JWTs with the active generation of the keyring's signing ring (writing that generation's key ID in the JWT protected `kid` header when `emit` is `"versioned"` or `server.jwt.emit_version` is `"keyring"`) and verifies tokens by `kid` against the keyring while still accepting unversioned tokens during rotation (`signing.legacy_read_ids` / `server.jwt.accept_legacy`; see [`server.keyring_file`](/scion/reference/server-config/#environment-variables)).
 
 ## User Access Tokens
@@ -580,5 +721,6 @@ For programmatic access (e.g., CI/CD pipelines), the Hub supports **user access 
 - Tokens can be generated via the Web Dashboard or CLI (`scion hub token create`).
 - Tokens are prefixed with `scion_pat_` (a legacy artifact of the older "personal access token" name).
 - Use the `Authorization: Bearer <token>` header in your requests.
+- User- and Hub-level environment variables and secrets (`scope=user` and `scope=hub`) require an interactive login (`scion hub auth login` or a web session) and refuse user access tokens with `403 Forbidden` (`details.reason: "CREDENTIAL_MANAGEMENT"`).
 
 See [User Access Tokens](/scion/hosted/user/personal-access-tokens/) for the full user-facing guide.

@@ -42,30 +42,56 @@ import { customElement, property, state } from 'lit/decorators.js';
 import { guard } from 'lit/directives/guard.js';
 import { repeat } from 'lit/directives/repeat.js';
 import { apiFetch, extractApiError } from '../../../client/api.js';
-import type { Agent, Message } from '../../../shared/types.js';
+import type {
+  Agent,
+  DecisionAnswerMode,
+  DecisionResponseSetView,
+  DecisionResponseView,
+  DecisionUpdatedEvent,
+  DecisionView,
+  Message,
+} from '../../../shared/types.js';
+import {
+  ANSWERABLE,
+  applyDecisionHistoryMaps,
+  carryDecisionFields,
+  fetchAskerAnswerability,
+  patchDecisions,
+  readOnlyAnswerability,
+  type AskerAnswerability,
+  type DecisionAnswerDeniedDetail,
+  type DecisionAnsweredDetail,
+  type DecisionHistoryMaps,
+} from '../../../client/decision-prompts.js';
 import type { ChatScheduleDetail, ChatSendDetail, ScionChatComposer } from './chat-composer.js';
+import { formatDeletedAgentLabel, isDeletedUnreachableReason } from './chat-message.js';
 import {
   conversationSupportsScheduledSend,
+  conversationSupportsScheduledWake,
   createScheduledMessage,
-  scheduledSendEnabled,
 } from '../../../client/chat-scheduled.js';
 import type { ScheduledRestoreDetail, ScionChatScheduledList } from './chat-scheduled-list.js';
 import './chat-scheduled-list.js';
+import { subscribeMessageActionUpdated } from './message-action-state.js';
 import { navigateTo, stateManager } from '../../../client/main.js';
 import { agentIndexOf, agentStore } from '../../../client/agent-store.js';
 import { openTerminal, agentGraphHref } from '../../../client/open-terminal.js';
 import { showToast } from '../../../utils/toast.js';
+import { copyRichToClipboard, copyToClipboard, copyWithToast } from '../../../utils/clipboard.js';
 import {
   ChatStarsController,
   conversationSupportsStars,
   fetchStarDetail,
   isStarrableMessageId,
-  starredMessagesEnabled,
   VisibleReconciler,
   type StarItem,
 } from '../../../client/chat-stars.js';
 import type { ChatMessageFilter } from '../../../client/chat-routes.js';
-import { isFeatureEnabled } from '../../../utils/feature-flags.js';
+import {
+  CHAT_RETENTION_FLAG,
+  decisionsEnabled,
+  isFeatureEnabled,
+} from '../../../utils/feature-flags.js';
 import {
   ARTIFACTS_FLAG,
   ARTIFACTS_METADATA_KEY,
@@ -80,6 +106,11 @@ import {
   WAKE_RETRY_DELAY_MS,
   errorMessageFromBody,
   isChatPostDeniedBody,
+  chatPostDeniedReason,
+  postStateFromHistory,
+  readOnlyNoticeText,
+  type ChatCapabilities,
+  type ChatPostDeniedReason,
   WakeOutcomeUnknownError,
   isAnswerAboutThisSend,
   isGatewayDrop,
@@ -91,10 +122,29 @@ import {
   type WakeOffer,
 } from './chat-wake.js';
 import './chat-message.js';
+import {
+  buildKnownMentionSlugs,
+  buildKnownUsersByEmail,
+  EMPTY_KNOWN_MENTION_SLUGS,
+  knownMentionSlugsKey,
+  knownUsersByEmailKey,
+  selectionCoversNode,
+  type MentionContextMenuDetail,
+  type MentionPointerDownDetail,
+  type ReplyPreviewInfo,
+} from './chat-message.js';
 import './chat-system-line.js';
 import './chat-composer.js';
+import { LongPressController } from './long-press.js';
+import { resolveReplyAllTargets, toMentionSlug, type Participant } from './prose-mentions.js';
 import './chat-interagent-marker.js';
-import { formatChatDate, renderDateDivider, chatDateDividerStyles } from './chat-date-divider.js';
+import {
+  formatChatDate,
+  renderDateDivider,
+  renderRetentionDivider,
+  chatDateDividerStyles,
+} from './chat-date-divider.js';
+import { hasMessagesAfter, unreadDividerAfter } from './chat-unread-divider.js';
 import { DisplayZoneController } from '../../../utils/display-zone-controller.js';
 import { effectiveTimeZone, formatInstantWithZone, toWallClockInput } from '../../../utils/time.js';
 import '../code-editor.js';
@@ -131,6 +181,7 @@ import { PinOnResizeController } from './pin-on-resize.js';
 import { focusElement } from '../focus-moved.js';
 import { findDefaultAgent } from './default-agent.js';
 import { replyToContent } from './message-text.js';
+import { copyableLinkHref } from './message-link.js';
 import { coalescedRefresh, type CoalescedRefresh } from '../../../client/coalesced-refresh.js';
 
 /** Result from server-side mention fan-out. */
@@ -154,6 +205,20 @@ const HISTORY_MAX_PAGE_SIZE = 200;
 /** How many around targets a deep starred-only refresh tries before the newest window. */
 const FILTER_AROUND_TRIES = 5;
 
+/** The code of the history around jump's 404 for a message that cannot be shown. */
+const MESSAGE_UNAVAILABLE_CODE = 'message_unavailable';
+
+/** The toast of a jump to a message that is no longer available. */
+export const MESSAGE_UNAVAILABLE_TOAST = 'That message is no longer available.';
+
+/**
+ * The toast of a choice card's "Jump to vN" whose replacement is not in
+ * this conversation: an `--update` may post the new version elsewhere (a
+ * DM version of a thread prompt), and the window fetch is scoped to this
+ * conversation.
+ */
+export const DECISION_REPLACEMENT_ELSEWHERE_TOAST = 'The new version is in another conversation.';
+
 /**
  * Detail of `chat-message-filter-change`: the thread asks the page to show
  * the conversation under `filter`. `messageId`, when set, is the message a
@@ -169,8 +234,11 @@ export interface StarOpenDetail {
   item: StarItem;
 }
 
+/** The answerability every card of a read-only thread shows. */
+const READ_ONLY_ANSWERABILITY = readOnlyAnswerability();
+
 /** One history response, as the thread reads it. */
-interface HistoryWindow {
+interface HistoryWindow extends DecisionHistoryMaps {
   items?: Message[];
   messages?: Message[];
   nextCursor?: string;
@@ -181,7 +249,15 @@ interface HistoryWindow {
     string,
     { messageId: string; replyToId?: string; editedAt?: string; deletedAt?: string }
   >;
-  replyPreviews?: Record<string, { messageId: string; senderName: string; content: string }>;
+  replyPreviews?: Record<string, ReplyPreviewInfo>;
+  /** On the oldest page only: where the retention policy cut the history. */
+  retention?: HistoryRetention;
+}
+
+/** A history page's retention marker (hub.chat_retention). */
+interface HistoryRetention {
+  /** RFC 3339 instant; messages before it are removed by the policy. */
+  purgedBefore?: string;
 }
 
 /** Where the full conversation opens when the starred-only center is left. */
@@ -190,8 +266,8 @@ interface FilterExitTarget {
   conversationKey: string;
   messageId: string;
   highlight: boolean;
-  /** Seed the composer with a reply to, or an edit of, the message. */
-  action?: 'reply' | 'edit';
+  /** Seed the composer with a reply to, reply-all to, or an edit of, the message. */
+  action?: 'reply' | 'reply-all' | 'edit';
   /** Move focus to the message when it lands (a jump). */
   focus?: boolean;
 }
@@ -227,6 +303,7 @@ const ARTIFACT_REFRESH_MAX = 20;
 const EMPTY_ATTACHMENTS: NonNullable<Message['attachments']> = [];
 const EMPTY_ATTACHMENT_REFS: import('./chat-message.js').AttachmentRefInfo[] = [];
 const EMPTY_ARTIFACT_REFS: MessageArtifactRef[] = [];
+const EMPTY_KNOWN_USERS_BY_EMAIL: ReadonlyMap<string, string> = new Map();
 
 /** Threshold in pixels from top to trigger upward scroll loading. */
 const SCROLL_TOP_THRESHOLD = 100;
@@ -298,34 +375,13 @@ const JUMP_SCROLL_VIEW_TOLERANCE_PX = 24;
 /** Jump-to-message re-check: cap on corrective re-scrolls to avoid a loop. */
 const JUMP_SCROLL_MAX_RECHECKS = 2;
 
-/** The hub rejects agent names longer than this many runes. */
-const MAX_AGENT_NAME_LENGTH = 63;
-
-/** Length of the random suffix in a default /spawn name. */
-const SPAWN_SUFFIX_LENGTH = 4;
-
 /**
- * Default /spawn name: `<template>-<suffix>`. The template part is
- * truncated so the whole name fits the hub's length limit, and trailing
- * hyphens are dropped so the result stays a valid slug. The suffix is a
- * random integer below 36^length in base36, left-padded with zeros, so
- * it is always exactly SPAWN_SUFFIX_LENGTH characters of [0-9a-z].
+ * How long after a press on a link in a message (its last pointer event) a
+ * menu opening on that message still counts as raised on the link. Covers
+ * menu opens whose event does not target the anchor (the reported iOS
+ * long-press case is expected to be one; not verified on a device).
  */
-function defaultSpawnName(template: string): string {
-  const suffix = Math.floor(Math.random() * 36 ** SPAWN_SUFFIX_LENGTH)
-    .toString(36)
-    .padStart(SPAWN_SUFFIX_LENGTH, '0');
-  const maxBase = MAX_AGENT_NAME_LENGTH - SPAWN_SUFFIX_LENGTH - 1;
-  const base = Array.from(template).slice(0, maxBase).join('').replace(/-+$/, '');
-  return `${base}-${suffix}`;
-}
-
-/**
- * /status: safety bound on agent-list pages followed via `nextCursor`. At the
- * server's 500-per-page cap this covers 10,000 agents; past it the listing
- * is shown with a truncation note rather than looping indefinitely.
- */
-const MAX_STATUS_AGENT_PAGES = 20;
+const PRESS_LINK_WINDOW_MS = 1000;
 
 /**
  * Jump-to-message re-check: how long the fallback poll (older Safari, no
@@ -495,6 +551,15 @@ interface MemberIndex {
   byEmail: Map<string, number>;
 }
 
+/** Resolved agent targeted by message or `@mention` agent menu actions. */
+interface AgentMenuTarget {
+  id: string;
+  slug: string;
+  displayName: string;
+  projectId: string;
+  canAttach: boolean;
+}
+
 /**
  * Reactive properties that only drive controls around the transcript (the
  * context menu, the file preview, the composer's reply and edit bars), never
@@ -504,6 +569,8 @@ interface MemberIndex {
  */
 const ROW_INDEPENDENT_UI_KEYS: ReadonlySet<PropertyKey> = new Set([
   'contextMenuMessage',
+  'contextMenuAgent',
+  'contextMenuLinkHref',
   'contextMenuPosition',
   'contextMenuAsSheet',
   'filePreview',
@@ -670,6 +737,7 @@ export class ScionChatThread extends LitElement {
     email: string;
     avatarUrl?: string;
     kind: 'user' | 'agent';
+    slug?: string;
   }> = [];
 
   /**
@@ -700,7 +768,7 @@ export class ScionChatThread extends LitElement {
 
   /** Whether starred messages are offered in this conversation. */
   private get starsActive(): boolean {
-    return this.isV2 && conversationSupportsStars(this.conversationKey) && starredMessagesEnabled();
+    return this.isV2 && conversationSupportsStars(this.conversationKey);
   }
 
   /**
@@ -751,6 +819,27 @@ export class ScionChatThread extends LitElement {
    * read-only notice. DMs never set it.
    */
   @state() private canPost = true;
+  /** Why the caller may not post (`canPost` false), from the hub; '' if unknown. */
+  @state() private postDeniedReason: ChatPostDeniedReason = '';
+  /**
+   * Whether the viewer can answer each choice asker's decisions, by agent
+   * id (design §4.5): one agent read per asker per thread load, two when
+   * the first comes back unknown.
+   */
+  @state() private askerAnswerability = new Map<string, AskerAnswerability>();
+  /** Askers looked up (or being looked up) for this thread load. */
+  private _askerLookups = new Set<string>();
+
+  /**
+   * Asker reads that came back unknown (a network error or an unexpected
+   * status) this thread load. One such asker is read once more, on the
+   * next update of the messages; after that its unknown stays (the card
+   * stays answerable and the hub's 403 decides), so a read that keeps
+   * failing is not repeated on every update.
+   */
+  private _askerUnknownReads = new Set<string>();
+  /** Bumped per thread load: a lookup for an earlier load is dropped. */
+  private _askerLookupGen = 0;
   /**
    * Conversation whose wake-and-send is in flight, or ''. Its composer is
    * blocked meanwhile (up to the hub's wake budget), so text typed during
@@ -770,6 +859,13 @@ export class ScionChatThread extends LitElement {
   @state() private sendErrorTruncated = false;
   @state() private loadingOlder = false;
   @state() private hasOlderMessages = true;
+
+  /**
+   * The retention cutoff of the oldest history page (its
+   * `retention.purgedBefore`), or null. Rendered as a divider at the top of
+   * the thread once no older page remains.
+   */
+  @state() private retentionPurgedBefore: string | null = null;
   @state() private loaded = false;
 
   private messageRowsVersion = 0;
@@ -807,6 +903,29 @@ export class ScionChatThread extends LitElement {
       this._memberIndex = null;
       this._senderCache = new WeakMap();
     }
+    // Memoize the human email -> mention-slug map on its contents so agent-only
+    // roster snapshots (e.g. `_rebuildHubRoster()` in hub-view DMs) keep the
+    // same Map identity and do not re-render every bubble's markdown.
+    if (changedProperties.has('members') || changedProperties.has('currentUserId')) {
+      const next = buildKnownUsersByEmail(this.members, this.currentUserId);
+      const nextKey = knownUsersByEmailKey(next);
+      if (nextKey !== this._knownUsersByEmailKey) {
+        this._knownUsersByEmail = next.size === 0 ? EMPTY_KNOWN_USERS_BY_EMAIL : next;
+        this._knownUsersByEmailKey = nextKey;
+      }
+    }
+    if (
+      changedProperties.has('members') ||
+      changedProperties.has('agentMembers') ||
+      changedProperties.has('currentUserId')
+    ) {
+      const nextSlugs = buildKnownMentionSlugs(this.members, this.agentMembers, this.currentUserId);
+      const nextSlugsKey = knownMentionSlugsKey(nextSlugs);
+      if (nextSlugsKey !== this._knownMentionSlugsKey) {
+        this._knownMentionSlugs = nextSlugs.size === 0 ? EMPTY_KNOWN_MENTION_SLUGS : nextSlugs;
+        this._knownMentionSlugsKey = nextSlugsKey;
+      }
+    }
   }
 
   /**
@@ -822,6 +941,12 @@ export class ScionChatThread extends LitElement {
   private _senderCache = new WeakMap<Message, SenderInfo>();
   /** `members` indexed by id and by email; null until first needed. */
   private _memberIndex: MemberIndex | null = null;
+  /** Memoized lowercase-email -> canonical-mention-slug map passed to bubbles. */
+  private _knownUsersByEmail: ReadonlyMap<string, string> = EMPTY_KNOWN_USERS_BY_EMAIL;
+  private _knownUsersByEmailKey = '';
+  /** Memoized lowercased known-mention-slug set passed to bubbles for code-span mention gating. */
+  private _knownMentionSlugs: ReadonlySet<string> = EMPTY_KNOWN_MENTION_SLUGS;
+  private _knownMentionSlugsKey = '';
   /** Mention results keyed by message ID (for "also notified" footer per message). */
   @state() private mentionResultsByMessageId = new Map<string, MentionResult[]>();
 
@@ -873,7 +998,12 @@ export class ScionChatThread extends LitElement {
     messageId: string;
     senderName: string;
     content: string;
+    sender?: string;
+    senderId?: string;
   } | null = null;
+
+  /** Message IDs for which an unreachable-agent send-time toast was already shown. */
+  private _toastedFailedIds = new Set<string>();
 
   /** Edit mode context for the composer. */
   @state() private composerEditMessage: {
@@ -886,11 +1016,26 @@ export class ScionChatThread extends LitElement {
   /** The message targeted by the right-click context menu. */
   @state() private contextMenuMessage: Message | null = null;
 
+  /** The mentioned agent targeted by a right-click / long-press / keyboard menu. */
+  @state() private contextMenuAgent: {
+    target: AgentMenuTarget;
+    messageId: string;
+  } | null = null;
+
+  /** Touch long-press tracker for highlighted `@agent` mentions. */
+  private readonly _mentionLongPress = new LongPressController(this);
+
   /** Position of the right-click context menu. */
   @state() private contextMenuPosition: { x: number; y: number } = { x: 0, y: 0 };
 
   /** The open message menu is the mobile bottom sheet, not the popup. */
   @state() private contextMenuAsSheet = false;
+
+  /** The address of the HTML link the open menu was raised on, if any. */
+  @state() private contextMenuLinkHref: string | null = null;
+
+  /** The link under the last press inside a message, and when that press last moved. */
+  private _pressLink: { messageId: string; href: string; at: number } | null = null;
 
   /** The message a popup menu follows, and its last viewport top. */
   private _menuAnchor: { messageId: string; top: number | null } | null = null;
@@ -901,7 +1046,7 @@ export class ScionChatThread extends LitElement {
   /** Keyboard focus around the popup message menu. */
   private readonly _menuFocus = new MenuFocus();
 
-  // ---- Starred messages (web.chat_starred_messages) ----
+  // ---- Starred messages ----
 
   /** Star state of this conversation's loaded messages (in memory only). */
   private readonly stars = ((): ChatStarsController => {
@@ -972,16 +1117,16 @@ export class ScionChatThread extends LitElement {
   >();
 
   /** Reply previews keyed by reply-to message ID. */
-  private v2ReplyPreviewMap = new Map<
-    string,
-    { messageId: string; senderName: string; content: string }
-  >();
+  private v2ReplyPreviewMap = new Map<string, ReplyPreviewInfo>();
 
   /** Bound listener for v2 SSE message-edited events. */
   private _v2EditHandler = this.handleV2MessageEdited.bind(this);
 
   /** Bound listener for v2 SSE message-deleted events. */
   private _v2DeleteHandler = this.handleV2MessageDeleted.bind(this);
+
+  /** Unsubscribe callback for `chat.decision.updated` (via `subscribeMessageActionUpdated`). */
+  private _unsubscribeDecisionUpdated: (() => void) | null = null;
 
   private eventSource: EventSource | null = null;
   private nextCursor: string | null = null;
@@ -1064,6 +1209,7 @@ export class ScionChatThread extends LitElement {
 
   /** Bound listener for v2 SSE chat-message events via stateManager. */
   private _v2MessageHandler = this.handleV2ChatMessage.bind(this);
+  private _v2SendProgressHandler = this.handleV2SendProgress.bind(this);
 
   /** True once an SSE connection has been observed while this thread listens. */
   private _sawSseConnect = false;
@@ -1356,9 +1502,9 @@ export class ScionChatThread extends LitElement {
         gap: 0.375rem;
         padding: 0.375rem 0.75rem;
         background: var(--scion-primary, #3b82f6);
-        color: #fff;
+        color: var(--scion-primary-text, #ffffff);
         border: none;
-        border-radius: 1rem;
+        border-radius: var(--scion-radius-full);
         font-size: var(--chat-fs-base);
         font-weight: 500;
         cursor: pointer;
@@ -1404,7 +1550,7 @@ export class ScionChatThread extends LitElement {
 
       @keyframes permalink-fade {
         0% {
-          background-color: rgba(59, 130, 246, 0.2);
+          background-color: color-mix(in srgb, var(--scion-primary, #3b82f6) 20%, transparent);
         }
         100% {
           background-color: transparent;
@@ -1415,7 +1561,7 @@ export class ScionChatThread extends LitElement {
       @media (prefers-reduced-motion: reduce) {
         .permalink-highlight {
           animation: none;
-          background-color: rgba(59, 130, 246, 0.2);
+          background-color: color-mix(in srgb, var(--scion-primary, #3b82f6) 20%, transparent);
         }
       }
 
@@ -1492,7 +1638,7 @@ export class ScionChatThread extends LitElement {
         padding: 0.625rem 1rem calc(0.625rem + env(safe-area-inset-bottom, 0px));
         font-size: var(--chat-fs-base);
         border-top: 1px solid var(--scion-border, #e2e8f0);
-        background: var(--scion-surface-2, #f8fafc);
+        background: var(--scion-bg, #f8fafc);
       }
 
       .star-filter-banner > sl-icon {
@@ -1690,7 +1836,7 @@ export class ScionChatThread extends LitElement {
       @keyframes highlight-flash {
         0%,
         20% {
-          background: var(--scion-primary-50, #eff6ff);
+          background: var(--scion-primary-tint, #eff6ff);
         }
         100% {
           background: transparent;
@@ -1711,7 +1857,7 @@ export class ScionChatThread extends LitElement {
         z-index: 150;
         background: var(--scion-surface, #ffffff);
         border: 1px solid var(--scion-border, #e2e8f0);
-        border-radius: 0.5rem;
+        border-radius: var(--scion-radius);
         box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
         min-width: 180px;
         padding: 0.25rem 0;
@@ -1731,7 +1877,7 @@ export class ScionChatThread extends LitElement {
 
       .context-menu-item:hover,
       .context-menu-item:focus {
-        background: var(--scion-primary-50, #eff6ff);
+        background: var(--scion-primary-tint, #eff6ff);
         outline: none;
       }
 
@@ -1751,17 +1897,6 @@ export class ScionChatThread extends LitElement {
 
       .context-menu-item.danger sl-icon {
         color: var(--scion-danger-600, #dc2626);
-      }
-
-      /* Phase-5: Slash command system message */
-      .system-info-message {
-        padding: 0.5rem 1rem;
-        font-size: var(--chat-fs-base);
-        color: var(--scion-text-muted, #64748b);
-        background: var(--scion-bg-subtle, #f1f5f9);
-        border-radius: 0.375rem;
-        margin: 0.25rem 1rem;
-        white-space: pre-wrap;
       }
 
       /* Clear a landscape phone's notch and rounded corners (the page uses
@@ -1795,6 +1930,7 @@ export class ScionChatThread extends LitElement {
    * new conversationKey — we must tear down old state and reload.
    */
   override updated(changedProperties: Map<string, unknown>): void {
+    if (changedProperties.has('messages')) this.lookupDecisionAskers();
     this.syncStarReconcilers();
     this.syncActionsTabStop();
     this.measureSendErrorTruncation();
@@ -1810,7 +1946,7 @@ export class ScionChatThread extends LitElement {
       const list = this.shadowRoot?.querySelector<HTMLElement>('.messages-scroll');
       if (list) list.scrollTop = list.scrollHeight;
     }
-    if (this.contextMenuMessage && !this.contextMenuAsSheet) {
+    if ((this.contextMenuMessage || this.contextMenuAgent) && !this.contextMenuAsSheet) {
       const menu = this.renderRoot.querySelector<HTMLElement>('.context-menu');
       placeMenuInViewport(menu, this.contextMenuPosition);
       this._menuFocus.afterRender(menu);
@@ -1879,6 +2015,7 @@ export class ScionChatThread extends LitElement {
 
   /** Tear down v2 state so a fresh load can happen. */
   private resetV2State(): void {
+    this.closeContextMenu();
     // Cancel any pending jump-to-message scrollend re-check — it belongs to
     // the thread we're leaving, and a late correction must not fire against
     // the new one.
@@ -1910,10 +2047,12 @@ export class ScionChatThread extends LitElement {
     stateManager.removeEventListener('connected', this._sseReconnectHandler);
     stateManager.removeEventListener('chat-stars-updated', this._starsUpdatedHandler);
     stateManager.removeEventListener('chat-message-received', this._v2MessageHandler);
+    stateManager.removeEventListener('chat-send-progress', this._v2SendProgressHandler);
     stateManager.removeEventListener('chat-typing-received', this._v2TypingHandler);
     stateManager.removeEventListener('chat-read-state-updated', this._v2ReadStateHandler);
     stateManager.removeEventListener('chat-message-edited', this._v2EditHandler);
     stateManager.removeEventListener('chat-message-deleted', this._v2DeleteHandler);
+    this.unsubscribeDecisionUpdated();
 
     // Clear read-receipt state — it belongs to the conversation we just left.
     this.clearSeenState();
@@ -1940,10 +2079,13 @@ export class ScionChatThread extends LitElement {
     this.viewingAroundMessage = false;
     this.lastKnownTimestamp = null;
     this.hasOlderMessages = true;
+    this.retentionPurgedBefore = null;
     this.loaded = false;
     this.error = null;
     this.sendError = null;
     this.canPost = true;
+    this.postDeniedReason = '';
+    this.resetAskerAnswerability();
     // A send still in flight belongs to the conversation we just left; its
     // completion will not touch `sending` (fetchId guard), so release the
     // composer here.
@@ -2004,10 +2146,12 @@ export class ScionChatThread extends LitElement {
       this._starLoadTimer = null;
     }
     stateManager.removeEventListener('chat-message-received', this._v2MessageHandler);
+    stateManager.removeEventListener('chat-send-progress', this._v2SendProgressHandler);
     stateManager.removeEventListener('chat-typing-received', this._v2TypingHandler);
     stateManager.removeEventListener('chat-read-state-updated', this._v2ReadStateHandler);
     stateManager.removeEventListener('chat-message-edited', this._v2EditHandler);
     stateManager.removeEventListener('chat-message-deleted', this._v2DeleteHandler);
+    this.unsubscribeDecisionUpdated();
     this.clearSeenState();
     // Clean up typing timers
     for (const entry of this.typingUsers.values()) {
@@ -2025,6 +2169,7 @@ export class ScionChatThread extends LitElement {
       this._readDebounceTimer = null;
     }
     // Clean up context menu keyboard listener
+    this.contextMenuAgent = null;
     document.removeEventListener('keydown', this.handleContextMenuKeydown);
   }
 
@@ -2191,14 +2336,15 @@ export class ScionChatThread extends LitElement {
       this.eventSource.close();
       this.eventSource = null;
     }
-    // Also clean up v2 SSE listeners
-    if (this.isV2) {
-      stateManager.removeEventListener('chat-message-received', this._v2MessageHandler);
-      stateManager.removeEventListener('chat-typing-received', this._v2TypingHandler);
-      stateManager.removeEventListener('chat-read-state-updated', this._v2ReadStateHandler);
-      stateManager.removeEventListener('chat-message-edited', this._v2EditHandler);
-      stateManager.removeEventListener('chat-message-deleted', this._v2DeleteHandler);
-    }
+    // Always remove v2 SSE listeners — clearing conversationKey before
+    // stopStream() must not leak listeners registered for the earlier key.
+    stateManager.removeEventListener('chat-message-received', this._v2MessageHandler);
+    stateManager.removeEventListener('chat-send-progress', this._v2SendProgressHandler);
+    stateManager.removeEventListener('chat-typing-received', this._v2TypingHandler);
+    stateManager.removeEventListener('chat-read-state-updated', this._v2ReadStateHandler);
+    stateManager.removeEventListener('chat-message-edited', this._v2EditHandler);
+    stateManager.removeEventListener('chat-message-deleted', this._v2DeleteHandler);
+    this.unsubscribeDecisionUpdated();
   }
 
   // ---------------------------------------------------------------------------
@@ -2302,8 +2448,15 @@ export class ScionChatThread extends LitElement {
       // carry dispatch info — keep the failed state and its reason/code,
       // merging every other field from the incoming message so legitimate
       // edits/updates still apply.
+      // A decision answered here or over SSE stays answered when an older
+      // copy of its prompt arrives (design §4.4 out-of-order guard).
+      carryDecisionFields(existing, msg);
       let toStore = msg;
-      if (existing?.dispatchState === 'failed' && msg.dispatchState !== 'failed') {
+      if (
+        existing?.dispatchState === 'failed' &&
+        msg.dispatchState !== 'failed' &&
+        msg.dispatchState !== 'delivered'
+      ) {
         // The pinned dispatchFailureReason/Code must come only from
         // `existing`, so strip any value `msg` carries for them before
         // conditionally re-adding `existing`'s.
@@ -2313,6 +2466,26 @@ export class ScionChatThread extends LitElement {
           existing.dispatchFailureReason,
           existing.dispatchFailureCode
         );
+      } else if (existing?.dispatchState === 'failed' && msg.dispatchState === 'delivered') {
+        // ptone/scion#9015: in the store, delivered and failed are mutually
+        // terminal (MarkMessageDelivered never overwrites failed). The server
+        // can only emit "delivered" (via SSE or history refetch) when the DB
+        // row is actually delivered — meaning the prior "failed" was a stale
+        // synchronous timeout response whose markFailed lost to delivered.
+        // Converge to delivered and clear stale failure metadata.
+        toStore = withDispatchFailure(msg, 'delivered', undefined, undefined);
+      } else if (existing?.dispatchState === 'delivered' && msg.dispatchState !== 'delivered') {
+        // ptone/scion#9015: delivery state is monotonic — never downgrade a
+        // confirmed "delivered" message back to pending/waking/dispatched,
+        // omitted, or a stale synchronous timeout "failed".
+        toStore = withDispatchFailure(msg, 'delivered', undefined, undefined);
+      } else if (
+        existing?.dispatchState === 'dispatched' &&
+        (msg.dispatchState === 'pending' ||
+          msg.dispatchState === 'waking' ||
+          msg.dispatchState === 'resuming')
+      ) {
+        toStore = withDispatchFailure(msg, 'dispatched', undefined, undefined);
       }
       this.messageMap.set(msg.id, toStore);
       if (toStore.type !== 'mention') ingested.push(toStore);
@@ -2546,17 +2719,24 @@ export class ScionChatThread extends LitElement {
           string,
           { messageId: string; replyToId?: string; editedAt?: string; deletedAt?: string }
         >;
-        replyPreviews?: Record<string, { messageId: string; senderName: string; content: string }>;
+        replyPreviews?: Record<string, ReplyPreviewInfo>;
+        retention?: HistoryRetention;
         canPost?: boolean;
-      };
+        _capabilities?: ChatCapabilities;
+      } & DecisionHistoryMaps;
 
       // The body can still be arriving after the headers; a conversation
       // switch in the meantime must not merge this page into the new one.
       if (currentId !== this.fetchId) return false;
-      if (typeof data?.canPost === 'boolean') this.canPost = data.canPost;
+      const postState = data ? postStateFromHistory(data) : undefined;
+      if (postState) {
+        this.canPost = postState.canPost;
+        this.postDeniedReason = postState.reason;
+      }
       if (!shouldMerge()) return true;
 
       const items = data?.items ?? data?.messages ?? [];
+      if (data) applyDecisionHistoryMaps(items, data);
 
       this.mergeMessageArtifacts(data?.messageArtifacts);
       this.applyArtifactRefsAvailability(
@@ -2597,6 +2777,10 @@ export class ScionChatThread extends LitElement {
           this.nextCursor = data.nextCursor;
         }
       }
+      if (!data?.nextCursor) {
+        // The oldest page: it alone carries the retention marker.
+        this.retentionPurgedBefore = data?.retention?.purgedBefore || null;
+      }
 
       this.mergeMessages(items);
       this.afterHistoryPage(items);
@@ -2614,10 +2798,20 @@ export class ScionChatThread extends LitElement {
     stateManager.addEventListener('connected', this._sseReconnectHandler);
     stateManager.addEventListener('chat-stars-updated', this._starsUpdatedHandler);
     stateManager.addEventListener('chat-message-received', this._v2MessageHandler);
+    stateManager.addEventListener('chat-send-progress', this._v2SendProgressHandler);
     stateManager.addEventListener('chat-typing-received', this._v2TypingHandler);
     stateManager.addEventListener('chat-read-state-updated', this._v2ReadStateHandler);
     stateManager.addEventListener('chat-message-edited', this._v2EditHandler);
     stateManager.addEventListener('chat-message-deleted', this._v2DeleteHandler);
+    this.unsubscribeDecisionUpdated();
+    this._unsubscribeDecisionUpdated = subscribeMessageActionUpdated<Partial<DecisionUpdatedEvent>>(
+      'decision',
+      (data) => this.handleDecisionUpdated(data),
+      {
+        eventSource: stateManager,
+        threadId: () => this.conversationKey,
+      }
+    );
     // Seed the typing self-filter. The scope may not exist yet — see selfUserId.
     const scope = stateManager.currentScope;
     if (scope && scope.type === 'chat') {
@@ -2646,6 +2840,64 @@ export class ScionChatThread extends LitElement {
       }
     }
     return this._currentUserId || this.currentUserId;
+  }
+
+  /**
+   * Handle sender-only auto-resume progress SSE events (`user.<id>.send-progress`,
+   * ptone/scion#9015) to step an in-flight optimistic bubble through
+   * `Resuming agent…` -> `Sending…` before `Accepted` arrives.
+   */
+  private handleV2SendProgress(e: Event): void {
+    type SendProgressData = {
+      conversationKey?: string;
+      idempotencyKey?: string;
+      stage?: string;
+    };
+    const detail = (e as CustomEvent).detail as
+      | ({ data?: SendProgressData } & SendProgressData)
+      | undefined;
+    const data: SendProgressData | undefined = detail?.data ?? detail;
+    if (!data?.idempotencyKey || !data.stage) return;
+    if (data.conversationKey && data.conversationKey !== this.conversationKey) return;
+    if (!this._pendingIdempotencyKeys.has(data.idempotencyKey)) return;
+    const existing = this.messageMap.get(data.idempotencyKey);
+    if (!existing) return;
+    const nextState =
+      data.stage === 'resuming' ? 'resuming' : data.stage === 'sending' ? 'pending' : null;
+    if (!nextState || existing.dispatchState === nextState) return;
+    this.messageMap.set(data.idempotencyKey, { ...existing, dispatchState: nextState });
+    this.messages = Array.from(this.messageMap.values())
+      .filter((m) => m.type !== 'mention')
+      .sort(compareMessageOrder);
+  }
+
+  /**
+   * Resolve the primary target agent member for an optimistic send so we can
+   * show `Resuming agent…` immediately when it is known to be hub-suspended
+   * (idle/stalled), avoiding a brief `Sending…` flash before the SSE arrives.
+   */
+  private resolveOptimisticTargetAgent(
+    mentions: string[] | undefined,
+    isReplyToAgent: boolean,
+    replySender: string,
+    replySenderId: string
+  ): ChatAgentMember | undefined {
+    if (mentions && mentions.length > 0) {
+      for (const raw of mentions) {
+        const lower = raw.toLowerCase();
+        const found = this.agentMembers.find(
+          (m) => m.slug?.toLowerCase() === lower || m.displayName.toLowerCase() === lower
+        );
+        if (found) return found;
+      }
+    }
+    if (isReplyToAgent) {
+      const slug = replySender.slice(6).toLowerCase();
+      return this.agentMembers.find(
+        (m) => (replySenderId && m.id === replySenderId) || m.slug?.toLowerCase() === slug
+      );
+    }
+    return this.defaultAgentMember();
   }
 
   /** Handle v2 SSE chat message events.
@@ -2682,6 +2934,12 @@ export class ScionChatThread extends LitElement {
       attachments?: import('./chat-message.js').AttachmentRefInfo[];
       /** metadata.artifacts: the message's artifact refs, ids and versions only. */
       metadata?: { artifacts?: string };
+      // Decision fields (web.decisions; absent while off).
+      decisions?: DecisionView[];
+      decisionIntro?: string;
+      answerMode?: DecisionAnswerMode;
+      decisionResponse?: DecisionResponseView;
+      decisionResponseSet?: DecisionResponseSetView;
     };
     const detail = (e as CustomEvent).detail as
       | ({ data?: ChatEventData } & ChatEventData)
@@ -2755,6 +3013,13 @@ export class ScionChatThread extends LitElement {
         ...(eventData.urgent != null ? { urgent: eventData.urgent } : {}),
         ...(eventData.broadcasted != null ? { broadcasted: eventData.broadcasted } : {}),
         ...(eventData.read != null ? { read: eventData.read } : {}),
+        ...(eventData.decisions ? { decisions: eventData.decisions } : {}),
+        ...(eventData.decisionIntro != null ? { decisionIntro: eventData.decisionIntro } : {}),
+        ...(eventData.answerMode ? { answerMode: eventData.answerMode } : {}),
+        ...(eventData.decisionResponse ? { decisionResponse: eventData.decisionResponse } : {}),
+        ...(eventData.decisionResponseSet
+          ? { decisionResponseSet: eventData.decisionResponseSet }
+          : {}),
       };
       // Update attachment map BEFORE mergeMessages so the triggered re-render
       // already sees the refs. v2AttachmentMap is not @state() — writing it
@@ -2765,7 +3030,15 @@ export class ScionChatThread extends LitElement {
 
       // If we have a pending optimistic message and this SSE event is from us,
       // remove the temp-keyed optimistic entry to prevent a duplicate flash.
+      // Exception (ptone/scion#9015 M2): a pre-dispatch `pending` self-echo
+      // arrives at persist time for co-members and the sender's other tabs;
+      // keep the optimistic bubble on the sender's own tab so mid-dispatch
+      // `send-progress` events (`resuming` -> `sending`) still target it until
+      // the settled echo or HTTP 201 arrives.
       if (this._pendingIdempotencyKeys.size > 0 && msg.senderId === this.selfUserId()) {
+        if (msg.dispatchState === 'pending') {
+          return;
+        }
         for (const key of this._pendingIdempotencyKeys) {
           const opt = this.messageMap.get(key);
           if (opt) {
@@ -3033,11 +3306,12 @@ export class ScionChatThread extends LitElement {
         string,
         { messageId: string; replyToId?: string; editedAt?: string; deletedAt?: string }
       >;
-      replyPreviews?: Record<string, { messageId: string; senderName: string; content: string }>;
-    };
+      replyPreviews?: Record<string, ReplyPreviewInfo>;
+    } & DecisionHistoryMaps;
     // See fetchHistoryV2: re-checked once the body has been read.
     if (currentId !== this.fetchId) return;
     const items = data?.items ?? data?.messages ?? [];
+    if (data) applyDecisionHistoryMaps(items, data);
 
     this.mergeMessageArtifacts(data?.messageArtifacts);
     this.applyArtifactRefsAvailability(
@@ -3073,6 +3347,19 @@ export class ScionChatThread extends LitElement {
   }
 
   /**
+   * The index of the message the "New messages" divider follows, -1 for
+   * the top of the thread (the watermark was purged by retention), or
+   * null for none.
+   */
+  private unreadDividerIndex(): number | null {
+    return unreadDividerAfter(
+      this.messages.map((m) => m.id),
+      this.lastReadMessageId,
+      this.retentionPurgedBefore !== null
+    );
+  }
+
+  /**
    * Fetch the current user's read watermark for this conversation.
    * Used to position the unread divider on thread open.
    */
@@ -3091,9 +3378,9 @@ export class ScionChatThread extends LitElement {
       if (currentId !== this.fetchId) return;
       if (data?.lastReadMessageId) {
         this.lastReadMessageId = data.lastReadMessageId;
-        // Show divider if there are messages after the watermark.
-        const idx = this.messages.findIndex((m) => m.id === this.lastReadMessageId);
-        if (idx >= 0 && idx < this.messages.length - 1) {
+        // Show divider if there are messages after the watermark (all of
+        // them when retention purged the watermark).
+        if (hasMessagesAfter(this.unreadDividerIndex(), this.messages.length)) {
           this.showUnreadDivider = true;
         }
       }
@@ -3318,7 +3605,7 @@ export class ScionChatThread extends LitElement {
 
   /** Send a message in v2 mode. */
   private async handleChatSendV2(e: CustomEvent<ChatSendDetail>): Promise<void> {
-    const { text, attachmentIds, artifactRefs, onSuccess, onError } = e.detail;
+    const { text, attachmentIds, artifactRefs, onError } = e.detail;
     const hasContent =
       text.length > 0 ||
       (attachmentIds && attachmentIds.length > 0) ||
@@ -3334,22 +3621,14 @@ export class ScionChatThread extends LitElement {
       return;
     }
 
-    // Check for /default slash command
-    if (text.startsWith('/default ')) {
-      await this.handleDefaultCommand(text);
-      onSuccess();
-      return;
-    }
-
     await this.sendV2(e.detail, false);
   }
 
   /**
-   * Whether scheduled send is offered in this conversation: the experiment
-   * is on and the conversation supports it (topics and DMs).
+   * Whether scheduled send is offered in this conversation (topics and DMs).
    */
   private get scheduleSendAvailable(): boolean {
-    return conversationSupportsScheduledSend(this.conversationKey) && scheduledSendEnabled();
+    return conversationSupportsScheduledSend(this.conversationKey);
   }
 
   /**
@@ -3360,7 +3639,7 @@ export class ScionChatThread extends LitElement {
   private readonly handleChatScheduleV2 = async (
     e: CustomEvent<ChatScheduleDetail>
   ): Promise<void> => {
-    const { text, fireAt, replyToId, onSuccess, onError } = e.detail;
+    const { text, fireAt, replyToId, wake, onSuccess, onError } = e.detail;
     const key = this.conversationKey;
     const savedReplyTo = this.composerReplyTo;
     this.composerReplyTo = null;
@@ -3370,6 +3649,7 @@ export class ScionChatThread extends LitElement {
         fireAt,
         idempotencyKey: crypto.randomUUID(),
         ...(replyToId ? { replyToId } : {}),
+        ...(wake ? { wake: true } : {}),
       });
       this.renderRoot
         .querySelector<ScionChatScheduledList>('scion-chat-scheduled-list')
@@ -3441,22 +3721,39 @@ export class ScionChatThread extends LitElement {
 
     // Optimistic insertion: show the message in the history immediately with
     // a "Sending" indicator, before the API call returns.
+    const replyMsg = replyToId ? this.messageMap.get(replyToId) : undefined;
+    const replySender = savedReplyTo?.sender || replyMsg?.sender || '';
+    const replySenderId = savedReplyTo?.senderId || replyMsg?.senderId || '';
+    const isReplyToAgent = !!replyToId && replySender.startsWith('agent:');
+    const optimisticTarget = wake
+      ? undefined
+      : this.resolveOptimisticTargetAgent(mentions, isReplyToAgent, replySender, replySenderId);
+    const optimisticAutoResuming =
+      optimisticTarget?.phase === 'suspended' &&
+      (optimisticTarget.suspendReason === 'idle' || optimisticTarget.suspendReason === 'stalled');
     const optimisticMsg: Message = {
       id: idempotencyKey,
       projectId: '',
       sender: '',
       senderId: this.selfUserId(),
-      // Name the agent by slug, as the server copy does, even when the
-      // default is stored by ID (a promoted DM stores the UUID).
-      recipient: this.defaultAgent ? 'agent:' + this.defaultAgentSlug() : '',
-      recipientId: this.defaultAgentMember()?.id || this.defaultAgent || '',
+      // On a reply to an agent message, match the hub's reply-target routing
+      // rather than flashing the topic default agent; otherwise name the
+      // default agent by slug (a promoted DM stores the UUID).
+      recipient: isReplyToAgent
+        ? replySender
+        : this.defaultAgent
+          ? 'agent:' + this.defaultAgentSlug()
+          : '',
+      recipientId: isReplyToAgent
+        ? replySenderId
+        : this.defaultAgentMember()?.id || this.defaultAgent || '',
       msg: text,
       type: replyToId ? 'reply' : 'chat',
       agentId: '',
       createdAt: new Date().toISOString(),
       // A wake resumes the agent before delivery, which takes a while:
       // say so on the bubble instead of a plain "Sending".
-      dispatchState: wake ? WAKING_DISPATCH_STATE : 'pending',
+      dispatchState: wake ? WAKING_DISPATCH_STATE : optimisticAutoResuming ? 'resuming' : 'pending',
     };
     this.messageMap.set(optimisticMsg.id, optimisticMsg);
     this._pendingIdempotencyKeys.add(idempotencyKey);
@@ -3581,6 +3878,7 @@ export class ScionChatThread extends LitElement {
           if (isChatPostDeniedBody(data) && !threadMovedOn()) {
             // The notice says it; no separate send error.
             this.canPost = false;
+            this.postDeniedReason = chatPostDeniedReason(data);
             this.sendError = null;
           }
         } else {
@@ -3638,9 +3936,14 @@ export class ScionChatThread extends LitElement {
               // The same holds for terminal `no_recipient`: a replayed
               // response without dispatchState defaults to dispatched above.
               const wouldDowngrade =
-                (sseVersion.dispatchState === 'failed' ||
+                (sseVersion.dispatchState === 'delivered' && dispatchState !== 'delivered') ||
+                (sseVersion.dispatchState === 'dispatched' &&
+                  (dispatchState === 'pending' ||
+                    dispatchState === 'waking' ||
+                    dispatchState === 'resuming')) ||
+                ((sseVersion.dispatchState === 'failed' ||
                   sseVersion.dispatchState === 'no_recipient') &&
-                (dispatchState === 'dispatched' || dispatchState === 'pending');
+                  (dispatchState === 'dispatched' || dispatchState === 'pending'));
               let updatedSseVersion = sseVersion;
               if (!wouldDowngrade) {
                 // Strip any prior dispatchFailureReason/Code before
@@ -3688,6 +3991,30 @@ export class ScionChatThread extends LitElement {
           this.messages = Array.from(this.messageMap.values())
             .filter((m) => m.type !== 'mention')
             .sort(compareMessageOrder);
+        }
+
+        // Notify the sender immediately when a 2xx send persisted as failed
+        // because the target agent is unreachable (deleted, stopped, etc.).
+        if (
+          dispatchState === 'failed' &&
+          resData?.dispatchFailureCode === 'agent_unreachable' &&
+          (!resData.id || !this._toastedFailedIds.has(resData.id))
+        ) {
+          if (resData.id) {
+            this._toastedFailedIds.add(resData.id);
+          }
+          const resolvedRecipient =
+            (resData.id ? this.messageMap.get(resData.id)?.recipient : undefined) ||
+            optimisticMsg.recipient ||
+            '';
+          const targetSlug = resolvedRecipient.startsWith('agent:')
+            ? resolvedRecipient.slice(6)
+            : '';
+          const reason = resData.dispatchFailureReason || '';
+          const toastMessage = isDeletedUnreachableReason(reason, resData.dispatchFailureCode)
+            ? formatDeletedAgentLabel(targetSlug)
+            : reason || 'Agent unreachable';
+          showToast(toastMessage, 'warning');
         }
 
         // The send response never carries the server's authoritative
@@ -3861,41 +4188,6 @@ export class ScionChatThread extends LitElement {
     );
   }
 
-  /** Handle /default slash command. */
-  private async handleDefaultCommand(text: string): Promise<void> {
-    const arg = text.slice('/default '.length).trim();
-    if (!this.conversationKey || this.isDM) return;
-
-    try {
-      const body: Record<string, unknown> = {};
-      if (arg === 'clear') {
-        body.defaultAgent = '';
-      } else {
-        body.defaultAgent = arg;
-      }
-      const res = await apiFetch(
-        `/api/v1/chat/topics/${encodeURIComponent(this.conversationKey)}`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        }
-      );
-      if (res.ok) {
-        this.defaultAgent = arg === 'clear' ? '' : arg;
-        this.dispatchEvent(
-          new CustomEvent('default-agent-changed', {
-            detail: { defaultAgent: this.defaultAgent },
-            bubbles: true,
-            composed: true,
-          })
-        );
-      }
-    } catch {
-      // Non-critical
-    }
-  }
-
   /** Handle default-agent-change from the composer dropdown. */
   private async handleDefaultAgentChange(e: CustomEvent<{ defaultAgent: string }>): Promise<void> {
     const newDefault = e.detail.defaultAgent;
@@ -3917,10 +4209,9 @@ export class ScionChatThread extends LitElement {
       // A conversation switch mid-flight makes this response irrelevant: the
       // default agent now belongs to a topic we are no longer showing.
       if (res.ok && currentId === this.fetchId) {
-        this.defaultAgent = newDefault;
         this.dispatchEvent(
           new CustomEvent('default-agent-changed', {
-            detail: { defaultAgent: this.defaultAgent },
+            detail: { defaultAgent: newDefault },
             bubbles: true,
             composed: true,
           })
@@ -3975,7 +4266,7 @@ export class ScionChatThread extends LitElement {
     }
   }
 
-  /** Handle scroll-to-message from reply preview click. */
+  /** Handle scroll-to-message from a reply preview click or a choice card's jump link. */
   private handleScrollToMessage(e: CustomEvent<{ messageId: string }>): void {
     // From the starred-only center a reply preview opens its target in the
     // full conversation instead of adding it to the filtered list.
@@ -3984,6 +4275,185 @@ export class ScionChatThread extends LitElement {
       return;
     }
     void this.scrollToMessageById(e.detail.messageId);
+  }
+
+  /**
+   * A choice card's "Jump to vN": like any jump, except that a replacement
+   * this conversation does not have is named as being elsewhere.
+   */
+  private handleDecisionJump(e: CustomEvent<{ messageId: string }>): void {
+    if (this.filtered) {
+      this.handleScrollToMessage(e);
+      return;
+    }
+    void this.scrollToMessageById(
+      e.detail.messageId,
+      true,
+      false,
+      DECISION_REPLACEMENT_ELSEWHERE_TOAST
+    );
+  }
+
+  /**
+   * A secret-request card's "Jump to vN": scrolls to the replacement card
+   * within the current conversation when possible, else opens the standalone
+   * `/secret-requests/:messageId` route.
+   */
+  private handleSecretRequestJump(e: CustomEvent<{ messageId: string }>): void {
+    const targetId = e.detail?.messageId;
+    if (!targetId) return;
+    if (this.filtered) {
+      this.handleScrollToMessage(e);
+      return;
+    }
+    void this.jumpToSecretRequest(targetId);
+  }
+
+  private async jumpToSecretRequest(targetId: string): Promise<void> {
+    const startFetchId = this.fetchId;
+    const scrollPromise = this.scrollToMessageById(targetId, true, false, '');
+    const jumpSeq = this._jumpSeq;
+    await scrollPromise;
+    if (this.fetchId !== startFetchId || this._jumpSeq !== jumpSeq) return;
+    const found = Boolean(this.shadowRoot?.getElementById(`msg-${targetId}`));
+    if (!found) {
+      navigateTo(`/secret-requests/${encodeURIComponent(targetId)}`);
+    }
+  }
+
+  /**
+   * A command-request card's "Jump to vN": scrolls to the replacement card
+   * within the current conversation when possible, else opens the standalone
+   * `/command-requests/:id` route.
+   */
+  private handleCommandRequestJump(e: CustomEvent<{ messageId: string }>): void {
+    const targetId = e.detail?.messageId;
+    if (!targetId) return;
+    if (this.filtered) {
+      this.handleScrollToMessage(e);
+      return;
+    }
+    void this.jumpToCommandRequest(targetId);
+  }
+
+  private async jumpToCommandRequest(targetId: string): Promise<void> {
+    const startFetchId = this.fetchId;
+    const scrollPromise = this.scrollToMessageById(targetId, true, false, '');
+    const jumpSeq = this._jumpSeq;
+    await scrollPromise;
+    if (this.fetchId !== startFetchId || this._jumpSeq !== jumpSeq) return;
+    const found = Boolean(this.shadowRoot?.getElementById(`msg-${targetId}`));
+    if (!found) {
+      navigateTo(`/command-requests/${encodeURIComponent(targetId)}`);
+    }
+  }
+
+  private unsubscribeDecisionUpdated(): void {
+    if (this._unsubscribeDecisionUpdated) {
+      this._unsubscribeDecisionUpdated();
+      this._unsubscribeDecisionUpdated = null;
+    }
+  }
+
+  /**
+   * SSE handler for chat.decision.updated: patches the row of a loaded
+   * prompt (design §4.4).
+   */
+  private handleDecisionUpdated(data: Partial<DecisionUpdatedEvent>): void {
+    if (!data?.messageId || !data.decision) return;
+    this.patchMessageDecisions(data.messageId, [data.decision]);
+  }
+
+  /** The card's own POST answered: hold its views like an SSE update. */
+  private handleDecisionAnswered = (e: CustomEvent<DecisionAnsweredDetail>): void => {
+    const { messageId, decisions } = e.detail;
+    if (messageId && decisions?.length) this.patchMessageDecisions(messageId, decisions);
+  };
+
+  /** Forgets the askers' answerability: the next thread load reads them again. */
+  private resetAskerAnswerability(): void {
+    this._askerLookupGen++;
+    this._askerLookups.clear();
+    this._askerUnknownReads.clear();
+    if (this.askerAnswerability.size > 0) this.askerAnswerability = new Map();
+  }
+
+  /**
+   * Reads the answerability of every choice asker not yet looked up for
+   * this thread load (design §4.5 step 2). Nothing to read in a read-only
+   * thread: every card is blocked there anyway.
+   */
+  private lookupDecisionAskers(): void {
+    if (!decisionsEnabled()) return;
+    if (!this.isDM && !this.canPost) return;
+    for (const msg of this.messages) {
+      const d = msg.decisions?.[0];
+      if (!d?.askerAgentId || this._askerLookups.has(d.askerAgentId)) continue;
+      this._askerLookups.add(d.askerAgentId);
+      const gen = this._askerLookupGen;
+      void fetchAskerAnswerability(d.askerAgentId, d.askerAgentName).then((a) => {
+        if (gen !== this._askerLookupGen) return;
+        if (a.state === 'unknown' && !this._askerUnknownReads.has(d.askerAgentId)) {
+          // First failure: allow one more read on the next update.
+          this._askerUnknownReads.add(d.askerAgentId);
+          this._askerLookups.delete(d.askerAgentId);
+        }
+        // A 403 the viewer already hit is authoritative over the read.
+        if (this.askerAnswerability.get(d.askerAgentId)?.state === 'blocked') return;
+        const next = new Map(this.askerAnswerability);
+        next.set(d.askerAgentId, a);
+        this.askerAnswerability = next;
+      });
+    }
+  }
+
+  /** What a choice prompt's card shows about answering (design §4.5). */
+  private answerabilityFor(msg: Message): AskerAnswerability | undefined {
+    const d = msg.decisions?.[0];
+    if (!d) return undefined;
+    if (!this.isDM && !this.canPost) return READ_ONLY_ANSWERABILITY;
+    return this.askerAnswerability.get(d.askerAgentId) ?? ANSWERABLE;
+  }
+
+  /** Display label of this conversation for a decision card's dismiss dialog. */
+  private get decisionConversationLabel(): string {
+    if (this.isDM || this.conversationKey.startsWith('dm:')) return 'your DM';
+    const name = this.threadName.trim();
+    if (!name) return '';
+    return name.startsWith('#') ? name : `#${name}`;
+  }
+
+  /**
+   * A card's answer was refused with 403 (design §4.5 step 3):
+   * chat_post_denied makes the thread read-only, message_denied blocks
+   * every prompt of that asker.
+   */
+  private handleDecisionAnswerDenied = (e: CustomEvent<DecisionAnswerDeniedDetail>): void => {
+    const { askerAgentId, code, reason, answerability } = e.detail;
+    if (answerability.readOnly) {
+      this.canPost = false;
+      this.postDeniedReason = reason === 'token_scope' ? 'token_scope' : 'read_only';
+      return;
+    }
+    if (code === 'message_denied' && askerAgentId) {
+      const next = new Map(this.askerAnswerability);
+      next.set(askerAgentId, answerability);
+      this.askerAnswerability = next;
+    }
+  };
+
+  /**
+   * Replaces decision rows of a loaded prompt (design §4.4): an update for
+   * a message not loaded is ignored, history carries its current state.
+   */
+  private patchMessageDecisions(messageId: string, incoming: DecisionView[]): void {
+    const msg = this.messageMap.get(messageId);
+    if (!msg?.decisions) return;
+    const next = patchDecisions(msg.decisions, incoming);
+    if (next === msg.decisions) return;
+    const updated: Message = { ...msg, decisions: next };
+    this.messageMap.set(messageId, updated);
+    this.messages = this.messages.map((m) => (m.id === messageId ? updated : m));
   }
 
   /** SSE handler for message-edited events. */
@@ -4218,7 +4688,7 @@ export class ScionChatThread extends LitElement {
     // stranded, and any other scroll moves it with its message
     // (followMenuAnchor). The mobile sheet is not anchored to the message,
     // so it stays open (a new message arriving scrolls the list underneath).
-    if (this.contextMenuMessage && !this.contextMenuAsSheet) {
+    if ((this.contextMenuMessage || this.contextMenuAgent) && !this.contextMenuAsSheet) {
       this.followMenuAnchor(el);
     }
 
@@ -4510,6 +4980,7 @@ export class ScionChatThread extends LitElement {
       this.v2ReplyPreviewMap.clear();
       this.nextCursor = null;
       this.hasOlderMessages = true;
+      this.retentionPurgedBefore = null;
       this.pinnedToBottom = true;
 
       try {
@@ -4549,8 +5020,15 @@ export class ScionChatThread extends LitElement {
   /**
    * Scroll to a specific message by ID, with optional highlight animation.
    * Can be called externally (e.g. from search navigation on same conversation).
+   * `unavailableToast` is what a message this conversation does not have
+   * shows (see fetchAroundMessage).
    */
-  async scrollToMessageById(messageId: string, highlight = true, focus = false): Promise<void> {
+  async scrollToMessageById(
+    messageId: string,
+    highlight = true,
+    focus = false,
+    unavailableToast: string = MESSAGE_UNAVAILABLE_TOAST
+  ): Promise<void> {
     // Explicit programmatic navigation (search-jump, reply-jump, deep link)
     // takes precedence over the open-time unread anchor (rule 5). Without
     // this, a same-thread search-jump made inside the anchor window is
@@ -4572,7 +5050,7 @@ export class ScionChatThread extends LitElement {
     // the thread shows a spinner, not the scroll container.
     let msgEl = this.shadowRoot?.getElementById(`msg-${messageId}`) ?? null;
     if (!msgEl) {
-      await this.fetchAroundMessage(messageId, isCurrent);
+      await this.fetchAroundMessage(messageId, isCurrent, unavailableToast);
       await this.updateComplete;
       if (!isCurrent()) return;
       msgEl = this.shadowRoot?.getElementById(`msg-${messageId}`) ?? null;
@@ -4853,10 +5331,15 @@ export class ScionChatThread extends LitElement {
    * `isCurrent`, when given, is re-checked once the response arrives: a
    * caller superseded in the meantime (a restore overtaken by a jump) must
    * not replace the window that the newer request loaded.
+   *
+   * With `unavailableToast`, a 404 with code message_unavailable (the
+   * message was removed, for example by the hub's retention policy, or is
+   * not in this conversation) shows that toast.
    */
   private async fetchAroundMessage(
     messageId: string,
-    isCurrent: () => boolean = () => true
+    isCurrent: () => boolean = () => true,
+    unavailableToast: string | null = null
   ): Promise<void> {
     if (!this.conversationKey) return;
 
@@ -4869,7 +5352,22 @@ export class ScionChatThread extends LitElement {
 
     try {
       const res = await apiFetch(this.historyUrl(params));
-      if (currentId !== this.fetchId || !res.ok || !isCurrent()) return;
+      if (currentId !== this.fetchId || !isCurrent()) return;
+      if (!res.ok) {
+        if (unavailableToast && res.status === 404) {
+          const body = (await res.json().catch(() => null)) as {
+            error?: { code?: string };
+          } | null;
+          if (
+            body?.error?.code === MESSAGE_UNAVAILABLE_CODE &&
+            currentId === this.fetchId &&
+            isCurrent()
+          ) {
+            showToast(unavailableToast, 'warning');
+          }
+        }
+        return;
+      }
 
       const data = (await res.json()) as HistoryWindow;
       if (currentId !== this.fetchId || !isCurrent()) return;
@@ -4890,6 +5388,7 @@ export class ScionChatThread extends LitElement {
   private replaceHistoryWindow(data: HistoryWindow, recentFilesGeneration: number): void {
     {
       const items = data.items ?? data.messages ?? [];
+      applyDecisionHistoryMaps(items, data);
       this.messageMap.clear();
       this.v2AttachmentMap.clear();
       this.v2MessageExtMap.clear();
@@ -4914,6 +5413,7 @@ export class ScionChatThread extends LitElement {
 
       this.nextCursor = data.nextCursor || null;
       this.hasOlderMessages = this.nextCursor !== null;
+      this.retentionPurgedBefore = this.nextCursor ? null : data.retention?.purgedBefore || null;
       this.mergeMessages(items);
       this.afterHistoryPage(items);
       this.recordRecentFilesForHistory(items, recentFilesGeneration);
@@ -5113,12 +5613,90 @@ export class ScionChatThread extends LitElement {
     return this.defaultAgentMember()?.slug || this.defaultAgent;
   }
 
-  /** Whether `msg` was sent by the thread's default agent. */
-  private isDefaultAgentSender(msg: Message): boolean {
+  /** Whether `target` names the thread's default agent. */
+  private isDefaultAgentTarget(target: { id: string; slug: string }): boolean {
     if (!this.defaultAgent) return false;
     const member = this.defaultAgentMember();
-    if (member && msg.senderId === member.id) return true;
-    return msg.sender.startsWith('agent:') && msg.sender.slice(6) === this.defaultAgentSlug();
+    if (member && target.id && target.id === member.id) return true;
+    return Boolean(target.slug && target.slug === this.defaultAgentSlug());
+  }
+
+  /** Build the shared agent menu target from an agent-authored message. */
+  private agentMenuTargetFromMessage(msg: Message): AgentMenuTarget | null {
+    if (!this.isSenderAgent(msg)) return null;
+    const member = msg.senderId ? this.agentMembers.find((m) => m.id === msg.senderId) : undefined;
+    const senderSlug = msg.sender.startsWith('agent:') ? msg.sender.slice(6) : '';
+    const slug = senderSlug || (member?.slug || '').trim();
+    return {
+      id: msg.senderId || '',
+      slug,
+      displayName: this.getSenderDisplayName(msg) || msg.sender,
+      projectId: this.resolveAgentActionProjectId(msg),
+      canAttach: Boolean(msg.senderId && member?.canAttach === true),
+    };
+  }
+
+  /** Resolve a highlighted `@mention` slug to a known agent target, or null. */
+  private agentMenuTargetFromMention(rawSlug: string): AgentMenuTarget | null {
+    const trimmed = rawSlug.trim();
+    if (!trimmed) return null;
+    const lower = trimmed.toLowerCase();
+    const wanted = toMentionSlug(trimmed);
+    if (!wanted) return null;
+
+    const matchesSlug = (candidate: string | undefined): boolean => {
+      if (!candidate) return false;
+      const c = candidate.trim();
+      return c !== '' && (c.toLowerCase() === lower || toMentionSlug(c) === wanted);
+    };
+
+    const agentMember = this.agentMembers.find(
+      (a) => matchesSlug(a.slug) || matchesSlug(a.displayName)
+    );
+    if (agentMember) {
+      const slug = (agentMember.slug || toMentionSlug(agentMember.displayName)).trim();
+      const id = agentMember.id.trim();
+      const projectId = agentMember.projectId || (!this.isDM ? this.projectId : '');
+      return {
+        id,
+        slug,
+        displayName: agentMember.displayName || slug || id,
+        projectId,
+        canAttach: Boolean(id && agentMember.canAttach === true),
+      };
+    }
+
+    const rosterAgent = this.members.find(
+      (m) => m.kind === 'agent' && (matchesSlug(m.slug) || matchesSlug(m.name))
+    );
+    if (rosterAgent) {
+      const slug = (rosterAgent.slug || toMentionSlug(rosterAgent.name)).trim();
+      const id = rosterAgent.id.trim();
+      const projectId = !this.isDM ? this.projectId : '';
+      return {
+        id,
+        slug,
+        displayName: rosterAgent.name || slug || id,
+        projectId,
+        canAttach: false,
+      };
+    }
+
+    const composerAgent = this.agents.find((a) => matchesSlug(a.slug) || matchesSlug(a.name));
+    if (composerAgent) {
+      const slug = (composerAgent.slug || toMentionSlug(composerAgent.name)).trim();
+      const id = composerAgent.id.trim();
+      const projectId = composerAgent.projectId || (!this.isDM ? this.projectId : '');
+      return {
+        id,
+        slug,
+        displayName: composerAgent.name || slug || id,
+        projectId,
+        canAttach: false,
+      };
+    }
+
+    return null;
   }
 
   /** The actions of a message's menu, shared by the popup and the sheet. */
@@ -5129,6 +5707,14 @@ export class ScionChatThread extends LitElement {
     const actions: MenuAction[] = [
       { id: 'reply', label: 'Reply', icon: 'reply', run: () => this.handleContextMenuReply() },
     ];
+    if ((this.isDM || this.canPost) && this.replyAllTargets(msg).length > 0) {
+      actions.push({
+        id: 'reply-all',
+        label: 'Reply all',
+        icon: 'reply-all',
+        run: () => this.handleContextMenuReplyAll(msg),
+      });
+    }
     if (canEditDelete) {
       actions.push(
         { id: 'edit', label: 'Edit', icon: 'pencil', run: () => this.handleContextMenuEdit() },
@@ -5150,23 +5736,32 @@ export class ScionChatThread extends LitElement {
       },
       {
         id: 'copy-link',
-        label: 'Copy link',
+        label: 'Copy link to msg',
         icon: 'link-45deg',
         run: () => this.handleContextMenuCopyLink(),
       }
     );
+    if (this.contextMenuLinkHref) {
+      actions.push(this.copyLinkAddressAction(this.contextMenuLinkHref));
+    }
     // An unsent local row has no server ID yet, so it cannot be starred.
     if (this.starsActive && isStarrableMessageId(msg.id)) actions.push(this.starMenuAction(msg));
-    if (this.isSenderAgent(msg) && !this.isDM && !this.isDefaultAgentSender(msg)) {
-      actions.push({
-        id: 'set-default-agent',
-        label: 'Make this agent thread default',
-        icon: 'robot',
-        run: () => void this.handleContextMenuSetDefault(),
-      });
-    }
-    if (this.isSenderAgent(msg)) actions.push(...this.agentMenuActions(msg));
+    const agentTarget = this.agentMenuTargetFromMessage(msg);
+    if (agentTarget) actions.push(...this.agentMenuActionsForTarget(agentTarget, true));
     return actions;
+  }
+
+  /** "Copy link address": copies the address of the link the menu was raised on. */
+  private copyLinkAddressAction(href: string): MenuAction {
+    return {
+      id: 'copy-link-address',
+      label: 'Copy link address',
+      icon: 'link',
+      run: (): void => {
+        this.closeContextMenu();
+        void copyWithToast(href);
+      },
+    };
   }
 
   /**
@@ -5381,6 +5976,10 @@ export class ScionChatThread extends LitElement {
       this.seedReply(msg);
       return;
     }
+    if (exit.action === 'reply-all') {
+      if (this.isDM || this.canPost) this.seedReplyAll(msg);
+      return;
+    }
     const isOwn = msg.senderId === (this._currentUserId || this.currentUserId);
     if (isOwn && !this.hasAgentReplyAfter(msg)) this.seedEdit(msg);
   }
@@ -5529,6 +6128,17 @@ export class ScionChatThread extends LitElement {
         },
       },
     ];
+    if ((this.isDM || this.canPost) && this.replyAllTargets(msg).length > 0) {
+      actions.push({
+        id: 'reply-all',
+        label: 'Reply all',
+        icon: 'reply-all',
+        run: (): void => {
+          this.closeContextMenu();
+          this.exitFilter({ messageId: msg.id, highlight: true, action: 'reply-all' }, true);
+        },
+      });
+    }
     if (isOwnMessage) {
       actions.push({
         id: 'edit',
@@ -5549,13 +6159,17 @@ export class ScionChatThread extends LitElement {
       },
       {
         id: 'copy-link',
-        label: 'Copy link',
+        label: 'Copy link to msg',
         icon: 'link-45deg',
         run: () => this.handleContextMenuCopyLink(),
       }
     );
+    if (this.contextMenuLinkHref) {
+      actions.push(this.copyLinkAddressAction(this.contextMenuLinkHref));
+    }
     if (this.starsActive && isStarrableMessageId(msg.id)) actions.push(this.starMenuAction(msg));
-    if (this.isSenderAgent(msg)) actions.push(...this.agentMenuActions(msg));
+    const agentTarget = this.agentMenuTargetFromMessage(msg);
+    if (agentTarget) actions.push(...this.agentMenuActionsForTarget(agentTarget, false));
     return actions;
   }
 
@@ -5575,11 +6189,40 @@ export class ScionChatThread extends LitElement {
     }, 50);
   }
 
-  /** Render the context menu when a message is right-clicked or tapped. */
+  /** The currently open message or `@agent` mention menu, or null when closed. */
+  private activeContextMenu(): {
+    label: string;
+    heading: string;
+    actions: MenuAction[];
+  } | null {
+    if (this.contextMenuAgent) {
+      const { target } = this.contextMenuAgent;
+      const actions = this.agentMenuActionsForTarget(target);
+      if (actions.length === 0) return null;
+      const who = target.displayName || (target.slug ? `@${target.slug}` : '');
+      return {
+        label: who ? `Agent actions, ${who}` : 'Agent actions',
+        heading: who,
+        actions,
+      };
+    }
+    if (this.contextMenuMessage) {
+      const msg = this.contextMenuMessage;
+      const sender = this.getSenderDisplayName(msg) || msg.sender;
+      return {
+        label: sender ? `Message actions, ${sender}` : 'Message actions',
+        heading: sender,
+        actions: this.messageMenuActions(msg),
+      };
+    }
+    return null;
+  }
+
+  /** Render the context menu when a message or `@agent` mention is right-clicked or tapped. */
   private renderContextMenu() {
-    if (!this.contextMenuMessage || this.contextMenuAsSheet) return nothing;
-    const msg = this.contextMenuMessage;
-    const sender = this.getSenderDisplayName(msg) || msg.sender;
+    if (this.contextMenuAsSheet) return nothing;
+    const menu = this.activeContextMenu();
+    if (!menu) return nothing;
     return html`
       <div
         class="context-menu-overlay"
@@ -5588,25 +6231,26 @@ export class ScionChatThread extends LitElement {
           this._menuFocus.closed();
         }}
       ></div>
-      ${renderMenu(this.messageMenuActions(msg), {
-        label: sender ? `Message actions, ${sender}` : 'Message actions',
+      ${renderMenu(menu.actions, {
+        label: menu.label,
         focus: this._menuFocus,
         close: () => this.closeContextMenu(),
       })}
     `;
   }
 
-  /** The mobile presentation of the message menu. */
+  /** The mobile presentation of the message or `@agent` mention menu. */
   private renderContextMenuSheet() {
-    const msg = this.contextMenuAsSheet ? this.contextMenuMessage : null;
+    const menu = this.contextMenuAsSheet ? this.activeContextMenu() : null;
     return html`
       <scion-action-sheet
-        .items=${msg ? this.messageMenuActions(msg) : []}
-        heading=${msg ? this.getSenderDisplayName(msg) || msg.sender : ''}
-        .open=${msg !== null}
+        .items=${menu?.actions ?? []}
+        heading=${menu?.heading ?? ''}
+        .open=${menu !== null}
         @action-sheet-select=${(e: CustomEvent<ActionSheetSelectDetail>): void => {
-          if (this.contextMenuMessage) {
-            runMenuAction(this.messageMenuActions(this.contextMenuMessage), e.detail.id);
+          const current = this.activeContextMenu();
+          if (current) {
+            runMenuAction(current.actions, e.detail.id);
           }
         }}
         @action-sheet-close=${(): void => this.closeContextMenu()}
@@ -5615,46 +6259,37 @@ export class ScionChatThread extends LitElement {
   }
 
   /**
-   * "Open terminal" / "Open in graph" menu actions for the message's
-   * author agent — the same icons, labels and actions as the toolbar's
-   * `renderAgentToolbarButtons` (pages/chat.ts) and the members sidebar's
-   * `renderAgent` (chat-members.ts), scoped to the author of this message
-   * rather than the thread's default agent or DM peer.
-   *
-   * Terminal is gated on the author being a current roster member with
-   * `canAttach === true`, fail-closed exactly like the sidebar: absent,
-   * false, or the agent missing from `agentMembers` altogether (e.g. it left
-   * the space or was deleted — chat.ts drops deleted agents from that list)
-   * all hide the item rather than offering a control the server would
-   * refuse.
-   *
-   * Graph does not require a roster entry: it's gated only on a resolvable
-   * project id, which `senderProjectId` (#1706, cross-project messaging)
-   * supplies even for a departed author — the graph page can still show that
-   * project and the agent's history. An empty `senderId` hides both
-   * regardless (see `resolveAgentActionProjectId`): `isSenderAgent` can
-   * classify a message as agent-authored by `type` alone, with no id to act
-   * on.
+   * Shared agent menu actions ("Make this agent thread default", "Open terminal",
+   * "Open in graph") used both for messages authored by an agent and for
+   * highlighted `@agent` mentions inside another message (ptone/scion#8419).
    */
-  private agentMenuActions(msg: Message): MenuAction[] {
-    if (!msg.senderId) return [];
-    const member = this.agentMembers.find((m) => m.id === msg.senderId);
-    const projectId = this.resolveAgentActionProjectId(msg);
+  private agentMenuActionsForTarget(
+    target: AgentMenuTarget,
+    includeSetDefault = !this.filtered
+  ): MenuAction[] {
     const actions: MenuAction[] = [];
-    if (member?.canAttach === true) {
+    if (includeSetDefault && !this.isDM && target.slug && !this.isDefaultAgentTarget(target)) {
+      actions.push({
+        id: 'set-default-agent',
+        label: 'Make this agent thread default',
+        icon: 'robot',
+        run: () => void this.handleSetDefaultAgent(target.slug),
+      });
+    }
+    if (target.id && target.canAttach) {
       actions.push({
         id: 'open-terminal',
         label: 'Open terminal',
         icon: 'terminal',
-        run: () => this.handleContextMenuOpenTerminal(),
+        run: () => this.handleOpenAgentTerminal(target.id),
       });
     }
-    if (projectId) {
+    if (target.id && target.projectId) {
       actions.push({
         id: 'open-graph',
         label: 'Open in graph',
         icon: 'diagram-3',
-        run: () => this.handleContextMenuOpenGraph(),
+        run: () => this.handleOpenAgentGraph(target.id, target.projectId),
       });
     }
     return actions;
@@ -5696,20 +6331,121 @@ export class ScionChatThread extends LitElement {
     );
   }
 
+  /**
+   * Remember the link (if any) under a press inside a message. A press on
+   * another message element replaces it (presses outside messages are not
+   * seen; the message-id check and the window bound that case), and the
+   * end of the press restarts its window.
+   */
+  private handleMessagePress(e: PointerEvent, msg: Message): void {
+    if (e.type !== 'pointerdown') {
+      if (this._pressLink?.messageId === msg.id) this._pressLink.at = Date.now();
+      return;
+    }
+    const href = copyableLinkHref(e.composedPath(), e.currentTarget);
+    this._pressLink = href ? { messageId: msg.id, href, at: Date.now() } : null;
+  }
+
+  /** The remembered press link for `messageId` if still fresh. Always forgets it. */
+  private takePressLink(messageId: string): string | null {
+    const press = this._pressLink;
+    this._pressLink = null;
+    if (!press || press.messageId !== messageId) return null;
+    return Date.now() - press.at <= PRESS_LINK_WINDOW_MS ? press.href : null;
+  }
+
   /** Handle right-click on a message to show context menu. */
   private handleMessageContextMenu(e: MouseEvent, msg: Message): void {
-    e.preventDefault();
     // A context menu the keyboard raised (the ContextMenu key on a focused
-    // message) carries no pointer position: anchor it to the message.
+    // message) may carry no pointer position: anchor it to the message.
+    const noPosition = e.clientX === 0 && e.clientY === 0;
+    // Chromium raises the keyboard context menu as a PointerEvent with an
+    // empty pointerType (a touch long-press has 'touch', a mouse 'mouse').
+    // Only a contextmenu counts: the tap path passes its click event here.
+    const fromKeyboard =
+      noPosition ||
+      (e.type === 'contextmenu' &&
+        typeof PointerEvent !== 'undefined' &&
+        e instanceof PointerEvent &&
+        e.pointerType === '');
+    if (e.type === 'contextmenu' && !fromKeyboard) {
+      const target = e.composedPath()[0];
+      const msgEl = this.messageElement(msg.id);
+      if (msgEl ? msgEl.hasSelectionForContextMenu(target) : selectionCoversNode(target)) {
+        this._mentionLongPress.cancel();
+        return;
+      }
+      msgEl?.clearContextPressSelection(target);
+    }
+    e.preventDefault();
     let at = { x: e.clientX, y: e.clientY };
-    if (e.clientX === 0 && e.clientY === 0) {
+    if (noPosition) {
       const el = this.shadowRoot?.getElementById(`msg-${msg.id}`);
       if (el) {
         const r = el.getBoundingClientRect();
         at = { x: r.left + 16, y: r.top + 16 };
       }
     }
-    this.openMessageMenu(msg, at);
+    // The event's own target wins; otherwise a fresh press on a link in this
+    // message (for menu opens whose event does not target the anchor).
+    const own = copyableLinkHref(e.composedPath(), e.currentTarget);
+    const pressed = this.takePressLink(msg.id);
+    this.openMessageMenu(msg, at, own ?? (fromKeyboard ? null : pressed));
+  }
+
+  /** Track a touch long-press on a highlighted `@agent` mention. */
+  private handleMentionPointerDown(ev: CustomEvent<MentionPointerDownDetail>, msg: Message): void {
+    const { slug, mentionEl, originalEvent } = ev.detail;
+    const target = this.agentMenuTargetFromMention(slug);
+    if (!target || this.agentMenuActionsForTarget(target).length === 0) {
+      this._mentionLongPress.cancel();
+      return;
+    }
+    this._mentionLongPress.pointerDown(originalEvent, (at) => {
+      const fresh = this.agentMenuTargetFromMention(slug);
+      if (!fresh || this.agentMenuActionsForTarget(fresh).length === 0) return;
+      this.messageElement(msg.id)?.clearContextPressSelection(mentionEl);
+      this.openAgentMentionMenu(msg, mentionEl, fresh, at);
+    });
+  }
+
+  /** Handle right-click / touch `contextmenu` / keyboard menu open on a `@mention`. */
+  private handleMentionContextMenu(ev: CustomEvent<MentionContextMenuDetail>, msg: Message): void {
+    const { slug, mentionEl, clientX, clientY, fromKeyboard, originalEvent } = ev.detail;
+    if (originalEvent && this._mentionLongPress.contextMenu(originalEvent)) {
+      ev.preventDefault();
+      return;
+    }
+    const target = this.agentMenuTargetFromMention(slug);
+    const actions = target ? this.agentMenuActionsForTarget(target) : [];
+    if (!target || actions.length === 0) return;
+    ev.preventDefault();
+    let at = { x: clientX, y: clientY };
+    if (fromKeyboard && clientX === 0 && clientY === 0) {
+      const r = mentionEl.getBoundingClientRect();
+      at = { x: r.left, y: r.bottom };
+    }
+    this.openAgentMentionMenu(msg, mentionEl, target, at);
+  }
+
+  /** Open the agent menu for a highlighted `@agent` mention at `at`. */
+  private openAgentMentionMenu(
+    msg: Message,
+    mentionEl: HTMLElement,
+    target: AgentMenuTarget,
+    at: { x: number; y: number }
+  ): void {
+    this.contextMenuMessage = null;
+    this.contextMenuLinkHref = null;
+    this.contextMenuAgent = { target, messageId: msg.id };
+    this.contextMenuPosition = at;
+    this.contextMenuAsSheet = shouldUseMenuSheet();
+    document.addEventListener('keydown', this.handleContextMenuKeydown);
+    if (this.starsActive) this.syncActionsTabStop();
+    if (!this.contextMenuAsSheet) {
+      this._menuFocus.opened(mentionEl);
+    }
+    this.trackMenuAnchor(msg.id);
   }
 
   /**
@@ -5717,10 +6453,16 @@ export class ScionChatThread extends LitElement {
    * (pointer or keyboard alike), and its More actions button is where
    * Escape returns focus.
    */
-  private openMessageMenu(msg: Message, at: { x: number; y: number }): void {
+  private openMessageMenu(
+    msg: Message,
+    at: { x: number; y: number },
+    linkHref: string | null = null
+  ): void {
+    this.contextMenuAgent = null;
     // Star states whose request failed are retried when a menu opens.
     if (this.starsActive) void this.stars.retryFailed();
     this.contextMenuMessage = msg;
+    this.contextMenuLinkHref = linkHref;
     this.contextMenuPosition = at;
     this.contextMenuAsSheet = shouldUseMenuSheet();
     document.addEventListener('keydown', this.handleContextMenuKeydown);
@@ -5968,24 +6710,32 @@ export class ScionChatThread extends LitElement {
   }
 
   /**
-   * Touch devices have no `:hover` state to reveal message actions, and a
+   * Touch devices have no right-click, and a
    * long-press (which would otherwise fire `contextmenu`) is consumed by
    * iOS's native text-selection gesture instead. A plain tap opens the same
    * context menu a desktop right-click would, positioned at the tap point,
    * so touch users have a reachable path to reply/edit/delete/copy.
    */
   private handleMessageTap(e: MouseEvent, msg: Message): void {
-    // Desktop already has hover-revealed actions and a working right-click
-    // menu — only intervene on devices that cannot hover.
+    // Desktop has a working right-click menu (and the always-visible More
+    // actions dots) — only intervene on devices that cannot hover.
     if (!window.matchMedia('(hover: none)').matches) return;
 
-    // <scion-chat-message> renders into its own shadow root, so `e.target`
-    // here is retargeted to the message host itself regardless of what was
-    // actually clicked inside it. `composedPath()[0]` is the real innermost
-    // element, which is what "was a link/button tapped?" needs to inspect.
-    const target = e.composedPath()[0] as HTMLElement;
-    if (target.closest?.('a, button, sl-icon-button, .entity-link, .mention, .reply-preview'))
-      return;
+    // Walk the composed path up to the message host so controls inside nested
+    // shadow roots (<scion-chat-decisions>, <sl-button>, <sl-icon>) are
+    // recognized instead of stopping at an inner shadow boundary.
+    // `summary` toggles a <details> (a set's decision-response answers).
+    for (const node of e.composedPath()) {
+      if (node === e.currentTarget) break;
+      if (
+        node instanceof Element &&
+        node.matches(
+          'a, button, summary, sl-button, sl-icon-button, scion-chat-decisions, scion-chat-secret-request, scion-chat-command-request, .entity-link, .mention, .reply-preview'
+        )
+      ) {
+        return;
+      }
+    }
 
     this.handleMessageContextMenu(e, msg);
   }
@@ -6000,9 +6750,12 @@ export class ScionChatThread extends LitElement {
 
   /** Close the context menu. */
   private closeContextMenu(): void {
+    this.contextMenuAgent = null;
     this.contextMenuMessage = null;
+    this.contextMenuLinkHref = null;
     document.removeEventListener('keydown', this.handleContextMenuKeydown);
     this.untrackMenuAnchor();
+    if (this.starsActive) this.syncActionsTabStop();
   }
 
   /** Context menu: Reply to the right-clicked message. */
@@ -6011,6 +6764,23 @@ export class ScionChatThread extends LitElement {
     this.closeContextMenu();
     if (!msg) return;
     this.seedReply(msg);
+  }
+
+  /** Context menu: Reply all to the right-clicked message. */
+  private handleContextMenuReplyAll(target?: Message): void {
+    const msg = target ?? this.contextMenuMessage;
+    this.closeContextMenu();
+    if (!msg) return;
+    this.seedReplyAll(msg);
+  }
+
+  /** Other participants @-mentioned in `msg` prose (excluding self and sender). */
+  private replyAllTargets(msg: Message): Participant[] {
+    return resolveReplyAllTargets(
+      msg,
+      { members: this.members, agentMembers: this.agentMembers },
+      this.selfUserId()
+    );
   }
 
   /** Context menu: Edit the right-clicked message. */
@@ -6028,7 +6798,27 @@ export class ScionChatThread extends LitElement {
       messageId: msg.id,
       senderName: this.getSenderDisplayName(msg) || msg.sender,
       content: replyToContent(msg.msg),
+      sender: msg.sender,
+      senderId: msg.senderId,
     };
+  }
+
+  /**
+   * Start a reply to `msg` and pre-fill `@`-mentions for the other mentioned
+   * participants. When `msg`'s sender is an agent, prefix with `'cc '` so the
+   * hub keeps the reply-target agent instead of applying leading-mention override.
+   */
+  private seedReplyAll(msg: Message): void {
+    const slugs = this.replyAllTargets(msg).map((p) => p.insertSlug);
+    const leadIn = this.isSenderAgent(msg) ? 'cc ' : '';
+    this.seedReply(msg);
+    if (slugs.length === 0) return;
+    void this.updateComplete.then(() => {
+      const composer = this.shadowRoot?.querySelector(
+        'scion-chat-composer'
+      ) as ScionChatComposer | null;
+      composer?.seedMentions(slugs, { leadIn });
+    });
   }
 
   /** Start an edit of `msg` in the composer. */
@@ -6065,9 +6855,7 @@ export class ScionChatThread extends LitElement {
     const msg = this.contextMenuMessage;
     this.closeContextMenu();
     if (!msg) return;
-    navigator.clipboard.writeText(msg.msg).catch(() => {
-      // Fallback: ignore clipboard failure silently.
-    });
+    void copyWithToast(msg.msg);
   }
 
   /** Context menu: Copy link to message. */
@@ -6076,22 +6864,13 @@ export class ScionChatThread extends LitElement {
     this.closeContextMenu();
     if (!msg) return;
     const url = `${window.location.origin}${window.location.pathname}#msg-${encodeURIComponent(msg.id)}`;
-    navigator.clipboard.writeText(url).catch(() => {
-      // Fallback: ignore clipboard failure silently.
-    });
+    void copyWithToast(url);
   }
 
-  /** Context menu: Set the sender agent as the thread default. */
-  private async handleContextMenuSetDefault(): Promise<void> {
-    const msg = this.contextMenuMessage;
+  /** Context menu: Set `agentSlug` as the thread default. */
+  private async handleSetDefaultAgent(agentSlug: string): Promise<void> {
     this.closeContextMenu();
-    if (!msg || !this.conversationKey || this.isDM) return;
-
-    // Extract agent slug from sender (strip "agent:" prefix).
-    // Guard: only proceed if the sender uses the "agent:" format.
-    if (!msg.sender.startsWith('agent:')) return;
-    const agentSlug = msg.sender.slice(6);
-    if (!agentSlug) return;
+    if (!agentSlug || !this.conversationKey || this.isDM) return;
 
     try {
       const body: Record<string, unknown> = {
@@ -6106,10 +6885,9 @@ export class ScionChatThread extends LitElement {
         }
       );
       if (res.ok) {
-        this.defaultAgent = agentSlug;
         this.dispatchEvent(
           new CustomEvent('default-agent-changed', {
-            detail: { defaultAgent: this.defaultAgent },
+            detail: { defaultAgent: agentSlug },
             bubbles: true,
             composed: true,
           })
@@ -6120,22 +6898,18 @@ export class ScionChatThread extends LitElement {
     }
   }
 
-  /** Context menu: Open a terminal for the message's author agent. */
-  private handleContextMenuOpenTerminal(): void {
-    const msg = this.contextMenuMessage;
+  /** Context menu: Open a terminal for `agentId`. */
+  private handleOpenAgentTerminal(agentId: string): void {
     this.closeContextMenu();
-    if (!msg) return;
-    openTerminal(msg.senderId);
+    if (!agentId) return;
+    openTerminal(agentId);
   }
 
-  /** Context menu: Open the message's author agent in the dependency graph. */
-  private handleContextMenuOpenGraph(): void {
-    const msg = this.contextMenuMessage;
+  /** Context menu: Open `agentId` in `projectId`'s dependency graph. */
+  private handleOpenAgentGraph(agentId: string, projectId: string): void {
     this.closeContextMenu();
-    if (!msg) return;
-    const projectId = this.resolveAgentActionProjectId(msg);
-    if (!projectId) return;
-    navigateTo(agentGraphHref(projectId, msg.senderId));
+    if (!agentId || !projectId) return;
+    navigateTo(agentGraphHref(projectId, agentId));
   }
 
   // ---------------------------------------------------------------------------
@@ -6427,238 +7201,6 @@ export class ScionChatThread extends LitElement {
     `;
   }
 
-  // ---------------------------------------------------------------------------
-  // Phase-5: Slash command handling
-  // ---------------------------------------------------------------------------
-
-  /** Handle slash commands dispatched from the composer. */
-  private async handleSlashCommand(
-    e: CustomEvent<{ command: string; args: string }>
-  ): Promise<void> {
-    const { command, args } = e.detail;
-
-    switch (command) {
-      case 'status':
-        await this.handleSlashStatus();
-        break;
-      case 'clear':
-        this.handleSlashClear();
-        break;
-      case 'help':
-        this.handleSlashHelp();
-        break;
-      case 'spawn':
-        await this.handleSlashSpawn(args);
-        break;
-      case 'stop':
-        await this.handleSlashStop(args);
-        break;
-      case 'default':
-        await this.handleDefaultCommand(`/default ${args}`);
-        break;
-      default:
-        this.insertLocalSystemMessage(`Unknown command: /${command}`);
-        break;
-    }
-  }
-
-  /**
-   * /status — Fetch agent status for the project.
-   *
-   * Like /stop, a chat-page DM resolves the peer agent's project via
-   * `peerAgentProjectId()`, since `this.projectId` there is only the
-   * inherited project. Non-DM threads use `this.projectId`.
-   */
-  private async handleSlashStatus(): Promise<void> {
-    const projectId = this.isDM ? this.peerAgentProjectId() : this.projectId;
-    if (!projectId) {
-      this.insertLocalSystemMessage('No project context available.');
-      return;
-    }
-
-    // GET /api/v1/agents filters on `projectId` and returns
-    // `{ agents, nextCursor }`. Pages are capped server-side, so follow
-    // `nextCursor` until it is empty. The cursor is bound to the request's
-    // filter, so every page must repeat the same `projectId`.
-    const base = `/api/v1/agents?projectId=${encodeURIComponent(projectId)}`;
-    const agents: Agent[] = [];
-    const seenCursors = new Set<string>();
-    let cursor = '';
-    let pages = 0;
-
-    try {
-      do {
-        const url = cursor ? `${base}&cursor=${encodeURIComponent(cursor)}` : base;
-        const res = await apiFetch(url);
-        if (!res.ok) {
-          this.insertLocalSystemMessage('Failed to fetch project status.');
-          return;
-        }
-        const data = (await res.json()) as { agents?: Agent[]; nextCursor?: string } | null;
-        if (Array.isArray(data?.agents)) agents.push(...data.agents);
-        const next = typeof data?.nextCursor === 'string' ? data.nextCursor : '';
-        if (next && seenCursors.has(next)) {
-          this.insertLocalSystemMessage('Failed to fetch project status.');
-          return;
-        }
-        if (next) seenCursors.add(next);
-        cursor = next;
-        pages++;
-      } while (cursor && pages < MAX_STATUS_AGENT_PAGES);
-
-      if (agents.length === 0) {
-        this.insertLocalSystemMessage('No agents found in this project.');
-        return;
-      }
-
-      const lines = agents.map((a) => {
-        const slug = a.slug || a.name || 'unknown';
-        const phase = a.phase || 'unknown';
-        return `  ${slug}: ${phase}`;
-      });
-      if (cursor) lines.push('  … (list truncated)');
-      this.insertLocalSystemMessage(`Project agents:\n${lines.join('\n')}`);
-    } catch {
-      this.insertLocalSystemMessage('Failed to fetch project status.');
-    }
-  }
-
-  /** /clear — Clear messages locally. */
-  private handleSlashClear(): void {
-    this.messageMap.clear();
-    this._artifactRefsUnavailable.clear();
-    this.messages = [];
-    this.interagentMessages = [];
-    this.insertLocalSystemMessage('Conversation cleared.');
-  }
-
-  /** /help — List available commands. */
-  private handleSlashHelp(): void {
-    const helpText = [
-      'Available commands:',
-      '  /status — Show project agent status',
-      '  /clear — Clear the conversation view',
-      '  /help — Show this help message',
-      '  /spawn <template> [name] — Spawn a new agent from a template',
-      '  /stop <agent> — Stop a running agent',
-      '  /default <agent|clear> — Set or clear the thread default agent',
-    ].join('\n');
-    this.insertLocalSystemMessage(helpText);
-  }
-
-  /**
-   * /spawn <template> [name] — Create and start a new agent.
-   *
-   * The hub's create handler requires both `name` and `projectId`, so an
-   * omitted name defaults to the template plus a short random suffix (the
-   * hub rejects a name already taken in the project; see
-   * `defaultSpawnName`). The response wraps the created agent as
-   * `{ agent }`.
-   *
-   * Like /stop, a DM resolves the peer agent's project: a DM's
-   * `this.projectId` is only the inherited project (whatever the user was
-   * viewing before opening the DM), so spawning there would create the
-   * agent in an unrelated project.
-   */
-  private async handleSlashSpawn(args: string): Promise<void> {
-    const parts = args.trim().split(/\s+/).filter(Boolean);
-    const template = parts[0];
-    if (!template || parts.length > 2) {
-      this.insertLocalSystemMessage('Usage: /spawn <template> [name]');
-      return;
-    }
-    const name = parts[1] || defaultSpawnName(template);
-
-    const projectId = this.isDM ? this.peerAgentProjectId() : this.projectId;
-    if (!projectId) {
-      this.insertLocalSystemMessage('No project context available.');
-      return;
-    }
-
-    try {
-      const body = { name, projectId, template };
-      const res = await apiFetch('/api/v1/agents', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-
-      if (!res.ok) {
-        const errMsg = await extractApiError(res, 'Failed to spawn agent');
-        this.insertLocalSystemMessage(`Failed to spawn agent: ${errMsg}`);
-        return;
-      }
-
-      const data = (await res.json()) as { agent?: { name?: string; slug?: string } };
-      const spawned = data?.agent?.slug || data?.agent?.name || name;
-      this.insertLocalSystemMessage(`Agent "${spawned}" spawned successfully.`);
-    } catch (err) {
-      this.insertLocalSystemMessage(
-        `Failed to spawn agent: ${err instanceof Error ? err.message : 'unknown error'}`
-      );
-    }
-  }
-
-  /**
-   * /stop <agent> — Stop a running agent.
-   *
-   * In a chat-page DM, `this.projectId` is only the inherited project
-   * (whatever the user was viewing before opening the DM), so DMs
-   * resolve the agent's project via `peerAgentProjectId()` instead.
-   * Non-DM threads use `this.projectId`, which is the thread's real
-   * project.
-   */
-  private async handleSlashStop(args: string): Promise<void> {
-    const agentSlug = args.trim();
-    if (!agentSlug) {
-      this.insertLocalSystemMessage('Usage: /stop <agent-slug>');
-      return;
-    }
-
-    const projectId = this.isDM ? this.peerAgentProjectId() : this.projectId;
-    if (!projectId) {
-      this.insertLocalSystemMessage('No project context available.');
-      return;
-    }
-
-    try {
-      const res = await apiFetch(
-        `/api/v1/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(agentSlug)}/stop`,
-        { method: 'POST' }
-      );
-
-      if (!res.ok) {
-        const errMsg = await extractApiError(res, 'Failed to stop agent');
-        this.insertLocalSystemMessage(`Failed to stop agent: ${errMsg}`);
-        return;
-      }
-
-      this.insertLocalSystemMessage(`Agent "${agentSlug}" stop requested.`);
-    } catch (err) {
-      this.insertLocalSystemMessage(
-        `Failed to stop agent: ${err instanceof Error ? err.message : 'unknown error'}`
-      );
-    }
-  }
-
-  /** Insert a local-only system message into the thread. */
-  private insertLocalSystemMessage(text: string): void {
-    const localMsg: Message = {
-      id: `local-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      projectId: this.projectId,
-      sender: 'system',
-      senderId: '',
-      recipient: '',
-      recipientId: '',
-      msg: text,
-      type: 'system',
-      agentId: '',
-      createdAt: new Date().toISOString(),
-    };
-    this.mergeMessages([localMsg]);
-    this.scrollToBottomAfterRender();
-  }
-
   /** Focus the composer textarea when clicking the message area background. */
   private handleMessageAreaClick(e: MouseEvent): void {
     const target = e.target as HTMLElement;
@@ -6905,12 +7447,34 @@ export class ScionChatThread extends LitElement {
 
   /**
    * Shown in place of the composer in a thread the caller may read but not
-   * post in (no project.chat_post on its project).
+   * post in (no post action in its _capabilities); the text follows the
+   * hub's reason.
    */
   private renderReadOnlyNotice() {
     return html`<div class="read-only-notice" role="status">
-      You can read this thread, but you don't have permission to post in it.
+      ${readOnlyNoticeText(this.postDeniedReason)}
     </div>`;
+  }
+
+  /**
+   * Non-blocking reply-bar warning when replying to an agent that is no longer
+   * present in the loaded project agent list. Returns empty while the agent
+   * list is unloaded/empty to avoid false positives during initial load.
+   */
+  private replyTargetWarning(): string {
+    if (!this.composerReplyTo) return '';
+    if (!this.agents || this.agents.length === 0) return '';
+    const replyMsg = this.messageMap.get(this.composerReplyTo.messageId);
+    const sender = this.composerReplyTo.sender || replyMsg?.sender || '';
+    if (!sender.startsWith('agent:')) return '';
+    const slug = sender.slice(6);
+    if (!slug) return '';
+    const senderId = this.composerReplyTo.senderId || replyMsg?.senderId || '';
+    const isLive = this.agents.some(
+      (a) => a.slug === slug || (senderId !== '' && a.id === senderId)
+    );
+    if (isLive) return '';
+    return `@${slug} was deleted — mention a live agent with @ or this reply won't be delivered.`;
   }
 
   private renderComposerV2() {
@@ -6925,8 +7489,10 @@ export class ScionChatThread extends LitElement {
         .currentUserId=${this.currentUserId}
         .conversationKey=${this.conversationKey}
         .replyTo=${this.composerReplyTo}
+        .replyTargetWarning=${this.replyTargetWarning()}
         .editMessage=${this.composerEditMessage}
         ?scheduleSendEnabled=${this.scheduleSendAvailable}
+        ?wakeAvailable=${conversationSupportsScheduledWake(this.conversationKey)}
         ?disabled=${this.wakingConversationKey !== '' &&
         this.wakingConversationKey === this.conversationKey}
         @chat-cancel-reply=${this.handleComposerCancelReply}
@@ -6936,7 +7502,6 @@ export class ScionChatThread extends LitElement {
         @chat-edit=${this.handleChatEditV2}
         @chat-typing=${() => this.sendTypingEvent()}
         @default-agent-change=${this.handleDefaultAgentChange}
-        @chat-slash-command=${this.handleSlashCommand}
       ></scion-chat-composer>
     `;
   }
@@ -7052,6 +7617,7 @@ export class ScionChatThread extends LitElement {
     // markers. Only show the empty state when there is nothing at all to render.
     if (this.messages.length === 0 && !this.hasInteragentMessages) {
       return html`
+        ${this.renderRetentionNotice()}
         <div class="state-msg">
           <sl-icon name="chat-dots"></sl-icon>
           <span>No messages yet. Start a conversation!</span>
@@ -7076,6 +7642,7 @@ export class ScionChatThread extends LitElement {
           ${this.loadingOlder
             ? html`<div class="loading-older"><sl-spinner></sl-spinner></div>`
             : nothing}
+          ${this.renderRetentionNotice()}
           ${guard([this.messageRowsVersion, this.seenExpired], () => this.renderMessages())}
           ${
             // On a phone or tablet the typing indicator is the last item in
@@ -7103,6 +7670,19 @@ export class ScionChatThread extends LitElement {
     return this.peerReadAt > 0 && Date.now() - this.peerReadAt >= SEEN_VISIBLE_MS;
   }
 
+  /**
+   * The divider at the top of the thread saying where the hub's retention
+   * policy cut its history: shown once the oldest page (the only one that
+   * carries the marker) is loaded, outside the starred-only center, with
+   * hub.chat_retention on.
+   */
+  private renderRetentionNotice() {
+    if (!this.retentionPurgedBefore || this.filtered || !isFeatureEnabled(CHAT_RETENTION_FLAG)) {
+      return nothing;
+    }
+    return renderRetentionDivider(this.retentionPurgedBefore);
+  }
+
   private renderMessages() {
     // Rendered with lit/directives/repeat.js and stable keys (not index
     // position) so that hiding/showing inter-agent markers — which changes
@@ -7114,6 +7694,7 @@ export class ScionChatThread extends LitElement {
     const rows: Array<{ key: string; tpl: unknown }> = [];
     let lastDate = '';
     let prevSender = '';
+    let prevRoutedTo = '';
     let prevTimestamp = 0;
 
     // Inter-agent messages are sorted at ingest (fetchInteragentExchanges).
@@ -7129,9 +7710,10 @@ export class ScionChatThread extends LitElement {
     // Unread divider: find the position of the last-read message so we can
     // insert the divider after it.
     let unreadDividerInserted = false;
-    let lastReadIdx = -1;
+    // null: no divider; -1: before the first message.
+    let lastReadIdx: number | null = null;
     if (this.showUnreadDivider && this.lastReadMessageId) {
-      lastReadIdx = this.messages.findIndex((m) => m.id === this.lastReadMessageId);
+      lastReadIdx = this.unreadDividerIndex();
     }
 
     // Inter-agent messages are dated items like any other row: a run of
@@ -7168,12 +7750,13 @@ export class ScionChatThread extends LitElement {
               .messages=${group}
               ?global-expanded=${this.interagentExpandAll}
               ?hidden=${!this.interagentVisible}
-              current-project-id=${this.projectId}
+              conversation-key=${this.conversationKey}
             ></scion-chat-interagent-marker>
           `,
         });
         // Reset grouping after a marker so the next message shows its header.
         prevSender = '';
+        prevRoutedTo = '';
         prevTimestamp = 0;
         groupStart = i;
         if (i < msgs.length) groupDateStr = this.rowTime(msgs[i]).dateLabel;
@@ -7204,12 +7787,13 @@ export class ScionChatThread extends LitElement {
       if (dateStr !== lastDate) {
         lastDate = dateStr;
         prevSender = '';
+        prevRoutedTo = '';
         prevTimestamp = 0;
         rows.push({ key: `day:${dateStr}`, tpl: renderDateDivider(dateStr) });
       }
 
       // Unread divider: insert between the last-read message and the next one.
-      if (!unreadDividerInserted && lastReadIdx >= 0 && mi > lastReadIdx) {
+      if (!unreadDividerInserted && lastReadIdx !== null && mi > lastReadIdx) {
         unreadDividerInserted = true;
         rows.push({
           key: 'unread',
@@ -7221,12 +7805,14 @@ export class ScionChatThread extends LitElement {
         });
         // Reset grouping so the first unread message shows its header.
         prevSender = '';
+        prevRoutedTo = '';
         prevTimestamp = 0;
       }
 
       // System/state-change messages
       if (SYSTEM_MESSAGE_TYPES.has(msg.type)) {
         prevSender = '';
+        prevRoutedTo = '';
         prevTimestamp = 0;
         rows.push({
           key: `msg:${msg.id}`,
@@ -7240,13 +7826,6 @@ export class ScionChatThread extends LitElement {
         });
         continue;
       }
-
-      // Grouping: consecutive *visible* messages from same sender within GROUP_WINDOW_MS
-      const sameSender = msg.sender === prevSender;
-      const withinWindow = msgTime - prevTimestamp < GROUP_WINDOW_MS;
-      // In the starred-only center every message stands alone, with its own
-      // author and time: neighbours there need not have been consecutive.
-      const showHeader = this.filtered || !sameSender || !withinWindow;
 
       // In v2 mode, use currentUserId to determine own vs. others' messages.
       // Own messages (fromAgent=false): right-aligned, no header/avatar.
@@ -7265,6 +7844,15 @@ export class ScionChatThread extends LitElement {
         !isAgentSender && msg.recipient && msg.recipient.startsWith('agent:')
           ? msg.recipient.slice(6)
           : '';
+      // Grouping: consecutive *visible* messages from the same sender to the
+      // same shown recipient within GROUP_WINDOW_MS. A recipient change
+      // starts a new group so each header names the agent its run went to.
+      const sameSender = msg.sender === prevSender;
+      const sameRecipient = msgRoutedTo === prevRoutedTo;
+      const withinWindow = msgTime - prevTimestamp < GROUP_WINDOW_MS;
+      // In the starred-only center every message stands alone, with its own
+      // author and time: neighbours there need not have been consecutive.
+      const showHeader = this.filtered || !sameSender || !sameRecipient || !withinWindow;
       const senderDisplayName = this.isV2
         ? this.getSenderDisplayName(msg)
         : isFromAgent
@@ -7281,6 +7869,13 @@ export class ScionChatThread extends LitElement {
         tpl: html`
           <scion-chat-message
             @contextmenu=${(e: MouseEvent) => this.handleMessageContextMenu(e, msg)}
+            @mention-pointerdown=${(e: CustomEvent<MentionPointerDownDetail>): void =>
+              this.handleMentionPointerDown(e, msg)}
+            @mention-contextmenu=${(e: CustomEvent<MentionContextMenuDetail>): void =>
+              this.handleMentionContextMenu(e, msg)}
+            @pointerdown=${(e: PointerEvent) => this.handleMessagePress(e, msg)}
+            @pointerup=${(e: PointerEvent) => this.handleMessagePress(e, msg)}
+            @pointercancel=${(e: PointerEvent) => this.handleMessagePress(e, msg)}
             @keydown=${(e: KeyboardEvent) => this.handleMessageHostKeydown(e, msg)}
             @click=${(e: MouseEvent) => this.handleMessageTap(e, msg)}
             id="msg-${msg.id}"
@@ -7299,6 +7894,18 @@ export class ScionChatThread extends LitElement {
             ?broadcasted=${msg.broadcasted ?? false}
             channel=${msg.channel || ''}
             messageType=${msg.type || ''}
+            .decisions=${msg.decisions}
+            .decisionIntro=${msg.decisionIntro}
+            .answerMode=${msg.answerMode}
+            .answerability=${this.answerabilityFor(msg)}
+            conversationLabel=${this.decisionConversationLabel}
+            .decisionResponse=${msg.decisionResponse}
+            .decisionResponseSet=${msg.decisionResponseSet}
+            @decision-answered=${this.handleDecisionAnswered}
+            @decision-jump=${this.handleDecisionJump}
+            @decision-answer-denied=${this.handleDecisionAnswerDenied}
+            @secret-request-jump=${this.handleSecretRequestJump}
+            @command-request-jump=${this.handleCommandRequestJump}
             dispatchState=${this.deliveryStateFor(msg, lastOwnMessageId, seenExpired)}
             ?seen=${msg.id === lastOwnMessageId && this.isMessageSeen(msg)}
             dispatchFailureReason=${msg.dispatchFailureReason || ''}
@@ -7307,6 +7914,8 @@ export class ScionChatThread extends LitElement {
             .attachmentRefs=${this.getMessageAttachmentRefs(msg.id)}
             .artifactRefs=${this.getMessageArtifactRefs(msg.id)}
             .currentUserId=${this.currentUserId}
+            .knownUsersByEmail=${this._knownUsersByEmail}
+            .knownMentionSlugs=${this._knownMentionSlugs}
             routedTo=${msgRoutedTo}
             .replyPreview=${replyPreview}
             editedAt=${ext?.editedAt || ''}
@@ -7347,6 +7956,7 @@ export class ScionChatThread extends LitElement {
       }
 
       prevSender = msg.sender;
+      prevRoutedTo = msgRoutedTo;
       prevTimestamp = msgTime;
     }
 
@@ -7491,22 +8101,13 @@ export class ScionChatThread extends LitElement {
       .map((m) => `${m.sender} (${this.formatExportTimestamp(m.createdAt)})\n${m.msg}`)
       .join('\n\n---\n\n');
 
-    try {
-      await navigator.clipboard.write([
-        new ClipboardItem({
-          'text/html': new Blob([htmlContent], { type: 'text/html' }),
-          'text/plain': new Blob([plainText], { type: 'text/plain' }),
-        }),
-      ]);
+    if (await copyRichToClipboard({ 'text/html': htmlContent, 'text/plain': plainText })) {
       showToast('Conversation copied to clipboard.', 'success');
-    } catch {
+    } else if (await copyToClipboard(plainText)) {
       // Fallback: plain text copy.
-      try {
-        await navigator.clipboard.writeText(plainText);
-        showToast('Conversation copied to clipboard (plain text).', 'success');
-      } catch {
-        showToast('Failed to copy to clipboard.', 'danger');
-      }
+      showToast('Conversation copied to clipboard (plain text).', 'success');
+    } else {
+      showToast('Failed to copy to clipboard.', 'danger');
     }
   }
 }

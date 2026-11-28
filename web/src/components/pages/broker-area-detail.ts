@@ -22,7 +22,8 @@
  * otherwise. Tabs (?tab=):
  *
  * - overview: runtime target card, capacity, capabilities, legacy profiles,
- *   and the read-only project storage card;
+ *   the read-only conversion plan of a legacy broker, and the read-only
+ *   project storage card;
  * - agents: the projects this broker provides for, with their agents;
  * - health: shown only to a user holding hub.health.read, exactly the set
  *   the health summary endpoint authorizes; also hidden on a 401/403;
@@ -38,6 +39,7 @@ import type { HealthSummaryBroker } from './health-broker-table.js';
 import { isFlatBroker } from '../../shared/runtime-target.js';
 import { hostIdentityWarning } from '../../shared/broker-host-identity.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { current } from '../../client/crumbs.js';
 import { loadAdminStatus } from '../../client/admin-status.js';
 import { hasAnyPermission } from '../../lib/admin-permissions.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
@@ -45,11 +47,20 @@ import { replaceSearch } from '../../client/navigation.js';
 import { stateManager } from '../../client/state.js';
 import { brokerTypeBadgeStyles } from '../shared/resource-styles.js';
 import { brokerAreaStyles } from '../shared/broker-area-styles.js';
+import {
+  brokerPolicyStyles,
+  canManageBrokerApproval,
+  renderAdminManagedBadge,
+  renderPolicyBlockedTag,
+  updateBrokerAdminManaged,
+} from '../shared/broker-policy-badges.js';
+import { showToast } from '../../utils/toast.js';
 import { HEALTH_READ_PERMISSION } from '../../shared/broker-area-filters.js';
 import type { BrokerAreaProject } from './broker-area-agents.js';
 import '../shared/status-badge.js';
 import '../shared/detail-header.js';
 import './broker-area-overview.js';
+import './broker-area-conversion-plan.js';
 import './broker-area-agents.js';
 import './broker-area-health.js';
 import './broker-area-configure.js';
@@ -80,6 +91,7 @@ export class ScionPageBrokerAreaDetail extends LitElement {
   @state() private loading = true;
   @state() private error: string | null = null;
   @state() private broker: RuntimeBroker | null = null;
+  @state() private approvalLoading = false;
   @state() private projects: BrokerAreaProject[] = [];
   @state() private agents: Agent[] = [];
   @state() private settings: BrokerSettingsResponse | null = null;
@@ -93,7 +105,7 @@ export class ScionPageBrokerAreaDetail extends LitElement {
 
   private boundOnBrokersUpdated = this.onBrokersUpdated.bind(this);
 
-  static override styles = [brokerTypeBadgeStyles, brokerAreaStyles];
+  static override styles = [brokerTypeBadgeStyles, brokerAreaStyles, brokerPolicyStyles];
 
   override connectedCallback(): void {
     super.connectedCallback();
@@ -258,6 +270,22 @@ export class ScionPageBrokerAreaDetail extends LitElement {
     }
   }
 
+  private async handleToggleApproval(): Promise<void> {
+    if (!this.broker || this.approvalLoading) return;
+    const next = !this.broker.adminManaged;
+    this.approvalLoading = true;
+    try {
+      const updated = await updateBrokerAdminManaged(this.broker.id, next);
+      this.broker = { ...this.broker, ...updated };
+      stateManager.seedBrokers([this.broker]);
+    } catch (err) {
+      console.error('Failed to update broker approval:', err);
+      showToast(err instanceof Error ? err.message : 'Failed to update broker approval', 'danger');
+    } finally {
+      this.approvalLoading = false;
+    }
+  }
+
   private renderBrokerTypeBadge(broker: RuntimeBroker) {
     const brokerType = broker.labels?.['scion.io/broker-type'];
     if (!brokerType) return nothing;
@@ -288,15 +316,18 @@ export class ScionPageBrokerAreaDetail extends LitElement {
 
   override render() {
     if (this.loading) {
-      return html`<div class="loading-state">
-        <sl-spinner></sl-spinner>
-        <p>Loading broker...</p>
-      </div>`;
+      return html`
+        <scion-breadcrumb .crumbs=${[{ label: 'Brokers', href: '/brokers' }]}></scion-breadcrumb>
+        <div class="loading-state">
+          <sl-spinner></sl-spinner>
+          <p>Loading broker...</p>
+        </div>
+      `;
     }
     const broker = this.broker;
     if (this.error || !broker) {
       return html`
-        <scion-back-link href="/brokers">Back to Brokers</scion-back-link>
+        <scion-breadcrumb .crumbs=${[{ label: 'Brokers', href: '/brokers' }]}></scion-breadcrumb>
         <div class="error-state">
           <sl-icon name="exclamation-triangle"></sl-icon>
           <h2>Failed to Load Broker</h2>
@@ -319,7 +350,10 @@ export class ScionPageBrokerAreaDetail extends LitElement {
         : this.tab;
     return html`
       <scion-detail-header heading=${broker.name}>
-        <scion-back-link slot="back" href="/brokers">Back to Brokers</scion-back-link>
+        <scion-breadcrumb
+          slot="back"
+          .crumbs=${[{ label: 'Brokers', href: '/brokers' }, current(broker.name || this.brokerId)]}
+        ></scion-breadcrumb>
         <sl-icon slot="icon" name="hdd-rack"></sl-icon>
         <span class="kind-badge ${flat ? 'flat' : ''}">${flat ? 'Flat' : 'Legacy'}</span>
         ${broker.hostedByThisServer
@@ -330,13 +364,34 @@ export class ScionPageBrokerAreaDetail extends LitElement {
               title="Runs in this server's process"
             ></sl-icon>`
           : nothing}
-        ${this.renderBrokerTypeBadge(broker)}
+        ${this.renderBrokerTypeBadge(broker)} ${renderAdminManagedBadge(broker)}
+        ${renderPolicyBlockedTag(broker)}
         <scion-status-badge
           status=${this.getStatusVariant(broker.status)}
           label="Connection: ${broker.status}"
           size="small"
         ></scion-status-badge>
         ${subtitle ? html`<div slot="meta" class="header-subtitle">${subtitle}</div>` : nothing}
+        ${canManageBrokerApproval(broker)
+          ? html`
+              <div slot="actions" class="header-actions">
+                <sl-button
+                  size="small"
+                  variant=${broker.adminManaged ? 'default' : 'primary'}
+                  data-testid="broker-approval-action"
+                  ?loading=${this.approvalLoading}
+                  ?disabled=${this.approvalLoading}
+                  @click=${() => this.handleToggleApproval()}
+                >
+                  <sl-icon
+                    slot="prefix"
+                    name=${broker.adminManaged ? 'shield-x' : 'shield-check'}
+                  ></sl-icon>
+                  ${broker.adminManaged ? 'Revoke' : 'Approve'}
+                </sl-button>
+              </div>
+            `
+          : nothing}
       </scion-detail-header>
 
       ${this.renderHostIdentityAlert(broker)}
@@ -360,6 +415,7 @@ export class ScionPageBrokerAreaDetail extends LitElement {
             .broker=${broker}
             .settings=${this.settings}
           ></scion-broker-area-overview>
+          <scion-broker-area-conversion-plan .broker=${broker}></scion-broker-area-conversion-plan>
           <scion-broker-storage-card
             .storage=${broker.workspaceStorage}
             .mismatch=${this.storageMismatch}

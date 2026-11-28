@@ -239,7 +239,7 @@ func fixtureSharding(t *testing.T, n int) *sharding {
 		t.Fatal(err)
 	}
 	an := analyze(files)
-	s, err := newSharding(dir, files, an, assignShards(an, files, n), n)
+	s, err := newSharding(dir, files, an, nil, assignShards(an, files, nil, n), n)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,8 +350,13 @@ func TestParityCatchesCrossShardUse(t *testing.T) {
 		if s.assign[n] != other {
 			continue
 		}
-		s.an.uses[n] = map[string]bool{"f_test.go": true}
-		err := s.parity(io.Discard)
+		src := append(append([]byte(nil), s.genFiles[n].src...), "\nvar _ = helperF\n"...)
+		g, err := parseFile(n, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.genFiles[n] = g
+		err = s.parity(io.Discard)
 		if err == nil || !strings.Contains(err.Error(), n+" uses f_test.go") {
 			t.Fatalf("want a cross-shard use problem, got %v", err)
 		}
@@ -464,6 +469,65 @@ func TestListSkipLocate(t *testing.T) {
 	if _, err := runOut("-tags", "no_sqlite", "-locate", "TestB"); err == nil {
 		t.Error("-locate TestB under no_sqlite should fail")
 	}
+
+	// -match supports regexes, subtest filters, alternation, and build tags.
+	got, err = runOut("-match", "^TestA$/subtest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("TestA %d\n", as["a_test.go"]); got != want {
+		t.Errorf("-match ^TestA$/subtest = %q, want %q", got, want)
+	}
+	got, err = runOut("-match", "TestA/sub1|TestCommon/sub2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("TestA %d\nTestCommon 1\n", as["a_test.go"]); got != want {
+		t.Errorf("-match alternation = %q, want %q", got, want)
+	}
+	got, err = runOut("-tags", "no_sqlite", "-match", "TestB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "" {
+		t.Errorf("-match TestB under no_sqlite = %q, want empty", got)
+	}
+	got, err = runOut("-match", "TestNoSuch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "" {
+		t.Errorf("-match TestNoSuch = %q, want empty", got)
+	}
+	if _, err := runOut("-match", "[invalid"); err == nil {
+		t.Error("-match with invalid regex should fail")
+	}
+
+	// Benchmarks are excluded from -match because go test -run does not run them.
+	if err := os.WriteFile(filepath.Join(dir, "bench_test.go"), []byte(header+"import \"testing\"\n\nfunc BenchmarkCommon(b *testing.B) {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = runOut("-match", "BenchmarkCommon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "" {
+		t.Errorf("-match BenchmarkCommon = %q, want empty", got)
+	}
+}
+
+func TestTopLevelRunRegex(t *testing.T) {
+	for in, want := range map[string]string{
+		"^TestA$/subtest":              "^TestA$",
+		"TestA/sub1|TestB/sub2":        "(?:TestA)|(?:TestB)",
+		"Test[[:alpha:]/]lpha":         "Test[[:alpha:]/]lpha",
+		"Test[[:alpha:]/]lpha/subtest": "Test[[:alpha:]/]lpha",
+		`Test[\]]/sub`:                 `Test[\]]`,
+	} {
+		if got := topLevelRunRegex(in); got != want {
+			t.Errorf("topLevelRunRegex(%q) = %q, want %q", in, got, want)
+		}
+	}
 }
 
 func TestShards(t *testing.T) {
@@ -471,7 +535,7 @@ func TestShards(t *testing.T) {
 		args []string
 		want string
 	}{
-		{nil, "1\n2\n3\n4\n5\n6\n"},
+		{nil, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"},
 		{[]string{"-n", "2"}, "1\n2\n"},
 	} {
 		var b bytes.Buffer

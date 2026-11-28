@@ -293,6 +293,11 @@ var visitorRefusedProfileRoutes = []string{
 	"/api/v1/users/me/delegations",
 	"/api/v1/users/me/delegations/revoke-all",
 	"/api/v1/users/me/terminal-workspace",
+	"/api/v1/users/me/exec-container",
+	"/api/v1/users/me/decisions",
+	"/api/v1/users/me/decisions/suggestions",
+	"/api/v1/users/me/secret-requests",
+	"/api/v1/users/me/inbox/summary",
 }
 
 // visitorRouteMethods returns the methods to try on a route pattern: the

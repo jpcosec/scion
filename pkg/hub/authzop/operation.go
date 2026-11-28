@@ -662,6 +662,19 @@ const (
 	// DenialUserDeletionInProgress: a forced deletion of the user is in
 	// progress.
 	DenialUserDeletionInProgress DenialCode = "user_deletion_in_progress"
+	// DenialConstraintAdminLockout: the change would leave a scope without
+	// a constraint admin.
+	DenialConstraintAdminLockout DenialCode = "constraint_admin_lockout"
+	// DenialMembershipGroupDerived: a project leave by a caller whose only
+	// membership comes from a group (ptone/scion#7494).
+	DenialMembershipGroupDerived DenialCode = "membership_group_derived"
+	// DenialLeaveBindingUnclassified: a project leave refused, failing
+	// closed, because a caller binding is of a kind the leave does not
+	// classify (ptone/scion#7494).
+	DenialLeaveBindingUnclassified DenialCode = "leave_binding_unclassified"
+	// DenialRateLimited: request refused because the caller's per-replica
+	// rate limit bucket is exhausted (HTTP 429 rate_limited).
+	DenialRateLimited DenialCode = "rate_limited"
 )
 
 // TestRef references an executable test that proves part of the contract.

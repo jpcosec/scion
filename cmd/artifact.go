@@ -27,7 +27,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -41,17 +40,18 @@ import (
 )
 
 var (
-	artifactPublishTitle  string
-	artifactPublishKey    string
-	artifactPublishNote   string
-	artifactPublishEntry  string
-	artifactPublishReview string
-	artifactPublishOf     string
-	artifactGetOut        string
-	artifactGetForce      bool
-	artifactGetClean      bool
-	artifactGetAccept     bool
-	artifactGetKind       string
+	artifactPublishTitle     string
+	artifactPublishKey       string
+	artifactPublishNote      string
+	artifactPublishEntry     string
+	artifactPublishReview    string
+	artifactPublishOf        string
+	artifactPublishExpiresIn string
+	artifactGetOut           string
+	artifactGetForce         bool
+	artifactGetClean         bool
+	artifactGetAccept        bool
+	artifactGetKind          string
 )
 
 // artifactCmd is the command group for artifacts.
@@ -68,15 +68,17 @@ names one version.
 Artifacts require a hub and the hub.artifacts experiment.
 
 Commands:
-  scion artifact publish <file|dir> [--title] [--key] [--note] [--entry]
+  scion artifact publish <file|dir> [--title] [--key] [--note] [--entry] [--expires-in]
   scion artifact publish <file|dir> --version-of <ref> [--note]
   scion artifact publish <file|dir> --review <ref> [--note]
   scion artifact get <ref> [--out <path>] [--clean|--accept] [--kind publish]
   scion artifact versions <ref>                List an artifact's versions
+  scion artifact comments <ref>                List a review's comments as entries
   scion artifact list [--mine] [--all]         List the artifacts you can read
   scion artifact view <ref> [--check] [--show-link]
   scion artifact share <ref> [--ttl 7d]        Create a share link (users only)
   scion artifact grants <ref> [--add|--remove] List or change grants (users only)
+  scion artifact transfer <ref> --to <agent>   Transfer ownership to an agent (users only)
   scion artifact delete <ref> [--yes]          Delete an artifact (users only)`,
 	// Args/Run make this command Runnable so cobra validates subcommand
 	// names, as for "scion hub": an unrecognized subcommand, including one
@@ -188,6 +190,7 @@ func publishArtifactCmd(cmd *cobra.Command, settings *config.Settings, client hu
 	opts := bundlePublishOptions{
 		Title: artifactPublishTitle, Key: artifactPublishKey, Note: artifactPublishNote,
 		Entry: artifactPublishEntry, Scope: artifactPublishScope(settings),
+		ExpiresIn: artifactPublishExpiresIn,
 	}
 	info, err := os.Stat(file)
 	if err != nil {
@@ -195,6 +198,14 @@ func publishArtifactCmd(cmd *cobra.Command, settings *config.Settings, client hu
 	}
 	if artifactPublishReview != "" && artifactPublishOf != "" {
 		return errors.New("--review and --version-of cannot be used together")
+	}
+	if opts.ExpiresIn != "" {
+		if artifactPublishReview != "" || artifactPublishOf != "" {
+			return errors.New("--expires-in does not apply with --review or --version-of")
+		}
+		if _, _, err := artifacts.ParseExpiresIn(opts.ExpiresIn); err != nil {
+			return fmt.Errorf("--expires-in: %w", err)
+		}
 	}
 	if artifactPublishReview != "" || artifactPublishOf != "" {
 		if opts.Title != "" || opts.Key != "" {
@@ -206,7 +217,7 @@ func publishArtifactCmd(cmd *cobra.Command, settings *config.Settings, client hu
 		return publishVersionOf(ctx, client.Artifacts(), cmd.OutOrStdout(), cmd.ErrOrStderr(), endpoint, file, artifactPublishOf, opts)
 	}
 	if info.Mode().IsRegular() && opts.Key == "" && opts.Note == "" && opts.Entry == "" {
-		return publishArtifact(ctx, client.Artifacts(), cmd.OutOrStdout(), cmd.ErrOrStderr(), endpoint, file, opts.Title, opts.Scope)
+		return publishArtifactWith(ctx, client.Artifacts(), cmd.OutOrStdout(), cmd.ErrOrStderr(), endpoint, file, opts.Title, opts.Scope, opts.ExpiresIn)
 	}
 	return publishBundle(ctx, client.Artifacts(), cmd.OutOrStdout(), cmd.ErrOrStderr(), endpoint, file, opts)
 }
@@ -290,6 +301,7 @@ func init() {
 	artifactPublishCmd.Flags().StringVar(&artifactPublishEntry, "entry", "", "Entry file of a folder, relative to it")
 	artifactPublishCmd.Flags().StringVar(&artifactPublishOf, "version-of", "", "Publish as the next version of the artifact with this reference")
 	artifactPublishCmd.Flags().StringVar(&artifactPublishReview, "review", "", "Publish as a review (CriticMarkup marks only) of the artifact with this reference")
+	artifactPublishCmd.Flags().StringVar(&artifactPublishExpiresIn, "expires-in", "", "Set artifact retention at publish time, e.g. 720h, 30d, or never (for agents: at least 24h, and never or longer than the hub default only when default retention is 0)")
 	artifactGetCmd.Flags().StringVarP(&artifactGetOut, "out", "o", "", "Write to this file or directory instead of stdout")
 	artifactGetCmd.Flags().BoolVar(&artifactGetForce, "force", false, "Replace files that already exist under --out")
 	artifactGetCmd.Flags().BoolVar(&artifactGetClean, "clean", false, "Reject every CriticMarkup mark in text files (the reviewed baseline)")
@@ -328,6 +340,12 @@ func requireArtifactHubClient() (*config.Settings, hubclient.Client, string, err
 // publishArtifact publishes the file at filePath and prints the reference
 // and the artifact's web page.
 func publishArtifact(ctx context.Context, svc hubclient.ArtifactService, out, warn io.Writer, hubEndpoint, filePath, title, scope string) error {
+	return publishArtifactWith(ctx, svc, out, warn, hubEndpoint, filePath, title, scope, "")
+}
+
+// publishArtifactWith publishes the file at filePath with an optional
+// publish-time retention (expiresIn) and prints the reference and web page.
+func publishArtifactWith(ctx context.Context, svc hubclient.ArtifactService, out, warn io.Writer, hubEndpoint, filePath, title, scope, expiresIn string) error {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return err
@@ -348,12 +366,13 @@ func publishArtifact(ctx context.Context, svc hubclient.ArtifactService, out, wa
 		return err
 	}
 	resp, err := svc.Publish(ctx, &hubclient.PublishArtifactRequest{
-		Name:    filepath.Base(filePath),
-		Title:   title,
-		Scope:   scope,
-		Content: f,
-		Size:    info.Size(),
-		SHA256:  hex.EncodeToString(h.Sum(nil)),
+		Name:      filepath.Base(filePath),
+		Title:     title,
+		Scope:     scope,
+		Content:   f,
+		Size:      info.Size(),
+		SHA256:    hex.EncodeToString(h.Sum(nil)),
+		ExpiresIn: expiresIn,
 	})
 	if err != nil {
 		return fmt.Errorf("publish failed: %w%s", err, artifactErrorHint(err, true))
@@ -558,7 +577,7 @@ func artifactErrorHint(err error, publishing bool) string {
 		return ""
 	}
 	switch {
-	case apiErr.StatusCode == http.StatusForbidden && apiErr.Code == artifacts.CodeMissingScope:
+	case apiErr.StatusCode == http.StatusForbidden && apiErr.Code == apiclient.ErrCodeMissingScope:
 		return missingScopeHint(apiErr.Details)
 	case apiErr.StatusCode == http.StatusUnauthorized:
 		return "\nThe hub did not accept the credential: sign in again; an agent token may be invalid or expired."
@@ -571,44 +590,6 @@ func artifactErrorHint(err error, publishing bool) string {
 		return "\nYou may not publish artifacts in this project, or may not add versions to this artifact."
 	}
 	return ""
-}
-
-// missingScopeHint is the hint for a 403 missing_scope (ptone/scion#4571).
-// It names every scope the hub reported: details.scopes, or the single
-// details.scope an older hub sends. The usual cause is the scope ceiling of
-// the agent's creator, so recreating the agent from the same parent does
-// not help; a scope re-issue does, once the creator holds the scopes, and
-// only a hub super-admin can run it.
-func missingScopeHint(details map[string]any) string {
-	var scopes []string
-	if list, ok := details["scopes"].([]any); ok {
-		for _, v := range list {
-			if s, ok := v.(string); ok && s != "" && !slices.Contains(scopes, s) {
-				scopes = append(scopes, s)
-			}
-		}
-	}
-	if len(scopes) == 0 {
-		if v, ok := details["scope"].(string); ok && v != "" {
-			scopes = []string{v}
-		}
-	}
-	what := "a required scope"
-	switch len(scopes) {
-	case 0:
-	case 1:
-		what = "the " + scopes[0] + " scope"
-	default:
-		what = "the " + strings.Join(scopes, " and ") + " scopes"
-	}
-	agent := os.Getenv("SCION_AGENT_SLUG")
-	if agent == "" {
-		agent = "<agent>"
-	}
-	return "\nThis agent's credential does not carry " + what + ". The usual cause is the scope ceiling of the " +
-		"agent's creator; recreating the agent from the same parent gives it the same scopes. Ask the agent's user " +
-		"to have a hub super-admin re-issue its scopes once its creator holds them: scion reset-auth " + agent +
-		" --reissue-scopes (parents before children)."
 }
 
 // copyVerified copies src to dst and fails unless the bytes are exactly
@@ -649,7 +630,8 @@ func requireArtifactProfileClient() (*config.Settings, hubclient.Client, string,
 	if projectPath != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		project, err := resolveProjectNameOrID(ctx, client, projectPath)
+		// A hub profile mints its own tokens, never a user access token.
+		project, err := resolveProjectNameOrID(ctx, client, projectPath, false)
 		if err != nil {
 			return nil, nil, "", err
 		}

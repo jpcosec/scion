@@ -23,8 +23,6 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-
-	"github.com/GoogleCloudPlatform/scion/pkg/config"
 )
 
 // The DB-backed server-config PUT must never answer 200 "saved" for a key it
@@ -67,12 +65,26 @@ var dbFileOnlyRequestPaths = [][]string{
 	{"auto_inject_gcloud_adc"},
 	{"server", "maintenance"},
 	{"server", "scheduler"},
+	// Cross-broker move-bundle limits (ptone/scion#8960): Layer 0, read at startup.
+	{"server", "reincarnate"},
 	{"server", "oidc_login"},
 	{"server", "oidc"},
 	{"server", "hub", "agent_endpoint"},
 	{"server", "hub", "missing_agent_grace"},
 	{"server", "hub", "conduit"},
 	{"server", "hub", "port_proxy"},
+	{"server", "hub", "sse"},
+	{"server", "hub", "platform_request_timeout"},
+	// Web chat search limits (ptone/scion#7586): Layer 0, read at startup.
+	{"server", "hub", "chat"},
+	// System One rule evaluation ceiling (ptone/scion#8044): Layer 0, read at startup.
+	{"server", "hub", "system_one"},
+	// Recurring schedule limits: Layer 0, read at startup.
+	{"server", "hub", "schedules"},
+	// Default message mode of new agents: Layer 0, read at startup.
+	{"server", "hub", "default_message_mode"},
+	// Hub-wide egress firewall policy: Layer 0, read at startup.
+	{"server", "hub", "init_firewall"},
 	{"server", "hub", "disable_legacy_storage_fallback"},
 	{"server", "relay"},
 	// server.keyring_file is never API-writable: rejectGateProtectedSettingsKeys
@@ -81,6 +93,12 @@ var dbFileOnlyRequestPaths = [][]string{
 	{"server", "keyring_file"},
 	// Likewise its operator-only world-readable override.
 	{"server", "keyring_file_allow_world_readable"},
+	// Likewise server.trusted_proxies (never API-writable).
+	{"server", "trusted_proxies"},
+	// Likewise server.hub.internal_url (never API-writable; ptone/scion#555).
+	{"server", "hub", "internal_url"},
+	// Likewise server.hub.allowed_import_sources (never API-writable; ptone/scion#8651).
+	{"server", "hub", "allowed_import_sources"},
 	{"server", "auth", "username"},
 	{"server", "auth", "display_name"},
 	{"server", "auth", "email"},
@@ -158,16 +176,15 @@ func (s *Server) rejectUnpersistedKeys(ctx context.Context, w http.ResponseWrite
 // the ServerConfigUpdateRequest decode would drop, unless that key is a
 // no-op echo of the file-mode GET view. It runs before settings.yaml is
 // read for the merge, so a rejected request writes nothing. done is true
-// if the response has been written. startup is passed to the GET view
-// (buildServerConfigFileResponse).
-func rejectUnknownFileConfigKeys(w http.ResponseWriter, rawBody []byte, startup *config.V1ServerConfig) (done bool) {
+// if the response has been written.
+func (s *Server) rejectUnknownFileConfigKeys(ctx context.Context, w http.ResponseWriter, rawBody []byte) (done bool) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &top); err != nil {
 		return false
 	}
 	candidates := unknownSettingsKeys(top, reflect.TypeOf(ServerConfigUpdateRequest{}), reflect.TypeOf(ServerConfigResponse{}))
 	rejected, err := rejectedSettingsKeys(candidates, func() (map[string]any, error) {
-		return serverConfigFileView(startup)
+		return s.serverConfigFileView(ctx)
 	})
 	if err != nil {
 		slog.Error("PUT server-config: failed to build GET view for echo check", "error", err)
@@ -226,20 +243,18 @@ func rejectedSettingsKeys(candidates []rawPath, view func() (map[string]any, err
 // handlers return for keys they would otherwise drop.
 func writeUnpersistedKeysRejected(w http.ResponseWriter, rejected []string) {
 	slog.Warn("PUT server-config: rejecting keys that cannot be persisted", "keys", rejected)
-	writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
-		"error":   "unpersisted_keys_rejected",
-		"message": "These settings are not recognised or cannot be saved through the server config API. Nothing was saved.",
-		"keys":    rejected,
-	})
+	writeSettingsCodedKeysError(w, "unpersisted_keys_rejected",
+		"These settings are not recognised or cannot be saved through the server config API. Nothing was saved.", rejected)
 }
 
 // serverConfigFileView returns the file-mode GET /api/v1/admin/server-config
 // body as a generic JSON value, the reference for echo detection.
-func serverConfigFileView(startup *config.V1ServerConfig) (map[string]any, error) {
-	resp, err := buildServerConfigFileResponse(startup)
+func (s *Server) serverConfigFileView(ctx context.Context) (map[string]any, error) {
+	resp, err := buildServerConfigFileResponse(s.config.StartupServerSettings)
 	if err != nil {
 		return nil, err
 	}
+	s.populateDefaultUserRoleView(ctx, resp)
 	return toJSONView(resp)
 }
 

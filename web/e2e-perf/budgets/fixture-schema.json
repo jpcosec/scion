@@ -8,7 +8,8 @@
         "isAdmin:boolean",
         "isSuperAdmin:boolean",
         "permissions:array",
-        "permissions[]:string"
+        "permissions[]:string",
+        "viewAsMember:boolean"
       ]
     },
     "/api/v1/chat/dms": {
@@ -34,19 +35,47 @@
     "/api/v1/experiments": {
       "status": 200,
       "fields": [
+        "experiments.agent_policy.limit_ceilings:boolean",
         "experiments.federation.project_visitors:boolean",
+        "experiments.hub.access_constraints:boolean",
+        "experiments.hub.admin_managed_brokers:boolean",
         "experiments.hub.agent_edit_held:boolean",
+        "experiments.hub.agent_secrets:boolean",
+        "experiments.hub.artifact_archive:boolean",
         "experiments.hub.artifacts:boolean",
+        "experiments.hub.artifacts_open_review_check:boolean",
+        "experiments.hub.artifacts_review_drafts:boolean",
+        "experiments.hub.artifacts_review_requests:boolean",
         "experiments.hub.attachment_artifacts:boolean",
+        "experiments.hub.chat_retention:boolean",
+        "experiments.hub.code_span_mentions:boolean",
+        "experiments.hub.command_requests:boolean",
+        "experiments.hub.custom_default_user_role:boolean",
+        "experiments.hub.decision_retention:boolean",
+        "experiments.hub.effective_permissions:boolean",
+        "experiments.hub.exec_containers:boolean",
+        "experiments.hub.exec_schedules:boolean",
         "experiments.hub.flat_runtime_brokers:boolean",
+        "experiments.hub.github_triggers:boolean",
+        "experiments.hub.k8s_workload_identity_setup:boolean",
+        "experiments.hub.system_one:boolean",
+        "experiments.hub.triggers:boolean",
         "experiments.hub.user_delete_force_cascade:boolean",
+        "experiments.hub.view_as_member:boolean",
+        "experiments.hub.welcome_project:boolean",
+        "experiments.lifecycle.idle_suspend:boolean",
+        "experiments.lifecycle.never_suspend:boolean",
+        "experiments.tokenomics.token_budgets:boolean",
+        "experiments.tokenomics.trajectory_capture:boolean",
+        "experiments.tokenomics.usage_ledger:boolean",
         "experiments.web.agent_badges:boolean",
         "experiments.web.agent_edit:boolean",
+        "experiments.web.artifact_manage_access:boolean",
         "experiments.web.artifact_review_editor:boolean",
-        "experiments.web.chat_scheduled_send:boolean",
-        "experiments.web.chat_starred_messages:boolean",
-        "experiments.web.gcs_links:boolean",
+        "experiments.web.decisions:boolean",
+        "experiments.web.inbox_dashboard:boolean",
         "experiments.web.sse_hidden_tab_close:boolean",
+        "experiments.web.terminal_key_bar:boolean",
         "experiments:object"
       ]
     },
@@ -80,7 +109,7 @@
         "updated:string"
       ]
     },
-    "/api/v1/projects/{project}/agents?limit=500": {
+    "/api/v1/projects/{project}/agents?include=authority\u0026limit=500": {
       "status": 200,
       "fields": [
         "_capabilities.actions:array",
@@ -109,6 +138,8 @@
         "agents[].appliedConfig.templateHash:string",
         "agents[].appliedConfig.templateId:string",
         "agents[].appliedConfig:object",
+        "agents[].authority.state:string",
+        "agents[].authority:object",
         "agents[].created:string",
         "agents[].createdBy:string",
         "agents[].deletedAt:string",
@@ -135,13 +166,14 @@
         "agents[].slug:string",
         "agents[].startedAt:string",
         "agents[].stateVersion:number",
+        "agents[].suspendPolicy:string",
         "agents[].template:string",
         "agents[].updated:string",
         "serverTime:string",
         "totalCount:number"
       ]
     },
-    "/api/v1/projects/{project}/agents?sort=updated\u0026dir=desc\u0026limit=25\u0026fit=50\u0026stats=1": {
+    "/api/v1/projects/{project}/agents?sort=updated\u0026dir=desc\u0026limit=25\u0026fit=50\u0026stats=1\u0026include=authority": {
       "status": 200,
       "fields": [
         "_capabilities.actions:array",
@@ -170,6 +202,8 @@
         "agents[].appliedConfig.templateHash:string",
         "agents[].appliedConfig.templateId:string",
         "agents[].appliedConfig:object",
+        "agents[].authority.state:string",
+        "agents[].authority:object",
         "agents[].created:string",
         "agents[].createdBy:string",
         "agents[].deletedAt:string",
@@ -196,6 +230,7 @@
         "agents[].slug:string",
         "agents[].startedAt:string",
         "agents[].stateVersion:number",
+        "agents[].suspendPolicy:string",
         "agents[].template:string",
         "agents[].updated:string",
         "complete:boolean",

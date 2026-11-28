@@ -238,6 +238,7 @@ const GIT_TEMPLATE = {
     'scion.dev/default-branch': 'develop',
   },
   annotations: { 'scion.io/default-harness-config': 'claude-default' },
+  _capabilities: { actions: ['read', 'update'] },
 };
 
 const SHARED_TEMPLATE = {
@@ -245,6 +246,7 @@ const SHARED_TEMPLATE = {
   name: 'Research notebook',
   slug: 'research-notebook',
   labels: { 'scion.io/template': 'true' },
+  _capabilities: { actions: ['read', 'update'] },
 };
 
 const EMPTY_PER_AGENT_TEMPLATE = {
@@ -252,6 +254,7 @@ const EMPTY_PER_AGENT_TEMPLATE = {
   name: 'Batch evaluator',
   slug: 'batch-evaluator',
   labels: { 'scion.io/template': 'true', 'scion.dev/workspace-mode': 'per-agent' },
+  _capabilities: { actions: ['read', 'update'] },
 };
 
 /** The hub's 400 for a slug outside the slug format. */
@@ -521,6 +524,28 @@ describe('scion-page-project-create — Start from (Blank / template)', () => {
     expect(text(q(el, '.start-from-hint'))).toContain('No project templates yet');
   });
 
+  it('excludes templates without project update capability from Start from', async () => {
+    const readOnlyTemplate = {
+      id: 'tpl-readonly',
+      name: 'Read-only template',
+      slug: 'read-only-template',
+      labels: { 'scion.io/template': 'true' },
+      _capabilities: { actions: ['read'] },
+    };
+    const noCapsTemplate = {
+      id: 'tpl-nocaps',
+      name: 'No caps template',
+      slug: 'no-caps-template',
+      labels: { 'scion.io/template': 'true' },
+    };
+    const { el } = await createForm({
+      templates: [GIT_TEMPLATE, readOnlyTemplate, noCapsTemplate],
+    });
+    element = el;
+
+    expect(optionValues(el, '#startFrom')).toEqual(['blank', 'tpl-git']);
+  });
+
   it('Blank + Shared workspace directory posts {name, slug} to /projects', async () => {
     const { el, requests } = await createForm({ templates: [GIT_TEMPLATE] });
     element = el;
@@ -582,6 +607,29 @@ describe('scion-page-project-create — Start from (Blank / template)', () => {
     await submit(el);
 
     expect(heard).toEqual([]);
+  });
+
+  it('Blank + Git Repository orders workspace modes as Clone per agent, Shared, Worktree and defaults to Clone per agent', async () => {
+    const { el } = await createForm();
+    element = el;
+
+    await setValue(el, '#mode', 'git', 'sl-change');
+
+    const group = q(el, 'sl-radio-group') as (HTMLElement & { value: string }) | null;
+    expect(group).not.toBeNull();
+    expect(group!.value).toBe('per-agent');
+
+    const buttons = Array.from(group!.querySelectorAll('sl-radio-button'));
+    expect(buttons.map((b) => b.getAttribute('value'))).toEqual([
+      'per-agent',
+      'shared',
+      'worktree-per-agent',
+    ]);
+    expect(buttons.map((b) => text(b))).toEqual([
+      'Clone per agent',
+      'Shared workspace',
+      'Worktree per agent',
+    ]);
   });
 
   it('Blank + Git Repository posts the git body to /projects', async () => {

@@ -1012,8 +1012,13 @@ func TestToHTTPSCloneURL(t *testing.T) {
 		{"https://dev.azure.com/org/project/_git/repo", "https://dev.azure.com/org/project/_git/repo"},
 		// ADO with erroneous .git suffix — must be stripped
 		{"https://dev.azure.com/org/project/_git/repo.git", "https://dev.azure.com/org/project/_git/repo"},
-		// ADO via visualstudio.com
+		// ADO with org@ userinfo and .git suffix
+		{"https://org@dev.azure.com/org/project/_git/repo.git", "https://dev.azure.com/org/project/_git/repo"},
+		// ADO via visualstudio.com (with and without .git)
 		{"https://myorg.visualstudio.com/project/_git/repo", "https://myorg.visualstudio.com/project/_git/repo"},
+		{"https://myorg.visualstudio.com/project/_git/repo.git", "https://myorg.visualstudio.com/project/_git/repo"},
+		// ADO SSH shorthand
+		{"git@ssh.dev.azure.com:v3/org/project/repo.git", "https://ssh.dev.azure.com/v3/org/project/repo"},
 
 		// Empty
 		{"", ""},
@@ -1405,6 +1410,11 @@ func TestClassifyGitError(t *testing.T) {
 		{"could not read username", "fatal: could not read Username for 'https://github.com'", GitErrAuth},
 		{"not found", "fatal: repository 'https://github.com/org/repo.git/' not found", GitErrNotFound},
 		{"404", "ERROR: Repository not found. 404", GitErrNotFound},
+		{"ado TF401019 with not found", "remote: TF401019: The Git repository with name or identifier repo.git does not exist or you do not have permissions for the operation you are attempting.\nfatal: repository 'https://dev.azure.com/org/proj/_git/repo.git/' not found", GitErrNotFound},
+		{"ado TF401019 alone", "remote: TF401019: The Git repository with name or identifier repo.git does not exist.", GitErrNotFound},
+		{"embedded 401 digits not auth", "fatal: commit 12340156 not found", GitErrNotFound},
+		{"embedded 403 digits not auth", "remote: TF403000: something does not exist", GitErrNotFound},
+		{"standalone 401 still auth", "fatal: unable to access 'https://dev.azure.com/org/proj/_git/repo/': The requested URL returned error: 401", GitErrAuth},
 		{"network error", "fatal: unable to access: Could not resolve host: github.com", GitErrNetwork},
 		{"connection refused", "fatal: unable to connect: connection refused", GitErrNetwork},
 		{"timed out", "fatal: unable to access: timed out", GitErrNetwork},
@@ -1423,6 +1433,98 @@ func TestClassifyGitError(t *testing.T) {
 				t.Errorf("ClassifyGitError(%q).Message = %q, want %q", tt.stderr, gitErr.Message, tt.stderr)
 			}
 		})
+	}
+}
+
+func TestClassifyGitError_RemoteHostAndGuidance(t *testing.T) {
+	t.Run("ADO TF401019 not found names dev.azure.com without GitHub", func(t *testing.T) {
+		stderr := "remote: TF401019: The Git repository with name or identifier repo.git does not exist.\nfatal: repository 'https://dev.azure.com/org/proj/_git/repo.git/' not found"
+		gitErr := ClassifyGitError(stderr)
+		if gitErr.Kind != GitErrNotFound {
+			t.Fatalf("Kind = %v, want GitErrNotFound", gitErr.Kind)
+		}
+		if gitErr.RemoteHost != "dev.azure.com" {
+			t.Fatalf("RemoteHost = %q, want %q", gitErr.RemoteHost, "dev.azure.com")
+		}
+		guidance := gitErr.UserGuidance()
+		if !strings.Contains(guidance, "dev.azure.com") {
+			t.Errorf("UserGuidance() = %q, want it to name dev.azure.com", guidance)
+		}
+		if strings.Contains(guidance, "GitHub") || strings.Contains(guidance, "GITHUB_TOKEN") {
+			t.Errorf("UserGuidance() = %q, must not mention GitHub/GITHUB_TOKEN for ADO", guidance)
+		}
+	})
+
+	t.Run("ADO auth failure names dev.azure.com without GitHub", func(t *testing.T) {
+		stderr := "fatal: Authentication failed for 'https://dev.azure.com/org/proj/_git/repo/'"
+		gitErr := ClassifyGitError(stderr)
+		if gitErr.Kind != GitErrAuth {
+			t.Fatalf("Kind = %v, want GitErrAuth", gitErr.Kind)
+		}
+		if gitErr.RemoteHost != "dev.azure.com" {
+			t.Fatalf("RemoteHost = %q, want %q", gitErr.RemoteHost, "dev.azure.com")
+		}
+		guidance := gitErr.UserGuidance()
+		if !strings.Contains(guidance, "dev.azure.com") {
+			t.Errorf("UserGuidance() = %q, want it to name dev.azure.com", guidance)
+		}
+		if strings.Contains(guidance, "GitHub") || strings.Contains(guidance, "GITHUB_TOKEN") {
+			t.Errorf("UserGuidance() = %q, must not mention GitHub/GITHUB_TOKEN for ADO", guidance)
+		}
+	})
+
+	t.Run("GitHub auth failure names github.com and GitHub credentials", func(t *testing.T) {
+		stderr := "fatal: Authentication failed for 'https://github.com/org/repo.git/'"
+		gitErr := ClassifyGitError(stderr)
+		if gitErr.Kind != GitErrAuth {
+			t.Fatalf("Kind = %v, want GitErrAuth", gitErr.Kind)
+		}
+		if gitErr.RemoteHost != "github.com" {
+			t.Fatalf("RemoteHost = %q, want %q", gitErr.RemoteHost, "github.com")
+		}
+		guidance := gitErr.UserGuidance()
+		if !strings.Contains(guidance, "github.com") || !strings.Contains(guidance, "GITHUB_TOKEN") {
+			t.Errorf("UserGuidance() = %q, want github.com and GITHUB_TOKEN", guidance)
+		}
+	})
+
+	t.Run("ClassifyGitErrorForURL sets host when stderr omits URL", func(t *testing.T) {
+		gitErr := ClassifyGitErrorForURL("fatal: Invalid credentials", "https://myorg.visualstudio.com/proj/_git/repo")
+		if gitErr.Kind != GitErrAuth {
+			t.Fatalf("Kind = %v, want GitErrAuth", gitErr.Kind)
+		}
+		if gitErr.RemoteHost != "myorg.visualstudio.com" {
+			t.Fatalf("RemoteHost = %q, want %q", gitErr.RemoteHost, "myorg.visualstudio.com")
+		}
+		guidance := gitErr.UserGuidance()
+		if !strings.Contains(guidance, "myorg.visualstudio.com") {
+			t.Errorf("UserGuidance() = %q, want myorg.visualstudio.com", guidance)
+		}
+		if strings.Contains(guidance, "GitHub") || strings.Contains(guidance, "GITHUB_TOKEN") {
+			t.Errorf("UserGuidance() = %q, must not mention GitHub/GITHUB_TOKEN", guidance)
+		}
+	})
+}
+
+func TestCloneURLHost(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"https://dev.azure.com/org/proj/_git/repo", "dev.azure.com"},
+		{"https://org@dev.azure.com:443/org/proj/_git/repo", "dev.azure.com"},
+		{"https://MyOrg.VisualStudio.com/proj/_git/repo", "myorg.visualstudio.com"},
+		{"https://github.com/org/repo.git", "github.com"},
+		{"git@gitlab.com:org/repo.git", "gitlab.com"},
+		{"ssh://git@ssh.dev.azure.com:22/v3/org/proj/repo", "ssh.dev.azure.com"},
+		{"dev.azure.com/org/proj/_git/repo", "dev.azure.com"},
+		{"/tmp/local-repo", ""},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got := CloneURLHost(tt.input); got != tt.want {
+			t.Errorf("CloneURLHost(%q) = %q, want %q", tt.input, got, tt.want)
+		}
 	}
 }
 
@@ -1653,5 +1755,125 @@ func TestCloneSharedWorkspace_HTTPS_NoCredentialOnArgvOrConfig(t *testing.T) {
 	// (iii) .git/config ends credential-free.
 	if strings.Contains(string(cfg), token) || strings.Contains(string(cfg), "oauth2:") {
 		t.Errorf(".git/config must be credential-free, got:\n%s", cfg)
+	}
+}
+
+// addRefusedRepoConfigKey appends, as data, an include directive (refused by
+// every repository config policy) to the main repository's config.
+func addRefusedRepoConfigKey(t *testing.T, repo string) {
+	t.Helper()
+	cfg := filepath.Join(repo, ".git", "config")
+	f, err := os.OpenFile(cfg, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("[include]\n\tpath = /dev/null\n"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A repository whose config the linked-checkout policy refuses reports no
+// branch.
+// Mutant this catches: BranchExistsIn still calling hostGit("-C", ...) with
+// no policy check (it would stay true).
+func TestBranchExistsIn_RefusedRepoConfig(t *testing.T) {
+	hostGitTestEnv(t)
+	repo := setupGitRepo(t)
+	if out, err := exec.Command("git", "-C", repo, "branch", "b").CombinedOutput(); err != nil {
+		t.Fatalf("git branch: %v: %s", err, out)
+	}
+	if !BranchExistsIn(repo, "b") {
+		t.Fatal("control: BranchExistsIn = false before the refused key, want true")
+	}
+	addRefusedRepoConfigKey(t, repo)
+	if BranchExistsIn(repo, "b") {
+		t.Error("BranchExistsIn = true for a repository whose config the policy refuses, want false")
+	}
+}
+
+// A repository whose config the linked-checkout policy refuses makes the
+// worktree lookup fail, and the error names no host path.
+// Mutants this catches: FindWorktreeByBranchIn still calling hostGit("-C",
+// ...) with no policy check (it would return the worktree path);
+// hostGitLookupOptions using AudienceLocal (the error would name the
+// repository directory).
+func TestFindWorktreeByBranchIn_RefusedRepoConfig(t *testing.T) {
+	hostGitTestEnv(t)
+	repo := setupGitRepo(t)
+	wt := filepath.Join(filepath.Dir(repo), "wt-refused-config")
+	addWorktreeDirect(t, repo, wt, "w")
+	want, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := FindWorktreeByBranchIn(repo, "w")
+	if err != nil {
+		t.Fatalf("control: FindWorktreeByBranchIn: %v", err)
+	}
+	if resolved, _ := filepath.EvalSymlinks(got); resolved != want {
+		t.Fatalf("control: FindWorktreeByBranchIn = %q, want %q", got, want)
+	}
+
+	addRefusedRepoConfigKey(t, repo)
+	got, err = FindWorktreeByBranchIn(repo, "w")
+	if err == nil || got != "" {
+		t.Fatalf("FindWorktreeByBranchIn = (%q, %v) for a repository whose config the policy refuses, want (\"\", error)", got, err)
+	}
+	t.Run("refusal names no path", func(t *testing.T) {
+		resolvedRepo, _ := filepath.EvalSymlinks(repo)
+		for _, p := range []string{repo, resolvedRepo, filepath.Dir(repo), filepath.Dir(resolvedRepo)} {
+			if p != "" && strings.Contains(err.Error(), p) {
+				t.Errorf("error %q names the host path %q", err, p)
+			}
+		}
+	})
+}
+
+// A repository whose config the linked-checkout policy refuses makes the
+// membership check fail closed with an error.
+// Mutant this catches: IsRegisteredWorktree still calling hostGit("-C", ...)
+// with no policy check (it would report (true, nil)).
+func TestIsRegisteredWorktree_RefusedRepoConfig(t *testing.T) {
+	hostGitTestEnv(t)
+	repo := setupGitRepo(t)
+	sibling := filepath.Join(filepath.Dir(repo), "sibling-refused-config")
+	addWorktreeDirect(t, repo, sibling, "feature")
+	ok, err := IsRegisteredWorktree(repo, sibling)
+	if err != nil || !ok {
+		t.Fatalf("control: IsRegisteredWorktree = (%v, %v), want (true, nil)", ok, err)
+	}
+	addRefusedRepoConfigKey(t, repo)
+	ok, err = IsRegisteredWorktree(repo, sibling)
+	if err == nil || ok {
+		t.Errorf("IsRegisteredWorktree = (%v, %v) for a repository whose config the policy refuses, want (false, error)", ok, err)
+	}
+}
+
+// Creating a worktree from inside a bare repository resolves the repository
+// root to the bare repository's parent, which holds no .git entry, so the
+// host-git door is in discovery mode and refuses the worktree add before
+// anything runs.
+// Mutant this catches: the worktree add running outside the door, or the
+// door running subcommands other than rev-parse in discovery mode (the error
+// would not wrap errHostGitDiscoverySubcommand: git would run at the bare
+// repository's parent, which holds no repository, and fail on its own).
+func TestCreateWorktree_BareRepoRefused(t *testing.T) {
+	hostGitTestEnv(t)
+	base := t.TempDir()
+	bare := filepath.Join(base, "repo.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", bare).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v: %s", err, out)
+	}
+	path := filepath.Join(bare, "wt")
+	err := CreateWorktree(path, "feature")
+	if !errors.Is(err, errHostGitDiscoverySubcommand) {
+		t.Fatalf("CreateWorktree in a bare repository: err = %v, want errHostGitDiscoverySubcommand", err)
+	}
+	if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
+		t.Errorf("worktree directory %q exists after the refusal (Lstat err %v)", path, statErr)
 	}
 }

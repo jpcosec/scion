@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -70,6 +71,12 @@ func TestPaginatedLists_MalformedCursorReturns400(t *testing.T) {
 		ID: agentID, Slug: "cursor-agent", Name: "Cursor Agent", ProjectID: projectID,
 		Phase: string(state.PhaseStopped), CreatedBy: DevUserID, OwnerID: DevUserID,
 	}))
+	agentDMKey, err := messages.DMConversationKey("agent", agentID, "user", DevUserID)
+	require.NoError(t, err)
+	_, err = s.UpsertConversationByExternalRef(ctx, &store.Conversation{
+		Kind: "direct", Surface: "native", ExternalRef: agentDMKey, DriftState: "active",
+	})
+	require.NoError(t, err)
 
 	// DM reads authorize on the canonical DM key, which names a real user
 	// principal (the dev identity's kind is "dev", never a DM participant).
@@ -126,6 +133,11 @@ func TestPaginatedLists_MalformedCursorReturns400(t *testing.T) {
 	for epName, ep := range endpoints {
 		for cName, cursor := range cursors {
 			t.Run(epName+"/"+cName, func(t *testing.T) {
+				if epName == "access constraints" {
+					prevOps := srv.GetOperationalSettings()
+					setExperimentOverrides(t, srv, map[string]bool{experiments.AccessConstraints: true})
+					defer srv.SetOperationalSettings(prevOps)
+				}
 				param := ep.param
 				if param == "" {
 					param = "cursor"

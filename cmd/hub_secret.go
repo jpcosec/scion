@@ -15,13 +15,16 @@
 package cmd
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/clitime"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
@@ -31,6 +34,7 @@ import (
 var (
 	secretProjectScope string
 	secretBrokerScope  string
+	secretAgentScope   string
 	secretScope        string
 	secretOutputJSON   bool
 	secretType         string
@@ -48,13 +52,15 @@ Secrets are write-only values that can never be retrieved after creation.
 They are injected into agents at runtime but never exposed via the API.
 
 Secrets can be scoped to:
+  - Broker: Available to agents running on a specific Runtime Broker
   - Hub: Available to all agents across the entire hub (admin-only writes)
-  - User (default): Available to all your agents
   - Project: Available to agents in a specific project
-  - Broker: Available to agents running on a specific broker
+  - User (default): Available to all your agents
+  - Agent: Bound to a single agent (--agent <name|id>; requires hub.agent_secrets)
 
-Secrets are resolved hierarchically when an agent starts:
-  hub -> user -> project -> broker -> agent config
+Secrets are resolved hierarchically when an agent starts (highest wins):
+  runtime_broker < hub < project < user < agent
+Non-empty create-request environment values still take precedence over all scopes.
 
 Examples:
   # Set a user-scoped secret
@@ -88,19 +94,25 @@ Only metadata (key, scope, creation time) can be viewed.
 By default, secrets are scoped to the current user. Use --project or --broker
 to set secrets at different scopes.
 
-Secret types control how the value is projected into agent containers:
+Secret types control how the value is made available to agents:
   - environment (default): Injected as an environment variable
-  - variable: Written to ~/.scion/secrets.json for programmatic access
   - file: Written to the filesystem at the specified target path
+  - on_demand: Never placed in the container; fetched explicitly by agents with
+    'scion secret get --value KEY' (project and agent scope only)
 
 For file secrets, prefix the value with @ to read from a file:
   scion hub secret set --type file --target /etc/ssl/cert.pem TLS_CERT @cert.pem
 
+To read the value from stdin without exposing it in shell history or process
+listings, pass '-' as VALUE (trailing CR/LF is trimmed for non-file types; type is unchanged):
+  printf %s "$V" | scion hub secret set --agent my-agent API_KEY -
+
 Examples:
   scion hub secret set API_KEY sk-abc123
+  printf %s "$V" | scion hub secret set API_KEY -
   scion hub secret set --scope hub API_KEY sk-abc123
   scion hub secret set --project DATABASE_PASSWORD mypassword
-  scion hub secret set --type variable CONFIG_JSON '{"key":"val"}'
+  scion hub secret set --project --type on_demand API_TOKEN sk-abc123
   scion hub secret set --type file --target /home/scion/.ssh/id_rsa SSH_KEY @~/.ssh/id_rsa`,
 	Args: cobra.ExactArgs(2),
 	RunE: runSecretSet,
@@ -160,7 +172,7 @@ At least one metadata flag must be provided.
 Examples:
   scion hub secret update API_KEY --description "Production API key"
   scion hub secret update API_KEY --injection-mode always
-  scion hub secret update API_KEY --type variable
+  scion hub secret update --project API_KEY --type on_demand
   scion hub secret update API_KEY --allow-progeny
   scion hub secret update --project API_KEY --description "Project key"`,
 	Args: secretUpdateArgs,
@@ -169,14 +181,16 @@ Examples:
 
 // hubSecretClearCmd clears a secret
 var hubSecretClearCmd = &cobra.Command{
-	Use:   "clear KEY",
-	Short: "Clear a secret",
+	Use:     "clear KEY",
+	Aliases: []string{"delete"},
+	Short:   "Clear a secret",
 	Long: `Remove a secret from the Hub.
 
 Examples:
   scion hub secret clear API_KEY
   scion hub secret clear --project API_KEY
-  scion hub secret clear --broker API_KEY`,
+  scion hub secret clear --broker API_KEY
+  scion hub secret delete --agent my-agent API_KEY`,
 	Args: cobra.ExactArgs(1),
 	RunE: runSecretClear,
 }
@@ -192,7 +206,8 @@ func init() {
 	// Add scope flags to all subcommands.
 	// --scope selects the scope level (hub, user). --project/--broker select their
 	// respective scopes and support both bare usage (infer from settings) and
-	// explicit name/ID via --project=<name|id>.
+	// explicit name/ID via --project=<name|id>. --agent selects agent scope and
+	// requires an agent name or ID.
 	for _, cmd := range []*cobra.Command{hubSecretSetCmd, hubSecretGetCmd, hubSecretListCmd, hubSecretClearCmd, hubSecretUpdateCmd} {
 		cmd.Flags().StringVar(&secretScope, "scope", "", "Scope level: hub, user (default: user)")
 		cmd.Flags().StringVar(&secretProjectScope, "project", "", "Project scope (bare flag infers current project, or use --project=<name|id>)")
@@ -200,32 +215,36 @@ func init() {
 
 		cmd.Flags().StringVar(&secretBrokerScope, "broker", "", "Broker scope (bare flag infers current broker, or use --broker=<name|id>)")
 		cmd.Flags().Lookup("broker").NoOptDefVal = scopeInferSentinel
+
+		cmd.Flags().StringVar(&secretAgentScope, "agent", "", "Agent scope (--agent <name|id>)")
 	}
 
 	hubSecretGetCmd.Flags().BoolVar(&secretOutputJSON, "json", false, "Output in JSON format")
 	hubSecretListCmd.Flags().BoolVar(&secretOutputJSON, "json", false, "Output in JSON format")
 
 	// Type and target flags for set command
-	hubSecretSetCmd.Flags().StringVar(&secretType, "type", "", "Secret type: environment (default), variable, file")
-	hubSecretSetCmd.Flags().StringVar(&secretTarget, "target", "", "Projection target (env var name, json key, or file path; defaults to KEY)")
+	hubSecretSetCmd.Flags().StringVar(&secretType, "type", "", "Secret type: environment (default), file, on_demand")
+	hubSecretSetCmd.Flags().StringVar(&secretTarget, "target", "", "Projection target (env var name or file path; defaults to KEY; not supported for on_demand)")
 	hubSecretSetCmd.Flags().BoolVar(&secretAllowProgeny, "allow-progeny", false, "Allow creator's progeny agents to access this secret (user scope only)")
 
 	// Metadata flags for update command
 	hubSecretUpdateCmd.Flags().StringP("description", "d", "", "Description for the secret")
 	hubSecretUpdateCmd.Flags().String("injection-mode", "", "Injection mode: always or as_needed")
-	hubSecretUpdateCmd.Flags().String("type", "", "Secret type: environment, variable, file")
-	hubSecretUpdateCmd.Flags().String("target", "", "Projection target (env var name, json key, or file path)")
+	hubSecretUpdateCmd.Flags().String("type", "", "Secret type: environment, file, on_demand")
+	hubSecretUpdateCmd.Flags().String("target", "", "Projection target (env var name or file path; not supported for on_demand)")
 	hubSecretUpdateCmd.Flags().Bool("allow-progeny", false, "Allow creator's progeny agents to access this secret (user scope only)")
 }
 
 // resolveSecretScope determines the scope and scopeID based on flags.
-// When --project or --broker is used bare (no value), scopeID is inferred from settings.
+// When --project is used bare (no value), the project is inferred (see
+// inferScopeProject); a bare --broker infers the broker from settings.
 // When a value is provided, it is returned as-is and may need further resolution
 // (name/slug to UUID) via resolveScopeID.
-func resolveSecretScope(cmd *cobra.Command, settings *config.Settings) (scope, scopeID string, err error) {
+func resolveSecretScope(cmd *cobra.Command, settings *config.Settings) (hubScopeTarget, error) {
 	scopeSet := cmd.Flags().Changed("scope")
 	projectSet := cmd.Flags().Changed("project")
 	brokerSet := cmd.Flags().Changed("broker")
+	agentSet := cmd.Flags().Changed("agent")
 
 	// Enforce mutual exclusivity
 	setCount := 0
@@ -238,45 +257,49 @@ func resolveSecretScope(cmd *cobra.Command, settings *config.Settings) (scope, s
 	if brokerSet {
 		setCount++
 	}
+	if agentSet {
+		setCount++
+	}
 	if setCount > 1 {
-		return "", "", newUsageError("cannot specify more than one of --scope, --project, and --broker")
+		return hubScopeTarget{}, newUsageError("cannot specify more than one of --scope, --project, --broker, and --agent")
+	}
+
+	if agentSet {
+		if strings.TrimSpace(secretAgentScope) == "" {
+			return hubScopeTarget{}, newUsageError("--agent requires an agent name or ID")
+		}
+		return hubScopeTarget{scope: "agent", id: secretAgentScope}, nil
 	}
 
 	if scopeSet {
 		switch secretScope {
 		case "hub":
-			return "hub", "", nil
+			return hubScopeTarget{scope: "hub"}, nil
 		case "user", "":
-			return "user", "", nil
+			return hubScopeTarget{scope: "user"}, nil
 		default:
-			return "", "", newUsageError("invalid --scope value %q: must be 'hub' or 'user'", secretScope)
+			return hubScopeTarget{}, newUsageError("invalid --scope value %q: must be 'hub' or 'user'", secretScope)
 		}
 	}
 
 	if projectSet {
-		scope = "project"
 		projectVal := secretProjectScope
 		if projectVal == scopeInferSentinel {
 			projectVal = ""
 		}
 		if projectVal != "" {
 			// Explicit value — may be a name, slug, or UUID (resolved later)
-			scopeID = projectVal
-		} else {
-			// Infer from settings: try explicit hub link first, then local project ID
-			if settings.Hub != nil && settings.Hub.ProjectID != "" {
-				scopeID = settings.Hub.ProjectID
-			} else if settings.ProjectID != "" {
-				scopeID = settings.ProjectID
-			} else {
-				return "", "", fmt.Errorf("cannot infer project ID: not linked with Hub. Use 'scion hub link' first or provide explicit project ID")
-			}
+			return hubScopeTarget{scope: "project", id: projectVal, source: scopeSourceFlag}, nil
 		}
-		return scope, scopeID, nil
+		id, source, err := inferScopeProject(settings)
+		if err != nil {
+			return hubScopeTarget{}, err
+		}
+		return hubScopeTarget{scope: "project", id: id, source: source}, nil
 	}
 
 	if brokerSet {
-		scope = "runtime_broker"
+		scope, scopeID := "runtime_broker", ""
 		brokerVal := secretBrokerScope
 		if brokerVal == scopeInferSentinel {
 			brokerVal = ""
@@ -289,14 +312,42 @@ func resolveSecretScope(cmd *cobra.Command, settings *config.Settings) (scope, s
 			if settings.Hub != nil && settings.Hub.BrokerID != "" {
 				scopeID = settings.Hub.BrokerID
 			} else {
-				return "", "", fmt.Errorf("cannot infer broker ID: not linked with Hub. Use 'scion hub link' first or provide explicit broker ID")
+				return hubScopeTarget{}, fmt.Errorf("cannot infer broker ID: not linked with Hub. Use 'scion hub link' first or provide explicit broker ID")
 			}
 		}
-		return scope, scopeID, nil
+		return hubScopeTarget{scope: scope, id: scopeID}, nil
 	}
 
 	// Default to user scope
-	return "user", "", nil
+	return hubScopeTarget{scope: "user"}, nil
+}
+
+// validateSecretTypeFlag validates a --type value for secret commands.
+// Empty string means unset (the server defaults to "environment").
+func validateSecretTypeFlag(t string) error {
+	switch t {
+	case "", "environment", "file", "on_demand":
+		return nil
+	case "variable":
+		return newUsageError(`type "variable" was removed; use "on_demand" instead`)
+	default:
+		return newUsageError("type must be one of: environment, file, on_demand")
+	}
+}
+
+// validateHubSecretOnDemandScopeFlags enforces client-side that --type on_demand
+// is only used with project or agent scope on `scion hub secret` commands.
+func validateHubSecretOnDemandScopeFlags(cmd *cobra.Command) error {
+	if cmd.Flags().Changed("project") || cmd.Flags().Changed("agent") {
+		return nil
+	}
+	if cmd.Flags().Changed("scope") {
+		return newUsageError("on_demand secrets are only supported at project and agent scope (cannot use --scope %s)", secretScope)
+	}
+	if cmd.Flags().Changed("broker") {
+		return newUsageError("on_demand secrets are only supported at project and agent scope (cannot use --broker)")
+	}
+	return newUsageError("on_demand secrets are only supported at project and agent scope (use --project or --agent)")
 }
 
 func runSecretSet(cmd *cobra.Command, args []string) error {
@@ -311,9 +362,43 @@ func runSecretSet(cmd *cobra.Command, args []string) error {
 		return newUsageError("key cannot contain spaces, tabs, newlines, or '='")
 	}
 
-	// Handle @filename prefix for file secrets: read file content and base64-encode
-	isFileValue := strings.HasPrefix(value, "@")
-	if isFileValue {
+	// Validate --type and on_demand constraints client-side before reading
+	// stdin/@file or contacting the Hub.
+	if err := validateSecretTypeFlag(secretType); err != nil {
+		return err
+	}
+	if secretType == "on_demand" {
+		if cmd.Flags().Changed("target") || secretTarget != "" {
+			return newUsageError("--target cannot be used with --type on_demand")
+		}
+		if err := validateHubSecretOnDemandScopeFlags(cmd); err != nil {
+			return err
+		}
+	}
+
+	// Handle '-' to read secret value from stdin without changing the secret type,
+	// or '@filename' to read file content and base64-encode. Using else-if ensures
+	// a stdin secret value that happens to begin with '@' is never misinterpreted
+	// as a file path.
+	isFileValue := false
+	if value == "-" {
+		const maxStdinSecretBytes = 64 * 1024
+		b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), maxStdinSecretBytes+1))
+		if err != nil {
+			return fmt.Errorf("failed to read secret value from stdin: %w", err)
+		}
+		if len(b) > maxStdinSecretBytes {
+			return newUsageError("secret value from stdin exceeds 64KB limit")
+		}
+		value = string(b)
+		if secretType != "file" {
+			value = strings.TrimRight(value, "\r\n")
+		}
+		if value == "" {
+			return newUsageError("secret value from stdin is empty")
+		}
+	} else if strings.HasPrefix(value, "@") {
+		isFileValue = true
 		filePath := value[1:]
 		// Expand ~ in source file path for reading
 		if strings.HasPrefix(filePath, "~/") {
@@ -332,8 +417,8 @@ func runSecretSet(cmd *cobra.Command, args []string) error {
 		if secretType == "" {
 			secretType = "file"
 		}
-		// Auto-set target from source file path if not explicitly provided
-		if secretTarget == "" {
+		// Auto-set target from source file path for file secrets if not explicitly provided
+		if secretType == "file" && secretTarget == "" {
 			absPath, err := filepath.Abs(filePath)
 			if err != nil {
 				return fmt.Errorf("failed to resolve absolute path for %s: %w", filePath, err)
@@ -349,7 +434,7 @@ func runSecretSet(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	client, scope, scopeID, ctx, cancel, err := resolveHubScope(cmd, resolveSecretScope)
+	client, scope, scopeID, ctx, cancel, err := resolveHubScopeForWrite(cmd, resolveSecretScope)
 	if err != nil {
 		return err
 	}
@@ -442,12 +527,16 @@ func runSecretGet(cmd *cobra.Command, args []string) error {
 
 // secretListItem is the JSON shape of one row of "scion hub secret list".
 // It carries the same metadata the table shows and never a secret value.
+// State is "approved" or "pending" at user scope and empty at other
+// scopes; a pending row carries its PendingID and no Version.
 type secretListItem struct {
 	Key          string    `json:"key"`
+	State        string    `json:"state,omitempty"`
 	Type         string    `json:"type"`
 	AllowProgeny bool      `json:"allowProgeny"`
 	Version      int       `json:"version"`
 	Updated      time.Time `json:"updated"`
+	PendingID    string    `json:"pendingId,omitempty"`
 }
 
 // secretListOutput is the JSON shape of "scion hub secret list".
@@ -479,12 +568,98 @@ func secretTypeLabel(t string) string {
 	return t
 }
 
+// newSecretListOutputWithPending is the user-scope list output: approved
+// and pending secrets with a state each, in the Hub's order (by key,
+// approved before pending).
+func newSecretListOutputWithPending(items []hubclient.SecretListItem) secretListOutput {
+	out := secretListOutput{Scope: "user", Secrets: make([]secretListItem, 0, len(items))}
+	for _, it := range items {
+		switch {
+		case it.Secret != nil:
+			out.Secrets = append(out.Secrets, secretListItem{
+				Key:          it.Secret.Key,
+				State:        it.State,
+				Type:         secretTypeLabel(it.Secret.SecretType),
+				AllowProgeny: it.Secret.AllowProgeny,
+				Version:      it.Secret.Version,
+				Updated:      it.Secret.Updated,
+			})
+		case it.Pending != nil:
+			out.Secrets = append(out.Secrets, secretListItem{
+				Key:          it.Pending.Key,
+				State:        it.State,
+				Type:         secretTypeLabel(it.Pending.Type),
+				AllowProgeny: it.Pending.AllowProgeny,
+				Updated:      it.Pending.Updated,
+				PendingID:    it.Pending.ID,
+			})
+		}
+	}
+	return out
+}
+
+// runUserSecretList lists the caller's user secrets with a STATE column:
+// approved secrets and the pending secrets agents saved that wait for
+// approval. It returns handled=false when the Hub refuses the merged list
+// (a credential the pending endpoints do not serve), so the caller falls
+// back to the approved list.
+func runUserSecretList(ctx context.Context, client hubclient.Client) (handled bool, err error) {
+	resp, err := client.Secrets().ListWithPending(ctx)
+	if err != nil {
+		if apiclient.IsForbiddenError(err) {
+			return false, nil
+		}
+		return true, fmt.Errorf("failed to list secrets: %w", err)
+	}
+	if resp.Items == nil {
+		// A Hub without the merged list answers with the approved list only.
+		resp.Items = make([]hubclient.SecretListItem, 0, len(resp.Secrets))
+		for i := range resp.Secrets {
+			resp.Items = append(resp.Items, hubclient.SecretListItem{State: "approved", Key: resp.Secrets[i].Key, Secret: &resp.Secrets[i]})
+		}
+	}
+	out := newSecretListOutputWithPending(resp.Items)
+	if wantJSON(secretOutputJSON) {
+		return true, outputJSON(out)
+	}
+	if len(out.Secrets) == 0 {
+		fmt.Println("No secrets found (scope: user)")
+		return true, nil
+	}
+	fmt.Println("Secrets (scope: user):")
+	fmt.Printf("%-30s  %-8s  %-12s  %-8s  %-8s  %s\n", "KEY", "STATE", "TYPE", "PROGENY", "VERSION", "UPDATED")
+	fmt.Printf("%-30s  %-8s  %-12s  %-8s  %-8s  %s\n", "------------------------------", "--------", "------------", "--------", "--------", "-----------------------")
+	pending := 0
+	for _, s := range out.Secrets {
+		progenyLabel := "-"
+		if s.AllowProgeny {
+			progenyLabel = "\u2713"
+		}
+		version := fmt.Sprintf("v%d", s.Version)
+		if s.State == "pending" {
+			version = "-"
+			pending++
+		}
+		fmt.Printf("%-30s  %-8s  %-12s  %-8s  %-8s  %s\n", truncate(terminalText(s.Key), 30), s.State, terminalText(s.Type), progenyLabel, version, clitime.Format(s.Updated, clitime.Full))
+	}
+	if pending > 0 {
+		fmt.Println("\nPending secrets are not delivered until you approve them: scion hub secret pending list")
+	}
+	return true, nil
+}
+
 func runSecretList(cmd *cobra.Command, _ []string) error {
 	client, scope, scopeID, ctx, cancel, err := resolveHubScope(cmd, resolveSecretScope)
 	if err != nil {
 		return err
 	}
 	defer cancel()
+
+	if scope == "user" {
+		if handled, err := runUserSecretList(ctx, client); handled {
+			return err
+		}
+	}
 
 	opts := &hubclient.ListSecretOptions{
 		Scope:   scope,
@@ -547,11 +722,19 @@ func secretUpdateArgs(cmd *cobra.Command, args []string) error {
 	// Validate type if provided
 	if cmd.Flags().Changed("type") {
 		secretTypeVal, _ := cmd.Flags().GetString("type")
-		switch secretTypeVal {
-		case "environment", "variable", "file":
-			// valid
-		default:
-			return fmt.Errorf("type must be one of: environment, variable, file")
+		if err := validateSecretTypeFlag(secretTypeVal); err != nil {
+			return err
+		}
+		if secretTypeVal == "on_demand" {
+			if cmd.Flags().Changed("injection-mode") {
+				return newUsageError("--injection-mode cannot be used with --type on_demand")
+			}
+			if cmd.Flags().Changed("target") {
+				return newUsageError("--target cannot be used with --type on_demand")
+			}
+			if err := validateHubSecretOnDemandScopeFlags(cmd); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -569,7 +752,7 @@ func runSecretUpdate(cmd *cobra.Command, args []string) error {
 	injectionMode, _ := cmd.Flags().GetString("injection-mode")
 	secretTypeVal, _ := cmd.Flags().GetString("type")
 
-	client, scope, scopeID, ctx, cancel, err := resolveHubScope(cmd, resolveSecretScope)
+	client, scope, scopeID, ctx, cancel, err := resolveHubScopeForWrite(cmd, resolveSecretScope)
 	if err != nil {
 		return err
 	}
@@ -616,7 +799,7 @@ func runSecretUpdate(cmd *cobra.Command, args []string) error {
 func runSecretClear(cmd *cobra.Command, args []string) error {
 	key := args[0]
 
-	client, scope, scopeID, ctx, cancel, err := resolveHubScope(cmd, resolveSecretScope)
+	client, scope, scopeID, ctx, cancel, err := resolveHubScopeForWrite(cmd, resolveSecretScope)
 	if err != nil {
 		return err
 	}

@@ -80,35 +80,63 @@ import {
 } from '../../client/readiness-marks.js';
 
 /**
+ * Report whether a same-project parent/child edge is messageable under the
+ * Hub's same-project mode matrix. Because parent and child are always direct
+ * neighbours in the same creation tree:
+ * - none or owner on either side -> false
+ * - project/hub ↔ project/hub -> true
+ * - direct ↔ direct -> true
+ * - tree ↔ {tree, direct, project, hub} -> true
+ */
+export function modesCompatibleForParentChild(
+  parentMode: MessageMode | undefined,
+  childMode: MessageMode | undefined
+): boolean {
+  const pm: MessageMode = parentMode || 'project';
+  const cm: MessageMode = childMode || 'project';
+  if (pm === 'none' || cm === 'none' || pm === 'owner' || cm === 'owner') {
+    return false;
+  }
+  if ((pm === 'project' || pm === 'hub') && (cm === 'project' || cm === 'hub')) {
+    return true;
+  }
+  if (pm === 'direct' && cm === 'direct') {
+    return true;
+  }
+  if (pm === 'tree' || cm === 'tree') {
+    const other = cm === 'tree' ? pm : cm;
+    return other === 'tree' || other === 'direct' || other === 'project' || other === 'hub';
+  }
+  return false;
+}
+
+/**
  * Determine edge visual style based on parent/child message mode compatibility.
  */
 function getEdgeStyle(
   parentMode: MessageMode | undefined,
   childMode: MessageMode | undefined
 ): { stroke: string; dashArray: string; markerClass: string } {
-  const pm = parentMode || 'project';
-  const cm = childMode || 'project';
+  const pm: MessageMode = parentMode || 'project';
+  const cm: MessageMode = childMode || 'project';
 
   // Either endpoint sealed
   if (pm === 'none' || cm === 'none') {
     return { stroke: 'var(--sl-color-danger-400)', dashArray: '3,3', markerClass: 'sealed' };
   }
-  // Both branch mode (messageable edge)
-  if (pm === 'branch' && cm === 'branch') {
+  if (!modesCompatibleForParentChild(pm, cm)) {
+    // Mode mismatch (non-messageable)
+    return { stroke: 'var(--sl-color-neutral-400)', dashArray: '5,5', markerClass: '' };
+  }
+  // Direct↔direct or tree↔{tree, direct, project, hub} (messageable scoped edge)
+  if (pm === 'direct' || cm === 'direct' || pm === 'tree' || cm === 'tree') {
     return { stroke: 'var(--sl-color-primary-600)', dashArray: '', markerClass: 'lit' };
   }
   // Hub/project compatibility: hub joins the project communication cell.
-  // hub↔hub, hub↔project, and project↔project are all messageable within the same project.
-  const projectOrHub = new Set<MessageMode>(['project', 'hub']);
-  if (projectOrHub.has(pm) && projectOrHub.has(cm)) {
-    // Use hub color when either endpoint is hub mode
-    if (pm === 'hub' || cm === 'hub') {
-      return { stroke: 'var(--sl-color-success-600)', dashArray: '', markerClass: 'lit' };
-    }
-    return { stroke: 'var(--sl-color-neutral-400)', dashArray: '', markerClass: '' };
+  if (pm === 'hub' || cm === 'hub') {
+    return { stroke: 'var(--sl-color-success-600)', dashArray: '', markerClass: 'lit' };
   }
-  // Mode mismatch (non-messageable)
-  return { stroke: 'var(--sl-color-neutral-400)', dashArray: '5,5', markerClass: '' };
+  return { stroke: 'var(--sl-color-neutral-400)', dashArray: '', markerClass: '' };
 }
 
 const VARIANT_COLOR: Record<StatusVariant, string> = {
@@ -214,6 +242,21 @@ export class ScionAgentTreeView extends LitElement {
    */
   @property({ attribute: false })
   markMissingAncestors = false;
+
+  /**
+   * Agent IDs shown only as lineage context (ancestors of matching agents that
+   * do not themselves match the active filter). Rendered dimmed with an
+   * accessible description while remaining focusable and clickable.
+   */
+  @property({ attribute: false })
+  contextIds?: ReadonlySet<string>;
+
+  /**
+   * When true and `agents` is empty, renders a filtered empty state with a
+   * "Clear filter" button that dispatches a `clear-filter` event.
+   */
+  @property({ type: Boolean })
+  filteredEmpty = false;
 
   @state() private showUsers = false;
   @state() private hoverId: string | null = null;
@@ -353,6 +396,7 @@ export class ScionAgentTreeView extends LitElement {
   static override styles = css`
     :host {
       display: block;
+      --scion-graph-context-opacity: 0.45;
     }
 
     .toolbar {
@@ -454,6 +498,10 @@ export class ScionAgentTreeView extends LitElement {
       marker-end: url(#arrow-neutral);
     }
 
+    .edge.context {
+      opacity: var(--scion-graph-context-opacity, 0.45);
+    }
+
     .edge.dim {
       opacity: 0.15;
     }
@@ -498,7 +546,7 @@ export class ScionAgentTreeView extends LitElement {
         opacity 0.2s ease,
         box-shadow 0.15s ease,
         transform 0.15s ease;
-      animation: node-in 0.35s ease both;
+      animation: node-in 0.35s ease backwards;
     }
 
     @keyframes node-in {
@@ -506,15 +554,20 @@ export class ScionAgentTreeView extends LitElement {
         opacity: 0;
         transform: translateY(-8px) scale(0.96);
       }
-      to {
-        opacity: 1;
-        transform: translateY(0) scale(1);
-      }
     }
 
     .node:hover {
       box-shadow: var(--sl-shadow-medium, 0 3px 10px rgba(0, 0, 0, 0.18));
       transform: translateY(-1px) scale(1.02);
+    }
+
+    .node.context {
+      opacity: var(--scion-graph-context-opacity, 0.45);
+    }
+
+    .node.context:hover,
+    .node.context:focus-visible {
+      opacity: 1;
     }
 
     .node.dim {
@@ -577,7 +630,7 @@ export class ScionAgentTreeView extends LitElement {
       line-height: 16px;
       white-space: nowrap;
       border: 1px dashed var(--sl-color-neutral-400);
-      border-radius: 8px;
+      border-radius: var(--scion-radius);
       background: var(--sl-color-neutral-50);
       color: var(--sl-color-neutral-700);
     }
@@ -1211,7 +1264,21 @@ export class ScionAgentTreeView extends LitElement {
         ${this.renderToolbar()}
         <div class="empty-state">
           <sl-icon name="diagram-3"></sl-icon>
-          <p>No agents to display.</p>
+          <p>
+            ${this.filteredEmpty ? 'No agents match the current filter.' : 'No agents to display.'}
+          </p>
+          ${this.filteredEmpty
+            ? html`
+                <sl-button
+                  size="small"
+                  @click=${() =>
+                    this.dispatchEvent(
+                      new CustomEvent('clear-filter', { bubbles: true, composed: true })
+                    )}
+                  >Clear filter</sl-button
+                >
+              `
+            : nothing}
         </div>
       `;
     }
@@ -1407,6 +1474,7 @@ export class ScionAgentTreeView extends LitElement {
   ) {
     const lit = related !== null && related.has(e.parentId) && related.has(e.childId);
     const dim = related !== null && !lit;
+    const isContext = !lit && (this.contextIds?.has(e.childId) ?? false);
 
     // Look up agents for mode-aware edge styling. A user-node endpoint
     // (e.g. "user:<id>") is never a key in agentById, so this resolves to
@@ -1436,7 +1504,7 @@ export class ScionAgentTreeView extends LitElement {
         : '';
 
     return svg`<path
-      class="edge ${lit ? 'lit' : ''} ${dim ? 'dim' : ''}"
+      class="edge ${lit ? 'lit' : ''} ${isContext ? 'context' : ''} ${dim ? 'dim' : ''}"
       d=${this.edgePath(e)}
       stroke=${edgeStyle && !lit ? edgeStyle.stroke : nothing}
       stroke-dasharray=${edgeStyle?.dashArray || nothing}
@@ -1498,6 +1566,7 @@ export class ScionAgentTreeView extends LitElement {
     const ancestorMissing =
       this.markMissingAncestors && isRoot && (agent.ancestry?.length ?? 0) > 1;
     const dim = related !== null && !related.has(agent.id);
+    const isContext = this.contextIds?.has(agent.id) ?? false;
     const descendants = hiddenCounts.get(agent.id) ?? 0;
     const collapsed = this.collapsedIds.has(agent.id);
     // The <button> (collapse chip) must NOT be nested inside the <a> (node
@@ -1513,11 +1582,11 @@ export class ScionAgentTreeView extends LitElement {
         @pointerleave=${() => (this.hoverId = null)}
       >
         <a
-          class="node ${dim ? 'dim' : ''} ${agent.id === this.focusId ? 'focus' : ''} ${agent.id ===
-          this.highlightId
-            ? 'jump-highlight'
-            : ''}"
+          class="node ${isContext ? 'context' : ''} ${dim ? 'dim' : ''} ${agent.id === this.focusId
+            ? 'focus'
+            : ''} ${agent.id === this.highlightId ? 'jump-highlight' : ''}"
           data-agent-id=${agent.id}
+          aria-description=${isContext ? 'shown as context; does not match filter' : nothing}
           href="/agents/${agent.id}"
           style="border-left-color: ${color}"
           title=${`${agent.name}${agent.template ? ` — ${agent.template}` : ''}${isRoot && creator ? `\ncreated by ${creator}` : ''}`}

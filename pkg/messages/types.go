@@ -16,6 +16,7 @@
 package messages
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"time"
@@ -95,7 +96,36 @@ const (
 	// what was replied to. Mapped to text/request in the envelope taxonomy
 	// (same as TypeInstruction — a reply to an agent is still a request).
 	TypeReply = "reply"
+
+	// TypeDecisionPrompt is an agent message that carries one or more
+	// decisions (choices.go). TypeDecisionResponse records an answer to one
+	// of them. Both are hub-minted: see IsHubMintedType.
+	TypeDecisionPrompt   = "decision-prompt"
+	TypeDecisionResponse = "decision-response"
+
+	// TypeSecretRequest is an agent message asking a user to supply one or
+	// more agent-scoped secrets. TypeSecretResponse notifies the agent when
+	// a request is fulfilled or dismissed. Both are hub-minted: see
+	// IsHubMintedType.
+	TypeSecretRequest  = "secret-request"
+	TypeSecretResponse = "secret-response"
+
+	// TypeCommandRequest is an agent message proposing a command for a named
+	// human to approve and run in their execution container. TypeCommandResponse
+	// delivers the run outcome back to the requesting agent. Both are hub-minted:
+	// see IsHubMintedType.
+	TypeCommandRequest  = "command-request"
+	TypeCommandResponse = "command-response"
 )
+
+// IsHubMintedType reports whether t is a message type only the hub may set.
+// Every client send path must reject a caller-supplied type for which it
+// returns true.
+func IsHubMintedType(t string) bool {
+	return t == TypeDecisionPrompt || t == TypeDecisionResponse ||
+		t == TypeSecretRequest || t == TypeSecretResponse ||
+		t == TypeCommandRequest || t == TypeCommandResponse
+}
 
 // System message category constants identify the origin of a system message.
 const (
@@ -107,22 +137,35 @@ const (
 	// deferred their message instead of dispatching it — distinct from
 	// SystemCategoryDeliveryFailed: the message was saved, not dropped.
 	SystemCategoryDeliveryDeferred = "delivery-deferred"
+	// SystemCategoryDeliveryUnconfirmed marks the notice sent to an agent
+	// sender when a message row expired in dispatch_state="pending" without
+	// dispatch confirmation (ptone/scion#7405): delivery may already have
+	// occurred, so the sender should check before resending.
+	SystemCategoryDeliveryUnconfirmed = "delivery-unconfirmed"
 	// SystemCategoryArtifactReview marks the notice sent to an artifact's
 	// owner when a review version of the artifact was published.
 	SystemCategoryArtifactReview = "artifact-review"
+	// SystemCategoryTrigger marks a system event delivered by an event trigger.
+	SystemCategoryTrigger = "trigger"
 )
 
 // validTypes is the set of valid message types.
 var validTypes = map[string]bool{
-	TypeInstruction:    true,
-	TypeInputNeeded:    true,
-	TypeStateChange:    true,
-	TypeAssistantReply: true,
-	TypeGroupSet:       true,
-	TypeMention:        true,
-	TypeSystem:         true,
-	TypeChat:           true,
-	TypeReply:          true,
+	TypeInstruction:      true,
+	TypeInputNeeded:      true,
+	TypeStateChange:      true,
+	TypeAssistantReply:   true,
+	TypeGroupSet:         true,
+	TypeMention:          true,
+	TypeSystem:           true,
+	TypeChat:             true,
+	TypeReply:            true,
+	TypeDecisionPrompt:   true,
+	TypeDecisionResponse: true,
+	TypeSecretRequest:    true,
+	TypeSecretResponse:   true,
+	TypeCommandRequest:   true,
+	TypeCommandResponse:  true,
 }
 
 // StructuredMessage represents a formatted Scion message.
@@ -170,6 +213,23 @@ type StructuredMessage struct {
 	// the message as before.
 	StoredMessageID string `json:"-"`
 
+	// PersistMessageID and PersistCreatedAt, when set, are the id and the
+	// creation time the sending handler chose for the row the persisting
+	// subscriber stores for this message. The handler has already reported
+	// them to the sender and to observers (the receipt's message_id, the
+	// published Timestamp), so the stored row must carry the same values.
+	// Hub-internal like StoredMessageID: never rendered, never accepted from
+	// request JSON. Empty or zero means the subscriber picks its own.
+	PersistMessageID string    `json:"-"`
+	PersistCreatedAt time.Time `json:"-"`
+
+	// MentionedUserIDs, when set, are the resolved human project member IDs
+	// @mentioned in a thread message that the sending handler already computed
+	// so the persisting subscriber can record mention rows before publishing
+	// SSE without re-querying project members. Hub-internal like
+	// PersistMessageID: never rendered, never accepted from request JSON.
+	MentionedUserIDs []string `json:"-"`
+
 	// AttachmentDeliveries are the attachments stored as artifacts, bound to
 	// a stored message, that the hub delivers into the recipient agent's
 	// home with this dispatch (ptone/scion#4596). Set by the hub's send path
@@ -191,6 +251,10 @@ type StructuredMessage struct {
 	// home. Set by the hub's send path only; never read from a request,
 	// never serialized.
 	AttachmentMounts map[string]string `json:"-"`
+
+	// Event carries the structured EventBody JSON for TypeSystem deliveries
+	// (such as trigger fires) through the legacy StructuredMessage path.
+	Event json.RawMessage `json:"event,omitempty"`
 
 	// DeliveryText is the fully rendered agent-facing envelope, produced by
 	// the hub. When set, the broker delivers it verbatim and performs no
@@ -356,11 +420,22 @@ func (m *StructuredMessage) LogAttrs() []any {
 		"sender", m.Sender,
 		"recipient", m.Recipient,
 		"msg_type", m.Type,
-		"message_content", m.Msg,
+	}
+	if m.Type == TypeCommandRequest {
+		// Command request messages embed the proposed script in their Markdown
+		// fallback body; never emit script text to slog (ptone/scion#9278 G7/S12).
+		attrs = append(attrs,
+			"message_content_omitted", true,
+			"message_content_len", len(m.Msg),
+		)
+	} else {
+		attrs = append(attrs, "message_content", m.Msg)
+	}
+	attrs = append(attrs,
 		"urgent", m.Urgent,
 		"broadcasted", m.Broadcasted,
 		"plain", m.Plain,
-	}
+	)
 	if m.SenderID != "" {
 		attrs = append(attrs, "sender_id", m.SenderID)
 	}

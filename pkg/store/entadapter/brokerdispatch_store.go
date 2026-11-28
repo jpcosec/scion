@@ -16,9 +16,13 @@ package entadapter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/brokerdispatch"
@@ -29,11 +33,20 @@ import (
 )
 
 // BrokerDispatchStore is the Ent-backed store for the broker_dispatch durable
-// intent table plus the message dispatch-state CAS helpers. Exactly-once
-// execution across nodes is enforced by conditional (compare-and-swap) updates
-// on the state column — no SELECT ... FOR UPDATE, correct on SQLite + Postgres.
+// intent table plus the message dispatch-state transitions. Broker-dispatch
+// rows use conditional (compare-and-swap) updates; message bind and fail
+// transitions take SELECT ... FOR UPDATE row locks on Postgres (single-writer
+// transactions on SQLite).
 type BrokerDispatchStore struct {
-	client *ent.Client
+	client    *ent.Client
+	inTx      bool
+	holdClock func() time.Time
+}
+
+// SetMessageHoldClockForTest overrides the clock used by MessageHoldStore
+// methods on SQLite (and in unit tests). Nil restores the database / wall clock.
+func (s *BrokerDispatchStore) SetMessageHoldClockForTest(fn func() time.Time) {
+	s.holdClock = fn
 }
 
 // NewBrokerDispatchStore creates a new Ent-backed BrokerDispatchStore.
@@ -179,13 +192,50 @@ func (s *BrokerDispatchStore) ClaimBrokerDispatch(ctx context.Context, id, hubIn
 	return affected == 1, nil
 }
 
+// scrubHomeFilesFromDispatchArgs removes the "homeFiles" field (which may carry
+// up to 64 KiB of trigger event bodies) from a serialized broker_dispatch.args
+// JSON object when the row reaches a terminal state (done/failed). Returns
+// (scrubbed, true) if args was modified, or (raw, false) if no homeFiles key
+// was present.
+func scrubHomeFilesFromDispatchArgs(raw string) (string, bool) {
+	if !strings.Contains(raw, `"homeFiles"`) {
+		return raw, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		// Unparseable args containing the key: clear completely rather than
+		// retaining potentially sensitive event bodies.
+		return "", true
+	}
+	if _, ok := obj["homeFiles"]; !ok {
+		return raw, false
+	}
+	delete(obj, "homeFiles")
+	if len(obj) == 0 {
+		return "", true
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return "", true
+	}
+	return string(out), true
+}
+
 // CompleteBrokerDispatch marks a dispatch done and records its result JSON.
 // The update is guarded by state=in_progress (CAS) so a done or failed
 // dispatch cannot be flipped by a stale or duplicate completion call.
+// Any HomeFiles payload in broker_dispatch.args is scrubbed in the same update.
 func (s *BrokerDispatchStore) CompleteBrokerDispatch(ctx context.Context, id, result string) error {
 	uid, err := parseUUID(id)
 	if err != nil {
 		return err
+	}
+	cur, err := s.client.BrokerDispatch.Query().
+		Where(brokerdispatch.IDEQ(uid), brokerdispatch.StateEQ(store.DispatchStateInProgress)).
+		Select(brokerdispatch.FieldArgs).
+		Only(ctx)
+	if err != nil {
+		return mapError(err)
 	}
 	upd := s.client.BrokerDispatch.Update().
 		Where(brokerdispatch.IDEQ(uid), brokerdispatch.StateEQ(store.DispatchStateInProgress)).
@@ -193,6 +243,13 @@ func (s *BrokerDispatchStore) CompleteBrokerDispatch(ctx context.Context, id, re
 		SetUpdatedAt(time.Now())
 	if result != "" {
 		upd.SetResult(result)
+	}
+	if scrubbed, changed := scrubHomeFilesFromDispatchArgs(cur.Args); changed {
+		if scrubbed == "" {
+			upd.ClearArgs()
+		} else {
+			upd.SetArgs(scrubbed)
+		}
 	}
 	affected, err := upd.Save(ctx)
 	if err != nil {
@@ -209,11 +266,19 @@ func (s *BrokerDispatchStore) CompleteBrokerDispatch(ctx context.Context, id, re
 // is written in the same update, so a reader that sees the failed state also
 // sees its result. The update is guarded by state=in_progress (CAS) so a
 // completed or already-failed dispatch cannot be overwritten by a stale
-// failure call.
+// failure call. Any HomeFiles payload in broker_dispatch.args is scrubbed in
+// the same update.
 func (s *BrokerDispatchStore) FailBrokerDispatch(ctx context.Context, id, errMsg, result string) error {
 	uid, err := parseUUID(id)
 	if err != nil {
 		return err
+	}
+	cur, err := s.client.BrokerDispatch.Query().
+		Where(brokerdispatch.IDEQ(uid), brokerdispatch.StateEQ(store.DispatchStateInProgress)).
+		Select(brokerdispatch.FieldArgs).
+		Only(ctx)
+	if err != nil {
+		return mapError(err)
 	}
 	upd := s.client.BrokerDispatch.Update().
 		Where(brokerdispatch.IDEQ(uid), brokerdispatch.StateEQ(store.DispatchStateInProgress)).
@@ -223,6 +288,13 @@ func (s *BrokerDispatchStore) FailBrokerDispatch(ctx context.Context, id, errMsg
 		SetUpdatedAt(time.Now())
 	if result != "" {
 		upd.SetResult(result)
+	}
+	if scrubbed, changed := scrubHomeFilesFromDispatchArgs(cur.Args); changed {
+		if scrubbed == "" {
+			upd.ClearArgs()
+		} else {
+			upd.SetArgs(scrubbed)
+		}
 	}
 	affected, err := upd.Save(ctx)
 	if err != nil {
@@ -289,21 +361,104 @@ func (s *BrokerDispatchStore) MarkMessageDispatched(ctx context.Context, id stri
 	return affected == 1, nil
 }
 
-// MarkMessageFailed sets a message's dispatch_state to "failed" and records the reason.
+// MarkMessageFailed sets a message's dispatch_state to "failed" and records
+// the reason. A failed or delivered row is left alone: a conduit delivery
+// that completed is never turned into a failure (review R4). See
+// failMessage for a delivering row.
 func (s *BrokerDispatchStore) MarkMessageFailed(ctx context.Context, id string, reason string) error {
+	_, err := s.failMessage(ctx, id, reason, nil)
+	return err
+}
+
+// FailUndeliveredMessage implements store.BrokerDispatchStore.
+func (s *BrokerDispatchStore) FailUndeliveredMessage(ctx context.Context, id string, reason string) (bool, error) {
+	return s.failMessage(ctx, id, reason, []string{
+		store.MessageDispatchPending, store.MessageDispatchDispatched,
+		store.MessageDispatchDelivering, store.MessageDispatchPartial,
+	})
+}
+
+// failMessage moves row id to failed with reason, from any state in from
+// (nil: any state but failed and delivered), and reports whether it did.
+// It locks, reads, decides, and updates in one transaction (SELECT ... FOR
+// UPDATE on Postgres; single-writer transaction on SQLite) so a racing
+// /deliver bind or finish can never slip between two conditional updates.
+// A row still delivering also gets the stored outcome partial-unknown in
+// the same write, so a same-id /deliver replays it instead of answering
+// bound, and the delivery's own finish (compare-and-set on delivering) can
+// no longer change it.
+func (s *BrokerDispatchStore) failMessage(ctx context.Context, id, reason string, from []string) (bool, error) {
 	uid, err := parseUUID(id)
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = s.client.Message.Update().
-		Where(message.IDEQ(uid), message.DispatchStateNEQ(store.MessageDispatchFailed)).
-		SetDispatchState(store.MessageDispatchFailed).
-		SetNillableDispatchFailureReason(&reason).
-		Save(ctx)
-	if err != nil {
-		return mapError(err)
+	allowed := func(state string) bool {
+		if from == nil {
+			return state != store.MessageDispatchFailed && state != store.MessageDispatchDelivered
+		}
+		for _, f := range from {
+			if f == state {
+				return true
+			}
+		}
+		return false
 	}
-	return nil
+
+	apply := func(c *ent.Client) (bool, error) {
+		q := c.Message.Query().Where(message.IDEQ(uid))
+		if c.Driver().Dialect() == dialect.Postgres {
+			q = q.ForUpdate()
+		}
+		row, err := q.Select(message.FieldDispatchState).Only(ctx)
+		if err != nil {
+			if ent.IsNotFound(err) {
+				return false, nil
+			}
+			return false, mapError(err)
+		}
+		if !allowed(row.DispatchState) {
+			return false, nil
+		}
+		upd := c.Message.Update().
+			Where(message.IDEQ(uid), message.DispatchStateEQ(row.DispatchState)).
+			SetDispatchState(store.MessageDispatchFailed).
+			SetNillableDispatchFailureReason(&reason).
+			ClearNotReached().
+			ClearNotReachedAt()
+		if row.DispatchState == store.MessageDispatchDelivering {
+			upd = upd.SetDeliveryOutcome(store.DeliveryOutcomeUnknownPartial)
+		}
+		n, err := upd.Save(ctx)
+		if err != nil {
+			return false, mapError(err)
+		}
+		return n > 0, nil
+	}
+
+	var won bool
+	if s.inTx {
+		won, err = apply(s.client)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		tx, err := s.client.Tx(ctx)
+		if err != nil {
+			return false, mapError(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		won, err = apply(tx.Client())
+		if err != nil {
+			return false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, mapError(err)
+		}
+	}
+	if won && from == nil {
+		s.syncHoldMarkerAfterDirectFail(ctx, uid)
+	}
+	return won, nil
 }
 
 // CountBrokerDispatchHealth returns the number of in_progress dispatches whose
@@ -332,6 +487,30 @@ func (s *BrokerDispatchStore) CountBrokerDispatchHealth(ctx context.Context, stu
 	return stuck, failed, nil
 }
 
+// stuckPendingMessage returns the predicates every stuck-pending sweep query
+// shares: dispatch_state 'pending', created before the cutoff, and an agent
+// recipient. dispatch_state is compared with the literal 'pending' rather
+// than a bound parameter so the predicate textually implies the WHERE of the
+// partial index on (created, id) WHERE dispatch_state = 'pending'. SQLite
+// and a Postgres generic plan can only use a partial index when the query
+// proves its WHERE without knowing parameter values.
+func stuckPendingMessage(before time.Time) []predicate.Message {
+	return []predicate.Message{
+		messageDispatchPendingLiteral(),
+		message.CreatedLT(before),
+		message.RecipientHasPrefix("agent:"),
+	}
+}
+
+// messageDispatchPendingLiteral matches dispatch_state = 'pending' with the
+// value inlined as a literal, so the query can use the partial pending index
+// (see stuckPendingMessage).
+func messageDispatchPendingLiteral() predicate.Message {
+	return func(s *entsql.Selector) {
+		s.Where(entsql.ExprP(s.C(message.FieldDispatchState) + " = '" + store.MessageDispatchPending + "'"))
+	}
+}
+
 // CountStuckPendingMessages returns the number of messages still in
 // dispatch_state='pending' whose created timestamp is before the given
 // cutoff. Scoped to agent recipients only (message.RecipientHasPrefix
@@ -342,11 +521,7 @@ func (s *BrokerDispatchStore) CountBrokerDispatchHealth(ctx context.Context, stu
 // expired here.
 func (s *BrokerDispatchStore) CountStuckPendingMessages(ctx context.Context, before time.Time) (int, error) {
 	n, err := s.client.Message.Query().
-		Where(
-			message.DispatchStateEQ(store.MessageDispatchPending),
-			message.CreatedLT(before),
-			message.RecipientHasPrefix("agent:"),
-		).
+		Where(stuckPendingMessage(before)...).
 		Count(ctx)
 	if err != nil {
 		return 0, mapError(err)
@@ -362,11 +537,7 @@ func (s *BrokerDispatchStore) ListStuckPendingMessageIDs(ctx context.Context, be
 		return nil, nil
 	}
 	ids, err := s.client.Message.Query().
-		Where(
-			message.DispatchStateEQ(store.MessageDispatchPending),
-			message.CreatedLT(before),
-			message.RecipientHasPrefix("agent:"),
-		).
+		Where(stuckPendingMessage(before)...).
 		Order(ent.Asc(message.FieldCreated), ent.Asc(message.FieldID)).
 		Limit(limit).
 		IDs(ctx)
@@ -385,11 +556,7 @@ func (s *BrokerDispatchStore) ListStuckPendingMessageIDs(ctx context.Context, be
 // expired. Scoped to agent recipients only — see CountStuckPendingMessages.
 func (s *BrokerDispatchStore) ExpireStuckPendingMessages(ctx context.Context, before time.Time, reason string) (int, error) {
 	affected, err := s.client.Message.Update().
-		Where(
-			message.DispatchStateEQ(store.MessageDispatchPending),
-			message.CreatedLT(before),
-			message.RecipientHasPrefix("agent:"),
-		).
+		Where(stuckPendingMessage(before)...).
 		SetDispatchState(store.MessageDispatchFailed).
 		SetNillableDispatchFailureReason(&reason).
 		Save(ctx)
@@ -406,9 +573,11 @@ func (s *BrokerDispatchStore) ExpireStuckPendingMessages(ctx context.Context, be
 // are left untouched — a lookup miss there does not mean the recipient is
 // gone. Returns the number of messages transitioned.
 func (s *BrokerDispatchStore) FailPendingMessagesWithMissingRecipient(ctx context.Context, reason string) (int, error) {
+	// The literal lets this read scan the partial pending index instead of
+	// the whole table.
 	pending, err := s.client.Message.Query().
 		Where(
-			message.DispatchStateEQ(store.MessageDispatchPending),
+			messageDispatchPendingLiteral(),
 			message.RecipientHasPrefix("agent:"),
 			message.RecipientIDNEQ(""),
 		).
@@ -503,11 +672,7 @@ func (s *BrokerDispatchStore) ExpireAndListStuckPendingMessages(ctx context.Cont
 // which must be a transactional client.
 func expireAndListStuckPending(ctx context.Context, c *ent.Client, before time.Time, reason string) ([]store.ExpiredPendingMessage, error) {
 	candidates, err := c.Message.Query().
-		Where(
-			message.DispatchStateEQ(store.MessageDispatchPending),
-			message.CreatedLT(before),
-			message.RecipientHasPrefix("agent:"),
-		).
+		Where(stuckPendingMessage(before)...).
 		Order(ent.Asc(message.FieldCreated), ent.Asc(message.FieldID)).
 		Limit(expirePageSize).
 		Select(message.FieldID, message.FieldRecipient, message.FieldCreated).
@@ -548,7 +713,8 @@ var backfillPageSize = 500
 // the pre-fix nc-promote-busy bug (any writer that built a storeMsg without
 // stamping DispatchState). The exact complement of the R1 agent-only
 // allow-list: only an agent-addressed row is ever legitimately pending or
-// genuinely failed (see ExpireStuckPendingMessages/PurgeFailedMessages), so
+// genuinely failed (see ExpireStuckPendingMessages and
+// ChatRetentionStore.SelectFailedMessages), so
 // any other row in either state is this writer bug. Sets dispatch_state
 // "dispatched", clears the failure reason, and backdates dispatched_at to
 // the row's own created time when unset. Returns the number of rows
@@ -690,7 +856,36 @@ func (s *BrokerDispatchStore) ReapStuckDispatch(ctx context.Context, stuckBefore
 		return 0, 0, mapError(err)
 	}
 
-	failed, err = s.client.BrokerDispatch.Update().
+	// Scrub HomeFiles content from any stuck rows about to be marked failed.
+	hfRows, err := s.client.BrokerDispatch.Query().
+		Where(stuckPred, brokerdispatch.AttemptsGTE(maxAttempts), brokerdispatch.ArgsContains(`"homeFiles"`)).
+		Select(brokerdispatch.FieldID, brokerdispatch.FieldArgs).
+		All(ctx)
+	if err != nil {
+		return requeued, 0, mapError(err)
+	}
+	for _, r := range hfRows {
+		upd := s.client.BrokerDispatch.Update().
+			Where(brokerdispatch.IDEQ(r.ID), stuckPred, brokerdispatch.AttemptsGTE(maxAttempts)).
+			SetState(store.DispatchStateFailed).
+			SetError("reaper: max attempts exceeded").
+			AddAttempts(1).
+			SetUpdatedAt(now)
+		if scrubbed, changed := scrubHomeFilesFromDispatchArgs(r.Args); changed {
+			if scrubbed == "" {
+				upd.ClearArgs()
+			} else {
+				upd.SetArgs(scrubbed)
+			}
+		}
+		n, uerr := upd.Save(ctx)
+		if uerr != nil {
+			return requeued, failed, mapError(uerr)
+		}
+		failed += n
+	}
+
+	remainingFailed, err := s.client.BrokerDispatch.Update().
 		Where(stuckPred, brokerdispatch.AttemptsGTE(maxAttempts)).
 		SetState(store.DispatchStateFailed).
 		SetError("reaper: max attempts exceeded").
@@ -698,8 +893,59 @@ func (s *BrokerDispatchStore) ReapStuckDispatch(ctx context.Context, stuckBefore
 		SetUpdatedAt(now).
 		Save(ctx)
 	if err != nil {
-		return requeued, 0, mapError(err)
+		return requeued, failed, mapError(err)
 	}
+	failed += remainingFailed
 
 	return requeued, failed, nil
+}
+
+// pendingReapCreateOps lists the create-family broker_dispatch ops eligible for
+// the pending-dispatch TTL sweep (P1c-4a security L-1). Today
+// deferredDataOpResult writes only "create" and "finalize_env" rows;
+// "create_with_gather", "provision", and "reprovision" are included defensively
+// so every create-family op is covered if deferred in the future. Lifecycle
+// control ops (stop, start, restart, delete, check_prompt) — notably
+// offline-queued stops meant to apply when a broker reconnects — are
+// deliberately excluded.
+var pendingReapCreateOps = []string{
+	"create",
+	"create_with_gather",
+	"finalize_env",
+	"provision",
+	"reprovision",
+}
+
+// ReapExpiredPendingDispatch fails and scrubs pending create-family dispatches
+// (pendingReapCreateOps) whose updated_at is older than staleBefore or whose
+// deadline_at has passed (note: no production writer sets deadline_at today;
+// that arm is kept for parity with ReapStuckDispatch). Clearing args in the
+// same atomic conditional update guarantees that HomeFiles event bodies and
+// other serialized creation arguments cannot linger on rows that never reach a
+// terminal state, while leaving offline-queued lifecycle control ops (such as
+// stop) untouched for reconnect drain.
+func (s *BrokerDispatchStore) ReapExpiredPendingDispatch(ctx context.Context, staleBefore time.Time) (int, error) {
+	now := time.Now()
+	stalePendingPred := brokerdispatch.And(
+		brokerdispatch.StateEQ(store.DispatchStatePending),
+		brokerdispatch.OpIn(pendingReapCreateOps...),
+		brokerdispatch.Or(
+			brokerdispatch.UpdatedAtLT(staleBefore),
+			brokerdispatch.And(
+				brokerdispatch.DeadlineAtNotNil(),
+				brokerdispatch.DeadlineAtLT(now),
+			),
+		),
+	)
+	expired, err := s.client.BrokerDispatch.Update().
+		Where(stalePendingPred).
+		SetState(store.DispatchStateFailed).
+		SetError("reaper: pending dispatch expired").
+		ClearArgs().
+		SetUpdatedAt(now).
+		Save(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	return expired, nil
 }

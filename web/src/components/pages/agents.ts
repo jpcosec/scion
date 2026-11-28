@@ -45,6 +45,7 @@ import {
 import type { AgentSortField, SortDir } from '../../shared/agent-sort.js';
 import { agentStatusBadge } from '../../shared/agent-state-display.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { showPendingSecretsStartHint } from '../../client/pending-secrets.js';
 import { stateManager } from '../../client/state.js';
 import type { AgentsChangedDetail } from '../../client/state.js';
 import { mergeChanged, dropTombstonedPairs } from '../../client/agent-merge.js';
@@ -76,18 +77,47 @@ import type { AgentDeleteRequest } from '../../client/agent-delete.js';
 import '../shared/message-mode-badge.js';
 import { agentBadges } from '../shared/agent-badges.js';
 import { AGENT_BADGES_FLAG, isFeatureEnabled } from '../../utils/feature-flags.js';
+import { replaceSearch } from '../../client/navigation.js';
+import '../shared/filter-box/filter-box.js';
+import type { FilterCommitDetail, FilterInputDetail } from '../shared/filter-box/filter-box.js';
+import {
+  buildAgentValueSuggestions,
+  canLiveAddAgent,
+  canonical,
+  drainServerQuery,
+  getActiveSingleKeyValue,
+  getViewSchema,
+  hasClientOnlyKeys,
+  hasNonPhaseServerPredicate,
+  hasServerOnlyAgentTerms,
+  knownKeysFor,
+  matchAgentQuery,
+  nonPhasePredicateForQuery,
+  nonPhaseServerPredicateForQuery,
+  parse as parseFilterQuery,
+  phasePredicateForQuery,
+  refusalKeyForQuery,
+  serverSubset,
+  setSingleKeyInQueryWithNotice,
+  validate as validateFilterQuery,
+  type AgentFilterContext,
+  type Query as FilterQuery,
+  type ViewSchema,
+} from '../../shared/filter-query/index.js';
+import {
+  collectMissingAncestorIds,
+  expandGraphMatchesWithAncestors,
+  fetchMissingGraphAncestors,
+  type GraphFilterResult,
+} from './agent-graph-filter.js';
 import '../shared/messageability-indicator.js';
 import '../shared/view-toggle.js';
 import '../shared/agent-tree-view.js';
 import type { ScionAgentTreeView } from '../shared/agent-tree-view.js';
 import { GraphPaletteController } from '../shared/palette/graph-palette-controller.js';
 import '../shared/quick-message-dialog.js';
-import {
-  getDenialMessage,
-  MESSAGE_MODE_DISPLAY,
-  getMessageModeDisplay,
-} from '../../shared/message-mode.js';
-import type { DeletionInfo, MessageMode } from '../../shared/types.js';
+import { getDenialMessage, MESSAGE_MODE_DISPLAY } from '../../shared/message-mode.js';
+import type { DeletionInfo } from '../../shared/types.js';
 import { showToast } from '../../utils/toast.js';
 import { stopAllNotices, type StopAllResult } from '../../utils/stop-all.js';
 import { showConfirm } from '../shared/confirm-dialog.js';
@@ -96,6 +126,12 @@ import { formatRelative } from '../../utils/time.js';
 
 /** The fit value of the global page's sorted first request: the largest set loaded in one request. */
 const GLOBAL_AGENTS_FIT = 500;
+
+const AGENTS_FILTER_SCHEMA: ViewSchema = getViewSchema('agents') ?? {
+  view: 'agents',
+  keys: [],
+  textHelp: '',
+};
 
 const PAGER_PAGE_SIZE_STORAGE_KEY = 'scion-pagesize-agents';
 
@@ -125,13 +161,6 @@ interface GlobalAgentsResponse {
 /** The window's layout for a page view mode: the `graph` mode is the agent tree. */
 function listViewOf(mode: ViewMode): AgentListView {
   return mode === 'graph' ? 'tree' : mode;
-}
-
-/** Whether `agent` carries the committed `k=v` label; any agent passes an empty or bare-key label (it is not sent). */
-function matchesCommittedLabel(agent: Agent, label: string): boolean {
-  const eq = label.indexOf('=');
-  if (eq < 0) return true;
-  return agent.labels?.[label.slice(0, eq)] === label.slice(eq + 1);
 }
 
 @customElement('scion-page-agents')
@@ -201,35 +230,40 @@ export class ScionPageAgents extends LitElement {
   /**
    * Filter scope: 'all' (no filter), 'mine' (created by me), 'shared' (in shared projects)
    */
+  /** Unified filter query text. */
   @state()
-  private agentScope: 'all' | 'mine' | 'shared' = 'all';
+  private filterQueryText = '';
+
+  @state()
+  private filterNotice = '';
+
+  /** Last valid parsed filter query for instant client-side evaluation. */
+  private filterQuery: FilterQuery | null = null;
 
   /**
-   * The scope `this.agents` was actually fetched for — set alongside
-   * `this.agents` itself (never alongside `agentScope`, which changes
-   * synchronously on click while the new list is still in flight). The graph
-   * view's filterKey reads this, not `agentScope`, so a scope switch isn't
-   * mistaken for a delete before the new list lands.
+   * Snapshot of the filter query that matches `committedServerQ` (updated only
+   * on initial load, commit, or chip click — never on per-keystroke typing).
+   * Used for paged-state SSE add/leave membership checks.
    */
-  @state()
-  private loadedScope: 'all' | 'mine' | 'shared' = 'all';
+  private committedFilterQuery: FilterQuery | null = null;
 
-  @state()
-  private phaseFilter: AgentPhase | '' = '';
+  /** Canonical server `?q=` string committed to hub requests. */
+  private committedServerQ = '';
+  /** The server `?q=` that the currently adopted local set (`this.agents`) was fetched with. */
+  private loadedServerQ = '';
+  private committedHasClientOnly = false;
 
-  /** The label input's live value: filters what is loaded while typing, with no request. */
-  @state()
-  private labelFilter = '';
+  private get filterContext(): AgentFilterContext {
+    return {
+      currentUserId: this.pageData?.user?.id,
+      currentUserEmail: this.pageData?.user?.email,
+    };
+  }
 
-  /**
-   * The label requests are sent with: set from the input only on
-   * `sl-change` or `sl-clear`, which is a refresh. Sent only when it
-   * contains `=`.
-   */
-  private committedLabel = '';
-
-  @state()
-  private modeFilter = '';
+  private readonly agentValueSuggestions = buildAgentValueSuggestions(
+    () => (this.agentWindow.state === 'paged' ? this.agentWindow.items : this.agents),
+    () => this.filterContext
+  );
 
   @state()
   private sortField: AgentSortField = 'updated';
@@ -275,7 +309,9 @@ export class ScionPageAgents extends LitElement {
   private agentWindow = new AgentListWindow({
     viewState: this.windowViewState(),
     getProjectId: (): string => '',
-    isAddable: (): boolean => this.loadedScope === 'all',
+    isAddable: (agent: Agent): boolean => {
+      return canLiveAddAgent(this.committedFilterQuery, agent, this.filterContext);
+    },
     fetchPage: (params: PagedPageParams): Promise<PagedPageResult> => this.fetchAgentsPage(params),
     getAgent: (id: string): Agent | undefined => stateManager.getAgent(id),
     getHeldAgents: (): Agent[] => this.agents,
@@ -487,7 +523,7 @@ export class ScionPageAgents extends LitElement {
 
       .scope-toggle button.active {
         background: var(--scion-primary, #3b82f6);
-        color: white;
+        color: var(--scion-primary-text, #ffffff);
       }
 
       .scope-toggle button sl-icon {
@@ -571,15 +607,23 @@ export class ScionPageAgents extends LitElement {
 
   private boundOnAgentsResync = (): void => {
     this.agentWindow.markResync();
+    this.cancelGraphAncestorsFetch();
+    this.attemptedGraphAncestorIds.clear();
+    if (this.viewMode === 'graph') {
+      this.graphContextVersion++;
+    }
   };
 
   /**
-   * A live create while loaded for scope `mine` or `shared` is outside
-   * today's add rule: it is not added. A paged window shows the chip, and
-   * a held or capped set is marked as possibly stale.
+   * A live create while a server-only filter (`is:mine`, `is:shared`, external
+   * `owner:<email>`) is active cannot be decided on the client: it is not added.
+   * A paged window shows the chip, and a held or capped set is marked as
+   * possibly stale.
    */
   private boundOnAgentCreated = (): void => {
-    if (this.loadedScope !== 'all') this.agentWindow.markMembershipChanged();
+    if (hasServerOnlyAgentTerms(this.committedFilterQuery, this.filterContext)) {
+      this.agentWindow.markMembershipChanged();
+    }
   };
 
   private boundOnWindowChange = (): void => {
@@ -595,31 +639,51 @@ export class ScionPageAgents extends LitElement {
       this.viewMode = stored;
     }
 
-    // Read persisted scope filter
-    if (this.pageData?.user) {
-      const scope = localStorage.getItem('scion-scope-agents');
-      if (scope === 'mine' || scope === 'shared') {
-        this.agentScope = scope;
+    // Read ?q= from URL, migrating any legacy persisted scope/phase/mode keys once.
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlQ = urlParams.get('q');
+    const storedScope = this.pageData?.user ? localStorage.getItem('scion-scope-agents') : null;
+    if (storedScope !== null) {
+      localStorage.removeItem('scion-scope-agents');
+    }
+    const storedPhase = localStorage.getItem('scion-filter-agents-phase');
+    if (storedPhase !== null) {
+      localStorage.removeItem('scion-filter-agents-phase');
+    }
+    const storedMode = localStorage.getItem('scion-filter-agents-mode');
+    if (storedMode !== null) {
+      localStorage.removeItem('scion-filter-agents-mode');
+    }
+    if (urlQ !== null) {
+      this.filterQueryText = urlQ;
+    } else {
+      const migrated: string[] = [];
+      if (storedScope === 'mine' || storedScope === 'shared') {
+        migrated.push(`is:${storedScope}`);
+      }
+      if (
+        storedPhase === 'running' ||
+        storedPhase === 'stopping' ||
+        storedPhase === 'stopped' ||
+        storedPhase === 'suspended' ||
+        storedPhase === 'error'
+      ) {
+        migrated.push(`phase:${storedPhase}`);
+      }
+      if (
+        storedMode &&
+        (storedMode === 'can_message' ||
+          storedMode === 'cannot_message' ||
+          Object.hasOwn(MESSAGE_MODE_DISPLAY, storedMode))
+      ) {
+        migrated.push(`mode:${storedMode}`);
+      }
+      if (migrated.length > 0) {
+        this.filterQueryText = migrated.join(' ');
+        this.syncQueryToUrl(this.filterQueryText);
       }
     }
-
-    // Read persisted phase filter
-    const storedPhase = localStorage.getItem('scion-filter-agents-phase');
-    if (
-      storedPhase === 'running' ||
-      storedPhase === 'stopping' ||
-      storedPhase === 'stopped' ||
-      storedPhase === 'suspended' ||
-      storedPhase === 'error'
-    ) {
-      this.phaseFilter = storedPhase;
-    }
-
-    // Read persisted mode filter
-    const storedMode = localStorage.getItem('scion-filter-agents-mode');
-    if (storedMode) {
-      this.modeFilter = storedMode;
-    }
+    this.applyInitialFilterQuery(this.filterQueryText);
 
     // Read persisted sort
     const storedSort = localStorage.getItem('scion-sort-agents');
@@ -668,11 +732,10 @@ export class ScionPageAgents extends LitElement {
     if (
       hydratedAgents.length > 0 &&
       hydratedCaps &&
-      this.agentScope === 'all' &&
+      this.committedServerQ === '' &&
       stateManager.isAgentSetComplete('full')
     ) {
       this.agents = hydratedAgents;
-      this.loadedScope = 'all';
       this.scopeCapabilities = hydratedCaps;
       this.loading = false;
       stateManager.seedAgents(this.agents);
@@ -695,19 +758,163 @@ export class ScionPageAgents extends LitElement {
     stateManager.removeEventListener('agent-created', this.boundOnAgentCreated);
     this.agentWindow.removeEventListener('change', this.boundOnWindowChange);
     this.cancelAgentsLoad();
+    this.cancelGraphAncestorsFetch();
   }
 
-  /** The window's view state from the page's persisted fields and the live label. */
+  override updated(changed: Map<string, unknown>): void {
+    super.updated(changed);
+    this.maybeFetchMissingGraphAncestors();
+  }
+
+  /** The window's view state from the page's persisted fields and active filter query. */
   private windowViewState(): AgentListViewState {
+    const fq = this.filterQuery;
+    const cfq = this.committedFilterQuery;
+    const ctx = this.filterContext;
     return {
-      phaseFilter: this.phaseFilter,
-      label: this.labelFilter,
       sortField: this.sortField,
       sortDir: this.sortDir,
       pageSize: this.pagerPageSize,
       view: listViewOf(this.viewMode),
-      modeFilter: this.modeFilter,
+      hasClientOnlyFilter: this.committedHasClientOnly,
+      filterPredicate: fq ? (a: Agent) => matchAgentQuery(fq, a, ctx) : null,
+      previewDiffersFromCommitted: false,
+      committedFilterPredicate: cfq ? (a: Agent) => matchAgentQuery(cfq, a, ctx) : null,
+      committedNonPhasePredicate: nonPhasePredicateForQuery(cfq, ctx),
+      committedPhasePredicate: phasePredicateForQuery(cfq),
+      localStatsPredicate: nonPhaseServerPredicateForQuery(cfq, AGENTS_FILTER_SCHEMA, ctx),
+      serverQuery: this.committedServerQ,
     };
+  }
+
+  private applyInitialFilterQuery(raw: string): void {
+    const parsed = parseFilterQuery(raw, knownKeysFor(AGENTS_FILTER_SCHEMA));
+    if (!parsed.error && parsed.query) {
+      const v = validateFilterQuery(parsed.query, AGENTS_FILTER_SCHEMA, raw);
+      if (!v.error) {
+        this.filterQuery = parsed.query;
+        this.committedFilterQuery = parsed.query;
+        this.committedServerQ = serverSubset(parsed.query, AGENTS_FILTER_SCHEMA);
+        this.committedHasClientOnly = hasClientOnlyKeys(parsed.query, AGENTS_FILTER_SCHEMA);
+        return;
+      }
+    }
+    this.filterQuery = null;
+    this.committedFilterQuery = null;
+    this.committedServerQ = '';
+    this.committedHasClientOnly = false;
+  }
+
+  private syncQueryToUrl(raw: string): void {
+    const params = new URLSearchParams(window.location.search);
+    const trimmed = raw.trim();
+    if (trimmed) {
+      params.set('q', trimmed);
+    } else {
+      params.delete('q');
+    }
+    replaceSearch(params);
+  }
+
+  private handleFilterInput(e: CustomEvent<FilterInputDetail>): void {
+    this.filterNotice = '';
+    this.filterQueryText = e.detail.value;
+    this.filterQuery = e.detail.query;
+    const fq = e.detail.query;
+    const ctx = this.filterContext;
+    this.agentWindow.setViewState({
+      filterPredicate: (a: Agent) => matchAgentQuery(fq, a, ctx),
+      previewDiffersFromCommitted: true,
+    });
+  }
+
+  private handleFilterCommit(e: CustomEvent<FilterCommitDetail>): void {
+    this.filterNotice = '';
+    // Do not overwrite `this.filterQueryText` or the URL when a deferred commit
+    // fires after the user has moved on to a newer (e.g. in-progress invalid) edit.
+    const isCurrentText = e.detail.value === this.filterQueryText;
+    this.filterQuery = e.detail.query;
+    if (isCurrentText) {
+      this.syncQueryToUrl(e.detail.value);
+    }
+    const fq = e.detail.query;
+    const nextQ = e.detail.serverQ;
+    const nextHasClientOnly = hasClientOnlyKeys(fq, AGENTS_FILTER_SCHEMA);
+    const serverChanged = nextQ !== this.committedServerQ;
+    const clientOnlyChanged = nextHasClientOnly !== this.committedHasClientOnly;
+    this.committedServerQ = nextQ;
+    this.committedFilterQuery = fq;
+    this.committedHasClientOnly = nextHasClientOnly;
+    const ctx = this.filterContext;
+    const pred = (a: Agent): boolean => matchAgentQuery(fq, a, ctx);
+    this.agentWindow.setViewState({
+      filterPredicate: pred,
+      previewDiffersFromCommitted: !isCurrentText,
+      committedFilterPredicate: pred,
+      committedNonPhasePredicate: nonPhasePredicateForQuery(fq, ctx),
+      committedPhasePredicate: phasePredicateForQuery(fq),
+      localStatsPredicate: nonPhaseServerPredicateForQuery(fq, AGENTS_FILTER_SCHEMA, ctx),
+      serverQuery: nextQ,
+      hasClientOnlyFilter: nextHasClientOnly,
+    });
+    if (serverChanged) {
+      void this.loadAgents('label-commit');
+    } else if (clientOnlyChanged) {
+      this.onAgentViewStateChanged();
+    }
+  }
+
+  private setChipInQuery(key: string, value: string): void {
+    const edit = setSingleKeyInQueryWithNotice(
+      this.filterQueryText,
+      key,
+      value,
+      AGENTS_FILTER_SCHEMA
+    );
+    const next = edit.value;
+    this.filterNotice = edit.notice ?? '';
+    if (next === this.filterQueryText) return;
+    this.filterQueryText = next;
+    this.syncQueryToUrl(next);
+    const parsed = parseFilterQuery(next, knownKeysFor(AGENTS_FILTER_SCHEMA));
+    if (!parsed.error && parsed.query) {
+      const v = validateFilterQuery(parsed.query, AGENTS_FILTER_SCHEMA, next);
+      if (!v.error) {
+        const fq = parsed.query;
+        const nextQ = serverSubset(fq, AGENTS_FILTER_SCHEMA);
+        const nextHasClientOnly = hasClientOnlyKeys(fq, AGENTS_FILTER_SCHEMA);
+        const serverChanged = nextQ !== this.committedServerQ;
+        const clientOnlyChanged = nextHasClientOnly !== this.committedHasClientOnly;
+        this.filterQuery = fq;
+        this.committedFilterQuery = fq;
+        this.committedServerQ = nextQ;
+        this.committedHasClientOnly = nextHasClientOnly;
+        const ctx = this.filterContext;
+        const pred = (a: Agent): boolean => matchAgentQuery(fq, a, ctx);
+        this.agentWindow.setViewState({
+          filterPredicate: pred,
+          previewDiffersFromCommitted: false,
+          committedFilterPredicate: pred,
+          committedNonPhasePredicate: nonPhasePredicateForQuery(fq, ctx),
+          committedPhasePredicate: phasePredicateForQuery(fq),
+          localStatsPredicate: nonPhaseServerPredicateForQuery(fq, AGENTS_FILTER_SCHEMA, ctx),
+          serverQuery: nextQ,
+          hasClientOnlyFilter: nextHasClientOnly,
+        });
+        const nextLoadedQ = refusalKeyForQuery(fq, AGENTS_FILTER_SCHEMA);
+        if (
+          key === 'phase' &&
+          (this.loadedServerQ === '' || this.loadedServerQ === nextLoadedQ) &&
+          !hasServerOnlyAgentTerms(fq, ctx)
+        ) {
+          this.onAgentViewStateChanged();
+        } else if (serverChanged) {
+          void this.loadAgents('label-commit');
+        } else if (clientOnlyChanged) {
+          this.onAgentViewStateChanged();
+        }
+      }
+    }
   }
 
   /**
@@ -742,11 +949,18 @@ export class ScionPageAgents extends LitElement {
       // scope filter's server-side response is the source of truth for
       // membership, so a brand-new SSE agent is not added under a filter.
       // An ID already held keeps getting its updates regardless.
-      shouldAdd: () => this.agentScope === 'all',
+      shouldAdd: (agent): boolean => {
+        if (!hasNonPhaseServerPredicate(this.committedFilterQuery, AGENTS_FILTER_SCHEMA)) {
+          return true;
+        }
+        return canLiveAddAgent(this.committedFilterQuery, agent, this.filterContext);
+      },
       scopeCapabilities: this.scopeCapabilities,
     });
     if (merged !== this.agents) {
       this.agents = merged;
+    } else if (this.hasGraphContextChange(detail)) {
+      this.graphContextVersion++;
     }
   }
 
@@ -786,7 +1000,7 @@ export class ScionPageAgents extends LitElement {
    */
   private onAgentViewStateChanged(): void {
     this.viewEpoch++;
-    const superseded = this.agentWindow.supersededRequest(this.committedLabel);
+    const superseded = this.agentWindow.supersededRequest(this.committedServerQ);
     if (superseded) {
       this.cancelAgentsLoad();
       if (superseded === 'page-load' || superseded === 'label-commit') {
@@ -843,8 +1057,7 @@ export class ScionPageAgents extends LitElement {
    * longer fits it, plans again for the current view state.
    */
   private async loadAgentsForView(trigger: AgentListTrigger): Promise<void> {
-    const label = this.committedLabel.trim();
-    const plan = this.agentWindow.planRequest(trigger, label);
+    const plan = this.agentWindow.planRequest(trigger, this.committedServerQ);
     if (plan === 'none') return;
     if (plan === 'page') {
       await this.agentWindow.refresh();
@@ -854,10 +1067,7 @@ export class ScionPageAgents extends LitElement {
     let adopted: boolean;
     this.beginLoadingIndicator();
     try {
-      adopted =
-        plan === 'fit'
-          ? await this.loadFitAgents(label, trigger)
-          : await this.drainGlobalAgents(label);
+      adopted = plan === 'fit' ? await this.loadFitAgents(trigger) : await this.drainGlobalAgents();
     } catch (err) {
       // The stored cursors were minted under the previous view state.
       if (trigger === 'view-change' && this.agentWindow.state === 'paged') {
@@ -870,7 +1080,7 @@ export class ScionPageAgents extends LitElement {
     if (
       adopted &&
       viewEpoch !== this.viewEpoch &&
-      this.agentWindow.planRequest('view-change', this.committedLabel.trim()) !== 'none'
+      this.agentWindow.planRequest('view-change', this.committedServerQ) !== 'none'
     ) {
       // A view change, so a failure keeps the adopted rows, as a
       // background view-change refresh does, and never becomes the page
@@ -885,26 +1095,20 @@ export class ScionPageAgents extends LitElement {
 
   /**
    * The sorted first request: complete (small, the response is the whole
-   * set) or paged. Sends the scope only when it is not `all` and the label
-   * only when it contains `=`, as the legacy request does. Resolves `true`
-   * when a result was adopted, `false` when superseded.
+   * set) or paged. Resolves `true` when a result was adopted, `false` when
+   * superseded.
    */
-  private async loadFitAgents(label: string, trigger: AgentListTrigger): Promise<boolean> {
+  private async loadFitAgents(trigger: AgentListTrigger): Promise<boolean> {
     const { gen, signal } = this.beginAgentsLoad();
-    const ticket = this.agentWindow.beginSortedRequest(trigger, label);
-    // Captured now: the scope can change while the request is in flight,
-    // and `loadedScope` must be the scope this response was fetched for.
-    const requestedScope = this.agentScope;
-    const phase = this.phaseFilter;
+    const serverQ = this.committedServerQ;
+    const ticket = this.agentWindow.beginSortedRequest(trigger, serverQ);
     const params = new URLSearchParams();
     params.set('sort', this.serverSortField);
     params.set('dir', this.sortDir);
     params.set('limit', String(this.pagerPageSize));
     params.set('fit', String(GLOBAL_AGENTS_FIT));
     params.set('stats', '1');
-    if (requestedScope !== 'all') params.set('scope', requestedScope);
-    if (label.includes('=')) params.set('label', label);
-    if (phase) params.set('phase', phase);
+    if (serverQ) params.set('q', serverQ);
 
     // Opened before the request is sent, so a live change that lands while
     // it is in flight survives the (older) response.
@@ -927,33 +1131,10 @@ export class ScionPageAgents extends LitElement {
       if (this.isStaleAgentsLoad(gen)) return false;
       const data: GlobalAgentsResponse = Array.isArray(body) ? { agents: body } : body;
 
-      // A server that ignored sorted mode answers with a legacy page. With
-      // no phase sent, it is complete when it has no `nextCursor`, and
-      // otherwise the drain continues from it when it is a full drain page
-      // (a shorter page, from a server that honoured `limit`, is discarded
-      // and the drain starts from the first page). A legacy list honours
-      // `phase`, so a page fetched with one is only part of the set: the
-      // whole set is drained from the start.
       const legacy = data.complete === undefined;
-      // The drain carries no ticket, so each branch ends the sorted request
-      // before it drains. The phase branch also closes this epoch (its
-      // drain starts its own); the carry branch hands the epoch to the drain,
-      // which closes it. The finally below ends the request and closes the
-      // epoch again, which does nothing once they are ended and closed.
-      if (legacy && phase) {
-        // The restarted drain runs its own epoch.
-        this.agentWindow.endSortedRequest(ticket);
-        epoch.close();
-        return await this.drainGlobalAgents(label, gen, requestedScope);
-      }
       if (legacy && data.nextCursor) {
-        // The drain takes over this epoch and closes it, so live changes
-        // since the request was sent are kept, whether or not it uses the
-        // page's rows. The rows are passed as the server sent them: the
-        // drain decides by the page's length whether to carry it, and
-        // seeding drops any agent deleted live.
         this.agentWindow.endSortedRequest(ticket);
-        return await this.drainGlobalAgents(label, gen, requestedScope, {
+        return await this.drainGlobalAgents(gen, {
           firstPage: {
             agents: data.agents || [],
             nextCursor: data.nextCursor,
@@ -964,22 +1145,24 @@ export class ScionPageAgents extends LitElement {
       }
       const complete = data.complete === true || legacy;
 
-      this.loadedScope = requestedScope;
       this.adoptScopeCapabilities(Array.isArray(body) ? undefined : data._capabilities);
       // Seeding drops any agent already deleted live: a REST response can
       // race an SSE `deleted`.
       if (complete) {
+        const fq = this.committedFilterQuery;
+        const loadedQ = refusalKeyForQuery(fq, AGENTS_FILTER_SCHEMA);
+        this.loadedServerQ = loadedQ;
         this.agents = epoch.seed(data.agents || [], {
           partial: false,
-          isMember: (agent) => requestedScope === 'all' && matchesCommittedLabel(agent, label),
+          isMember: (agent) => canLiveAddAgent(fq, agent, this.filterContext),
         }).agents;
         this.agentWindow.setSmall(epoch.sawResync);
-        this.markCompleteSet(requestedScope, label);
+        this.markCompleteSet(loadedQ);
       } else {
         // Paged: `this.agents` stays empty; stats and Stop-all read the
         // member index through the window.
         this.agents = [];
-        this.agentWindow.setPaged(this.seedPage(epoch, data), label, ticket.key);
+        this.agentWindow.setPaged(this.seedPage(epoch, data), ticket.key);
       }
       return true;
     } finally {
@@ -990,30 +1173,26 @@ export class ScionPageAgents extends LitElement {
 
   /**
    * The complete-set drain of a complete-needing view state, or the held
-   * or capped chip. Its first page is today's legacy request, or `carry`'s
-   * page when an old server already answered the sorted request with it.
-   * Ends in small (one page), held, or capped. Rejects when the first page
-   * fails; resolves `true` when a result was adopted.
+   * or capped chip. Ends in small (one page), held, or capped. Rejects when
+   * the first page fails; resolves `true` when a result was adopted.
    */
   private async drainGlobalAgents(
-    label: string,
     carriedGen?: number,
-    scope: 'all' | 'mine' | 'shared' = this.agentScope,
     carry?: { firstPage: DrainFirstPage; epoch: AgentSeedEpoch }
   ): Promise<boolean> {
     const gen = carriedGen ?? this.beginAgentsLoad().gen;
+    const fq = this.committedFilterQuery;
+    const drainQ = drainServerQuery(fq, AGENTS_FILTER_SCHEMA);
     const params = new URLSearchParams();
-    if (scope !== 'all') params.set('scope', scope);
-    if (label.includes('=')) params.set('label', label);
+    if (drainQ) params.set('q', drainQ);
     const qs = params.toString();
     const result = await this.drainRunner.run({
       url: qs ? `/api/v1/agents?${qs}` : '/api/v1/agents',
       view: 'full',
-      // Scope `all` adds live creates (today's add rule). For mine and
-      // shared, membership cannot be decided on the client: a live create
-      // is not added and the set is marked stale.
-      ...(scope === 'all'
-        ? { isMember: (agent: Agent): boolean => matchesCommittedLabel(agent, label) }
+      ...(!hasServerOnlyAgentTerms(fq, this.filterContext)
+        ? {
+            isMember: (agent: Agent): boolean => canLiveAddAgent(fq, agent, this.filterContext),
+          }
         : {}),
       ...(carry ?? {}),
     });
@@ -1021,12 +1200,12 @@ export class ScionPageAgents extends LitElement {
     if (result.firstPageFailed) {
       throw new Error(result.error?.message ?? 'Failed to load agents');
     }
-    this.loadedScope = scope;
+    this.loadedServerQ = drainQ;
     this.agents = result.agents;
     this.adoptScopeCapabilities(result.capabilities);
     this.agentWindow.adoptDrain(result);
     if (result.complete && !result.capped && !result.error) {
-      this.markCompleteSet(scope, label);
+      this.markCompleteSet(drainQ);
     }
     return true;
   }
@@ -1039,11 +1218,12 @@ export class ScionPageAgents extends LitElement {
 
   /**
    * After a complete load: the state store holds the complete dashboard
-   * set when it was loaded for scope `all` with no committed label. A mode
-   * filter is client-side and does not matter.
+   * set when it was loaded with no committed server query.
    */
-  private markCompleteSet(scope: 'all' | 'mine' | 'shared', label: string): void {
-    if (scope === 'all' && label === '') stateManager.markAgentSetComplete('full');
+  private markCompleteSet(serverQ = ''): void {
+    if (serverQ === '') {
+      stateManager.markAgentSetComplete('full');
+    }
   }
 
   /** The server sort of a sorted request: `created`, or `updated` for every other sort field. */
@@ -1058,7 +1238,6 @@ export class ScionPageAgents extends LitElement {
 
   /** The window's own paged navigation and paged-chip fetches. */
   private async fetchAgentsPage(params: PagedPageParams): Promise<PagedPageResult> {
-    const label = this.committedLabel.trim();
     const qs = new URLSearchParams();
     qs.set('sort', this.serverSortField);
     qs.set('dir', this.sortDir);
@@ -1066,9 +1245,7 @@ export class ScionPageAgents extends LitElement {
     if (params.cursor) qs.set('cursor', params.cursor);
     if (params.ids?.length) qs.set('ids', params.ids.join(','));
     if (params.wantStats) qs.set('stats', '1');
-    if (this.loadedScope !== 'all') qs.set('scope', this.loadedScope);
-    if (label.includes('=')) qs.set('label', label);
-    if (this.phaseFilter) qs.set('phase', this.phaseFilter);
+    if (this.committedServerQ) qs.set('q', this.committedServerQ);
 
     const epoch = new AgentSeedEpoch();
     try {
@@ -1228,6 +1405,7 @@ export class ScionPageAgents extends LitElement {
       if (!response.ok) {
         throw new Error(await lifecycleActionErrorMessage(response, `Failed to ${action} agent`));
       }
+      if (actionUrls[action].endsWith('/start')) void showPendingSecretsStartHint();
 
       this.backgroundRefresh();
     } catch (err) {
@@ -1299,37 +1477,6 @@ export class ScionPageAgents extends LitElement {
     return formatRelative(isoString, { style: 'narrow' });
   }
 
-  private setPhaseFilter(phase: AgentPhase | ''): void {
-    if (this.phaseFilter === phase) return;
-    this.phaseFilter = phase;
-    if (phase) {
-      localStorage.setItem('scion-filter-agents-phase', phase);
-    } else {
-      localStorage.removeItem('scion-filter-agents-phase');
-    }
-    this.agentWindow.setViewState({ phaseFilter: phase });
-    this.onAgentViewStateChanged();
-  }
-
-  private setModeFilter(mode: string): void {
-    if (this.modeFilter === mode) return;
-    this.modeFilter = mode;
-    if (mode) {
-      localStorage.setItem('scion-filter-agents-mode', mode);
-    } else {
-      localStorage.removeItem('scion-filter-agents-mode');
-    }
-    this.agentWindow.setViewState({ modeFilter: mode });
-    this.onAgentViewStateChanged();
-  }
-
-  private getModeFilterLabel(): string {
-    if (!this.modeFilter) return 'All Modes';
-    if (this.modeFilter === 'can_message') return 'Can message';
-    if (this.modeFilter === 'cannot_message') return 'Cannot message';
-    return getMessageModeDisplay(this.modeFilter).label;
-  }
-
   private toggleSort(field: AgentSortField): void {
     if (this.sortField === field) {
       this.sortDir = this.sortDir === 'asc' ? 'desc' : 'asc';
@@ -1349,59 +1496,49 @@ export class ScionPageAgents extends LitElement {
     return this.sortField === field ? (this.sortDir === 'asc' ? '▲' : '▼') : '▲';
   }
 
-  private setScope(scope: 'all' | 'mine' | 'shared'): void {
-    if (this.agentScope === scope) return;
-    this.agentScope = scope;
-    if (scope === 'all') {
-      localStorage.removeItem('scion-scope-agents');
-    } else {
-      localStorage.setItem('scion-scope-agents', scope);
-    }
-    // A scope change is a refresh: one first request, as on page load.
-    void this.loadAgents('page-load');
-  }
-
-  /** `sl-change` or `sl-clear`: commit the label, a refresh. */
-  private commitLabel(value: string): void {
-    this.labelFilter = value;
-    this.committedLabel = value.trim();
-    this.agentWindow.setViewState({ label: value });
-    void this.loadAgents('label-commit');
-  }
-
   override render() {
     return html`
       <div class="header">
         <h1>Agents</h1>
         <div class="header-actions">
           ${this.pageData?.user
-            ? html`
-                <div class="scope-toggle">
-                  <button
-                    class=${this.agentScope === 'all' ? 'active' : ''}
-                    title="All agents"
-                    @click=${() => this.setScope('all')}
-                  >
-                    All
-                  </button>
-                  <button
-                    class=${this.agentScope === 'mine' ? 'active' : ''}
-                    title="Agents I created"
-                    @click=${() => this.setScope('mine')}
-                  >
-                    <sl-icon name="person"></sl-icon>
-                    Mine
-                  </button>
-                  <button
-                    class=${this.agentScope === 'shared' ? 'active' : ''}
-                    title="Agents in shared projects"
-                    @click=${() => this.setScope('shared')}
-                  >
-                    <sl-icon name="people"></sl-icon>
-                    Shared
-                  </button>
-                </div>
-              `
+            ? (() => {
+                const activeScope = getActiveSingleKeyValue(
+                  this.filterQueryText,
+                  'is',
+                  AGENTS_FILTER_SCHEMA
+                );
+                const onScopeClick = (scope: 'all' | 'mine' | 'shared'): void => {
+                  this.setChipInQuery('is', scope === 'all' ? '' : scope);
+                };
+                return html`
+                  <div class="scope-toggle">
+                    <button
+                      class=${activeScope === '' ? 'active' : ''}
+                      title="All agents"
+                      @click=${() => onScopeClick('all')}
+                    >
+                      All
+                    </button>
+                    <button
+                      class=${activeScope === 'mine' ? 'active' : ''}
+                      title="Agents I created"
+                      @click=${() => onScopeClick('mine')}
+                    >
+                      <sl-icon name="person"></sl-icon>
+                      Mine
+                    </button>
+                    <button
+                      class=${activeScope === 'shared' ? 'active' : ''}
+                      title="Agents in shared projects"
+                      @click=${() => onScopeClick('shared')}
+                    >
+                      <sl-icon name="people"></sl-icon>
+                      Shared
+                    </button>
+                  </div>
+                `;
+              })()
             : nothing}
           <scion-view-toggle
             .view=${this.viewMode}
@@ -1478,107 +1615,62 @@ export class ScionPageAgents extends LitElement {
   }
 
   private renderFilterBar() {
+    const activePhase = getActiveSingleKeyValue(
+      this.filterQueryText,
+      'phase',
+      AGENTS_FILTER_SCHEMA
+    );
+    const onPhaseClick = (phase: AgentPhase | ''): void => {
+      this.setChipInQuery('phase', phase);
+    };
+
     return html`
       <div class="filter-bar">
         <span class="label">Status:</span>
         <div class="scope-toggle">
-          <button
-            class=${this.phaseFilter === '' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('')}
-          >
+          <button class=${activePhase === '' ? 'active' : ''} @click=${() => onPhaseClick('')}>
             All
           </button>
           <button
-            class=${this.phaseFilter === 'running' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('running')}
+            class=${activePhase === 'running' ? 'active' : ''}
+            @click=${() => onPhaseClick('running')}
           >
             Running
           </button>
           <button
-            class=${this.phaseFilter === 'stopping' ? 'active' : ''}
-            @click=${(): void => this.setPhaseFilter('stopping')}
+            class=${activePhase === 'stopping' ? 'active' : ''}
+            @click=${(): void => onPhaseClick('stopping')}
           >
             Stopping
           </button>
           <button
-            class=${this.phaseFilter === 'stopped' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('stopped')}
+            class=${activePhase === 'stopped' ? 'active' : ''}
+            @click=${() => onPhaseClick('stopped')}
           >
             Stopped
           </button>
           <button
-            class=${this.phaseFilter === 'suspended' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('suspended')}
+            class=${activePhase === 'suspended' ? 'active' : ''}
+            @click=${() => onPhaseClick('suspended')}
           >
             Suspended
           </button>
           <button
-            class=${this.phaseFilter === 'error' ? 'active' : ''}
-            @click=${() => this.setPhaseFilter('error')}
+            class=${activePhase === 'error' ? 'active' : ''}
+            @click=${() => onPhaseClick('error')}
           >
             Error
           </button>
         </div>
-        <sl-input
-          size="small"
-          placeholder="Filter by label (key=value)"
-          clearable
-          .value=${this.labelFilter}
-          @sl-input=${(e: Event) => {
-            this.labelFilter = (e.target as HTMLElement & { value: string }).value;
-            this.agentWindow.setViewState({ label: this.labelFilter });
-          }}
-          @sl-change=${(): void => this.commitLabel(this.labelFilter)}
-          @sl-clear=${(): void => this.commitLabel('')}
-          style="max-width: 220px;"
-        >
-          <sl-icon slot="prefix" name="tag"></sl-icon>
-        </sl-input>
-        <sl-dropdown>
-          <sl-button slot="trigger" size="small" outline>
-            ${this.modeFilter &&
-            this.modeFilter !== 'can_message' &&
-            this.modeFilter !== 'cannot_message'
-              ? html`<sl-icon
-                  slot="prefix"
-                  name=${MESSAGE_MODE_DISPLAY[this.modeFilter as MessageMode]?.icon || 'funnel'}
-                ></sl-icon>`
-              : html`<sl-icon slot="prefix" name="funnel"></sl-icon>`}
-            ${this.getModeFilterLabel()}
-          </sl-button>
-          <sl-menu
-            @sl-select=${(e: CustomEvent<{ item: { value: string } }>) =>
-              this.setModeFilter(e.detail.item.value)}
-          >
-            <sl-menu-item value="" ?checked=${this.modeFilter === ''}>All Modes</sl-menu-item>
-            <sl-divider></sl-divider>
-            <sl-menu-item value="project" ?checked=${this.modeFilter === 'project'}>
-              <sl-icon slot="prefix" name="globe2"></sl-icon>
-              Project
-            </sl-menu-item>
-            <sl-menu-item value="branch" ?checked=${this.modeFilter === 'branch'}>
-              <sl-icon slot="prefix" name="diagram-3"></sl-icon>
-              Branch
-            </sl-menu-item>
-            <sl-menu-item value="lineage" ?checked=${this.modeFilter === 'lineage'}>
-              <sl-icon slot="prefix" name="person-lines-fill"></sl-icon>
-              Lineage
-            </sl-menu-item>
-            <sl-menu-item value="none" ?checked=${this.modeFilter === 'none'}>
-              <sl-icon slot="prefix" name="shield-lock"></sl-icon>
-              Sealed
-            </sl-menu-item>
-            <sl-divider></sl-divider>
-            <sl-menu-item value="can_message" ?checked=${this.modeFilter === 'can_message'}>
-              <sl-icon slot="prefix" name="check-circle"></sl-icon>
-              Can message
-            </sl-menu-item>
-            <sl-menu-item value="cannot_message" ?checked=${this.modeFilter === 'cannot_message'}>
-              <sl-icon slot="prefix" name="x-circle"></sl-icon>
-              Cannot message
-            </sl-menu-item>
-          </sl-menu>
-        </sl-dropdown>
+        <scion-filter-box
+          view="agents"
+          .value=${this.filterQueryText}
+          .notice=${this.filterNotice}
+          .valueSuggestions=${this.agentValueSuggestions}
+          placeholder="Filter agents… (try phase:running,error -label:tmp)"
+          @filter-input=${this.handleFilterInput}
+          @filter-commit=${this.handleFilterCommit}
+        ></scion-filter-box>
         ${this.viewMode === 'grid'
           ? html`
               <sl-dropdown>
@@ -1613,6 +1705,127 @@ export class ScionPageAgents extends LitElement {
     `;
   }
 
+  /** Whether a filter query is currently active. */
+  private get hasActiveFilter(): boolean {
+    return this.filterQueryText.trim() !== '' || this.committedServerQ !== '';
+  }
+
+  private renderNoMatchingAgents(): TemplateResult {
+    return html`
+      <div class="empty-state">
+        <sl-icon name="funnel"></sl-icon>
+        <h2>No Matching Agents</h2>
+        <p>No agents match the current filter. Try changing or clearing the filter.</p>
+      </div>
+    `;
+  }
+
+  /** Bumped when store-resolved graph context ancestors are seeded or change via SSE. */
+  @state()
+  private graphContextVersion = 0;
+
+  /** Ancestor IDs already requested via `?ids=` in this scope/session (avoids retry loops). */
+  private attemptedGraphAncestorIds = new Set<string>();
+
+  /** In-flight ancestor fetch controllers, aborted on disconnect or resync. */
+  private graphAncestorAborts = new Set<AbortController>();
+
+  /** Memoised graph filter result (matches ∪ ancestors + contextIds). */
+  private graphFilterCache: {
+    agents: Agent[];
+    matched: Agent[];
+    hasActiveFilter: boolean;
+    contextVersion: number;
+    result: GraphFilterResult;
+  } | null = null;
+
+  private getFilteredGraph(matched: Agent[], hasActiveFilter: boolean): GraphFilterResult {
+    if (
+      this.graphFilterCache &&
+      this.graphFilterCache.agents === this.agents &&
+      this.graphFilterCache.matched === matched &&
+      this.graphFilterCache.hasActiveFilter === hasActiveFilter &&
+      this.graphFilterCache.contextVersion === this.graphContextVersion
+    ) {
+      return this.graphFilterCache.result;
+    }
+    const result = expandGraphMatchesWithAncestors(this.agents, matched, hasActiveFilter, (id) =>
+      stateManager.getAgent(id)
+    );
+    this.graphFilterCache = {
+      agents: this.agents,
+      matched,
+      hasActiveFilter,
+      contextVersion: this.graphContextVersion,
+      result,
+    };
+    return result;
+  }
+
+  private hasGraphContextChange(detail: AgentsChangedDetail): boolean {
+    if (this.viewMode !== 'graph' || !this.graphFilterCache) return false;
+    const contextIds = this.graphFilterCache.result.contextIds;
+    if (contextIds.size === 0 && this.attemptedGraphAncestorIds.size === 0) return false;
+    for (const id of detail.upserted) {
+      if (contextIds.has(id) || this.attemptedGraphAncestorIds.has(id)) return true;
+    }
+    for (const id of detail.deleted) {
+      if (contextIds.has(id)) return true;
+    }
+    return false;
+  }
+
+  private cancelGraphAncestorsFetch(): void {
+    for (const controller of this.graphAncestorAborts) {
+      controller.abort();
+    }
+    this.graphAncestorAborts.clear();
+  }
+
+  private maybeFetchMissingGraphAncestors(): void {
+    if (this.viewMode !== 'graph' || !this.hasActiveFilter || this.agentWindow.state === 'paged') {
+      return;
+    }
+    const matched = this.agentWindow.display;
+    if (matched.length === 0) return;
+
+    const deleted = stateManager.getDeletedAgentIds();
+    const skip =
+      deleted.size > 0
+        ? new Set<string>([...this.attemptedGraphAncestorIds, ...deleted])
+        : this.attemptedGraphAncestorIds;
+    const missing = collectMissingAncestorIds(
+      this.agents,
+      matched,
+      (id) => stateManager.getAgent(id),
+      skip
+    );
+    if (missing.length === 0) return;
+
+    for (const id of missing) {
+      this.attemptedGraphAncestorIds.add(id);
+    }
+
+    const controller = new AbortController();
+    this.graphAncestorAborts.add(controller);
+    void fetchMissingGraphAncestors('/api/v1/agents', missing, { signal: controller.signal })
+      .then((seededCount) => {
+        if (seededCount > 0 && this.isConnected && !controller.signal.aborted) {
+          this.graphContextVersion++;
+        }
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || this.isAbortError(err)) {
+          for (const id of missing) {
+            this.attemptedGraphAncestorIds.delete(id);
+          }
+        }
+      })
+      .finally(() => {
+        this.graphAncestorAborts.delete(controller);
+      });
+  }
+
   /**
    * The agent views. The empty states read `T`: the member index total
    * while paged (the count-only snapshot above 2,000), otherwise
@@ -1622,10 +1835,12 @@ export class ScionPageAgents extends LitElement {
     const win = this.agentWindow;
     if (win.stats.total === 0 && win.display.length === 0) {
       // An incomplete or stale set still says so above the empty state.
-      return html`${this.renderWindowBanner()}${this.renderNoAgents()}`;
+      return html`${this.renderWindowBanner()}${this.hasActiveFilter
+        ? this.renderNoMatchingAgents()
+        : this.renderEmptyState()}`;
     }
 
-    if (win.state === 'paged' && !win.isSortedEligible(this.committedLabel)) {
+    if (win.state === 'paged' && !win.isSortedEligible()) {
       // The drain this view state needs is in flight, or failed; the server
       // page is not shown in the wrong order meanwhile.
       return this.agentsLoading
@@ -1639,25 +1854,18 @@ export class ScionPageAgents extends LitElement {
     }
 
     const filtered = win.display;
-    if (filtered.length === 0 && this.phaseFilter) {
+    if (filtered.length === 0 && this.hasActiveFilter) {
       // A capped, failed or stale set still says so above the empty state:
       // agents beyond what was loaded may match the filter.
-      return html`
-        ${this.renderWindowBanner()}
-        <div class="empty-state">
-          <sl-icon name="funnel"></sl-icon>
-          <h2>No Matching Agents</h2>
-          <p>No agents match the current filter. Try changing the status filter.</p>
-        </div>
-      `;
+      return html`${this.renderWindowBanner()}${this.renderNoMatchingAgents()}`;
     }
 
     if (this.viewMode === 'graph') {
-      // Everything that can narrow/widen `filtered` independent of a delete.
-      const filterKey = `${this.loadedScope}|${this.phaseFilter}|${this.modeFilter}|${this.labelFilter}`;
+      const graphFiltered = this.getFilteredGraph(filtered, this.hasActiveFilter);
       return html`${this.renderWindowBanner()}<scion-agent-tree-view
-          .agents=${filtered}
-          filterKey=${filterKey}
+          .agents=${graphFiltered.agents}
+          .contextIds=${graphFiltered.contextIds}
+          filterKey=${this.filterQuery ? canonical(this.filterQuery) : this.filterQueryText}
         ></scion-agent-tree-view>`;
     }
     const items = win.items;
@@ -1679,29 +1887,6 @@ export class ScionPageAgents extends LitElement {
     const mark = win.memberIndex.approximate ? '+' : '';
     const counts = `${formatNumber(total)}${mark} agents · ${formatNumber(running)}${mark} running`;
     return html`<div class="agent-counts">${counts}, as of last refresh</div>`;
-  }
-
-  /** The empty state of the current scope. */
-  private renderNoAgents(): TemplateResult {
-    if (this.agentScope === 'mine') {
-      return html`
-        <div class="empty-state">
-          <sl-icon name="person"></sl-icon>
-          <h2>No Agents Found</h2>
-          <p>You haven't created any agents yet.</p>
-        </div>
-      `;
-    }
-    if (this.agentScope === 'shared') {
-      return html`
-        <div class="empty-state">
-          <sl-icon name="people"></sl-icon>
-          <h2>No Shared Agents</h2>
-          <p>No agents have been shared with you yet.</p>
-        </div>
-      `;
-    }
-    return this.renderEmptyState();
   }
 
   /** The window's capped, failed or stale banner, with a Refresh that is the chip trigger. */

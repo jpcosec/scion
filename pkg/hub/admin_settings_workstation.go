@@ -62,6 +62,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -71,6 +72,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 	yamlv3 "gopkg.in/yaml.v3"
 )
 
@@ -206,7 +208,7 @@ func (s *Server) hostedBootstrapChanges(ctx context.Context, ops *OperationalSet
 	}
 	var leaves []classified
 	for _, l := range presentBodyLeaves(top, reflect.TypeOf(ServerConfigUpdateDBRequest{}), nil, nil) {
-		if l.path[0] == "expected_revisions" {
+		if l.path[0] == "expected_revisions" || l.path[0] == opsettings.AgentLimitsSectionName {
 			continue
 		}
 		// Error-code precedence follows the registry classification, not
@@ -339,7 +341,7 @@ func pathHasPrefixPath(p, prefix []string) bool {
 // on a workstation hub: Layer-0, unclassified or file-only. Layer-1 leaves
 // go to the DB; the unwritten Layer-1 keys are rejected elsewhere.
 func isWorkstationFileLeaf(path []string) bool {
-	if len(path) == 0 || path[0] == "expected_revisions" {
+	if len(path) == 0 || path[0] == "expected_revisions" || path[0] == opsettings.AgentLimitsSectionName {
 		return false
 	}
 	for _, p := range dbUnwrittenLayer1Paths {
@@ -448,8 +450,13 @@ func workstationFileEdits(req *ServerConfigUpdateDBRequest, leaves []bodyLeaf, o
 			continue
 		}
 		if l.null {
+			preserved := append(append([][]string{}, hubOwnedBrokerPaths...), nullPreservedBrokerPaths...)
+			if origTyped != nil && origTyped.Server != nil && origTyped.Server.Hub != nil &&
+				origTyped.Server.Hub.SystemOne != nil && len(origTyped.Server.Hub.SystemOne.SecretNames) > 0 {
+				preserved = append(preserved, []string{"server", "hub", "system_one", "secret_names"})
+			}
 			var keep [][]string
-			for _, owned := range append(append([][]string{}, hubOwnedBrokerPaths...), nullPreservedBrokerPaths...) {
+			for _, owned := range preserved {
 				if len(owned) > len(l.path) && pathHasPrefixPath(owned, l.path) {
 					keep = append(keep, owned[len(l.path):])
 				}
@@ -602,9 +609,13 @@ func leafKeys(leaves []bodyLeaf) []string {
 	return out
 }
 
-// serverConfigFileValidationError is a client error in the file-routed part
-// of a workstation PUT (400).
-type serverConfigFileValidationError struct{ msg string }
+// serverConfigFileValidationError is a rejected value in the file-routed
+// part of a workstation PUT (422 validation_error). entries name each
+// failing field.
+type serverConfigFileValidationError struct {
+	msg     string
+	entries []settingsFieldError
+}
 
 func (e *serverConfigFileValidationError) Error() string { return e.msg }
 
@@ -612,7 +623,8 @@ func (e *serverConfigFileValidationError) Error() string { return e.msg }
 // PUT with the same rules the file-mode handler applies, normalising
 // req.Server.Hub.AgentEndpoint in place. ops supplies the current runtimes
 // and profiles when the request changes server.shared_dir_storage. A PUT
-// that sends keys under server.hub.conduit or server.hub.port_proxy is also
+// that sends keys under server.hub.conduit, server.hub.port_proxy,
+// server.hub.sse or server.hub.platform_request_timeout is also
 // checked with the Validate methods the hub applies at startup and refused
 // with a *serverConfigFileFieldError (422) when they fail.
 func validateServerConfigFileKeys(req *ServerConfigUpdateRequest, fileKeys []string, ops *OperationalSettings) error {
@@ -627,14 +639,16 @@ func validateServerConfigFileKeys(req *ServerConfigUpdateRequest, fileKeys []str
 	if under("server.hub.agent_endpoint") && req.Server != nil && req.Server.Hub != nil && req.Server.Hub.AgentEndpoint != "" {
 		normalized, err := config.ValidateAgentEndpoint(req.Server.Hub.AgentEndpoint)
 		if err != nil {
-			return &serverConfigFileValidationError{err.Error()}
+			return &serverConfigFileValidationError{msg: err.Error(),
+				entries: []settingsFieldError{{Field: "server.hub.agent_endpoint", Message: err.Error()}}}
 		}
 		req.Server.Hub.AgentEndpoint = normalized
 	}
 	if under("server.mode") && req.Server != nil {
 		// The server refuses to start with an unknown mode; never write one.
 		if err := config.ValidateServerMode(req.Server.Mode); err != nil {
-			return &serverConfigFileValidationError{err.Error()}
+			return &serverConfigFileValidationError{msg: err.Error(),
+				entries: []settingsFieldError{{Field: "server.mode", Message: err.Error()}}}
 		}
 	}
 	if under("server.broker.instances") && req.Server != nil && req.Server.Broker != nil {
@@ -645,19 +659,40 @@ func validateServerConfigFileKeys(req *ServerConfigUpdateRequest, fileKeys []str
 			for _, e := range errs {
 				all = append(all, e)
 			}
-			return &serverConfigFileValidationError{errors.Join(all...).Error()}
+			return &serverConfigFileValidationError{msg: errors.Join(all...).Error(),
+				entries: configValidationEntries(errs, "server.broker.instances")}
 		}
+	}
+	if under("server.broker.init_firewall") && req.Server != nil && req.Server.Broker != nil && req.Server.Broker.InitFirewall != nil {
+		// LoadGlobalConfig refuses an invalid server.broker.init_firewall at
+		// startup; validate and canonicalize before writing to settings.yaml.
+		policy, err := firewallpolicy.Normalize(req.Server.Broker.InitFirewall.AllowDomains, req.Server.Broker.InitFirewall.AllowSSH)
+		if err != nil {
+			return &serverConfigFileValidationError{msg: err.Error(),
+				entries: []settingsFieldError{{Field: "server.broker.init_firewall.allow_domains", Message: err.Error()}}}
+		}
+		req.Server.Broker.InitFirewall.AllowDomains = policy.AllowDomains
+	}
+	if under("server.hub.init_firewall") && req.Server != nil && req.Server.Hub != nil && req.Server.Hub.InitFirewall != nil {
+		// LoadGlobalConfig refuses an invalid server.hub.init_firewall at
+		// startup; validate and canonicalize before writing to settings.yaml.
+		policy, err := firewallpolicy.Normalize(req.Server.Hub.InitFirewall.AllowDomains, req.Server.Hub.InitFirewall.AllowSSH)
+		if err != nil {
+			return &serverConfigFileValidationError{msg: err.Error(),
+				entries: []settingsFieldError{{Field: "server.hub.init_firewall.allow_domains", Message: err.Error()}}}
+		}
+		req.Server.Hub.InitFirewall.AllowDomains = policy.AllowDomains
 	}
 	if req.Server != nil && (under("server.project_storage") || under("server.workspace_storage") ||
 		under("server.shared_dir_storage") || under("server.home_storage")) {
 		// Same check as the file-mode handler: the storage blocks must
 		// resolve to one server.project_storage.
 		if _, _, err := config.SynthesizeProjectStorage(req.Server.ProjectStorage, req.Server.WorkspaceStorage, req.Server.SharedDirStorage, req.Server.HomeStorage); err != nil {
-			return &serverConfigFileValidationError{err.Error()}
+			return &serverConfigFileValidationError{msg: err.Error(), entries: projectStorageEntries(err)}
 		}
 	}
 	if errs := config.RemovedStorageOverrideErrors(req.Runtimes, req.Profiles, nil); len(errs) > 0 {
-		return &serverConfigFileValidationError{errs[0].Error()}
+		return &serverConfigFileValidationError{msg: errs[0].Error(), entries: configValidationEntries(errs, "")}
 	}
 	return validateStartupCheckedFileBlocks(req, fileKeys)
 }
@@ -674,14 +709,55 @@ func (e *serverConfigFileFieldError) Error() string { return e.msg }
 
 // startupCheckedFileBlocks are file-only blocks the hub validates at startup
 // (validateServerPreflight in cmd/server_foreground.go), in the same order,
-// with the same Validate methods.
+// with the same Validate methods. server.hub.chat is the one block startup
+// reads leniently (an invalid value is logged and the default used): it is
+// listed so the PUT refuses a value the hub would ignore, instead of writing
+// it unnoticed.
 var startupCheckedFileBlocks = []struct {
 	path     []string
 	validate func(*config.GlobalConfig) error
 }{
 	{[]string{"server", "hub", "conduit"}, func(gc *config.GlobalConfig) error { return gc.Hub.Conduit.Validate() }},
 	{[]string{"server", "hub", "port_proxy"}, func(gc *config.GlobalConfig) error { return gc.Hub.PortProxy.Validate() }},
+	{[]string{"server", "hub", "sse"}, func(gc *config.GlobalConfig) error { return gc.Hub.SSE.Validate() }},
+	{[]string{"server", "hub", "system_one"}, func(gc *config.GlobalConfig) error { return gc.Hub.SystemOne.Validate() }},
+	{[]string{"server", "hub", "schedules"}, func(gc *config.GlobalConfig) error { return gc.Hub.Schedules.Validate() }},
+	{[]string{"server", "hub", "default_message_mode"}, func(gc *config.GlobalConfig) error {
+		return config.ValidateDefaultMessageMode(gc.Hub.DefaultMessageMode)
+	}},
+	{[]string{"server", "hub", "platform_request_timeout"}, func(gc *config.GlobalConfig) error {
+		return config.ValidatePlatformRequestTimeout(gc.Hub.PlatformRequestTimeout)
+	}},
+	{[]string{"server", "hub", "chat"}, func(gc *config.GlobalConfig) error { return gc.Hub.Chat.Search.Validate() }},
 	{[]string{"server", "relay"}, func(gc *config.GlobalConfig) error { return gc.Relay.Validate() }},
+}
+
+// filterStartupFileBlockKeys returns the subset of keys (preserving order)
+// that fall under any startupCheckedFileBlocks prefix.
+func filterStartupFileBlockKeys(keys []string) []string {
+	var sent []string
+	for _, k := range keys {
+		for _, b := range startupCheckedFileBlocks {
+			if prefix := strings.Join(b.path, "."); k == prefix || strings.HasPrefix(k, prefix+".") {
+				sent = append(sent, k)
+				break
+			}
+		}
+	}
+	return sent
+}
+
+// startupFileBlockSentKeys returns the sorted koanf keys under
+// startupCheckedFileBlocks that rawServer (the PUT body's "server" object)
+// sends, matching keys with the same case-folding rule as encoding/json.
+func startupFileBlockSentKeys(rawServer json.RawMessage) []string {
+	var serverObj map[string]json.RawMessage
+	if json.Unmarshal(rawServer, &serverObj) != nil {
+		return nil
+	}
+	leaves := leafKeys(presentBodyLeaves(serverObj, reflect.TypeOf(config.V1ServerConfig{}), []string{"server"}, nil))
+	sort.Strings(leaves)
+	return filterStartupFileBlockKeys(leaves)
 }
 
 // validateStartupCheckedFileBlocks checks each startupCheckedFileBlocks
@@ -695,15 +771,7 @@ var startupCheckedFileBlocks = []struct {
 // only change the leaves this PUT does not send, and every sent leaf is
 // checked whatever the rest of the block holds.
 func validateStartupCheckedFileBlocks(req *ServerConfigUpdateRequest, fileKeys []string) error {
-	var sent []string
-	for _, k := range fileKeys {
-		for _, b := range startupCheckedFileBlocks {
-			if prefix := strings.Join(b.path, "."); k == prefix || strings.HasPrefix(k, prefix+".") {
-				sent = append(sent, k)
-				break
-			}
-		}
-	}
+	sent := filterStartupFileBlockKeys(fileKeys)
 	if len(sent) == 0 {
 		return nil
 	}
@@ -978,4 +1046,24 @@ func (s *Server) applyServerConfigFileSideEffects(changed []string) (applied, re
 	}
 	sort.Strings(requiresRestart)
 	return applied, requiresRestart
+}
+
+// projectStorageEntries returns the validation entries of a refused storage
+// block: one per config.FieldError when err carries them
+// (config.ValidateProjectStorage), else one for server.project_storage.
+func projectStorageEntries(err error) []settingsFieldError {
+	var fields config.FieldErrorList
+	if !errors.As(err, &fields) || len(fields) == 0 {
+		return []settingsFieldError{{Field: "server.project_storage", Message: err.Error()}}
+	}
+	out := make([]settingsFieldError, 0, len(fields))
+	for _, f := range fields {
+		// The message carries the value: this route is admin-only.
+		msg := f.Rule
+		if f.Value != "" {
+			msg += fmt.Sprintf(" (got %q)", f.Value)
+		}
+		out = append(out, settingsFieldError{Field: f.Path, Message: msg})
+	}
+	return fillEmptySettingsFields(out, "server.project_storage")
 }

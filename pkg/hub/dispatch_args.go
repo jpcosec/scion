@@ -17,6 +17,8 @@ package hub
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
 )
 
 // StartDispatchArgs carries the parameters for a cross-node agent start.
@@ -37,12 +39,24 @@ type StartDispatchArgs struct {
 	// the owner cannot read the prior phase from the row.
 	Kind       string `json:"kind,omitempty"`
 	PriorPhase string `json:"priorPhase,omitempty"`
+	// PriorStatus is the requester's pre-dispatch snapshot of the agent's
+	// last reported activity (ptone/scion#8900). The requester wrote starting
+	// before deferring, which clears any retained activity on the row, so the
+	// owner cannot re-read it from the store.
+	PriorStatus *api.PriorStatus `json:"priorStatus,omitempty"`
+	// WakeForMessage is true when the start was triggered by an incoming
+	// message waking a suspended agent (StartDispatchOptions.WakeForMessage).
+	WakeForMessage bool `json:"wakeForMessage,omitempty"`
 }
 
-// RestartDispatchArgs is intentionally empty — the owner's
-// DispatchAgentRestart re-resolves auth tokens and identity vars from the
-// shared store on the owning node.
-type RestartDispatchArgs struct{}
+// RestartDispatchArgs carries parameters for a cross-node agent restart that
+// the owner cannot re-derive from the shared store after the requester writes
+// starting. Auth tokens and identity vars are still re-resolved on the owner.
+type RestartDispatchArgs struct {
+	// PriorStatus is the requester's pre-dispatch snapshot of the agent's
+	// last reported activity (ptone/scion#8900).
+	PriorStatus *api.PriorStatus `json:"priorStatus,omitempty"`
+}
 
 // StopDispatchArgs carries the parameters for a queued stop. A stop needs
 // nothing beyond what the dispatch row already carries (agentID, projectID),
@@ -111,20 +125,39 @@ type DeleteIntentTarget struct {
 	ProjectID string `json:"projectId,omitempty"`
 	Slug      string `json:"slug"`
 	Runtime   string `json:"runtime,omitempty"`
+	// Pin is the agent's pinned runtime target when the intent was
+	// written, or nil for an unpinned agent (and for an intent written by
+	// an older hub). Executed without the row, the target takes this pin,
+	// so the dispatcher's placement check compares it with the Runtime
+	// Broker row as it is then (ptone/scion#4957).
+	Pin *DeleteIntentPin `json:"pin,omitempty"`
+}
+
+// DeleteIntentPin is an agent's pinned runtime target as a delete intent
+// records it (store.Agent's PinnedRuntime* fields).
+type DeleteIntentPin struct {
+	RuntimeBrokerID   string `json:"runtimeBrokerId"`
+	RuntimeTargetID   string `json:"runtimeTargetId"`
+	RuntimeTargetType string `json:"runtimeTargetType"`
 }
 
 // CheckPromptDispatchArgs is intentionally empty — the agent slug/ID in the
 // dispatch row is sufficient for the owner to run the local check.
 type CheckPromptDispatchArgs struct{}
 
-// FinalizeEnvDispatchArgs carries the gathered env vars for cross-node finalize.
+// FinalizeEnvDispatchArgs carries the gathered env vars and any transient
+// create-only HomeFiles for cross-node finalize.
 type FinalizeEnvDispatchArgs struct {
-	Env map[string]string `json:"env,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	HomeFiles []api.HomeFile    `json:"homeFiles,omitempty"`
 }
 
-// CreateWithGatherDispatchArgs is intentionally empty — the owner rebuilds the
-// full RemoteCreateAgentRequest from the shared store (same pattern as start).
-type CreateWithGatherDispatchArgs struct{}
+// CreateWithGatherDispatchArgs carries transient create-only parameters (such
+// as HomeFiles) that are not stored on the agent record; the owner rebuilds the
+// rest of RemoteCreateAgentRequest from the shared store.
+type CreateWithGatherDispatchArgs struct {
+	HomeFiles []api.HomeFile `json:"homeFiles,omitempty"`
+}
 
 // CheckPromptResult is serialized into broker_dispatch.result by the owner.
 type CheckPromptResult struct {
@@ -215,6 +248,15 @@ func UnmarshalStartArgs(raw string) (*StartDispatchArgs, error) {
 	return &a, nil
 }
 
+// UnmarshalRestartArgs deserializes restart dispatch args from the broker_dispatch row.
+func UnmarshalRestartArgs(raw string) (*RestartDispatchArgs, error) {
+	var a RestartDispatchArgs
+	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
 // UnmarshalStopArgs deserializes stop dispatch args from the broker_dispatch row.
 func UnmarshalStopArgs(raw string) (*StopDispatchArgs, error) {
 	var a StopDispatchArgs
@@ -236,6 +278,15 @@ func UnmarshalDeleteArgs(raw string) (*DeleteDispatchArgs, error) {
 // UnmarshalFinalizeEnvArgs deserializes finalize_env dispatch args.
 func UnmarshalFinalizeEnvArgs(raw string) (*FinalizeEnvDispatchArgs, error) {
 	var a FinalizeEnvDispatchArgs
+	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+// UnmarshalCreateArgs deserializes create dispatch args.
+func UnmarshalCreateArgs(raw string) (*CreateWithGatherDispatchArgs, error) {
+	var a CreateWithGatherDispatchArgs
 	if err := json.Unmarshal([]byte(raw), &a); err != nil {
 		return nil, err
 	}

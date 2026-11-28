@@ -32,10 +32,10 @@ func writeHomeFile(agentHome, rel string, data []byte, mode os.FileMode) error {
 	return errConfinedWriteUnsupported
 }
 
-func removeHomeFile(agentHome, rel string) error {
+func writeHomeFileExclusive(agentHome, rel string, data []byte, mode os.FileMode) error {
 	return errConfinedWriteUnsupported
 }
 
-func installHomeDir(srcDir, agentHome, dstRel string) error {
+func removeHomeFile(agentHome, rel string) error {
 	return errConfinedWriteUnsupported
 }

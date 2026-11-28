@@ -103,11 +103,28 @@ type ArtifactService interface {
 	ListGrants(ctx context.Context, id string) (*ArtifactGrantList, error)
 
 	// PutGrant adds a grant or changes the permission of the subject's
-	// existing grant (POST /api/v1/artifacts/{id}/grants).
-	PutGrant(ctx context.Context, id string, req *ArtifactGrantRequest) (*ArtifactGrant, error)
+	// existing grant (POST /api/v1/artifacts/{id}/grants). With
+	// req.Notify, the result says whether the user was told.
+	PutGrant(ctx context.Context, id string, req *ArtifactGrantRequest) (*ArtifactGrantResult, error)
 
 	// DeleteGrant removes a grant (DELETE /api/v1/artifacts/{id}/grants/{grantId}).
 	DeleteGrant(ctx context.Context, id, grantID string) error
+
+	// Transfer transfers ownership of an agent-owned artifact to another
+	// eligible agent in the same project (POST /api/v1/artifacts/{id}/transfer).
+	Transfer(ctx context.Context, id string, req *ArtifactTransferRequest) (*ArtifactTransferResponse, error)
+
+	// TransferTargets lists eligible target agents for ownership transfer
+	// (GET /api/v1/artifacts/{id}/transfer-targets).
+	TransferTargets(ctx context.Context, id string) (*ArtifactTransferTargetsResponse, error)
+
+	// RequestReview requests or reminds a review of artifact id from one or
+	// more users (POST /api/v1/artifacts/{id}/review-requests).
+	RequestReview(ctx context.Context, id string, req *ArtifactReviewRequestsInput) (*ArtifactReviewRequestsResponse, error)
+
+	// DismissReviewRequest dismisses the caller's open review request on
+	// artifact id with an optional note (POST /api/v1/artifacts/{id}/review-request/dismiss).
+	DismissReviewRequest(ctx context.Context, id, note string) (*ArtifactDismissReviewRequestResponse, error)
 }
 
 // ArtifactLink describes a share link. It never carries the token.
@@ -119,22 +136,26 @@ type ArtifactLink struct {
 }
 
 // ArtifactLinkCreated answers CreateLink. URL is the hub-relative path of
-// the link, the only place its token appears.
+// the link; ShareURL, present only when the hub has a content host
+// (server.hub.content_url), is the absolute link on it. They are the
+// only places its token appears.
 type ArtifactLinkCreated struct {
 	Link                    ArtifactLink `json:"link"`
 	URL                     string       `json:"url"`
+	ShareURL                string       `json:"shareUrl,omitempty"`
 	ClampedToArtifactExpiry bool         `json:"clampedToArtifactExpiry,omitempty"`
 }
 
 // CreateVersionRequest mirrors the hub's version manifest.
 type CreateVersionRequest struct {
-	Title string         `json:"title,omitempty"`
-	Key   string         `json:"key,omitempty"`
-	Scope string         `json:"scope,omitempty"`
-	Kind  string         `json:"kind,omitempty"`
-	Entry string         `json:"entry"`
-	Note  string         `json:"note,omitempty"`
-	Files []ManifestFile `json:"files"`
+	Title     string         `json:"title,omitempty"`
+	Key       string         `json:"key,omitempty"`
+	Scope     string         `json:"scope,omitempty"`
+	Kind      string         `json:"kind,omitempty"`
+	Entry     string         `json:"entry"`
+	Note      string         `json:"note,omitempty"`
+	Files     []ManifestFile `json:"files"`
+	ExpiresIn string         `json:"expiresIn,omitempty"`
 }
 
 // ManifestFile is one file of a version manifest.
@@ -173,14 +194,24 @@ type PublishArtifactRequest struct {
 	// ContentType is the declared media type; the hub prefers the type
 	// implied by Name's extension.
 	ContentType string
+	// ExpiresIn optionally sets the artifact's retention at publish time
+	// (e.g. "720h", "30d", or "never").
+	ExpiresIn string
 }
 
 // ListArtifactsOptions filters and pages List.
 type ListArtifactsOptions struct {
-	// Query keeps artifacts whose title or key contains it.
+	// Query is a unified filter query (see docs reference/filter-queries.md:
+	// `is:`, `project:`, `-` negation, or plain title/key text). Subject to the
+	// dialect limits (512 bytes raw, 200 runes text, 20 distinct project values);
+	// invalid queries return 400 invalid_filter_query.
 	Query string
-	// ReviewPending keeps artifacts whose current version is a review.
-	ReviewPending bool
+	// ReviewOnLatest keeps artifacts whose current version is a review.
+	ReviewOnLatest bool
+	// Requested keeps artifacts where the caller has an open review request.
+	Requested bool
+	// Drafts keeps artifacts where the caller has a saved review draft.
+	Drafts bool
 	// OwnedOnly keeps artifacts the caller owns.
 	OwnedOnly bool
 	// Limit is the page size (0 = the hub's default).
@@ -205,7 +236,9 @@ type ArtifactListResponse struct {
 // ArtifactListItem is one listed artifact.
 type ArtifactListItem struct {
 	Artifact
-	ReviewPending bool `json:"reviewPending"`
+	ReviewOnLatest  bool `json:"reviewOnLatest"`
+	ReviewRequested bool `json:"reviewRequested,omitempty"`
+	ReviewInDraft   bool `json:"reviewInDraft,omitempty"`
 	// Access is why the caller sees the artifact: "owned", "project" or
 	// "shared".
 	Access string `json:"access,omitempty"`
@@ -255,30 +288,152 @@ type ArtifactGrantRequest struct {
 	SubjectKind string `json:"subjectKind"`
 	SubjectRef  string `json:"subjectRef"`
 	Permission  string `json:"permission"`
+	// Notify asks the hub to tell the user subject about the grant (Ask
+	// for review). It never blocks the grant.
+	Notify bool `json:"notify,omitempty"`
+}
+
+// ArtifactGrantResult is the response of POST /api/v1/artifacts/{id}/grants.
+type ArtifactGrantResult struct {
+	Grant ArtifactGrant `json:"grant"`
+	// Notified is true when the request asked for notify and the user was
+	// told.
+	Notified bool `json:"notified,omitempty"`
+	// NotifySkipped says why a request that asked for notify did not tell
+	// the user: self, not_permitted, unavailable, not_raised or
+	// rate_limited.
+	NotifySkipped string `json:"notifySkipped,omitempty"`
 }
 
 // ArtifactResponse mirrors the hub's artifact response body.
 type ArtifactResponse struct {
-	Artifact Artifact         `json:"artifact"`
-	Version  *ArtifactVersion `json:"version,omitempty"`
-	Warnings []string         `json:"warnings,omitempty"`
+	Artifact    Artifact             `json:"artifact"`
+	Version     *ArtifactVersion     `json:"version,omitempty"`
+	Warnings    []string             `json:"warnings,omitempty"`
+	CanTransfer bool                 `json:"canTransfer,omitempty"`
+	ReviewState *ArtifactReviewState `json:"reviewState,omitempty"`
+}
+
+// ArtifactTransferRequest is the body of POST /api/v1/artifacts/{id}/transfer.
+type ArtifactTransferRequest struct {
+	To          string `json:"to"`
+	ExpectOwner string `json:"expectOwner"`
+	ClearKey    bool   `json:"clearKey,omitempty"`
+}
+
+// ArtifactTransferNoticeResult reports whether best-effort transfer notices
+// were delivered.
+type ArtifactTransferNoticeResult struct {
+	NewOwner    bool `json:"newOwner"`
+	FormerOwner bool `json:"formerOwner"`
+}
+
+// ArtifactTransferResponse is the body of POST /api/v1/artifacts/{id}/transfer.
+type ArtifactTransferResponse struct {
+	Artifact ArtifactResponse             `json:"artifact"`
+	Notified ArtifactTransferNoticeResult `json:"notified"`
+}
+
+// ArtifactTransferCandidate is one eligible target agent returned by
+// GET /api/v1/artifacts/{id}/transfer-targets.
+type ArtifactTransferCandidate struct {
+	ID    string `json:"id"`
+	Slug  string `json:"slug"`
+	Name  string `json:"name"`
+	Phase string `json:"phase"`
+}
+
+// ArtifactTransferTargetsResponse is the body of
+// GET /api/v1/artifacts/{id}/transfer-targets.
+type ArtifactTransferTargetsResponse struct {
+	Agents    []ArtifactTransferCandidate `json:"agents"`
+	Truncated bool                        `json:"truncated"`
+}
+
+// ArtifactReviewDraftSummary mirrors reviewState.myDraft on ArtifactResponse.
+type ArtifactReviewDraftSummary struct {
+	Base    int       `json:"base"`
+	SavedAt time.Time `json:"savedAt"`
+}
+
+// ArtifactReviewState mirrors reviewState on ArtifactResponse.
+type ArtifactReviewState struct {
+	ReviewOnLatest   bool                        `json:"reviewOnLatest"`
+	RequestedOfMe    *ArtifactReviewRequest      `json:"requestedOfMe,omitempty"`
+	MyDraft          *ArtifactReviewDraftSummary `json:"myDraft,omitempty"`
+	DraftsInProgress int                         `json:"draftsInProgress,omitempty"`
+}
+
+// ArtifactReviewRequestPrincipal identifies a reviewer or requester.
+type ArtifactReviewRequestPrincipal struct {
+	Kind        string `json:"kind,omitempty"`
+	Ref         string `json:"ref"`
+	DisplayName string `json:"displayName,omitempty"`
+}
+
+// ArtifactReviewRequest mirrors ReviewRequestInfo from the hub.
+type ArtifactReviewRequest struct {
+	ID           string                         `json:"id"`
+	Reviewer     ArtifactReviewRequestPrincipal `json:"reviewer"`
+	Requester    ArtifactReviewRequestPrincipal `json:"requester"`
+	RequestedSeq int                            `json:"requestedSeq"`
+	Note         string                         `json:"note,omitempty"`
+	Access       string                         `json:"access"`
+	State        string                         `json:"state"`
+	ResponseNote string                         `json:"responseNote,omitempty"`
+	ResolvedSeq  *int                           `json:"resolvedSeq,omitempty"`
+	CreatedAt    time.Time                      `json:"createdAt"`
+	RemindedAt   *time.Time                     `json:"remindedAt,omitempty"`
+	ResolvedAt   *time.Time                     `json:"resolvedAt,omitempty"`
+}
+
+// ArtifactReviewRequestsInput is the body of POST /api/v1/artifacts/{id}/review-requests.
+type ArtifactReviewRequestsInput struct {
+	Reviewers []string `json:"reviewers"`
+	Note      string   `json:"note,omitempty"`
+}
+
+// ArtifactReviewRequestResult is one reviewer's outcome in ArtifactReviewRequestsResponse.
+type ArtifactReviewRequestResult struct {
+	Reviewer      string                 `json:"reviewer"`
+	Outcome       string                 `json:"outcome"`
+	Code          string                 `json:"code,omitempty"`
+	Access        string                 `json:"access,omitempty"`
+	Request       *ArtifactReviewRequest `json:"request,omitempty"`
+	Notified      bool                   `json:"notified"`
+	NotifySkipped string                 `json:"notifySkipped,omitempty"`
+}
+
+// ArtifactReviewRequestsResponse mirrors the body of POST /api/v1/artifacts/{id}/review-requests.
+type ArtifactReviewRequestsResponse struct {
+	Requests []ArtifactReviewRequestResult `json:"requests"`
+}
+
+// ArtifactDismissReviewRequestResponse mirrors the body of POST /api/v1/artifacts/{id}/review-request/dismiss.
+type ArtifactDismissReviewRequestResponse struct {
+	Request        ArtifactReviewRequest `json:"request"`
+	AuthorNotified bool                  `json:"authorNotified"`
 }
 
 // Artifact describes an artifact.
 type Artifact struct {
-	ID         string    `json:"id"`
-	Ref        string    `json:"ref"`
-	ScopeKind  string    `json:"scopeKind"`
-	ScopeRef   string    `json:"scopeRef"`
-	OwnerKind  string    `json:"ownerKind"`
-	OwnerRef   string    `json:"ownerRef"`
-	Key        string    `json:"key,omitempty"`
-	Title      string    `json:"title"`
-	CurrentSeq int       `json:"currentSeq"`
-	CreatedAt  time.Time `json:"createdAt"`
-	UpdatedAt  time.Time `json:"updatedAt"`
+	ID         string     `json:"id"`
+	Ref        string     `json:"ref"`
+	ScopeKind  string     `json:"scopeKind"`
+	ScopeRef   string     `json:"scopeRef"`
+	OwnerKind  string     `json:"ownerKind"`
+	OwnerRef   string     `json:"ownerRef"`
+	Key        string     `json:"key,omitempty"`
+	Title      string     `json:"title"`
+	CurrentSeq int        `json:"currentSeq"`
+	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
 	// OwnerDeleted is true when the hub found the artifact's owner gone.
-	OwnerDeleted bool `json:"ownerDeleted,omitempty"`
+	OwnerDeleted    bool       `json:"ownerDeleted,omitempty"`
+	FormerOwnerKind string     `json:"formerOwnerKind,omitempty"`
+	FormerOwnerRef  string     `json:"formerOwnerRef,omitempty"`
+	TransferredAt   *time.Time `json:"transferredAt,omitempty"`
 }
 
 // ArtifactVersion describes one version of an artifact.
@@ -339,6 +494,9 @@ func (s *artifactService) Publish(ctx context.Context, req *PublishArtifactReque
 	if req.Scope != "" {
 		q.Set("scope", req.Scope)
 	}
+	if req.ExpiresIn != "" {
+		q.Set("expires_in", req.ExpiresIn)
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		s.c.transport.BaseURL+"/api/v1/artifacts?"+q.Encode(), req.Content)
 	if err != nil {
@@ -379,8 +537,14 @@ func (s *artifactService) List(ctx context.Context, opts *ListArtifactsOptions) 
 		if opts.Query != "" {
 			q.Set("q", opts.Query)
 		}
-		if opts.ReviewPending {
-			q.Set("review_pending", "1")
+		if opts.ReviewOnLatest {
+			q.Set("review_on_latest", "1")
+		}
+		if opts.Requested {
+			q.Set("requested", "1")
+		}
+		if opts.Drafts {
+			q.Set("drafts", "1")
 		}
 		if opts.OwnedOnly {
 			q.Set("owner", "me")
@@ -664,18 +828,12 @@ func (s *artifactService) ListGrants(ctx context.Context, id string) (*ArtifactG
 // PutGrant implements ArtifactService. Adding or changing a grant is
 // idempotent for the same subject and permission, but it is sent once, as
 // the other mutating artifact calls are.
-func (s *artifactService) PutGrant(ctx context.Context, id string, req *ArtifactGrantRequest) (*ArtifactGrant, error) {
+func (s *artifactService) PutGrant(ctx context.Context, id string, req *ArtifactGrantRequest) (*ArtifactGrantResult, error) {
 	resp, err := s.c.postNoRetry(ctx, artifactPath(id)+"/grants", req, nil)
 	if err != nil {
 		return nil, err
 	}
-	out, err := apiclient.DecodeRequired[struct {
-		Grant ArtifactGrant `json:"grant"`
-	}](resp)
-	if err != nil {
-		return nil, err
-	}
-	return &out.Grant, nil
+	return apiclient.DecodeRequired[ArtifactGrantResult](resp)
 }
 
 // DeleteGrant implements ArtifactService.
@@ -685,4 +843,43 @@ func (s *artifactService) DeleteGrant(ctx context.Context, id, grantID string) e
 		return err
 	}
 	return apiclient.CheckResponse(resp)
+}
+
+// Transfer implements ArtifactService. Sent once without retries.
+func (s *artifactService) Transfer(ctx context.Context, id string, req *ArtifactTransferRequest) (*ArtifactTransferResponse, error) {
+	resp, err := s.c.postNoRetry(ctx, artifactPath(id)+"/transfer", req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactTransferResponse](resp)
+}
+
+// TransferTargets implements ArtifactService.
+func (s *artifactService) TransferTargets(ctx context.Context, id string) (*ArtifactTransferTargetsResponse, error) {
+	resp, err := s.c.get(ctx, artifactPath(id)+"/transfer-targets", nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactTransferTargetsResponse](resp)
+}
+
+// RequestReview implements ArtifactService.
+func (s *artifactService) RequestReview(ctx context.Context, id string, req *ArtifactReviewRequestsInput) (*ArtifactReviewRequestsResponse, error) {
+	resp, err := s.c.postNoRetry(ctx, artifactPath(id)+"/review-requests", req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactReviewRequestsResponse](resp)
+}
+
+// DismissReviewRequest implements ArtifactService.
+func (s *artifactService) DismissReviewRequest(ctx context.Context, id, note string) (*ArtifactDismissReviewRequestResponse, error) {
+	body := struct {
+		Note string `json:"note,omitempty"`
+	}{Note: note}
+	resp, err := s.c.postNoRetry(ctx, artifactPath(id)+"/review-request/dismiss", body, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactDismissReviewRequestResponse](resp)
 }

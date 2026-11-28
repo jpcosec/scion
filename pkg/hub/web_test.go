@@ -537,6 +537,134 @@ func TestRootLevelStaticFile_NonexistentFallsToSPA(t *testing.T) {
 	}
 }
 
+// newRootStaticWebServer returns a web server whose assets dir holds every
+// rootStaticFiles entry plus robots.txt and index.html, two root-level
+// files that are not on the list.
+func newRootStaticWebServer(t *testing.T, devAuth bool) *WebServer {
+	t.Helper()
+	dir := t.TempDir()
+	for p := range rootStaticFiles {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, strings.TrimPrefix(p, "/")), []byte("data"), 0o644))
+	}
+	for _, name := range []string{"robots.txt", "index.html"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o644))
+	}
+	if devAuth {
+		return newDevAuthWebServer(t, func(cfg *WebServerConfig) { cfg.AssetsDir = dir })
+	}
+	return newTestWebServer(t, WebServerConfig{AssetsDir: dir})
+}
+
+// rootPathsNeedingSession are root-level request targets (as sent on the
+// wire) that are not rootStaticFiles entries: a file on disk but not on the
+// list, dotted names with no file, and backslash forms.
+var rootPathsNeedingSession = []string{
+	"/robots.txt",
+	"/index.html",
+	"/anything.txt",
+	"/nonexistent.png",
+	"/%5Cevil.example",
+	"/%5C%5Cevil.example",
+	"/%5Cfavicon.ico",
+	"/favicon.ico%5C",
+}
+
+func TestRootLevelStaticFile_ListedFilesServedWithoutSession(t *testing.T) {
+	handler := newRootStaticWebServer(t, false).Handler()
+	for p := range rootStaticFiles {
+		for _, accept := range []string{"", "text/html"} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			req.Header.Set("Accept", accept)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusOK, rec.Code, "GET %s (Accept %q)", p, accept)
+			if p == "/manifest.webmanifest" {
+				// Served dynamically from ResolvedBranding (handleWebManifest), not the disk stub.
+				assert.Equal(t, "application/manifest+json", rec.Header().Get("Content-Type"), "GET %s (Accept %q)", p, accept)
+				assert.Contains(t, rec.Body.String(), `"display":"standalone"`, "GET %s (Accept %q)", p, accept)
+			} else {
+				assert.Equal(t, "data", rec.Body.String(), "GET %s (Accept %q)", p, accept)
+			}
+		}
+	}
+}
+
+func TestRootLevelStaticFile_OtherRootPathsRequireSession(t *testing.T) {
+	handler := newRootStaticWebServer(t, false).Handler()
+	for _, target := range rootPathsNeedingSession {
+		t.Run(target, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			req.Header.Set("Accept", "text/html")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusFound, rec.Code, "browser GET %s", target)
+			assert.NotEmpty(t, rec.Header().Get("Location"), "browser GET %s", target)
+			assert.NotContains(t, rec.Body.String(), "scion-app", "browser GET %s", target)
+
+			req = httptest.NewRequest(http.MethodGet, target, nil)
+			rec = httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code, "GET %s", target)
+			assert.NotEqual(t, "data", rec.Body.String(), "GET %s", target)
+		})
+	}
+}
+
+func TestRootLevelStaticFile_SignedInUnaffected(t *testing.T) {
+	ws := newRootStaticWebServer(t, true)
+	handler := devSignedIn(t, ws)
+	get := func(target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Listed files and unlisted files on disk are served as files.
+	for p := range rootStaticFiles {
+		rec := get(p)
+		assert.Equal(t, http.StatusOK, rec.Code, "GET %s", p)
+		if p == "/manifest.webmanifest" {
+			// Served dynamically from ResolvedBranding (handleWebManifest), not the disk stub.
+			assert.Equal(t, "application/manifest+json", rec.Header().Get("Content-Type"), "GET %s", p)
+			assert.Contains(t, rec.Body.String(), `"display":"standalone"`, "GET %s", p)
+		} else {
+			assert.Equal(t, "data", rec.Body.String(), "GET %s", p)
+		}
+	}
+	rec := get("/robots.txt")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "data", rec.Body.String())
+
+	// Other root-level paths get the app shell.
+	for _, target := range []string{"/anything.txt", "/nonexistent.png", "/%5Cevil.example"} {
+		rec := get(target)
+		assert.Equal(t, http.StatusOK, rec.Code, "GET %s", target)
+		assert.Contains(t, rec.Body.String(), "scion-app", "GET %s", target)
+	}
+}
+
+// TestRootLevelStaticFile_ListMatchesPublicDir checks that rootStaticFiles
+// equals the set of files in web/public/ and holds every appIconPaths entry.
+func TestRootLevelStaticFile_ListMatchesPublicDir(t *testing.T) {
+	entries, err := os.ReadDir("../../web/public")
+	require.NoError(t, err)
+	want := map[string]bool{}
+	for _, e := range entries {
+		// Dot names (such as .gitkeep) are never served (hasDotSegment).
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		require.False(t, e.IsDir(), "web/public/%s: rootStaticFiles lists root-level files only", e.Name())
+		want["/"+e.Name()] = true
+	}
+	assert.Equal(t, want, rootStaticFiles)
+	for p := range appIconPaths {
+		assert.True(t, rootStaticFiles[p], "%s in appIconPaths but not in rootStaticFiles", p)
+	}
+}
+
 func TestSPACatchAll_EmbeddedDirectoryDoesNotIntercept(t *testing.T) {
 	// Ensure that an embedded directory matching part of a client-side route
 	// does not cause tryServeStaticFile to intercept the request. The SPA
@@ -1220,6 +1348,110 @@ func TestSessionToBearerMiddleware_SigningKeyRotation(t *testing.T) {
 		"session cookie should be cleared (MaxAge=-1) after signing key rotation")
 }
 
+func TestSessionToBearerMiddleware_RefreshTokenInAccessSlot(t *testing.T) {
+	// A refresh token placed in the session's access-token slot must not be
+	// forwarded as a Bearer credential: when a valid refresh token is present
+	// it triggers token refresh into an access token; without one it clears
+	// the session and returns 401.
+	const secret = "test-session-secret-refresh-in-access-slot-1234567890"
+
+	t.Run("refreshes_when_valid_refresh_token_present", func(t *testing.T) {
+		ws := newTestWebServer(t, WebServerConfig{SessionSecret: secret})
+		tokenSvc, err := NewUserTokenService(UserTokenConfig{})
+		require.NoError(t, err)
+		ws.SetUserTokenService(tokenSvc)
+
+		_, refreshTok, _, err := tokenSvc.MintTokenPair(UserTokenSubject{
+			UserID:      "user-1",
+			Email:       "u@example.com",
+			DisplayName: "User One",
+			Role:        "member",
+			ClientType:  ClientTypeWeb,
+		})
+		require.NoError(t, err)
+
+		var capturedAuthHeader string
+		ws.MountHubAPI(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			capturedAuthHeader = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusOK)
+		}), func(ctx context.Context) error { return nil })
+
+		reqSetup := httptest.NewRequest(http.MethodGet, "/", nil)
+		recSetup := httptest.NewRecorder()
+		sess, err := ws.sessionStore.Get(reqSetup, webSessionName)
+		require.NoError(t, err)
+		sess.Values[sessKeyUserID] = "user-1"
+		sess.Values[sessKeyUserEmail] = "u@example.com"
+		sess.Values[sessKeyHubAccessToken] = refreshTok
+		sess.Values[sessKeyHubRefreshToken] = refreshTok
+		require.NoError(t, sess.Save(reqSetup, recSetup))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+		for _, c := range recSetup.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		ws.Handler().ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.True(t, strings.HasPrefix(capturedAuthHeader, "Bearer "), "expected Bearer header, got %q", capturedAuthHeader)
+		forwardedTok := strings.TrimPrefix(capturedAuthHeader, "Bearer ")
+		assert.NotEqual(t, refreshTok, forwardedTok, "refresh token must not be forwarded as Bearer")
+		claims, err := tokenSvc.ValidateUserToken(forwardedTok)
+		require.NoError(t, err)
+		assert.Equal(t, TokenTypeAccess, claims.TokenType)
+	})
+
+	t.Run("clears_session_when_no_refresh_token", func(t *testing.T) {
+		ws := newTestWebServer(t, WebServerConfig{SessionSecret: secret})
+		tokenSvc, err := NewUserTokenService(UserTokenConfig{})
+		require.NoError(t, err)
+		ws.SetUserTokenService(tokenSvc)
+
+		_, refreshTok, _, err := tokenSvc.MintTokenPair(UserTokenSubject{
+			UserID:      "user-1",
+			Email:       "u@example.com",
+			DisplayName: "User One",
+			Role:        "member",
+			ClientType:  ClientTypeWeb,
+		})
+		require.NoError(t, err)
+
+		downstreamCalled := false
+		ws.MountHubAPI(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			downstreamCalled = true
+			w.WriteHeader(http.StatusOK)
+		}), func(ctx context.Context) error { return nil })
+
+		reqSetup := httptest.NewRequest(http.MethodGet, "/", nil)
+		recSetup := httptest.NewRecorder()
+		sess, err := ws.sessionStore.Get(reqSetup, webSessionName)
+		require.NoError(t, err)
+		sess.Values[sessKeyUserID] = "user-1"
+		sess.Values[sessKeyUserEmail] = "u@example.com"
+		sess.Values[sessKeyHubAccessToken] = refreshTok
+		require.NoError(t, sess.Save(reqSetup, recSetup))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml")
+		for _, c := range recSetup.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		ws.Handler().ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.False(t, downstreamCalled, "downstream handler must not be called with a refresh token")
+		var sessionCleared bool
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == webSessionName && c.MaxAge < 0 {
+				sessionCleared = true
+			}
+		}
+		assert.True(t, sessionCleared, "session cookie should be cleared")
+	})
+}
+
 func TestSessionToBearerMiddleware_ProxyRedirect(t *testing.T) {
 	// Browser request (Accept: text/html) to a proxy route without a session
 	// should be redirected to /auth/login instead of passing through to the
@@ -1818,8 +2050,30 @@ func TestIsPublicRoute(t *testing.T) {
 		public bool
 	}{
 		{"/healthz", true},
+		{"/assets/", true},
 		{"/assets/main.js", true},
 		{"/assets/chunk-abc123.js", true},
+		{"/shoelace/", true},
+		{"/shoelace/assets/icons/list.svg", true},
+		// Non-clean, traversal, dot-segment, and backslash static asset paths
+		// must not be treated as public routes.
+		{"/assets/../index.html", false},
+		{"/assets/..", false},
+		{"/assets/../assets/main.js", false},
+		{"/assets/./main.js", false},
+		{"/assets//main.js", false},
+		{"/assets/.hidden", false},
+		{"/assets/.vite/manifest.json", false},
+		{"/assets/sub/.hidden", false},
+		{"/assets/\\..\\index.html", false},
+		{"/shoelace/../index.html", false},
+		{"/shoelace/..", false},
+		{"/shoelace/../shoelace/assets/icons/list.svg", false},
+		{"/shoelace/./assets/icons/list.svg", false},
+		{"/shoelace//assets/icons/list.svg", false},
+		{"/shoelace/.hidden", false},
+		{"/shoelace/assets/.icons/check.svg", false},
+		{"/shoelace/\\..\\index.html", false},
 		{"/auth/login/google", true},
 		{"/auth/callback/google", true},
 		{"/auth/me", true},
@@ -1827,8 +2081,27 @@ func TestIsPublicRoute(t *testing.T) {
 		{"/auth/debug", true},
 		{"/login", true},
 		{"/favicon.ico", true},
+		{"/favicon.svg", true},
+		{"/apple-touch-icon.png", true},
+		{"/icon-192.png", true},
+		{"/icon-512.png", true},
+		{"/icon-maskable-512.png", true},
+		{"/manifest.webmanifest", true},
 		{"/scion-notification-icon.png", true},
-		{"/robots.txt", true},
+		// Root-level paths not in rootStaticFiles take the session check,
+		// whether or not they look like a file name.
+		{"/robots.txt", false},
+		{"/anything.txt", false},
+		{"/index.html", false},
+		{"/favicon.ico/", false},
+		{"/FAVICON.ICO", false},
+		{"/favicon.ico.", false},
+		// A backslash never forms a static path.
+		{"/\\evil.example", false},
+		{"/\\\\evil.example", false},
+		{"/\\favicon.ico", false},
+		{"/favicon.ico\\", false},
+		{"/%5Cevil.example", false},
 		{"/api/v1/projects", true},
 		{"/api/v1/agents", true},
 		{"/api/v1/auth/login", true},
@@ -2553,6 +2826,23 @@ func TestLoginPageRendersLoginComponent(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Contains(t, html, "scion-login-page")
+	assert.NotContains(t, html, "<scion-app>")
+}
+
+func TestOnboardingPageRendersOnboardingComponent(t *testing.T) {
+	ws := newDevAuthWebServer(t)
+
+	req := httptest.NewRequest("GET", "/onboarding", nil)
+	rec := httptest.NewRecorder()
+	devSignedIn(t, ws).ServeHTTP(rec, req)
+
+	resp := rec.Result()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	html := string(body)
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, html, "<scion-page-onboarding></scion-page-onboarding>")
 	assert.NotContains(t, html, "<scion-app>")
 }
 

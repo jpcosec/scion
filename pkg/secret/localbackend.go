@@ -116,9 +116,12 @@ func (b *LocalBackend) fetchValue(ctx context.Context, meta SecretMeta) FetchRes
 	}
 	sv, err := b.decryptStoreSecret(s)
 	if err != nil {
-		return FetchResult{Err: err}
+		// The typed error Resolve returns for an undecryptable value
+		// (errors.Is ErrResolveDecrypt), naming the key and scope only.
+		return FetchResult{Err: newResolveDecryptError([]ResolveFailure{{Key: s.Key, Scope: s.Scope, Kind: DecryptFailureKind(err)}})}
 	}
-	return FetchResult{Value: sv.Value}
+	// The stored ref verbatim, as Resolve reports it.
+	return FetchResult{Value: sv.Value, Ref: s.SecretRef}
 }
 
 func (b *LocalBackend) Set(ctx context.Context, input *SetSecretInput) (bool, *SecretMeta, error) {
@@ -194,24 +197,19 @@ func (b *LocalBackend) Resolve(ctx context.Context, userID, projectID, brokerID 
 		scopeID string
 	}
 
-	// Scope precedence, lowest first: runtime_broker < hub < project < user.
+	// Scope precedence, lowest first: runtime_broker < hub < project < user < agent.
 	// Later entries in this slice overwrite earlier ones in the merge loop
 	// below, so this order must match envScopePrecedence in
-	// pkg/hub/httpdispatcher.go — broker is the most infrastructural and
-	// least specific of the four scopes, so it is intentionally the
-	// weakest, not an override nobody can escape. (Previously this listed
-	// hub, user, project, broker, which put broker last and therefore
-	// strongest — the opposite of every other precedence-ordered resolver
-	// in this codebase, and the reason a stale broker-scoped secret could
-	// silently shadow a project-scoped one regardless of which was meant
-	// to win.)
+	// pkg/hub/httpdispatcher.go (with agent scope above user for secrets) —
+	// broker is the most infrastructural and least specific of the scopes, so
+	// it is intentionally the weakest, not an override nobody can escape.
 	// Decrypt failures are collected and fail the whole resolution
 	// (ptone/scion#1530 §5): a value that cannot be read is never treated
 	// as a missing secret, so no agent starts with an apparently complete
 	// but partial set.
 	var failures []ResolveFailure
 
-	scopes := make([]scopeEntry, 0, 4)
+	scopes := make([]scopeEntry, 0, 5)
 	if brokerID != "" {
 		scopes = append(scopes, scopeEntry{scope: store.ScopeRuntimeBroker, scopeID: brokerID})
 	}
@@ -222,8 +220,18 @@ func (b *LocalBackend) Resolve(ctx context.Context, userID, projectID, brokerID 
 	if userID != "" {
 		scopes = append(scopes, scopeEntry{scope: store.ScopeUser, scopeID: userID})
 	}
+	if opts != nil && opts.AgentID != "" {
+		scopes = append(scopes, scopeEntry{scope: store.ScopeAgent, scopeID: opts.AgentID})
+	}
 
-	for _, sc := range scopes {
+	type resolveCandidate struct {
+		secret    store.Secret
+		scopeRank int
+	}
+	var candidates []resolveCandidate
+	var shadowed ShadowedKeys
+
+	for scopeRank, sc := range scopes {
 		secrets, err := b.store.ListSecrets(ctx, store.SecretFilter{
 			Scope:   sc.scope,
 			ScopeID: sc.scopeID,
@@ -238,6 +246,19 @@ func (b *LocalBackend) Resolve(ctx context.Context, userID, projectID, brokerID 
 			if s.SecretType == store.SecretTypeInternal {
 				continue
 			}
+			// Hub-scope rows are held to HubSecretDeliverable before their
+			// value is read, so an excluded row never shadows a broker-scope
+			// row of the same key.
+			if sc.scope == store.ScopeHub && !hubRowDeliverable(&s) {
+				continue
+			}
+			// Non-deliverable, non-internal rows (e.g. on_demand) are never
+			// fetched and shadow lower-precedence candidates matching by name
+			// or effective env target.
+			if !DeliverableType(s.SecretType) {
+				shadowed.Record(s.Key, scopeRank)
+				continue
+			}
 			// The owner path: a user-scope row of userID is held to the
 			// caller's UserScopeCheck before its value is read. A rejected
 			// row is skipped, so a lower-scope row with the same key stays
@@ -245,49 +266,71 @@ func (b *LocalBackend) Resolve(ctx context.Context, userID, projectID, brokerID 
 			if sc.scope == store.ScopeUser && opts != nil && opts.UserScopeCheck != nil && !opts.UserScopeCheck(*fromStoreSecretMeta(&s)) {
 				continue
 			}
+			candidates = append(candidates, resolveCandidate{secret: s, scopeRank: scopeRank})
+		}
+	}
 
-			rawValue, err := b.store.GetSecretValue(ctx, s.Key, sc.scope, sc.scopeID)
-			if errors.Is(err, store.ErrNotFound) {
-				continue // deleted since it was listed
-			}
-			if err != nil {
-				return nil, err
-			}
-			value, err := b.decryptPayload(rawValue, s.SecretRef)
-			if err != nil {
-				failures = append(failures, ResolveFailure{Key: s.Key, Scope: sc.scope, Kind: DecryptFailureKind(err)})
-				continue
-			}
+	for _, c := range candidates {
+		s := c.secret
+		if shadowed.ShadowsScope(*fromStoreSecretMeta(&s), c.scopeRank) {
+			continue
+		}
 
-			secretType := s.SecretType
-			if secretType == "" {
-				secretType = store.SecretTypeEnvironment
-			}
-			target := s.Target
-			if target == "" {
-				target = s.Key
-			}
+		rawValue, err := b.store.GetSecretValue(ctx, s.Key, s.Scope, s.ScopeID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue // deleted since it was listed
+		}
+		if err != nil {
+			return nil, err
+		}
+		// Re-check the stored record after reading the value so a concurrent
+		// type or generation change (e.g. environment -> on_demand between
+		// ListSecrets and GetSecretValue) can never deliver the new value
+		// under the stale listed type.
+		cur, err := b.store.GetSecret(ctx, s.Key, s.Scope, s.ScopeID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if recordGenerationChanged(cur, *fromStoreSecretMeta(&s)) || !DeliverableType(cur.SecretType) {
+			continue
+		}
+		value, err := b.decryptPayload(rawValue, s.SecretRef)
+		if err != nil {
+			failures = append(failures, ResolveFailure{Key: s.Key, Scope: s.Scope, Kind: DecryptFailureKind(err)})
+			continue
+		}
 
-			merged[s.Key] = SecretWithValue{
-				SecretMeta: SecretMeta{
-					ID:            s.ID,
-					Name:          s.Key,
-					SecretType:    secretType,
-					Target:        target,
-					Scope:         sc.scope,
-					ScopeID:       sc.scopeID,
-					Description:   s.Description,
-					InjectionMode: s.InjectionMode,
-					SecretRef:     s.SecretRef,
-					AllowProgeny:  s.AllowProgeny,
-					Version:       s.Version,
-					Created:       s.Created,
-					Updated:       s.Updated,
-					CreatedBy:     s.CreatedBy,
-					UpdatedBy:     s.UpdatedBy,
-				},
-				Value: value,
-			}
+		secretType := s.SecretType
+		if secretType == "" {
+			secretType = store.SecretTypeEnvironment
+		}
+		target := s.Target
+		if target == "" {
+			target = s.Key
+		}
+
+		merged[s.Key] = SecretWithValue{
+			SecretMeta: SecretMeta{
+				ID:            s.ID,
+				Name:          s.Key,
+				SecretType:    secretType,
+				Target:        target,
+				Scope:         s.Scope,
+				ScopeID:       s.ScopeID,
+				Description:   s.Description,
+				InjectionMode: s.InjectionMode,
+				SecretRef:     s.SecretRef,
+				AllowProgeny:  s.AllowProgeny,
+				Version:       s.Version,
+				Created:       s.Created,
+				Updated:       s.Updated,
+				CreatedBy:     s.CreatedBy,
+				UpdatedBy:     s.UpdatedBy,
+			},
+			Value: value,
 		}
 	}
 
@@ -305,12 +348,15 @@ func (b *LocalBackend) Resolve(ctx context.Context, userID, projectID, brokerID 
 			if _, exists := merged[s.Key]; exists {
 				continue
 			}
-			// Skip internal secrets
-			if s.SecretType == store.SecretTypeInternal {
+			// Skip internal and non-deliverable secrets
+			if s.SecretType == store.SecretTypeInternal || !DeliverableType(s.SecretType) {
 				continue
 			}
 
 			meta := fromStoreSecretMeta(&s)
+			if shadowed.ShadowsProgeny(*meta) {
+				continue
+			}
 
 			// Verify access via the policy engine. With no checker configured,
 			// a progeny secret is excluded rather than included by default:
@@ -326,6 +372,16 @@ func (b *LocalBackend) Resolve(ctx context.Context, userID, projectID, brokerID 
 			}
 			if err != nil {
 				return nil, err
+			}
+			cur, err := b.store.GetSecret(ctx, s.Key, s.Scope, s.ScopeID)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if recordGenerationChanged(cur, *meta) || !DeliverableType(cur.SecretType) {
+				continue
 			}
 			value, err := b.decryptPayload(rawValue, s.SecretRef)
 			if err != nil {
@@ -459,10 +515,7 @@ func (b *LocalBackend) decryptStoreSecret(s *store.Secret) (*SecretWithValue, er
 // reads as the empty value, exactly as before, so a managed cipher does
 // not misreport it as unadmitted plaintext (ptone/scion#1530 §7).
 func (b *LocalBackend) decryptPayload(raw, ref string) (string, error) {
-	if raw == "" && ref != "" {
-		return "", nil
-	}
-	return b.decryptRawValue(raw)
+	return DecodeStoredValue(b.cipher, raw, ref)
 }
 
 // decryptRawValue decrypts a raw stored value with the shared cipher. On
@@ -470,7 +523,20 @@ func (b *LocalBackend) decryptPayload(raw, ref string) (string, error) {
 // reported to the caller, never delivered as an indistinguishable empty
 // value.
 func (b *LocalBackend) decryptRawValue(raw string) (string, error) {
-	plaintext, err := b.cipher.Decrypt(raw)
+	return DecodeStoredValue(b.cipher, raw, "")
+}
+
+// DecodeStoredValue is the local backend's decode path: it turns a row's
+// stored at-rest form raw (with backend reference ref) into the secret's
+// value using cipher c. A reference-only row (an empty value with a
+// non-empty ref) holds no local payload and decodes to the empty value. On
+// failure the value is always empty and the error is typed (see
+// DecryptFailureKind); it never carries a value.
+func DecodeStoredValue(c *ValueCipher, raw, ref string) (string, error) {
+	if raw == "" && ref != "" {
+		return "", nil
+	}
+	plaintext, err := c.Decrypt(raw)
 	if err != nil {
 		return "", fmt.Errorf("decrypting secret value: %w", err)
 	}

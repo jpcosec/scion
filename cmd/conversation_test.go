@@ -118,6 +118,19 @@ func TestConversationCreateFlags(t *testing.T) {
 	require.NotNil(t, f, "--json flag should exist")
 }
 
+// TestConversationCreateHelpStatesAllowedCharacters covers ptone/scion#8455:
+// `scion conversation create --help` states the allowed character set and
+// 100-character length limit for group conversation names.
+func TestConversationCreateHelpStatesAllowedCharacters(t *testing.T) {
+	long := conversationCreateCmd.Long
+	assert.Contains(t, long, "100", "help must state the 100-character length limit")
+	assert.Contains(t, long, "letter", "help must state that letters are allowed")
+	assert.Contains(t, long, "digit", "help must state that digits are allowed")
+	assert.Contains(t, long, "space", "help must state that spaces are allowed")
+	assert.Contains(t, long, "underscore", "help must state that underscores are allowed")
+	assert.Contains(t, long, "hyphen", "help must state that hyphens are allowed")
+}
+
 func TestConversationGetFlags(t *testing.T) {
 	flags := conversationGetCmd.Flags()
 
@@ -185,6 +198,114 @@ func TestConversationGetRequiresArgs(t *testing.T) {
 	assert.Error(t, err, "get should require a conversation ref argument")
 }
 
+func TestConversationRejectsPositionalArgs(t *testing.T) {
+	require.NotNil(t, conversationCmd.Args, "conversationCmd must set Args to reject unknown subcommands")
+	assert.NoError(t, conversationCmd.Args(conversationCmd, []string{}))
+	assert.Error(t, conversationCmd.Args(conversationCmd, []string{"view"}))
+
+	require.NotNil(t, conversationListCmd.Args, "conversationListCmd must set Args to reject extra arguments")
+	assert.NoError(t, conversationListCmd.Args(conversationListCmd, []string{}))
+	assert.Error(t, conversationListCmd.Args(conversationListCmd, []string{"extra"}))
+}
+
+// TestConversationBareAndUnknownSubcommand covers ptone/scion#8160 through
+// rootCmd.Execute(): bare "scion conversation" still lists conversations,
+// while unknown subcommands (e.g. "scion conversation view ...") and extra
+// arguments to "scion conversation list" fail fast without hitting the hub.
+func TestConversationBareAndUnknownSubcommand(t *testing.T) {
+	restoreAllSilenceUsage(t)
+	orig := saveConversationListTestState()
+	defer orig.restore()
+
+	var sawRequest bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/conversations" && r.Method == http.MethodGet {
+			sawRequest = true
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"conversations": []interface{}{}})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	isolateHubEnvForTest(t, server.URL, "")
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	projectPath = setupConversationCreateProject(t, tmpHome, server.URL, "")
+	convProject = ""
+	convJSON = false
+	outputFormat = ""
+
+	execArgs := func(t *testing.T, args []string) (string, error) {
+		t.Helper()
+		t.Cleanup(func() {
+			resetCommandFlags(t, conversationCmd)
+			resetCommandFlags(t, conversationListCmd)
+		})
+		var buf bytes.Buffer
+		rootCmd.SetArgs(args)
+		rootCmd.SetOut(&buf)
+		rootCmd.SetErr(&buf)
+		defer func() {
+			rootCmd.SetArgs(nil)
+			rootCmd.SetOut(nil)
+			rootCmd.SetErr(nil)
+		}()
+		var execErr error
+		stdout := captureStdout(t, func() {
+			execErr = rootCmd.Execute()
+		})
+		return stdout + buf.String(), execErr
+	}
+
+	for _, bare := range [][]string{{"conversation"}, {"conv"}} {
+		t.Run("bare_"+bare[0], func(t *testing.T) {
+			sawRequest = false
+			out, err := execArgs(t, bare)
+			require.NoError(t, err)
+			assert.True(t, sawRequest, "bare %v must call the hub list endpoint", bare)
+			assert.Contains(t, out, "No conversations found.")
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "unknown_view_subcommand",
+			args:    []string{"conversation", "view", "conv:abc"},
+			wantErr: `unknown command "view" for "scion conversation"`,
+		},
+		{
+			name:    "unknown_show_subcommand",
+			args:    []string{"conversation", "show", "conv:abc"},
+			wantErr: `unknown command "show" for "scion conversation"`,
+		},
+		{
+			name:    "conv_alias_unknown_subcommand",
+			args:    []string{"conv", "view", "conv:abc"},
+			wantErr: `unknown command "view" for "scion conversation"`,
+		},
+		{
+			name:    "list_extra_arg",
+			args:    []string{"conversation", "list", "extra"},
+			wantErr: `unknown command "extra" for "scion conversation list"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sawRequest = false
+			_, err := execArgs(t, tc.args)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+			assert.False(t, sawRequest, "unknown subcommand/arg must fail fast before calling the hub")
+		})
+	}
+}
+
 func TestConversationGetMessageRequiresTwoArgs(t *testing.T) {
 	err := conversationGetMessageCmd.Args(conversationGetMessageCmd, []string{})
 	assert.Error(t, err, "get-message should require two arguments")
@@ -218,6 +339,66 @@ func TestConversationJoinRequiresArgs(t *testing.T) {
 
 	err = conversationJoinCmd.Args(conversationJoinCmd, []string{"ref", "agent"})
 	assert.Error(t, err, "join should require three arguments")
+}
+
+func TestConversationJoinHelpDocumentsResolution(t *testing.T) {
+	long := conversationJoinCmd.Long
+	assert.Contains(t, long, "email", "help should document email resolution")
+	assert.Contains(t, long, "handle", "help should document handle resolution")
+	assert.Contains(t, long, "name", "help should document agent name resolution")
+}
+
+func TestRunConversationJoin_DisplaysResolvedID(t *testing.T) {
+	orig := saveConversationCreateTestState()
+	defer orig.restore()
+
+	const (
+		convID     = "11111111-2222-3333-4444-555555555555"
+		resolvedID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	)
+
+	var gotKind, gotPrincipal string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/conversations/"+convID+"/participants" && r.Method == http.MethodPost {
+			var req hubclient.AddParticipantRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotKind = req.PrincipalKind
+			gotPrincipal = req.PrincipalID
+
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(store.ConversationParticipant{
+				ID:             "part-1",
+				ConversationID: convID,
+				PrincipalKind:  req.PrincipalKind,
+				PrincipalID:    resolvedID,
+				Role:           "member",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	isolateHubEnvForTest(t, server.URL, "proj-1")
+	projectDir := setupConversationCreateProject(t, home, server.URL, "proj-1")
+	projectPath = projectDir
+
+	c := &cobra.Command{}
+	c.SetContext(context.Background())
+
+	var runErr error
+	stdout, _ := captureStdoutStderr(t, func() {
+		runErr = runConversationJoin(c, []string{"conv:" + convID, "user", "alice@example.com"})
+	})
+	require.NoError(t, runErr)
+	assert.Equal(t, "user", gotKind)
+	assert.Equal(t, "alice@example.com", gotPrincipal)
+	assert.Contains(t, stdout, "alice@example.com")
+	assert.Contains(t, stdout, resolvedID)
+	assert.Contains(t, stdout, convID)
 }
 
 func TestConversationLeaveRequiresArgs(t *testing.T) {
@@ -512,6 +693,8 @@ type conversationListTestState struct {
 	projectPath  string
 	convProject  string
 	convJSON     bool
+	convLimit    int
+	convAll      bool
 	outputFormat string
 }
 
@@ -521,6 +704,8 @@ func saveConversationListTestState() conversationListTestState {
 		projectPath:  projectPath,
 		convProject:  convProject,
 		convJSON:     convJSON,
+		convLimit:    convLimit,
+		convAll:      convAll,
 		outputFormat: outputFormat,
 	}
 }
@@ -530,6 +715,8 @@ func (s conversationListTestState) restore() {
 	projectPath = s.projectPath
 	convProject = s.convProject
 	convJSON = s.convJSON
+	convLimit = s.convLimit
+	convAll = s.convAll
 	outputFormat = s.outputFormat
 }
 
@@ -853,10 +1040,10 @@ func TestRunConversationList_NameColumn(t *testing.T) {
 		names[fields[0]] = fields[3]
 	}
 	assert.Equal(t, map[string]string{
-		"conv-dm-agen": "DM:reviewer",
-		"conv-thread":  "design-chat",
-		"conv-named":   "release",
-		"conv-dm-unkn": "-",
+		"conv-dm-agent":   "DM:reviewer",
+		"conv-thread":     "design-chat",
+		"conv-named":      "release",
+		"conv-dm-unknown": "-",
 		// The display name takes precedence over the thread name.
 		"conv-both": "named-wins",
 		// dmPeer only labels direct conversations; a group falls through.
@@ -874,6 +1061,82 @@ func TestRunConversationList_NameColumn(t *testing.T) {
 	assert.NotContains(t, got.Conversations[2], "dmPeer")
 }
 
+// TestRunConversationList_FullIDsRoundTrip covers ptone/scion#7131: the
+// list table prints the full conversation and default-agent UUIDs, so a
+// listed ID resolves unchanged when passed back as conv:<id>.
+func TestRunConversationList_FullIDsRoundTrip(t *testing.T) {
+	orig := saveConversationListTestState()
+	defer orig.restore()
+
+	const convID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+	const agentID = "5f6e7d8c-9b0a-4f1e-8d2c-3b4a5f6e7d8c"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/conversations" || r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"conversations":[{"id":"` + convID + `","kind":"group","surface":"native",
+			"driftState":"active","threadName":"design-chat","defaultAgentId":"` + agentID + `"}]}`))
+	}))
+	defer server.Close()
+
+	isolateHubEnvForTest(t, server.URL, "")
+	tmpHome := t.TempDir()
+	_ = os.Setenv("HOME", tmpHome)
+	projectPath = setupConversationCreateProject(t, tmpHome, server.URL, "")
+	convProject = ""
+	convJSON = false
+	outputFormat = ""
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	out := captureStdout(t, func() { require.NoError(t, runConversationList(cmd, nil)) })
+
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	require.Len(t, lines, 2, out)
+	fields := strings.Fields(lines[1])
+	require.Len(t, fields, 6, "row: %q", lines[1])
+	assert.Len(t, fields[0], 36)
+	assert.Equal(t, convID, fields[0])
+	assert.Equal(t, agentID, fields[4], "DEFAULT AGENT must not be truncated")
+
+	got, err := resolveConversationRef(context.Background(), nil, "conv:"+fields[0])
+	require.NoError(t, err)
+	assert.Equal(t, convID, got)
+
+	// JSON output carries the same full IDs.
+	convJSON = true
+	jsonOut := captureStdout(t, func() { require.NoError(t, runConversationList(cmd, nil)) })
+	var parsed struct {
+		Conversations []map[string]any `json:"conversations"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(jsonOut), &parsed))
+	require.Len(t, parsed.Conversations, 1)
+	assert.Equal(t, convID, parsed.Conversations[0]["id"])
+	assert.Equal(t, agentID, parsed.Conversations[0]["defaultAgentId"])
+}
+
+// TestConversationParticipantTables_FullIDs covers ptone/scion#7131 for
+// both participant tables: a UUID principal ID is printed in full.
+func TestConversationParticipantTables_FullIDs(t *testing.T) {
+	const id = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+	ps := []hubclient.ConversationParticipantDetail{{
+		ConversationParticipant: store.ConversationParticipant{
+			PrincipalKind: "agent", PrincipalID: id, Role: "member", JoinedAt: time.Now(),
+		},
+		MessageMode: "project",
+	}}
+
+	var get bytes.Buffer
+	writeConversationGetParticipants(&get, ps)
+	assert.Equal(t, map[string]string{id: "project"}, modeColumnByID(t, get.String(), 1))
+
+	var list bytes.Buffer
+	require.NoError(t, writeConversationParticipantsTable(&list, ps))
+	assert.Equal(t, map[string]string{id: "project"}, modeColumnByID(t, list.String(), 1))
+}
+
 // modeTestParticipants is a participant list with a restricted agent, an
 // open agent, an agent the hub reported no mode for, and a user.
 func modeTestParticipants() []hubclient.ConversationParticipantDetail {
@@ -886,7 +1149,7 @@ func modeTestParticipants() []hubclient.ConversationParticipantDetail {
 		}
 	}
 	return []hubclient.ConversationParticipantDetail{
-		mk("agent", "agent-branch", "branch"),
+		mk("agent", "agent-direct", "direct"),
 		mk("agent", "agent-project", "project"),
 		mk("agent", "agent-foreign", ""),
 		mk("user", "user-1", ""),
@@ -916,17 +1179,17 @@ func TestWriteConversationGetParticipants_MessageMode(t *testing.T) {
 	assert.Contains(t, out, "MSG MODE")
 	got := modeColumnByID(t, out, 1)
 	assert.Equal(t, map[string]string{
-		"agent-branch": "branch",
-		"agent-projec": "project", // IDs are truncated to 12 runes
-		"agent-foreig": "-",
-		"user-1":       "-",
+		"agent-direct":  "direct",
+		"agent-project": "project", // IDs are printed in full
+		"agent-foreign": "-",
+		"user-1":        "-",
 	}, got)
-	assert.Contains(t, out, conversationModeHint, "a branch agent should trigger the mode hint")
+	assert.Contains(t, out, conversationModeHint, "a direct agent should trigger the mode hint")
 }
 
 func TestWriteConversationGetParticipants_NoHintForOpenModes(t *testing.T) {
 	var buf bytes.Buffer
-	ps := modeTestParticipants()[1:] // drop the branch agent
+	ps := modeTestParticipants()[1:] // drop the direct agent
 	writeConversationGetParticipants(&buf, ps)
 	assert.NotContains(t, buf.String(), conversationModeHint)
 
@@ -944,7 +1207,7 @@ func TestWriteConversationParticipantsTable_MessageMode(t *testing.T) {
 	assert.Contains(t, strings.SplitN(out, "\n", 2)[0], "MSG MODE")
 	got := modeColumnByID(t, out, 1)
 	assert.Equal(t, map[string]string{
-		"agent-branch":  "branch",
+		"agent-direct":  "direct",
 		"agent-project": "project",
 		"agent-foreign": "-",
 		"user-1":        "-",
@@ -960,15 +1223,201 @@ func TestConversationParticipantDetail_JSON(t *testing.T) {
 	var raw []map[string]interface{}
 	require.NoError(t, json.Unmarshal(b, &raw))
 	require.Len(t, raw, 4)
-	assert.Equal(t, "branch", raw[0]["messageMode"])
-	assert.Equal(t, "agent-branch", raw[0]["principalId"], "embedded participant fields stay flat")
+	assert.Equal(t, "direct", raw[0]["messageMode"])
+	assert.Equal(t, "agent-direct", raw[0]["principalId"], "embedded participant fields stay flat")
 	assert.NotContains(t, raw[2], "messageMode")
 	assert.NotContains(t, raw[3], "messageMode")
 
 	// And the hub's wire shape decodes into it.
 	var back hubclient.ConversationDetail
-	require.NoError(t, json.Unmarshal([]byte(`{"id":"c1","participants":[{"principalKind":"agent","principalId":"a1","messageMode":"lineage"}]}`), &back))
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"c1","participants":[{"principalKind":"agent","principalId":"a1","messageMode":"owner"}]}`), &back))
 	require.Len(t, back.Participants, 1)
-	assert.Equal(t, "lineage", back.Participants[0].MessageMode)
+	assert.Equal(t, "owner", back.Participants[0].MessageMode)
 	assert.Equal(t, "a1", back.Participants[0].PrincipalID)
+}
+
+func TestRunConversationList_TruncationNotice_TableAndJSON(t *testing.T) {
+	orig := saveConversationListTestState()
+	defer orig.restore()
+
+	var respBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/conversations" || r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(respBody))
+	}))
+	defer server.Close()
+
+	isolateHubEnvForTest(t, server.URL, "")
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	projectPath = setupConversationCreateProject(t, tmpHome, server.URL, "")
+	convProject = ""
+	convLimit = 2
+	convAll = false
+
+	truncatedBody := `{"conversations":[
+		{"id":"11111111-1111-1111-1111-111111111111","kind":"group","surface":"native","displayName":"alpha","driftState":"active"},
+		{"id":"22222222-2222-2222-2222-222222222222","kind":"group","surface":"native","displayName":"beta","driftState":"active"}
+	],"total":5,"truncated":true}`
+	fullBody := `{"conversations":[
+		{"id":"11111111-1111-1111-1111-111111111111","kind":"group","surface":"native","displayName":"alpha","driftState":"active"},
+		{"id":"22222222-2222-2222-2222-222222222222","kind":"group","surface":"native","displayName":"beta","driftState":"active"}
+	],"total":2,"truncated":false}`
+
+	// Truncated table output: table on stdout, notice on stderr.
+	respBody = truncatedBody
+	convJSON = false
+	outputFormat = ""
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	stdout, stderr := captureStdoutStderr(t, func() {
+		require.NoError(t, runConversationList(cmd, nil))
+	})
+	assert.Contains(t, stdout, "11111111-1111-1111-1111-111111111111")
+	assert.Contains(t, stdout, "22222222-2222-2222-2222-222222222222")
+	assert.Equal(t, "Showing 2 of 5 conversations; use --limit or --all to see more.\n", stderr)
+
+	// Non-truncated table output: table on stdout, empty stderr.
+	respBody = fullBody
+	stdout, stderr = captureStdoutStderr(t, func() {
+		require.NoError(t, runConversationList(cmd, nil))
+	})
+	assert.Contains(t, stdout, "11111111-1111-1111-1111-111111111111")
+	assert.Empty(t, stderr)
+
+	// Truncated JSON output: pure valid JSON with total/truncated on stdout,
+	// and truncation notice on stderr.
+	respBody = truncatedBody
+	convJSON = true
+	outputFormat = ""
+	stdout, stderr = captureStdoutStderr(t, func() {
+		require.NoError(t, runConversationList(cmd, nil))
+	})
+	var parsed struct {
+		Conversations []map[string]any `json:"conversations"`
+		Total         int              `json:"total"`
+		Truncated     bool             `json:"truncated"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stdout), &parsed), "stdout must be valid JSON: %s", stdout)
+	assert.Len(t, parsed.Conversations, 2)
+	assert.Equal(t, 5, parsed.Total)
+	assert.True(t, parsed.Truncated)
+	assert.Equal(t, "Showing 2 of 5 conversations; use --limit or --all to see more.\n", stderr)
+
+	// Non-truncated JSON output: valid JSON with truncated=false, empty stderr.
+	respBody = fullBody
+	stdout, stderr = captureStdoutStderr(t, func() {
+		require.NoError(t, runConversationList(cmd, nil))
+	})
+	parsed = struct {
+		Conversations []map[string]any `json:"conversations"`
+		Total         int              `json:"total"`
+		Truncated     bool             `json:"truncated"`
+	}{}
+	require.NoError(t, json.Unmarshal([]byte(stdout), &parsed), "stdout must be valid JSON: %s", stdout)
+	assert.Len(t, parsed.Conversations, 2)
+	assert.Equal(t, 2, parsed.Total)
+	assert.False(t, parsed.Truncated)
+	assert.Empty(t, stderr)
+}
+
+func TestRunConversationList_AllFlag_OmitsLimit(t *testing.T) {
+	orig := saveConversationListTestState()
+	defer orig.restore()
+
+	var sawLimit bool
+	var gotLimit string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/conversations" || r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		sawLimit = r.URL.Query().Has("limit")
+		gotLimit = r.URL.Query().Get("limit")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"conversations":[
+			{"id":"11111111-1111-1111-1111-111111111111","kind":"group","surface":"native","displayName":"alpha","driftState":"active"}
+		],"total":1,"truncated":false}`))
+	}))
+	defer server.Close()
+
+	isolateHubEnvForTest(t, server.URL, "")
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	projectPath = setupConversationCreateProject(t, tmpHome, server.URL, "")
+	convProject = ""
+	convJSON = true
+	outputFormat = ""
+
+	// With --all set (and default --limit untouched), limit query param is omitted.
+	convLimit = 50
+	convAll = true
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	stdout, stderr := captureStdoutStderr(t, func() {
+		require.NoError(t, runConversationList(cmd, nil))
+	})
+	assert.False(t, sawLimit, "--all must omit the limit query parameter")
+	assert.Empty(t, gotLimit)
+	assert.Contains(t, stdout, `"truncated": false`)
+	assert.Empty(t, stderr)
+
+	// Without --all, --limit is sent.
+	convLimit = 25
+	convAll = false
+	_, _ = captureStdoutStderr(t, func() {
+		require.NoError(t, runConversationList(cmd, nil))
+	})
+	assert.True(t, sawLimit, "without --all, limit query parameter must be sent")
+	assert.Equal(t, "25", gotLimit)
+}
+
+func TestRunConversationList_AllFlagRegisteredOnBothCommands(t *testing.T) {
+	for _, c := range []*cobra.Command{conversationCmd, conversationListCmd} {
+		f := c.Flags().Lookup("all")
+		require.NotNil(t, f, "expected --all flag on %q", c.Name())
+		assert.Equal(t, "false", f.DefValue)
+	}
+}
+
+func TestRunConversationList_FlagValidation(t *testing.T) {
+	orig := saveConversationListTestState()
+	defer orig.restore()
+
+	t.Run("all with explicit limit", func(t *testing.T) {
+		convAll = true
+		convLimit = 10
+		cmd := &cobra.Command{}
+		cmd.Flags().IntVar(&convLimit, "limit", 50, "")
+		cmd.Flags().BoolVar(&convAll, "all", false, "")
+		require.NoError(t, cmd.Flags().Set("limit", "10"))
+		require.NoError(t, cmd.Flags().Set("all", "true"))
+
+		err := runConversationList(cmd, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--all")
+		assert.Contains(t, err.Error(), "--limit")
+	})
+
+	t.Run("limit zero", func(t *testing.T) {
+		convAll = false
+		convLimit = 0
+		cmd := &cobra.Command{}
+		err := runConversationList(cmd, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--limit")
+	})
+
+	t.Run("limit negative", func(t *testing.T) {
+		convAll = false
+		convLimit = -1
+		cmd := &cobra.Command{}
+		err := runConversationList(cmd, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--limit")
+	})
 }

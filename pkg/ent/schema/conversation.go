@@ -68,6 +68,12 @@ func (Conversation) Fields() []ent.Field {
 			Default("active"),
 		field.Time("last_activity_at").
 			Default(time.Now),
+		// last_message_seq is the highest conversation_seq allocated for
+		// messages in this conversation (ptone/scion#8136). Bumped under the
+		// conversation row lock inside CreateMessage so sequence order matches
+		// commit order.
+		field.Int64("last_message_seq").
+			Default(0),
 		field.Time("created_at").
 			Default(time.Now).
 			Immutable(),
@@ -93,6 +99,13 @@ func (Conversation) Indexes() []ent.Index {
 			),
 		index.Fields("project_id"),
 		index.Fields("kind"),
+		// Partial index of the soft-deleted conversations: chat retention
+		// lists the ones deleted before its grace cutoff without scanning
+		// the table.
+		index.Fields("deleted_at").
+			Annotations(
+				entsql.IndexWhere("deleted_at IS NOT NULL"),
+			),
 	}
 }
 

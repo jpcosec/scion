@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -92,6 +93,11 @@ type dispatchIdentityNotMapped struct {
 	Profile   string `json:"profile"`
 	Broker    string `json:"broker,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
+	// CloudRun, Agent and Mode carry a Cloud Run refusal
+	// (identityNotMappedPrecheck.CloudRun), which has no Account.
+	CloudRun string `json:"cloudRun,omitempty"`
+	Agent    string `json:"agent,omitempty"`
+	Mode     string `json:"mode,omitempty"`
 }
 
 // dispatchRuntimeTargetRefusal is the wire form of a *RuntimeTargetRefusal.
@@ -111,6 +117,13 @@ var dispatchHubSentinels = []struct {
 }{
 	{"delete_in_progress", store.ErrDeleteInProgress},
 	{"launch_invalid_phase", ErrLaunchInvalidPhase},
+	{"broker_lacks_home_files", ErrBrokerLacksHomeFiles},
+	{"broker_lacks_github_token_installation_only", ErrBrokerLacksGitHubTokenInstallationOnly},
+	{"home_files_env_gather_deferred", ErrHomeFilesEnvGatherDeferred},
+	{"home_files_create_not_deferrable", ErrHomeFilesCreateNotDeferrable},
+	{"start_broker_not_connected", errStartBrokerNotConnected},
+	{"start_request_not_sent", errStartRequestNotSent},
+	{"start_run_not_begun", errStartRunNotBegun},
 }
 
 // dispatchHubError is a failure the executing node returned with hub
@@ -150,6 +163,12 @@ func dispatchFailureResult(execErr error) string {
 			env.HubErrors = append(env.HubErrors, hs.name)
 		}
 	}
+	if !errors.Is(execErr, errStartRequestNotSent) {
+		var opErr *net.OpError
+		if errors.As(execErr, &opErr) && opErr.Op == "dial" {
+			env.HubErrors = append(env.HubErrors, "start_request_not_sent")
+		}
+	}
 	var refusal *RuntimeTargetRefusal
 	if errors.As(execErr, &refusal) {
 		env.RuntimeTargetRefusal = &dispatchRuntimeTargetRefusal{
@@ -163,6 +182,7 @@ func dispatchFailureResult(execErr error) string {
 	if errors.As(execErr, &precheck) && precheck != nil {
 		env.IdentityNotMapped = &dispatchIdentityNotMapped{
 			Account: precheck.Account, Profile: precheck.Profile, Broker: precheck.Broker, Namespace: precheck.Namespace,
+			CloudRun: precheck.CloudRun, Agent: precheck.Agent, Mode: precheck.Mode,
 		}
 	}
 	if isSecretResolutionError(execErr) {
@@ -199,10 +219,11 @@ func dispatchFailureError(d *store.BrokerDispatch) error {
 			Code: r.Code, Status: r.Status, Message: r.Message, Details: r.Details,
 		})
 	}
-	if env != nil && env.IdentityNotMapped != nil && env.IdentityNotMapped.Account != "" {
+	if env != nil && env.IdentityNotMapped != nil && (env.IdentityNotMapped.Account != "" || env.IdentityNotMapped.CloudRun != "") {
 		r := env.IdentityNotMapped
 		return fmt.Errorf("dispatch %s failed: %w", d.Op, &identityNotMappedPrecheck{
 			Account: r.Account, Profile: r.Profile, Broker: r.Broker, Namespace: r.Namespace,
+			CloudRun: r.CloudRun, Agent: r.Agent, Mode: r.Mode,
 		})
 	}
 	if se := brokerErrorFromEnvelope(env); se != nil {

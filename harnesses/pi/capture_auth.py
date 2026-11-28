@@ -12,7 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Capture-auth shim — delegates to scion_harness.capture_auth_main()."""
+"""Capture-auth shim — delegates to scion_harness.capture_auth_main().
+
+The PI_AUTH mapping (~/.pi/agent/auth.json) comes from config.yaml's
+auth-file required_files, so the shared flow does the single write, at the
+requested --scope (default: user), and reports a conflict with a non-zero
+exit instead of overwriting."""
 
 import os
 import sys

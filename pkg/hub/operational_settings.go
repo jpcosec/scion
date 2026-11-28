@@ -23,6 +23,8 @@ import (
 	"maps"
 	"math/rand"
 	"reflect"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +32,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -105,6 +108,8 @@ type Layer1Snapshot struct {
 	// Lifecycle
 	AutoSuspendStalled  bool
 	StalledThreshold    string // DB-backed snapshots only (see type comment)
+	AutoSuspendIdle     bool
+	IdleSuspendAfter    string // DB-backed snapshots only (see type comment)
 	SoftDeleteRetention string // DB-backed snapshots only (see type comment); "" = startup value
 	// SoftDeleteRetainFiles is nil when unset; ApplySnapshot then uses the
 	// startup value. DB-backed snapshots only (see type comment).
@@ -134,8 +139,9 @@ type Layer1Snapshot struct {
 	HasMaintenanceRow bool
 
 	// Telemetry
-	TelemetryEnabled *bool
-	TelemetryConfig  *config.V1TelemetryConfig
+	TelemetryEnabled  *bool
+	TelemetryEnforced bool
+	TelemetryConfig   *config.V1TelemetryConfig
 
 	// Auto-expose ports
 	AutoExposePortsEnabled *bool
@@ -149,8 +155,16 @@ type Layer1Snapshot struct {
 	HubMetricsEnabled *bool
 	HubTracingEnabled *bool
 
+	// Branding (branding section: server.hub.branding); nil when unset.
+	Branding         *config.BrandingConfig
+	BrandingInDB     bool
+	BrandingFromFile bool
+
 	// Agent secrets
 	AgentSecretsUserScopeOnly *bool
+
+	// Broker policy (ptone/scion#7829)
+	BrokerPolicyAdminManagedOnly *bool
 
 	// Project defaults
 	DefaultScratchpad *bool
@@ -191,13 +205,23 @@ type Layer1Snapshot struct {
 	// MonitoringDashboardURL is server.hub.monitoring_dashboard_url; ""
 	// means unset (no Health page link). Every snapshot constructor sets it.
 	MonitoringDashboardURL string
+	// ContentURL is server.hub.content_url, the hub's content host; ""
+	// means unset (shared artifacts stay on the hub origin). Every snapshot
+	// constructor sets it.
+	ContentURL string
+	// ContentURLAllowSameSite is server.hub.content_url_allow_same_site, the
+	// override that lets ContentURL be on the hub's registrable domain;
+	// false means such a value is refused. Every snapshot constructor sets it.
+	ContentURLAllowSameSite bool
 
 	// GitHub App (non-secret fields only)
-	GitHubAppID           int64
-	GitHubAPIBaseURL      string
-	GitHubWebhooksEnabled bool
-	GitHubInstallationURL string
-	GitHubPrivateKeyPath  string
+	GitHubAppID                 int64
+	GitHubAPIBaseURL            string
+	GitHubWebhooksEnabled       bool
+	GitHubInstallationURL       string
+	GitHubPrivateKeyPath        string
+	GitHubAppSlug               string
+	GitHubCommandMentionAliases []string
 
 	// Notifications
 	NotificationChannels []config.V1NotificationChannelConfig
@@ -223,6 +247,13 @@ type Layer1Snapshot struct {
 
 	// HarnessConfigs — map of named harness configurations (DB > bootstrap fallback)
 	HarnessConfigs map[string]config.HarnessConfigEntry
+
+	// PlacementErrors and PlacementWarnings are the Kubernetes placement
+	// findings of Runtimes and Profiles (config.OverlaySections): paths
+	// whose placement is malformed or invalid, which make the co-located
+	// Runtime Broker refuse Kubernetes starts, and ignored unknown keys.
+	PlacementErrors   []string
+	PlacementWarnings []string
 
 	// EnvOverrides lists Layer-1 koanf keys that are overridden by env vars
 	// on this node — used for drift warnings.
@@ -566,7 +597,7 @@ func (o *OperationalSettings) refresh(ctx context.Context) (changed []string, re
 			)
 		} else if sec := opsettings.SectionByName(row.Section); sec != nil && sec.New != nil {
 			// Syntactically valid JSON can still be semantically wrong (e.g.
-			// {"conversation_envelope_switch":"yes"} — valid JSON, but "yes"
+			// {"cross_project_messaging_enabled":"yes"} — valid JSON, but "yes"
 			// does not unmarshal into *bool). Detect at ingest so the failure
 			// is logged once per refresh, not silently swallowed per getter.
 			target := sec.New()
@@ -712,6 +743,20 @@ func (o *OperationalSettings) Snapshot() Layer1Snapshot {
 	}
 
 	snap := buildSnapshotFromKoanf(merged)
+	// telemetry.enforced is DB-only: read exclusively from the stored DB
+	// telemetry row (never from bootstrap settings.yaml or env) and only when
+	// the decoded row passes Resolve() (fail closed).
+	if rawTel, inDB := dbSections["telemetry"]; inDB && len(rawTel) > 0 {
+		var ts opsettings.TelemetrySettings
+		if err := json.Unmarshal(rawTel, &ts); err != nil {
+			slog.Error("operational settings: cannot decode telemetry DB row for enforced flag", "error", err)
+		} else if resolved, err := ts.Resolve(); err != nil {
+			slog.Error("operational settings: ignoring invalid telemetry.enforced in DB row", "error", err)
+		} else {
+			snap.TelemetryEnforced = resolved.Enforced
+		}
+	}
+	_, snap.BrandingInDB = dbSections[opsettings.BrandingSectionName]
 	snap.FromOperationalSettings = true
 	snap.Revision = revision
 	snap.Seq = seq
@@ -786,6 +831,16 @@ func (o *OperationalSettings) populateMapSections(snap *Layer1Snapshot, dbSectio
 	if !failed["harness_configs"] {
 		snap.HarnessConfigs = sections.HarnessConfigs
 	}
+	snap.PlacementErrors, snap.PlacementWarnings = sections.PlacementErrors, sections.Warnings
+	if failed["runtimes"] || failed["profiles"] {
+		// A section that does not decode cannot be checked: fail closed.
+		for _, sec := range []string{"profiles", "runtimes"} {
+			if failed[sec] && !slices.Contains(snap.PlacementErrors, sec) {
+				snap.PlacementErrors = append(slices.Clone(snap.PlacementErrors), sec)
+			}
+		}
+		sort.Strings(snap.PlacementErrors)
+	}
 }
 
 // maintenanceFromCache extracts maintenance settings from the DB section
@@ -834,6 +889,18 @@ func (o *OperationalSettings) update(
 	expectedRevision int64,
 	origin string,
 ) (int64, bool, error) {
+	return o.updateInternal(ctx, section, doc, updatedBy, expectedRevision, origin, false)
+}
+
+func (o *OperationalSettings) updateInternal(
+	ctx context.Context,
+	section string,
+	doc json.RawMessage,
+	updatedBy string,
+	expectedRevision int64,
+	origin string,
+	skipAgentLimitsCrossSection bool,
+) (int64, bool, error) {
 	if err := o.checkWriteGuard(ctx, section); err != nil {
 		return 0, false, err
 	}
@@ -841,13 +908,38 @@ func (o *OperationalSettings) update(
 	if errs := opsettings.Validate(section, doc); len(errs) > 0 {
 		return 0, false, fmt.Errorf("%w for section %q: %v", ErrSectionValidation, section, errs)
 	}
+	// Cross-section validation between agent_limits ceilings and agent_defaults.
+	// Skipped only for the first section of a multi-section PUT carrying both
+	// agent_defaults and agent_limits, which was already validated as a pair
+	// upfront by validateAgentLimitsSectionDocs; the second section still runs
+	// this check against the updated cache.
+	if !skipAgentLimitsCrossSection {
+		if errs := o.validateAgentLimitsCrossSection(section, doc); len(errs) > 0 {
+			return 0, false, fmt.Errorf("%w for section %q: %v", ErrSectionValidation, section, errs)
+		}
+	}
 
 	result, err := o.store.UpsertHubSetting(ctx, section, doc, updatedBy, expectedRevision, origin)
 	if err != nil {
 		return 0, false, err
 	}
 
-	// Update local cache.
+	reread := o.cacheWrite(section, result)
+	inEffect := true
+	if reread {
+		inEffect = o.refreshThrough(ctx, result.SettingsRevision, section)
+	}
+	o.publishAndSelfApply(section, result.Revision)
+
+	return result.Revision, inEffect, nil
+}
+
+// cacheWrite caches one written row, as every write path does: the write
+// is cached directly when its revision is at or above the revision the
+// cache knows this section at (knownAtLocked). It reports whether the
+// cache already held newer state of the section, so the store must be
+// read again (refreshThrough) before the self-apply.
+func (o *OperationalSettings) cacheWrite(section string, result *store.HubSetting) (reread bool) {
 	malformed := !json.Valid(result.Value)
 	if malformed {
 		slog.Error("operational settings: malformed JSON after write (should not happen)",
@@ -876,7 +968,7 @@ func (o *OperationalSettings) update(
 	// not written, and the store is read again below, before the
 	// self-apply (ptone/scion#4457, ptone/scion#5762). A store without
 	// revisions (0) is cached directly, as before.
-	reread := result.SettingsRevision > 0 && result.SettingsRevision < o.knownAtLocked(section)
+	reread = result.SettingsRevision > 0 && result.SettingsRevision < o.knownAtLocked(section)
 	if !reread {
 		o.cache[section] = sectionState{
 			Value:                result.Value,
@@ -895,33 +987,39 @@ func (o *OperationalSettings) update(
 		o.cacheSeq++
 	}
 	o.mu.Unlock()
-	inEffect := true
-	if reread {
-		inEffect = o.refreshThrough(ctx, result.SettingsRevision, section)
-	}
+	return reread
+}
 
-	// Publish admin.settings.updated event to propagate the change to other
-	// replicas via PostgresEventPublisher (design §3.6). On SQLite the
-	// publisher is an in-process ChannelEventPublisher (single replica); it
-	// is nil only before StartPropagation is wired, e.g. in tests.
+// publishAndSelfApply publishes the settings event of a written section and
+// self-applies the current snapshot.
+func (o *OperationalSettings) publishAndSelfApply(section string, revision int64) {
+	o.publish(section, revision)
+	o.selfApply()
+}
+
+// publish sends the admin.settings.updated event for a written section, so
+// other replicas refresh (design §3.6). On SQLite the publisher is an
+// in-process ChannelEventPublisher (single replica); it is nil only before
+// StartPropagation is wired, e.g. in tests.
+func (o *OperationalSettings) publish(section string, revision int64) {
 	if o.events != nil {
 		o.events.PublishRaw(settingsUpdatedSubject, SettingsUpdatedEvent{
 			Section:  section,
-			Revision: result.Revision,
+			Revision: revision,
 		})
 	}
+}
 
-	// Self-apply: the writing node applies its own change synchronously
-	// rather than waiting for its own event (design §3.6). Double-apply
-	// (sync here + own event received via subscription) is harmless because
-	// ApplySnapshot and ApplyMaintenanceFromSnapshot are idempotent.
+// selfApply applies the current snapshot on the writing node synchronously
+// rather than waiting for its own event (design §3.6). Double-apply (sync
+// here + own event received via subscription) is harmless because
+// ApplySnapshot and ApplyMaintenanceFromSnapshot are idempotent.
+func (o *OperationalSettings) selfApply() {
 	if o.server != nil {
 		snap := o.Snapshot()
 		ApplySnapshot(o.server, snap)
 		ApplyMaintenanceFromSnapshot(o.server, snap)
 	}
-
-	return result.Revision, inEffect, nil
 }
 
 // DeleteSection removes a section row from the store, evicts it from the local
@@ -944,7 +1042,35 @@ func (o *OperationalSettings) DeleteSection(ctx context.Context, section string)
 	} else if err := o.store.DeleteHubSetting(ctx, section); err != nil {
 		return err
 	}
+	o.applyDelete(ctx, section, deleteRevision)
+	return nil
+}
 
+// deleteGuarded is DeleteSection in a guarded store transaction
+// (store.HubSettingGuardedBatchWriter): the row must still be at
+// expectedRevision and each section in reads at its revision, or
+// store.ErrRevisionConflict is returned and nothing is deleted.
+func (o *OperationalSettings) deleteGuarded(ctx context.Context, section string, expectedRevision int64, reads map[string]int64) error {
+	bw, ok := o.store.(store.HubSettingGuardedBatchWriter)
+	if !ok {
+		return errGuardedBatchUnsupported
+	}
+	if err := o.checkWriteGuard(ctx, section); err != nil {
+		return err
+	}
+	rows, err := bw.UpsertHubSettingsGuarded(ctx,
+		[]store.HubSettingWrite{{Section: section, ExpectedRevision: expectedRevision, Delete: true}}, reads, "", "")
+	if err != nil {
+		return err
+	}
+	o.applyDelete(ctx, section, rows[0].SettingsRevision)
+	return nil
+}
+
+// applyDelete evicts a deleted section from the cache, publishes the event
+// so peers refresh and self-applies. deleteRevision is the
+// operational-settings revision of the delete (0 when unknown).
+func (o *OperationalSettings) applyDelete(ctx context.Context, section string, deleteRevision int64) {
 	o.mu.Lock()
 	// As in Update: a delete at or above the revision the cache knows the
 	// section at is applied to the cache directly, with a tombstone so a
@@ -983,8 +1109,6 @@ func (o *OperationalSettings) DeleteSection(ctx context.Context, section string)
 		ApplySnapshot(o.server, snap)
 		ApplyMaintenanceFromSnapshot(o.server, snap)
 	}
-
-	return nil
 }
 
 // refreshThroughAttempts bounds refreshThrough's reads.
@@ -1220,6 +1344,8 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 	// Lifecycle
 	snap.AutoSuspendStalled = k.Bool("server.hub.auto_suspend_stalled")
 	snap.StalledThreshold = k.String("server.hub.stalled_threshold")
+	snap.AutoSuspendIdle = k.Bool("server.hub.auto_suspend_idle")
+	snap.IdleSuspendAfter = k.String("server.hub.idle_suspend_after")
 	snap.SoftDeleteRetention = k.String("server.hub.soft_delete_retention")
 	if k.Exists("server.hub.soft_delete_retain_files") {
 		v := k.Bool("server.hub.soft_delete_retain_files")
@@ -1262,10 +1388,32 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 		snap.HubTracingEnabled = &v
 	}
 
+	// Branding
+	brandSub := k.Cut(config.BrandingSectionKey)
+	if brandSub != nil && len(brandSub.Keys()) > 0 {
+		data, err := json.Marshal(brandSub.Raw())
+		if err != nil {
+			slog.Error("operational settings: cannot encode branding settings", "error", err)
+		} else {
+			var bc config.BrandingConfig
+			if err := json.Unmarshal(data, &bc); err != nil {
+				slog.Error("operational settings: cannot decode branding settings; branding left unset", "error", err)
+			} else if !bc.IsZero() {
+				snap.Branding = &bc
+			}
+		}
+	}
+
 	// Agent secrets
 	if k.Exists("agent_secrets.user_scope_only") {
 		v := k.Bool("agent_secrets.user_scope_only")
 		snap.AgentSecretsUserScopeOnly = &v
+	}
+
+	// Broker policy
+	if k.Exists("broker_policy.admin_managed_only") {
+		v := k.Bool("broker_policy.admin_managed_only")
+		snap.BrokerPolicyAdminManagedOnly = &v
 	}
 
 	// Project defaults
@@ -1321,6 +1469,8 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 	snap.HubName = k.String("server.hub.hub_name")
 	snap.ImageRegistry = k.String("image_registry")
 	snap.MonitoringDashboardURL = k.String(config.MonitoringDashboardURLKey)
+	snap.ContentURL = k.String(config.ContentURLKey)
+	snap.ContentURLAllowSameSite = k.Bool(config.ContentURLAllowSameSiteKey)
 
 	// GitHub App
 	snap.GitHubAppID = k.Int64("server.github_app.app_id")
@@ -1328,6 +1478,8 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 	snap.GitHubWebhooksEnabled = k.Bool("server.github_app.webhooks_enabled")
 	snap.GitHubInstallationURL = k.String("server.github_app.installation_url")
 	snap.GitHubPrivateKeyPath = k.String("server.github_app.private_key_path")
+	snap.GitHubAppSlug = k.String("server.github_app.app_slug")
+	snap.GitHubCommandMentionAliases = k.Strings("server.github_app.command_mention_aliases")
 
 	// Notifications
 	if k.Exists("server.notification_channels") {
@@ -1410,6 +1562,7 @@ func BuildLayer1SnapshotFromFile(gc *config.GlobalConfig) Layer1Snapshot {
 		DefaultUserRole:    gc.Auth.DefaultUserRole,
 		AuthorizedDomains:  gc.Auth.AuthorizedDomains,
 		AutoSuspendStalled: gc.Hub.AutoSuspendStalled,
+		AutoSuspendIdle:    gc.Hub.AutoSuspendIdle,
 		TelemetryEnabled:   gc.TelemetryEnabled,
 		AdminMode:          gc.AdminMode,
 		MaintenanceMessage: gc.MaintenanceMessage,
@@ -1419,6 +1572,10 @@ func BuildLayer1SnapshotFromFile(gc *config.GlobalConfig) Layer1Snapshot {
 		// Applied live in file mode too, so a settings.yaml edit followed
 		// by a reload changes the Health page link without a restart.
 		MonitoringDashboardURL: gc.Hub.MonitoringDashboardURL,
+		// Applied live in file mode too, like the monitoring link.
+		ContentURL: gc.Hub.ContentURL,
+		// Applied live with the content host it governs.
+		ContentURLAllowSameSite: gc.Hub.ContentURLAllowSameSite,
 	}
 
 	if gc.TelemetryConfig != nil {
@@ -1443,6 +1600,8 @@ func BuildLayer1SnapshotFromFile(gc *config.GlobalConfig) Layer1Snapshot {
 	snap.GitHubWebhooksEnabled = gc.GitHubApp.WebhooksEnabled
 	snap.GitHubInstallationURL = gc.GitHubApp.InstallationURL
 	snap.GitHubPrivateKeyPath = gc.GitHubApp.PrivateKeyPath
+	snap.GitHubAppSlug = gc.GitHubApp.AppSlug
+	snap.GitHubCommandMentionAliases = slices.Clone(gc.GitHubApp.CommandMentionAliases)
 
 	// Project defaults — read from settings.yaml project_defaults section
 	snap.DefaultScratchpad = gc.DefaultScratchpad
@@ -1456,9 +1615,17 @@ func BuildLayer1SnapshotFromFile(gc *config.GlobalConfig) Layer1Snapshot {
 	// section, so a file-mode admin save takes effect without a restart.
 	snap.AgentSecretsUserScopeOnly = gc.AgentSecretsUserScopeOnly
 
+	// Broker policy — read from settings.yaml top-level broker_policy
+	// section, so a file-mode admin save takes effect without a restart.
+	snap.BrokerPolicyAdminManagedOnly = gc.BrokerPolicyAdminManagedOnly
+
 	// Hub observability export switches — read at startup only.
 	snap.HubMetricsEnabled = gc.Hub.Observability.MetricsEnabled
 	snap.HubTracingEnabled = gc.Hub.Observability.TracingEnabled
+
+	// Branding — applied live in file mode too.
+	snap.Branding = gc.Hub.Branding.Clone()
+	snap.BrandingFromFile = true
 
 	// Agent defaults — read from settings.yaml top-level keys
 	snap.DefaultHarnessConfig = gc.DefaultHarnessConfig
@@ -1565,6 +1732,25 @@ func (a *settingsApplyState) recordLocked(snap Layer1Snapshot) {
 	}
 }
 
+// UpdateSettingsOverlay applies snap's runtimes, profiles and harness
+// configs (nil: no change) and their Kubernetes placement findings to
+// overlay under one lock (config.SettingsOverlay.UpdateWithPlacementFindings),
+// and logs the findings when they change. ApplySnapshot and the co-located
+// Runtime Broker's overlay install both use it, so a snapshot's findings are
+// recorded the same way from the first dispatch on.
+func UpdateSettingsOverlay(overlay *config.SettingsOverlay, snap Layer1Snapshot) {
+	if !overlay.UpdateWithPlacementFindings(snap.Runtimes, snap.Profiles, snap.HarnessConfigs, snap.PlacementErrors, snap.PlacementWarnings) {
+		return
+	}
+	for _, w := range snap.PlacementWarnings {
+		slog.Warn("Stored runtimes and profiles: " + w)
+	}
+	if len(snap.PlacementErrors) > 0 {
+		slog.Error("Stored runtimes and profiles have invalid Kubernetes placement; the co-located Runtime Broker refuses Kubernetes starts until they are fixed",
+			"paths", snap.PlacementErrors)
+	}
+}
+
 // ApplySnapshot writes the Layer1Snapshot values into the Server's config
 // and MaintenanceState. This is the refactored body of the old reloadSettings()
 // logic — no consumer sites change; request-path code keeps reading s.config.*
@@ -1616,6 +1802,14 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		applied = append(applied, "telemetry_default")
 	}
 	s.config.TelemetryDefault = telemetryDefault
+	telemetryEnforced := s.config.TelemetryEnforced
+	if snap.FromOperationalSettings {
+		telemetryEnforced = snap.TelemetryEnforced
+	}
+	if s.config.TelemetryEnforced != telemetryEnforced {
+		applied = append(applied, "telemetry_enforced")
+	}
+	s.config.TelemetryEnforced = telemetryEnforced
 	telemetryConfig := s.config.TelemetryConfig
 	if snap.TelemetryConfig != nil {
 		telemetryConfig = config.ConvertV1TelemetryToAPI(snap.TelemetryConfig)
@@ -1626,6 +1820,8 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		applied = append(applied, "telemetry_config")
 	}
 	s.config.TelemetryConfig = telemetryConfig
+	nextMetricsProject := s.effectiveMetricsProjectLocked(telemetryConfig)
+	s.config.TelemetryProjectID = nextMetricsProject
 
 	// Auto-expose ports. In a DB-backed snapshot an unset value (cleared,
 	// or the section removed) returns to the startup value
@@ -1676,6 +1872,14 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		applied = append(applied, "agent_secrets_user_scope_only")
 	}
 
+	// Broker policy. Like agent_secrets above, nil is a meaningful value
+	// (default false/permissive), so assign unconditionally.
+	oldBrokerPolicyAdminManagedOnly := s.config.BrokerPolicyAdminManagedOnly
+	s.config.BrokerPolicyAdminManagedOnly = snap.BrokerPolicyAdminManagedOnly
+	if !boolPtrEqual(oldBrokerPolicyAdminManagedOnly, snap.BrokerPolicyAdminManagedOnly) {
+		applied = append(applied, "broker_policy_admin_managed_only")
+	}
+
 	// Admin emails — sanitize (TrimSpace + ToLower, drop empties) to match
 	// the normalization the user store applies (D11-fix).
 	if len(snap.AdminEmails) > 0 {
@@ -1708,6 +1912,31 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		}
 	}
 
+	// Auto-suspend idle
+	oldAutoSuspendIdle := s.config.AutoSuspendIdle
+	s.config.AutoSuspendIdle = snap.AutoSuspendIdle
+	if oldAutoSuspendIdle != snap.AutoSuspendIdle {
+		applied = append(applied, "auto_suspend_idle")
+	}
+
+	// Idle suspend after
+	if snap.IdleSuspendAfter != "" {
+		if d, err := time.ParseDuration(snap.IdleSuspendAfter); err == nil {
+			if d < MinIdleSuspendAfter {
+				defaultAfter := DefaultServerConfig().IdleSuspendAfter
+				slog.Warn("idle_suspend_after below minimum 5m, using default",
+					"configured", snap.IdleSuspendAfter, "default", defaultAfter)
+				d = defaultAfter
+			}
+			if s.config.IdleSuspendAfter != d {
+				applied = append(applied, "idle_suspend_after")
+			}
+			s.config.IdleSuspendAfter = d
+		} else {
+			slog.Warn("invalid idle_suspend_after duration, keeping current value", "value", snap.IdleSuspendAfter, "error", err)
+		}
+	}
+
 	// Start claim timing. The base is the startup value, so removing a
 	// setting reverts to it.
 	sc, scWarns := parseStartClaimSettings(s.config.StartClaim, snap.StartClaimLeaseTTL, snap.StartMaxDuration, snap.StartUnconfirmedHold, snap.StartCreateUnconfirmedHold)
@@ -1732,6 +1961,15 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		applied = append(applied, gcpIAMSection)
 	}
 
+	// Authorized domains (ptone/scion#6000): a SCION_SERVER_* pin on this
+	// node, then the saved list, then the startup value
+	// (authorizedDomainsForSnapshot).
+	domains := authorizedDomainsForSnapshot(snap, s.startupLayer1.AuthorizedDomains)
+	if !slices.Equal(s.config.AuthorizedDomains, domains) {
+		applied = append(applied, "authorized_domains")
+	}
+	s.config.AuthorizedDomains = domains
+
 	// User access mode
 	if snap.UserAccessMode != "" {
 		s.config.UserAccessMode = snap.UserAccessMode
@@ -1741,14 +1979,13 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		applied = append(applied, "user_access_mode")
 	}
 
-	// Default user role. Writes are validated (schema enum in DB mode,
-	// explicit check in the file-mode PUT), but a hand-edited settings.yaml
-	// or DB row can still hold garbage. Normalize anything other than
-	// member/viewer to member so the live config never grants an
-	// unexpected role at user creation (design D6). The rule itself lives in
-	// normalizedDefaultRole; "" stays unset here (clear semantics).
+	// Default user role. When hub.custom_default_user_role is enabled,
+	// preserve custom role names verbatim so runtime resolution can look up
+	// the role definition (and fall back with a warning if missing/ineligible).
+	// When the experiment is off, normalize anything other than member/viewer
+	// to member (design D6). "" stays unset here (clear semantics).
 	defaultRole := snap.DefaultUserRole
-	if defaultRole != "" {
+	if defaultRole != "" && !s.experimentEnabled(experiments.CustomDefaultUserRole) {
 		if n := normalizedDefaultRole(defaultRole); n != defaultRole {
 			slog.Warn("invalid default_user_role, using member",
 				"configured", defaultRole, "allowed", []string{store.UserRoleMember, store.UserRoleViewer})
@@ -1782,8 +2019,18 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		if snap.GitHubPrivateKeyPath != "" {
 			gh.PrivateKeyPath = snap.GitHubPrivateKeyPath
 		}
+		gh.AppSlug = snap.GitHubAppSlug
+		gh.CommandMentionAliases = slices.Clone(snap.GitHubCommandMentionAliases)
+	} else {
+		if snap.GitHubAppSlug != "" {
+			gh.AppSlug = snap.GitHubAppSlug
+		}
+		if len(snap.GitHubCommandMentionAliases) > 0 {
+			gh.CommandMentionAliases = slices.Clone(snap.GitHubCommandMentionAliases)
+		}
 	}
-	if s.setGitHubAppPublicLocked(gh) {
+	githubAppChanged := s.setGitHubAppPublicLocked(gh)
+	if githubAppChanged {
 		applied = append(applied, "github_app")
 	}
 
@@ -1813,6 +2060,25 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		s.config.MonitoringDashboardURL = monitoringURL
 		applied = append(applied, "monitoring_dashboard_url")
 	}
+
+	// Content host: written unconditionally so that clearing the key ends
+	// the confinement and shareUrl. The guard, the view CSP and shareUrl
+	// read it on every request through HubEndpoints().Content, which
+	// ignores (and logs once) a value that is invalid or on the hub's own
+	// host name (contentURLInEffect).
+	// The same-site override is stored with it in one pointer, so a change
+	// of either takes effect together (contentURLInEffect).
+	// The parsed content host and the classification are derived here, once
+	// per apply (newContentURLLiveState), so no request parses either URL.
+	prevContent := s.contentURLLiveState()
+	nextContent := newContentURLLiveState(snap.ContentURL, snap.ContentURLAllowSameSite, hubEndpointsFromConfig(s.config).Public, s.config.AgentEndpoint)
+	if prevContent.URL != nextContent.URL {
+		applied = append(applied, "content_url")
+	}
+	if prevContent.AllowSameSite != nextContent.AllowSameSite {
+		applied = append(applied, "content_url_allow_same_site")
+	}
+	s.contentURLLive.Store(nextContent)
 
 	// image_registry is not applied here: every hub read resolves it from
 	// the operational settings when it needs it (hubScopeImageRegistry,
@@ -1892,7 +2158,29 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 	}
 	s.config.AgentDefaults = newDefaults
 
+	// Branding (server.hub.branding)
+	brandingCfg := s.config.Branding.Clone()
+	switch {
+	case snap.Branding != nil:
+		brandingCfg = snap.Branding.Clone()
+	case snap.FromOperationalSettings:
+		if snap.BrandingInDB {
+			brandingCfg = nil
+		} else {
+			brandingCfg = s.startupLayer1.Branding.Clone()
+		}
+	case snap.BrandingFromFile:
+		brandingCfg = nil
+	}
+	if s.applyBrandingLocked(brandingCfg) {
+		applied = append(applied, opsettings.BrandingSectionName)
+	}
+
 	s.mu.Unlock()
+
+	if githubAppChanged {
+		s.syncGitHubAppHealthCheckSchedule()
+	}
 
 	if iamChanged {
 		s.invalidateCallerPermissionCaches()
@@ -1904,6 +2192,13 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 	// (ptone/scion#3904).
 	if snap.FromOperationalSettings && s.applyNotificationChannels(snap.NotificationChannels) {
 		applied = append(applied, "notification_channels")
+	}
+
+	// Metrics dashboard: retarget or rebuild outside s.mu (creating a
+	// Cloud Monitoring client may perform credential discovery / I/O).
+	// Serialized by s.settingsApply.mu.
+	if s.applyMetricsDashboardProject(nextMetricsProject) {
+		applied = append(applied, "metrics_dashboard")
 	}
 
 	// Propagate hub_name to the GCP secret backend so new secrets get the
@@ -1931,9 +2226,21 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 	if snap.FromOperationalSettings {
 		feedImageRegistryOverlay(s.GetOperationalSettings())
 	}
-	if snap.Runtimes != nil || snap.Profiles != nil || snap.HarnessConfigs != nil {
+	// image_tag (ptone/scion#6625): log the hub-scope value and every
+	// profile value, with their sources, when a save, an experiment toggle
+	// or another replica's change moved any of them. Nothing is logged
+	// before the startup line (LogImageTag).
+	s.logImageTagIfChanged()
+	// The placement findings are recorded with the maps under one lock,
+	// and for every DB-backed snapshot even when no map changed: a stored
+	// runtimes document that does not decode leaves the runtimes map nil
+	// but is still a finding.
+	mapsChanged := snap.Runtimes != nil || snap.Profiles != nil || snap.HarnessConfigs != nil
+	if overlay := config.GetGlobalSettingsOverlay(); overlay != nil && (mapsChanged || snap.FromOperationalSettings) {
+		UpdateSettingsOverlay(overlay, snap)
+	}
+	if mapsChanged {
 		if overlay := config.GetGlobalSettingsOverlay(); overlay != nil {
-			overlay.Update(snap.Runtimes, snap.Profiles, snap.HarnessConfigs)
 			// Recount the built-in profile references the overlay retains
 			// (ptone/scion#5113); never blocks.
 			s.triggerProfileReferences()
@@ -2032,6 +2339,11 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		"secrets.backend",
 	}
 
+	// hub.lifecycle_events, hub.triggers, and tokenomics.usage_ledger are read on every apply.
+	s.reconcileLifecycleEvents(context.Background())
+	s.reconcileTriggerDrainer(context.Background())
+	s.reconcileUsageLedgerAsync(context.Background())
+
 	return map[string]interface{}{
 		"applied":          applied,
 		"requires_restart": needsRestart,
@@ -2110,39 +2422,6 @@ func (o *OperationalSettings) ProjectDefaultScratchpad() bool {
 		return *pd.DefaultScratchpad
 	}
 	return true // field omitted in doc → compiled default
-}
-
-// ConversationEnvelopeSwitch returns whether the consolidated conversation
-// envelope switch is enabled. This replaces ConversationReadSwitch and
-// ConversationWriteDenySwitch with a single switch that:
-//   - defaults ON when the section is absent from the DB (compiled default)
-//   - defaults ON when the section is present but the key is omitted
-//   - returns OFF when the document is malformed (fail-closed, DEF-92)
-//   - returns the explicit value when the key is present
-//
-// Hot-reloadable: reads from the DB-backed cache.
-func (o *OperationalSettings) ConversationEnvelopeSwitch() bool {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-
-	state, ok := o.cache["messaging"]
-	if !ok {
-		return true // section absent → compiled default → ON
-	}
-
-	if state.Malformed {
-		return false // unreadable → pre-refactor behaviour → OFF
-	}
-
-	var ms opsettings.MessagingSettings
-	if err := json.Unmarshal(state.Value, &ms); err != nil {
-		return false // parse error → fail closed → OFF
-	}
-
-	if ms.ConversationEnvelopeSwitch != nil {
-		return *ms.ConversationEnvelopeSwitch
-	}
-	return true // field omitted in doc → compiled default → ON
 }
 
 // OffloadThresholdRunes returns the rune-count threshold above which an
@@ -2260,6 +2539,58 @@ func (o *OperationalSettings) AgentDelegationPolicy() (opsettings.AgentDelegatio
 		return opsettings.AgentDelegationPolicySettings{}, fmt.Errorf("agent_delegation_policy settings: unreadable document")
 	}
 	return opsettings.ParseAgentDelegationPolicyDoc(state.Value)
+}
+
+// AgentLimits returns the Hub-level run-limit ceilings (the "agent_limits"
+// section). An absent or unreadable document returns the zero value (no
+// ceilings).
+//
+// Hot-reloadable: reads from the DB-backed cache.
+func (o *OperationalSettings) AgentLimits() opsettings.AgentLimitsSettings {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	state, ok := o.cache[opsettings.AgentLimitsSectionName]
+	if !ok || state.Malformed {
+		return opsettings.AgentLimitsSettings{}
+	}
+	limits, err := opsettings.ParseAgentLimitsDoc(state.Value)
+	if err != nil {
+		return opsettings.AgentLimitsSettings{}
+	}
+	return limits
+}
+
+// validateAgentLimitsCrossSection enforces that agent_defaults limit defaults
+// do not exceed (or set unlimited while a ceiling exists for) agent_limits
+// ceilings when either section is written.
+func (o *OperationalSettings) validateAgentLimitsCrossSection(section string, doc json.RawMessage) []config.ValidationError {
+	switch section {
+	case opsettings.AgentLimitsSectionName:
+		limits, err := opsettings.ParseAgentLimitsDoc(doc)
+		if err != nil || limits.IsEmpty() {
+			return nil
+		}
+		if rawDefaults, ok := o.rawSection("agent_defaults"); ok {
+			if errs := opsettings.ValidateAgentDefaultsDocAgainstLimits(rawDefaults, limits); len(errs) > 0 {
+				return errs
+			}
+		}
+		snap := o.Snapshot()
+		return opsettings.ValidateAgentDefaultsAgainstLimits(opsettings.AgentDefaultsSettings{
+			DefaultMaxTurns:      snap.DefaultMaxTurns,
+			DefaultMaxModelCalls: snap.DefaultMaxModelCalls,
+			DefaultMaxDuration:   snap.DefaultMaxDuration,
+		}, limits)
+	case "agent_defaults":
+		limits := o.AgentLimits()
+		if limits.IsEmpty() {
+			return nil
+		}
+		return opsettings.ValidateAgentDefaultsDocAgainstLimits(doc, limits)
+	default:
+		return nil
+	}
 }
 
 // Artifacts returns the resolved artifact service settings (the
@@ -2462,6 +2793,10 @@ const DefaultAttachmentDeliveryMaxBytes int64 = 32 << 20
 // messaging.attachment_inbox_retention_days (ptone/scion#4596).
 const DefaultAttachmentInboxRetentionDays = 7
 
+// DefaultFailedMessageRetentionDays is the compiled default of
+// messaging.failed_message_retention_days.
+const DefaultFailedMessageRetentionDays = 7
+
 // messagingSection returns the cached messaging section, and false when it
 // is absent or unreadable.
 func (o *OperationalSettings) messagingSection() (opsettings.MessagingSettings, bool) {
@@ -2504,4 +2839,62 @@ func (o *OperationalSettings) AttachmentInboxRetentionDays() int {
 		return DefaultAttachmentInboxRetentionDays
 	}
 	return *ms.AttachmentInboxRetentionDays
+}
+
+// FailedMessageRetentionDays returns how many days a failed message to an
+// agent is kept before the failed-message purge deletes it. The compiled
+// default applies when the section or field is absent or unreadable, or
+// the value is below 1.
+//
+// Hot-reloadable: reads from the DB-backed cache.
+func (o *OperationalSettings) FailedMessageRetentionDays() int {
+	ms, ok := o.messagingSection()
+	if !ok || ms.FailedMessageRetentionDays == nil || *ms.FailedMessageRetentionDays < 1 {
+		return DefaultFailedMessageRetentionDays
+	}
+	return *ms.FailedMessageRetentionDays
+}
+
+// ChatRetention returns the resolved chat retention settings (the
+// "chat_retention" section). It returns opsettings.DefaultChatRetentionConfig
+// (retention off, no window) when the section is absent, and fails closed
+// to the same disabled config when the stored document is unreadable or
+// holds an invalid value, so a bad document never purges anything.
+//
+// Hot-reloadable: reads from the DB-backed cache.
+func (o *OperationalSettings) ChatRetention() opsettings.ChatRetentionConfig {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	state, ok := o.cache[opsettings.ChatRetentionSectionName]
+	if !ok || state.Malformed {
+		return opsettings.DefaultChatRetentionConfig()
+	}
+	cfg, err := opsettings.ParseChatRetentionDoc(state.Value)
+	if err != nil {
+		return opsettings.DefaultChatRetentionConfig()
+	}
+	return cfg
+}
+
+// DecisionRetention returns the resolved decision retention settings (the
+// "decision_retention" section). Returns opsettings.DefaultDecisionRetentionConfig
+// (retention off, no window) when the section is absent, and fails closed to
+// the same disabled config when the stored document is unreadable or invalid,
+// so a bad document never purges anything.
+//
+// Hot-reloadable: reads from the DB-backed cache.
+func (o *OperationalSettings) DecisionRetention() opsettings.DecisionRetentionConfig {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	state, ok := o.cache[opsettings.DecisionRetentionSectionName]
+	if !ok || state.Malformed {
+		return opsettings.DefaultDecisionRetentionConfig()
+	}
+	cfg, err := opsettings.ParseDecisionRetentionDoc(state.Value)
+	if err != nil {
+		return opsettings.DefaultDecisionRetentionConfig()
+	}
+	return cfg
 }

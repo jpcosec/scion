@@ -39,8 +39,9 @@ const windowsHubTokenPath = "hub" + ".token"
 // unsupported on Windows until someone adds it here deliberately, after
 // checking that it touches no local file path that is not protected on
 // Windows. The server, the Runtime Broker and agent-mode commands are
-// deliberately absent (whoami, expose and unexpose read in-container token
-// files). Widening the set is a product decision.
+// deliberately absent (whoami, expose, unexpose, and secret / secret.request.*
+// require an in-container agent identity and token). Widening the set is a
+// product decision.
 var windowsAllowed = map[string]bool{
 	"list":          true,
 	"ssh":           true,
@@ -65,6 +66,7 @@ var windowsAllowed = map[string]bool{
 	"conversation.join":         true,
 	"conversation.leave":        true,
 	"conversation.catch-up":     true,
+	"conversation.watch":        true,
 	"conversation.group":        true,
 	"conversation.group.list":   true,
 	"conversation.group.get":    true,
@@ -73,6 +75,74 @@ var windowsAllowed = map[string]bool{
 	"conversation.group.delete": true,
 	"conversation.group.add":    true,
 	"conversation.group.remove": true,
+
+	// Decisions (ptone/scion#7797, decision Q1; withdraw ptone/scion#8190):
+	// pure Hub API calls, no local writes.
+	"decisions":          true,
+	"decisions.list":     true,
+	"decisions.show":     true,
+	"decisions.record":   true,
+	"decisions.withdraw": true,
+
+	// Inbox summary (ptone/scion#9008, parent ptone/scion#8962): pure Hub API
+	// call, no local writes.
+	"inbox": true,
+
+	// Artifact review request and dismiss (ptone/scion#9306): pure Hub API
+	// calls, no local writes. The parent 'artifact' stays gated while its
+	// other subcommands write local files, as for project.use.
+	"artifact.request-review": true,
+	"artifact.dismiss-review": true,
+
+	// Event triggers and webhook endpoints (ptone/scion#8028): pure Hub API
+	// calls, no local writes.
+	"trigger":                       true,
+	"trigger.create":                true,
+	"trigger.update":                true,
+	"trigger.get":                   true,
+	"trigger.list":                  true,
+	"trigger.delete":                true,
+	"trigger.pause":                 true,
+	"trigger.resume":                true,
+	"trigger.render":                true,
+	"trigger.history":               true,
+	"trigger.event":                 true,
+	"trigger.event.list":            true,
+	"trigger.event.get":             true,
+	"trigger.webhook":               true,
+	"trigger.webhook.create":        true,
+	"trigger.webhook.get":           true,
+	"trigger.webhook.list":          true,
+	"trigger.webhook.update":        true,
+	"trigger.webhook.disable":       true,
+	"trigger.webhook.enable":        true,
+	"trigger.webhook.rotate-secret": true,
+	"trigger.webhook.delete":        true,
+	"trigger.preset":                true,
+	"trigger.preset.list":           true,
+	"trigger.preset.show":           true,
+	"trigger.preset.apply":          true,
+	// GitHub trigger source status, settings, and primary routing
+	// (ptone/scion#8092): pure Hub API calls, no local writes.
+	"trigger.github":               true,
+	"trigger.github.status":        true,
+	"trigger.github.settings":      true,
+	"trigger.github.primary":       true,
+	"trigger.github.primary.list":  true,
+	"trigger.github.primary.set":   true,
+	"trigger.github.primary.unset": true,
+
+	// Project message policies (ptone/scion#8047): pure Hub API calls and
+	// read-only user input files (--file, --rule-file, --body-file); no local
+	// writes.
+	"message-policy":           true,
+	"message-policy.create":    true,
+	"message-policy.list":      true,
+	"message-policy.get":       true,
+	"message-policy.update":    true,
+	"message-policy.delete":    true,
+	"message-policy.test":      true,
+	"message-policy.decisions": true,
 
 	// 'scion use' and its alias 'scion project use' run on Windows. Their
 	// local writes all go through the private-file primitives:
@@ -85,6 +155,22 @@ var windowsAllowed = map[string]bool{
 	// 'scion project' alone is refused; 'scion project use' still runs.
 	"use":         true,
 	"project.use": true,
+	// Project settings on the Hub: Hub API calls only, no local writes. The
+	// parent 'project' stays gated, as for project.use.
+	"project.settings":       true,
+	"project.settings.get":   true,
+	"project.settings.set":   true,
+	"project.settings.unset": true,
+	// Pure Hub API client commands for per-project System One allowlist (ptone/scion#8045 D1).
+	"project.system-one":        true,
+	"project.system-one.list":   true,
+	"project.system-one.add":    true,
+	"project.system-one.remove": true,
+	"project.system-one.set":    true,
+	// Leaving a project: Hub API calls only (the dry run, the agent deletes
+	// and the leave), no local writes. The parent 'project' stays gated, as
+	// for project.use.
+	"project.leave": true,
 
 	"config":            true,
 	"config.list":       true,
@@ -109,6 +195,29 @@ var windowsAllowed = map[string]bool{
 	"hub.secret.list":           true,
 	"hub.secret.clear":          true,
 	"hub.secret.update":         true,
+	// Pending user secrets: Hub API calls only, no local writes.
+	"hub.secret.pending":         true,
+	"hub.secret.pending.list":    true,
+	"hub.secret.pending.approve": true,
+	"hub.secret.pending.reject":  true,
+	"hub.secret.pending.show":    true,
+	"hub.secret.pending.reveal":  true,
+	// Hub administrative settings: Hub API calls only; the one local file
+	// access is reading a settings document (hub settings set --file).
+	"hub.settings":               true,
+	"hub.settings.get":           true,
+	"hub.settings.set":           true,
+	"hub.settings.unset":         true,
+	"hub.settings.schema":        true,
+	"hub.project-defaults":       true,
+	"hub.project-defaults.get":   true,
+	"hub.project-defaults.set":   true,
+	"hub.project-defaults.unset": true,
+	"hub.experiments":            true,
+	"hub.experiments.list":       true,
+	"hub.experiments.enable":     true,
+	"hub.experiments.disable":    true,
+	"hub.experiments.reset":      true,
 	// hub.secret.migrate and hub.secret.migrate-names are deliberately
 	// absent: they are hub-server-host admin tools that open the local hub
 	// database read-write (schema migration, WAL) and can write a foreign-key
@@ -192,6 +301,18 @@ var windowsAllowed = map[string]bool{
 	"hub.invite.list":               true,
 	"hub.invite.revoke":             true,
 	"hub.invite.delete":             true,
+
+	// Hub System One provider instance administration: pure Hub API calls and
+	// read-only user-supplied input files (--key-file, --spec-file,
+	// --text-file), with no local file writes. admin.promote opens the local
+	// Hub database directly and deliberately stays gated off Windows.
+	"admin":                            true,
+	"admin.system-one":                 true,
+	"admin.system-one.instance":        true,
+	"admin.system-one.instance.create": true,
+	"admin.system-one.instance.list":   true,
+	"admin.system-one.instance.delete": true,
+	"admin.system-one.instance.probe":  true,
 
 	"version":    true,
 	"help":       true,

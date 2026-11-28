@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -240,14 +242,25 @@ func (s *Server) softDeleteAgentTx(ctx context.Context, tx store.Store, a *store
 	return nil
 }
 
+// hardDeleteCredentialRevokeReason maps an edge-deactivation cause to the
+// credential revoke reason recorded on agent_credentials rows when the agent
+// row is removed.
+func hardDeleteCredentialRevokeReason(cause store.EdgeDeactivationCause) string {
+	if cause == store.EdgeDeactivationCreateCompensation {
+		return agentCredentialRevokeReasonCreateFailed
+	}
+	return agentCredentialRevokeReasonDeleted
+}
+
 // agentHardDeleteWork is the work every removal of an agent row must commit
-// with it: deactivate the agent's delegation edges and its service-account
-// assignments with d (neither has a foreign key to the agent, so the rows
-// survive as history), then run the hard-delete hooks. Both the hard delete
-// (hardDeleteAgentTx) and the rollback of a committed create
-// (compensateAgentCreate) run it, so a hook registered for hard delete also
-// runs when a create is rolled back. label prefixes store errors; a hook
-// error is returned as is.
+// with it: revoke the agent's active credentials, deactivate its delegation
+// edges and its service-account assignments with d (none of the three has a
+// foreign key to the agent, so the rows survive as history), then run the
+// hard-delete hooks. Both the hard delete (hardDeleteAgentTx) and the rollback
+// of a committed create (compensateAgentCreate, deleteFailedCreateRow) run it,
+// so credential revocation and any hook registered for hard delete also run
+// when a create is rolled back. label prefixes store errors; a hook error is
+// returned as is.
 //
 // Only the edges where the agent is the delegate are deactivated. Edges where
 // it is the delegator are left as they are: authorization re-loads each
@@ -259,6 +272,9 @@ func (s *Server) softDeleteAgentTx(ctx context.Context, tx store.Store, a *store
 // delete, which removes every agent of the project in one transaction,
 // deactivates both sides (deactivateProjectAgentEdges).
 func (s *Server) agentHardDeleteWork(ctx context.Context, tx store.Store, a *store.Agent, actor AuditActor, d store.Deactivation, label string) (edges, assignments int, err error) {
+	if _, err := tx.RevokeAgentCredentialsByAgent(ctx, a.ID, "system", hardDeleteCredentialRevokeReason(d.Cause)); err != nil {
+		return 0, 0, fmt.Errorf("%s: revoke agent credentials: %w", label, err)
+	}
 	edges, err = tx.DeactivateDelegationEdgesForDelegate(ctx, store.DelegationPrincipalAgent, a.ID, d)
 	if err != nil {
 		return 0, 0, fmt.Errorf("%s: deactivate delegation edges: %w", label, err)
@@ -266,6 +282,27 @@ func (s *Server) agentHardDeleteWork(ctx context.Context, tx store.Store, a *sto
 	assignments, err = tx.DeactivateAgentServiceAccountAssignments(ctx, a.ID, d)
 	if err != nil {
 		return 0, 0, fmt.Errorf("%s: deactivate service-account assignments: %w", label, err)
+	}
+	// Capture the exact agent-scope secret key set inside the transaction from
+	// the same rows DeleteSecretsByScope removes so post-commit external
+	// cleanup (e.g. GCP Secret Manager) deletes keys written right up to commit.
+	if rows, lerr := tx.ListSecrets(ctx, store.SecretFilter{Scope: store.ScopeAgent, ScopeID: a.ID}); lerr != nil {
+		return 0, 0, fmt.Errorf("%s: list agent-scope secrets: %w", label, lerr)
+	} else if len(rows) > 0 {
+		keys := make([]string, 0, len(rows))
+		for _, r := range rows {
+			keys = append(keys, r.Key)
+		}
+		recordAgentSecretCleanupKeys(ctx, keys)
+	}
+	if _, err := tx.DeleteSecretsByScope(ctx, store.ScopeAgent, a.ID); err != nil {
+		return 0, 0, fmt.Errorf("%s: delete agent-scope secrets: %w", label, err)
+	}
+	// Withdraw pending/fulfilling secret requests inside the transaction;
+	// live updates and audit events are published strictly after commit by
+	// withAgentSecretCleanup (R4).
+	if _, err := tx.WithdrawAgentSecretRequestsOnDelete(ctx, a.ID, time.Now().UTC()); err != nil {
+		return 0, 0, fmt.Errorf("%s: withdraw agent secret requests: %w", label, err)
 	}
 	if err := runAgentTxHooks(ctx, "hard-delete", s.lifecycleTxHooks.snapshot(&s.lifecycleTxHooks.hardDelete), tx, a, actor); err != nil {
 		return 0, 0, err
@@ -275,10 +312,10 @@ func (s *Server) agentHardDeleteWork(ctx context.Context, tx store.Store, a *sto
 
 // hardDeleteAgentTx runs inside the finalize transaction of a hard delete,
 // after the engine removed the agent row and its dependents. In order:
-// agentHardDeleteWork with cause agent_hard_delete (edges, service-account
-// assignments, hard-delete hooks), then the agent_hard_delete audit record.
-// a is the row as it was just before the delete; the row itself is not
-// readable.
+// agentHardDeleteWork with cause agent_hard_delete (active credential
+// revocation, edges, service-account assignments, hard-delete hooks), then the
+// agent_hard_delete audit record. a is the row as it was just before the
+// delete; the row itself is not readable.
 //
 // The hard delete of an incomplete create is a hard delete like any other;
 // its audit summary carries incomplete_create=true.
@@ -365,83 +402,116 @@ func (s *Server) restoreAgentTx(ctx context.Context, a *store.Agent, actor Audit
 	row.Updated = now
 	hooks := s.lifecycleTxHooks.snapshot(&s.lifecycleTxHooks.restore)
 	lapsedClaim := false
-	err := s.store.WithTx(ctx, func(tx store.Store) error {
-		// An agent whose guard user no longer exists is not restored
-		// (ptone/scion#2769): the user delete refuses while the user has
-		// agents, but soft-deleted agents do not count. The guard user is
-		// chosen as on create (lockAgentGuardUserTx): the owner, else the
-		// ancestry root, else the creator when there is no owner (a
-		// scheduled agent). The check takes a shared lock on that user's
-		// row first, so it serializes with a concurrent user delete on
-		// PostgreSQL. User row first: no path locks an agent, project or
-		// group row and then a user row, so this cannot deadlock with the
-		// delete. A legacy owner that is an existing agent is not refused.
-		if err := lockAgentGuardUserTx(ctx, tx, &row); err != nil {
-			return err
-		}
-		cur, err := tx.GetAgent(ctx, row.ID)
-		if err != nil {
-			return err
-		}
-		if cur.DeletedAt.IsZero() {
-			return errAgentNotSoftDeleted
-		}
-		opID := cur.SoftDeleteOpID
-		if opID != "" {
-			if err := checkRestoreDelegatorsLive(ctx, tx, row.ID, opID); err != nil {
+	runTx := func(effectiveLimit int64) error {
+		return s.store.WithTx(ctx, func(tx store.Store) error {
+			// An agent whose guard user no longer exists is not restored
+			// (ptone/scion#2769): the user delete refuses while the user has
+			// agents, but soft-deleted agents do not count. The guard user is
+			// chosen as on create (lockAgentGuardUserTx): the owner, else the
+			// ancestry root, else the creator when there is no owner (a
+			// scheduled agent). The check takes a shared lock on that user's
+			// row first, so it serializes with a concurrent user delete on
+			// PostgreSQL. User row first: no path locks an agent, project or
+			// group row and then a user row, so this cannot deadlock with the
+			// delete. A legacy owner that is an existing agent is not refused.
+			if err := lockAgentGuardUserTx(ctx, tx, &row); err != nil {
 				return err
 			}
-		}
-		if err := tx.UpdateAgent(ctx, &row); err != nil {
-			return err
-		}
-		if err := tx.SetAgentSoftDeleteOpID(ctx, row.ID, ""); err != nil {
-			return err
-		}
-		if err := tx.ReplaceAgentIdentityKeys(ctx, row.ID, row.ProjectID, api.IdentityKeysFor(row.Slug, row.Name)); err != nil {
-			return err
-		}
-		reactivated, assignmentsReactivated := 0, 0
-		if opID != "" {
-			n, err := tx.ReactivateDelegationEdgesForDelegate(ctx, store.DelegationPrincipalAgent, row.ID, store.EdgeDeactivationAgentSoftDelete, opID)
-			if errors.Is(err, store.ErrAlreadyExists) {
-				return fmt.Errorf("%w: %w", errRestoreEdgeConflict, err)
-			}
+			cur, err := tx.GetAgent(ctx, row.ID)
 			if err != nil {
-				return fmt.Errorf("restore: reactivate delegation edges: %w", err)
+				return err
 			}
-			reactivated = n
-			// The assignment the soft delete deactivated returns with the
-			// edges; a newer active assignment is a conflict.
-			m, err := tx.ReactivateAgentServiceAccountAssignments(ctx, row.ID, store.EdgeDeactivationAgentSoftDelete, opID)
-			if errors.Is(err, store.ErrAlreadyExists) {
-				return fmt.Errorf("%w: %w", errRestoreEdgeConflict, err)
+			if cur.DeletedAt.IsZero() {
+				return errAgentNotSoftDeleted
 			}
+			if effectiveLimit > 0 && cur.SuspendPolicy == store.SuspendPolicyNever {
+				if err := checkNeverSuspendQuotaInTx(ctx, tx, cur.ProjectID, effectiveLimit); err != nil {
+					return err
+				}
+			}
+			opID := cur.SoftDeleteOpID
+			if opID != "" {
+				if err := checkRestoreDelegatorsLive(ctx, tx, row.ID, opID); err != nil {
+					return err
+				}
+			}
+			if err := tx.UpdateAgent(ctx, &row); err != nil {
+				return err
+			}
+			if err := tx.SetAgentSoftDeleteOpID(ctx, row.ID, ""); err != nil {
+				return err
+			}
+			if err := tx.ReplaceAgentIdentityKeys(ctx, row.ID, row.ProjectID, api.IdentityKeysFor(row.Slug, row.Name)); err != nil {
+				return err
+			}
+			reactivated, assignmentsReactivated := 0, 0
+			if opID != "" {
+				n, err := tx.ReactivateDelegationEdgesForDelegate(ctx, store.DelegationPrincipalAgent, row.ID, store.EdgeDeactivationAgentSoftDelete, opID)
+				if errors.Is(err, store.ErrAlreadyExists) {
+					return fmt.Errorf("%w: %w", errRestoreEdgeConflict, err)
+				}
+				if err != nil {
+					return fmt.Errorf("restore: reactivate delegation edges: %w", err)
+				}
+				reactivated = n
+				// The assignment the soft delete deactivated returns with the
+				// edges; a newer active assignment is a conflict.
+				m, err := tx.ReactivateAgentServiceAccountAssignments(ctx, row.ID, store.EdgeDeactivationAgentSoftDelete, opID)
+				if errors.Is(err, store.ErrAlreadyExists) {
+					return fmt.Errorf("%w: %w", errRestoreEdgeConflict, err)
+				}
+				if err != nil {
+					return fmt.Errorf("restore: reactivate service-account assignments: %w", err)
+				}
+				assignmentsReactivated = m
+			}
+			if err := runAgentTxHooks(ctx, "restore", hooks, tx, &row, actor); err != nil {
+				return err
+			}
+			record, err := lifecycleAudit(mutationTypeAgentRestore, row.ID, actor, now, struct {
+				OpID                   string `json:"op_id,omitempty"`
+				EdgesReactivated       int    `json:"edges_reactivated"`
+				AssignmentsReactivated int    `json:"assignments_reactivated"`
+			}{opID, reactivated, assignmentsReactivated})
 			if err != nil {
-				return fmt.Errorf("restore: reactivate service-account assignments: %w", err)
+				return err
 			}
-			assignmentsReactivated = m
-		}
-		if err := runAgentTxHooks(ctx, "restore", hooks, tx, &row, actor); err != nil {
-			return err
-		}
-		record, err := lifecycleAudit(mutationTypeAgentRestore, row.ID, actor, now, struct {
-			OpID                   string `json:"op_id,omitempty"`
-			EdgesReactivated       int    `json:"edges_reactivated"`
-			AssignmentsReactivated int    `json:"assignments_reactivated"`
-		}{opID, reactivated, assignmentsReactivated})
-		if err != nil {
-			return err
-		}
-		if err := tx.CreateMutationAudit(ctx, record); err != nil {
-			return fmt.Errorf("restore audit: %w", err)
-		}
-		lapsedClaim = cur.DeletionState == store.DeletionStateDeleting
-		return nil
-	})
+			if err := tx.CreateMutationAudit(ctx, record); err != nil {
+				return fmt.Errorf("restore audit: %w", err)
+			}
+			lapsedClaim = cur.DeletionState == store.DeletionStateDeleting
+			return nil
+		})
+	}
+	var err error
+	// Deciding whether to take the per-project never-suspend quota lock from
+	// the pre-tx snapshot is safe because SetAgentSuspendPolicy refuses
+	// soft-deleted rows (deleted_at IS NULL), so a soft-deleted agent's
+	// suspend_policy cannot transition while it remains soft-deleted.
+	if a.SuspendPolicy == store.SuspendPolicyNever {
+		err = s.withNeverSuspendQuotaLock(ctx, projectQuotaSubject(a), a.ProjectID, runTx)
+	} else {
+		err = runTx(0)
+	}
 	if err != nil {
 		return err
 	}
+	// A restored agent is treated as running nowhere until a later start,
+	// which records a new native Cloud Run decision if it makes one (a row
+	// soft-deleted by a force delete whose mandatory dispatch failed may
+	// still have an instance; the hub no longer tracks it), so a decision
+	// the soft-deleted row still carries is stale (ptone/scion#7620): a soft
+	// delete before the best-effort finalize cleared it, or one whose
+	// teardown the engine confirmed without the dispatcher's clear. The
+	// store clears only a live row, so this follows the commit, within its
+	// own bound; a failure is logged and leaves it set (fail closed). The
+	// row copy is accurate: nothing records a decision on a soft-deleted
+	// row.
+	func() {
+		clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteShortStep)
+		defer cancel()
+		clearRecordedCloudRunNative(clearCtx, s.store, s.agentLifecycleLog, &row, "a restore")
+	}()
 	// A purge of the agent's retained files whose hub stopped mid-dispatch
 	// leaves its claim (deleting, lease lapsed) on the soft-deleted row
 	// (retained_files_purge.go, ptone/scion#4744). A live claim refuses the
@@ -541,6 +611,27 @@ type reincarnateAuthority struct {
 	// did not pass that gate, is the plan warning; the agent keeps its
 	// existing assignment.
 	AssignmentNotRecorded string
+	// OwnerMaterialNotice, when set, is the plan warning that the owner's
+	// unshared material will not be delivered after this re-record
+	// (ownerMaterialReRecordNotice).
+	OwnerMaterialNotice string
+	// OwnerReclaim is set when the re-record is an owner reclaim
+	// (reincarnateOwnerReclaims). The claim audit then reports
+	// owner_reclaim and the replaced edges' delegators (prior_delegator).
+	OwnerReclaim bool
+	// RuntimeReadNotice, when set, is the plan warning that runtime reads
+	// of the owner's shared secrets are refused after this re-record
+	// (runtimeReadReRecordNotice).
+	RuntimeReadNotice string
+	// RoleChanged is true when the reincarnation patches the agent's role
+	// to a different role than the stored one. A role-changing claim records
+	// a restorable edge (ID == reincarnation ID, replaced edges deactivated
+	// with cause reincarnate_replaced under the reincarnation ID), so a
+	// failure that restores the previous configuration restores the prior
+	// edge in the same transaction (restoreReincarnationDelegationEdge).
+	// Same-role repairs and owner reclaims leave RoleChanged false so the
+	// repaired or reclaimed edge stays in force after a failure.
+	RoleChanged bool
 }
 
 // reincarnateClaimTx claims agent for a reincarnation in one transaction.
@@ -567,7 +658,16 @@ type reincarnateAuthority struct {
 // ID. A failure that restores the previous configuration then restores the
 // replaced row with it (restoreReincarnationAssignment). When sa names the
 // same account, the row is replaced as by any other write (sa_replaced) and
-// stays after a failure, like the re-recorded edge.
+// stays after a failure.
+//
+// Similarly, when auth carries a role change (auth.RoleChanged), the
+// delegation edge replacement is restorable: the replaced edges are
+// deactivated with cause reincarnate_replaced under the reincarnation ID,
+// and the new edge takes the reincarnation ID as its own ID, so a failure
+// that restores the previous configuration restores the prior edge in the
+// same transaction (restoreReincarnationDelegationEdge). Same-role repairs
+// and owner reclaims keep a fresh edge ID and operation ID, so they stay
+// in force after a failure.
 func (s *Server) reincarnateClaimTx(ctx context.Context, agent *store.Agent, rec *store.AgentReincarnation, auth *reincarnateAuthority, sa *store.AgentServiceAccountAssignment, actor AuditActor) error {
 	if agent == nil {
 		return fmt.Errorf("%w: nil agent in reincarnateClaimTx", store.ErrInvalidInput)
@@ -599,17 +699,34 @@ func (s *Server) reincarnateClaimTx(ctx context.Context, agent *store.Agent, rec
 			return err
 		}
 		replaced := 0
+		priorDelegator := ""
+		edgeRestorable := false
 		if auth != nil {
+			if auth.OwnerReclaim {
+				priorDelegator, err = activeDelegators(ctx, tx, row.ID)
+				if err != nil {
+					return fmt.Errorf("reincarnate: read delegation edges: %w", err)
+				}
+			}
+			edgeOpID := opID
+			edgeID := ""
+			if auth.RoleChanged {
+				edgeRestorable = true
+				opID = rec.ID
+				edgeOpID = rec.ID
+				edgeID = rec.ID
+			}
 			n, err := tx.DeactivateDelegationEdgesForDelegate(ctx, store.DelegationPrincipalAgent, row.ID, store.Deactivation{
 				Cause: store.EdgeDeactivationReincarnateReplaced,
 				At:    &now,
-				OpID:  opID,
+				OpID:  edgeOpID,
 			})
 			if err != nil {
 				return fmt.Errorf("reincarnate: deactivate delegation edges: %w", err)
 			}
 			replaced = n
 			edge := &store.DelegationEdge{
+				ID:                  edgeID,
 				DelegatorType:       auth.DelegatorType,
 				DelegatorID:         auth.DelegatorID,
 				DelegateType:        store.DelegationPrincipalAgent,
@@ -667,9 +784,12 @@ func (s *Server) reincarnateClaimTx(ctx context.Context, agent *store.Agent, rec
 			ReincarnationID      string `json:"reincarnation_id"`
 			ReRecorded           bool   `json:"re_recorded"`
 			EdgesReplaced        int    `json:"edges_replaced"`
+			EdgeRestorable       bool   `json:"edge_restorable,omitempty"`
 			ServiceAccountRecord *bool  `json:"service_account_recorded,omitempty"`
 			AssignmentRestorable bool   `json:"service_account_restorable,omitempty"`
-		}{opID, rec.ID, auth != nil, replaced, saRecorded, restorable})
+			OwnerReclaim         bool   `json:"owner_reclaim,omitempty"`
+			PriorDelegator       string `json:"prior_delegator,omitempty"`
+		}{opID, rec.ID, auth != nil, replaced, edgeRestorable, saRecorded, restorable, auth != nil && auth.OwnerReclaim, priorDelegator})
 		if err != nil {
 			return err
 		}
@@ -683,6 +803,23 @@ func (s *Server) reincarnateClaimTx(ctx context.Context, agent *store.Agent, rec
 	}
 	*agent = row
 	return nil
+}
+
+// activeDelegators returns the delegators of agentID's active delegation
+// edges as "type:id", sorted and comma-separated ("" when it has none).
+func activeDelegators(ctx context.Context, tx store.Store, agentID string) (string, error) {
+	edges, err := tx.GetDelegationEdgesForDelegate(ctx, store.DelegationPrincipalAgent, agentID)
+	if err != nil {
+		return "", err
+	}
+	var out []string
+	for _, e := range edges {
+		if e.Active {
+			out = append(out, e.DelegatorType+":"+e.DelegatorID)
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ","), nil
 }
 
 // claimChangesAssignedAccount reports whether a reincarnation claim that

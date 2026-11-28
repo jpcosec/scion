@@ -26,7 +26,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/auditevent"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/asyncwrite"
@@ -38,13 +37,10 @@ import (
 // Decide → emitDecisionAudit (sampling unchanged) → optional perf-trace
 // decorator → decisionAuditLogger.EmitDecisionAudit. The logger records
 // only: it never changes a Decision, never blocks on I/O and never calls the
-// store. The only activation control is the registered server-layer
-// experiment hub.authorization_decision_audit_v2 (default off), evaluated
-// per record. In-domain records are mapped to the existing
-// authorization/decide envelope and handed to an auditevent.SlogSink over a
-// logging.AsyncHandler, which validates, snapshots and enqueues without
-// blocking. Every record that is not enqueued is counted by disposition,
-// never logged.
+// store. In-domain records are mapped to the existing authorization/decide
+// envelope and handed to an auditevent.SlogSink over a logging.AsyncHandler,
+// which validates, snapshots and enqueues without blocking. Every record
+// that is not enqueued is counted by disposition, never logged.
 
 // decisionAuditDisposition is the closed set of per-record outcomes
 // (design C1.4). Each is counted together with the decision result.
@@ -57,8 +53,6 @@ const (
 	// accept it (writer full, closed or rejected, or the handler disabled
 	// for the level). The writer counts the writer-side reason.
 	decisionAuditNotEnqueued
-	// decisionAuditDisabled: the experiment is off (the status quo).
-	decisionAuditDisabled
 	// decisionAuditExcludedResource: resource type outside {project, agent}.
 	decisionAuditExcludedResource
 	// decisionAuditExcludedScope: the resource carries containment or a
@@ -78,6 +72,12 @@ const (
 	// decisionAuditExcludedCorrelation: no operation context and no
 	// request ID. No ID is minted here.
 	decisionAuditExcludedCorrelation
+	// decisionAuditExcludedRecordKind: the record summarizes several
+	// decisions (store.DecisionAuditRecord.RecordKind is set, for example
+	// the agent delegation list-filter record). The authorization/decide
+	// envelope describes one decision, so such a record is never mapped to
+	// it; it stays in-process until the typed audit schema carries it.
+	decisionAuditExcludedRecordKind
 	// decisionAuditInvalid: the envelope failed auditevent validation (for
 	// example a reason over 256 bytes), the record was nil or had an
 	// unknown result, or mapping panicked. Never truncated; the error text
@@ -90,13 +90,13 @@ const (
 var decisionAuditDispositionNames = [decisionAuditDispositionCount]string{
 	decisionAuditEnqueued:            "enqueued",
 	decisionAuditNotEnqueued:         "not_enqueued",
-	decisionAuditDisabled:            "disabled",
 	decisionAuditExcludedResource:    "excluded_resource",
 	decisionAuditExcludedScope:       "excluded_scope",
 	decisionAuditExcludedPrincipal:   "excluded_principal",
 	decisionAuditExcludedPermission:  "excluded_permission",
 	decisionAuditExcludedCredential:  "excluded_credential",
 	decisionAuditExcludedCorrelation: "excluded_correlation",
+	decisionAuditExcludedRecordKind:  "excluded_record_kind",
 	decisionAuditInvalid:             "invalid",
 }
 
@@ -172,9 +172,10 @@ type decisionAuditLogger struct {
 	// record the handler would discard is counted not_enqueued rather than
 	// enqueued (SlogSink.Emit returns nil for a disabled level). Optional.
 	handler slog.Handler
-	// enabled reports whether the experiment is on; nil means off.
-	enabled func() bool
-	counts  *decisionAuditCounts
+	// mapFn overrides mapDecisionEnvelope in tests (for example to inject a
+	// stage-0 mapping panic); production leaves it nil.
+	mapFn  func(context.Context, *store.DecisionAuditRecord) (auditevent.EnvelopeV1, decisionAuditDisposition)
+	counts *decisionAuditCounts
 }
 
 var _ DecisionAuditEmitter = (*decisionAuditLogger)(nil)
@@ -196,11 +197,11 @@ func (l *decisionAuditLogger) EmitDecisionAudit(ctx context.Context, rec *store.
 		l.countSafely(disposition, allow)
 	}()
 
-	if l.enabled == nil || !l.enabled() {
-		disposition = decisionAuditDisabled
-		return
+	mapFn := l.mapFn
+	if mapFn == nil {
+		mapFn = mapDecisionEnvelope
 	}
-	env, d := mapDecisionEnvelope(ctx, rec)
+	env, d := mapFn(ctx, rec)
 	if d != decisionAuditEnqueued {
 		disposition = d
 		return
@@ -247,6 +248,9 @@ func mapDecisionEnvelope(ctx context.Context, rec *store.DecisionAuditRecord) (a
 		return zero, decisionAuditInvalid
 	}
 
+	if rec.RecordKind != "" {
+		return zero, decisionAuditExcludedRecordKind
+	}
 	if rec.ResourceType != "project" && rec.ResourceType != "agent" {
 		return zero, decisionAuditExcludedResource
 	}
@@ -283,6 +287,7 @@ func mapDecisionEnvelope(ctx context.Context, rec *store.DecisionAuditRecord) (a
 			ID:                rec.CredentialID,
 			BoundaryKind:      auditevent.CredentialBoundaryKind(rec.CredentialBoundaryKind),
 			BoundaryProjectID: rec.CredentialBoundaryProjectID,
+			SessionMode:       rec.SessionMode,
 		})
 		if err != nil {
 			return zero, decisionAuditExcludedCredential
@@ -374,8 +379,7 @@ func NewOTelDecisionAuditMetrics(mp metric.MeterProvider) (*OTelDecisionAuditMet
 	c, err := mp.Meter(instrumentationScope).Int64Counter(MetricDecisionAuditRecords,
 		metric.WithUnit("{record}"),
 		metric.WithDescription("Authorization decision records seen by the decision log, by disposition "+
-			"(enqueued, not_enqueued, disabled, excluded_*, invalid) and result (allow, deny). "+
-			"Counted even while decision logging is disabled."))
+			"(enqueued, not_enqueued, excluded_*, invalid) and result (allow, deny)."))
 	if err != nil {
 		return nil, err
 	}
@@ -400,14 +404,16 @@ const auditWriterName = "audit"
 const auditLogWriterHealthKey = "audit_log_writer"
 
 // initDecisionAuditLog builds the audit writer and the decision logger.
-// The inner handler is the process default handler captured now, as the
-// boundary services do (slog.SetDefault has already run in production).
+// The inner handler is the process default handler captured now (slog.SetDefault
+// has already run in production), unwrapped from the process-wide levelFilter so
+// raising SCION_LOG_LEVEL or server.log_level above info does not drop
+// structured audit events (boundary deletes, broker events, or decisions).
 func (s *Server) initDecisionAuditLog() error {
 	w, err := logging.NewAsyncWriter(asyncwrite.Config{Name: auditWriterName})
 	if err != nil {
 		return err
 	}
-	h := logging.NewAsyncHandler(slog.Default().Handler(), w)
+	h := logging.NewAsyncHandler(logging.UnwrapLevelFilter(slog.Default().Handler()), w)
 	sink, err := auditevent.NewSlogSink(slog.New(h))
 	if err != nil {
 		_ = w.Close(context.Background())
@@ -418,7 +424,6 @@ func (s *Server) initDecisionAuditLog() error {
 	s.decisionAuditLogger = &decisionAuditLogger{
 		sink:    sink,
 		handler: h,
-		enabled: func() bool { return s.experimentEnabled(experiments.AuthorizationDecisionAuditV2) },
 		counts:  &decisionAuditCounts{},
 	}
 	return nil

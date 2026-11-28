@@ -58,17 +58,52 @@ func TestListArtifactsPassesOptions(t *testing.T) {
 		{Artifacts: []hubclient.ArtifactListItem{listItem("a1", "Report", "shared", 2)}, NextCursor: "c1"},
 	}}
 	var out bytes.Buffer
-	opts := hubclient.ListArtifactsOptions{Query: "rep", ReviewPending: true, OwnedOnly: true, Limit: 5, Scope: "proj-1", Shared: true}
+	opts := hubclient.ListArtifactsOptions{Query: "rep", ReviewOnLatest: true, OwnedOnly: true, Limit: 5, Scope: "proj-1", Shared: true}
 	require.NoError(t, listArtifacts(context.Background(), svc, &out, listArtifactsParams{Options: opts}))
 	require.Len(t, svc.calls, 1)
 	assert.Equal(t, opts, svc.calls[0])
 	got := out.String()
 	assert.Contains(t, got, "REF")
+	assert.Contains(t, got, "STATE")
 	assert.Contains(t, got, "scion://artifact/a1")
 	assert.Contains(t, got, "Report")
 	assert.Contains(t, got, "v2")
 	assert.Contains(t, got, "shared")
 	assert.Contains(t, got, "More artifacts follow; use --all to list them, or --cursor c1 for the next page.")
+}
+
+// TestListArtifactsFlagsAndStateColumn: --reviewed replaces --review-pending,
+// the STATE column comma-joins review states instead of suffixing ACCESS, and
+// JSON output uses reviewOnLatest.
+func TestListArtifactsFlagsAndStateColumn(t *testing.T) {
+	assert.NotNil(t, artifactListCmd.Flags().Lookup("reviewed"), "--reviewed flag must be registered")
+	assert.Nil(t, artifactListCmd.Flags().Lookup("review-pending"), "--review-pending flag must be removed")
+
+	both := listItem("a1", "Both", "owned", 2)
+	both.ReviewOnLatest = true
+	both.ReviewRequested = true
+	onlyLatest := listItem("a2", "Latest", "project", 3)
+	onlyLatest.ReviewOnLatest = true
+	none := listItem("a3", "Plain", "shared", 1)
+
+	svc := &listPagesService{pages: []hubclient.ArtifactListResponse{
+		{Artifacts: []hubclient.ArtifactListItem{both, onlyLatest, none}},
+	}}
+	var out bytes.Buffer
+	require.NoError(t, listArtifacts(context.Background(), svc, &out, listArtifactsParams{}))
+	got := out.String()
+	assert.Contains(t, got, "STATE")
+	assert.Contains(t, got, "review on latest, review requested")
+	assert.Contains(t, got, "review on latest")
+	assert.NotContains(t, got, "review pending")
+
+	svcJSON := &listPagesService{pages: []hubclient.ArtifactListResponse{
+		{Artifacts: []hubclient.ArtifactListItem{onlyLatest}},
+	}}
+	out.Reset()
+	require.NoError(t, listArtifacts(context.Background(), svcJSON, &out, listArtifactsParams{JSON: true}))
+	assert.Contains(t, out.String(), `"reviewOnLatest": true`)
+	assert.NotContains(t, out.String(), `"reviewPending"`)
 }
 
 // TestListArtifactsAllFollowsCursor: --all follows nextCursor to the last
@@ -118,6 +153,9 @@ type grantsService struct {
 	put     *hubclient.ArtifactGrantRequest
 	removed string
 	listed  bool
+	// notified and skipped answer a request with notify.
+	notified bool
+	skipped  string
 }
 
 func (s *grantsService) ListGrants(_ context.Context, id string) (*hubclient.ArtifactGrantList, error) {
@@ -128,9 +166,13 @@ func (s *grantsService) ListGrants(_ context.Context, id string) (*hubclient.Art
 	}}, nil
 }
 
-func (s *grantsService) PutGrant(_ context.Context, id string, req *hubclient.ArtifactGrantRequest) (*hubclient.ArtifactGrant, error) {
+func (s *grantsService) PutGrant(_ context.Context, id string, req *hubclient.ArtifactGrantRequest) (*hubclient.ArtifactGrantResult, error) {
 	s.put = req
-	return &hubclient.ArtifactGrant{ID: "g9", SubjectKind: req.SubjectKind, SubjectRef: req.SubjectRef, Permission: req.Permission}, nil
+	res := &hubclient.ArtifactGrantResult{Grant: hubclient.ArtifactGrant{ID: "g9", SubjectKind: req.SubjectKind, SubjectRef: req.SubjectRef, Permission: req.Permission}}
+	if req.Notify {
+		res.Notified, res.NotifySkipped = s.notified, s.skipped
+	}
+	return res, nil
 }
 
 func (s *grantsService) DeleteGrant(_ context.Context, id, grantID string) error {
@@ -250,4 +292,49 @@ func (evilGrantsService) ListGrants(context.Context, string) (*hubclient.Artifac
 	return &hubclient.ArtifactGrantList{Grants: []hubclient.ArtifactGrant{
 		{ID: "g1\x1b]8;;https://example.com\x07", SubjectKind: "principal", SubjectRef: "user:u1\x1b[31m", Permission: "read"},
 	}}, nil
+}
+
+// TestArtifactGrantsNotifyFlag (ptone/scion#5145): --notify sends notify
+// with --add for a user and prints whether the user was told; it is a usage
+// error without --add or for an agent or project subject, refused before
+// any call; without --notify the request and output are as before.
+func TestArtifactGrantsNotifyFlag(t *testing.T) {
+	svc := &grantsService{notified: true}
+	var out bytes.Buffer
+	require.NoError(t, artifactGrants(context.Background(), svc, &out, testArtifactRef, grantsOptions{Add: "user:u7", Permission: "review", Notify: true}))
+	require.NotNil(t, svc.put)
+	assert.Equal(t, hubclient.ArtifactGrantRequest{SubjectKind: "principal", SubjectRef: "user:u7", Permission: "review", Notify: true}, *svc.put)
+	assert.Equal(t, "Granted user:u7 review on scion://artifact/"+testArtifactUUID+" (grant g9)\nnotified\n", out.String())
+
+	svc = &grantsService{skipped: "not_permitted\x1b[2J"}
+	out.Reset()
+	require.NoError(t, artifactGrants(context.Background(), svc, &out, testArtifactRef, grantsOptions{Add: "user:u7", Permission: "read", Notify: true}))
+	assert.Contains(t, out.String(), "not notified (not_permitted")
+	assert.NotContains(t, out.String(), "\x1b")
+
+	out.Reset()
+	svc = &grantsService{skipped: "rate_limited"}
+	require.NoError(t, artifactGrants(context.Background(), svc, &out, testArtifactRef, grantsOptions{Add: "user:u7", Permission: "read", Notify: true, JSON: true}))
+	var res hubclient.ArtifactGrantResult
+	require.NoError(t, json.Unmarshal(out.Bytes(), &res))
+	assert.Equal(t, "rate_limited", res.NotifySkipped)
+	assert.Equal(t, "g9", res.Grant.ID)
+
+	fresh := &grantsService{}
+	for _, opts := range []grantsOptions{
+		{Notify: true},
+		{Notify: true, Remove: "g1"},
+		{Add: "agent:a1", Permission: "read", Notify: true},
+		{Add: "project:p1", Permission: "read", Notify: true},
+	} {
+		assert.Error(t, artifactGrants(context.Background(), fresh, &out, testArtifactRef, opts), "%+v", opts)
+	}
+	assert.Nil(t, fresh.put)
+	assert.Empty(t, fresh.removed)
+
+	out.Reset()
+	plain := &grantsService{}
+	require.NoError(t, artifactGrants(context.Background(), plain, &out, testArtifactRef, grantsOptions{Add: "user:u7", Permission: "read"}))
+	assert.False(t, plain.put.Notify)
+	assert.NotContains(t, out.String(), "notified")
 }

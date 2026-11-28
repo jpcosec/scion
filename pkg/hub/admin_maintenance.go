@@ -31,6 +31,8 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/maintenance"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/rebuildpreflight"
+	"github.com/GoogleCloudPlatform/scion/pkg/preflight"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -64,6 +66,12 @@ func (s *Server) handleAdminMaintenanceOps(w http.ResponseWriter, r *http.Reques
 	// Parse: {key}, {key}/run, {key}/runs, {key}/runs/{runId}
 	parts := strings.SplitN(subPath, "/", 3)
 	key := parts[0]
+
+	// An operation of an experiment that is off does not exist.
+	if !s.maintenanceOperationAvailable(key) {
+		writeError(w, http.StatusNotFound, ErrCodeNotFound, "Operation not found", nil)
+		return
+	}
 
 	if len(parts) == 1 {
 		if r.Method != http.MethodGet {
@@ -330,12 +338,12 @@ func (s *Server) resolveMaintenanceExecutor(key string) (MaintenanceExecutor, er
 	log := s.maintenanceLog
 
 	switch key {
-	case "secret-hub-id-migration":
+	case entadapter.SecretHubIDMigrationKey:
 		backend := s.GetSecretBackend()
 		if backend == nil {
 			return nil, fmt.Errorf("no secret backend configured; cannot run secret migration")
 		}
-		return NewSecretMigrationExecutor(s.store, backend), nil
+		return NewSecretMigrationExecutor(s.store, backend, s.cipher), nil
 	case "applied-config-env-cleanup":
 		return &AppliedConfigEnvCleanupExecutor{
 			Store:         s.store,
@@ -358,6 +366,16 @@ func (s *Server) resolveMaintenanceExecutor(key string) (MaintenanceExecutor, er
 		return &ProjectStorageMigrateExecutor{srv: s}, nil
 	case entadapter.ChatStarReconcileKey:
 		return &ChatStarReconcileExecutor{srv: s}, nil
+	case entadapter.ChatRetentionPreviewKey:
+		return &ChatRetentionPreviewExecutor{srv: s}, nil
+	case entadapter.ChatRetentionRunKey:
+		return &ChatRetentionRunExecutor{srv: s}, nil
+	case entadapter.DecisionRetentionPreviewKey:
+		return &DecisionRetentionPreviewExecutor{srv: s}, nil
+	case entadapter.DecisionRetentionRunKey:
+		return &DecisionRetentionRunExecutor{srv: s}, nil
+	case entadapter.NFSOrphanScanKey:
+		return &NFSOrphanScanExecutor{srv: s}, nil
 	case "pull-images":
 		log.Debug("Resolved pull-images executor",
 			"runtime_bin", mc.RuntimeBin, "registry", config.RedactImageRegistry(s.maintenanceImageRegistry()),
@@ -369,15 +387,36 @@ func (s *Server) resolveMaintenanceExecutor(key string) (MaintenanceExecutor, er
 			Harnesses:  mc.Harnesses,
 		}), nil
 	case "rebuild-server":
+		installer := s.updateInstaller()
+		_, dbDialect := s.storeDB()
+		dbDriver := "sqlite"
+		if dbDialect == "postgres" || strings.HasPrefix(s.databaseDSN, "postgres://") || strings.HasPrefix(s.databaseDSN, "postgresql://") {
+			dbDriver = "postgres"
+		}
 		log.Debug("Resolved rebuild-server executor",
 			"repo_path", mc.RepoPath, "branch", mc.RepoBranch,
-			"binary_dest", mc.BinaryDest, "service_name", mc.ServiceName)
+			"installer", installer.Name(), "service_name", mc.ServiceName)
 		return NewRebuildServerExecutor(RebuildServerOptions{
-			RepoPath:    mc.RepoPath,
-			RepoBranch:  mc.RepoBranch,
-			BinaryDest:  mc.BinaryDest,
-			ServiceName: mc.ServiceName,
-			Store:       s.store,
+			RepoPath:      mc.RepoPath,
+			RepoBranch:    mc.RepoBranch,
+			ServiceName:   mc.ServiceName,
+			Installer:     installer,
+			Releases:      s.updateReleaseSource(),
+			Snapshotter:   s.updateSnapshotter(context.Background()),
+			Store:         s.store,
+			SettingsCheck: s.requiredSettingsCheck,
+			ColocatedBrokerID: func(ctx context.Context) (string, bool, error) {
+				st := s.waitForEmbeddedBroker(ctx)
+				var regErr error
+				if st.regErr != "" {
+					regErr = errors.New(st.regErr)
+				}
+				return s.LegacyColocatedBrokerID(), !st.pending, regErr
+			},
+			DatabaseDSN:    s.databaseDSN,
+			DatabaseDriver: dbDriver,
+			ConfigPath:     s.config.ConfigPath,
+			Audit:          s.auditLogger,
 		}), nil
 	case "rebuild-web":
 		log.Debug("Resolved rebuild-web executor", "repo_path", mc.RepoPath, "branch", mc.RepoBranch)
@@ -403,16 +442,27 @@ func (s *Server) resolveMaintenanceExecutor(key string) (MaintenanceExecutor, er
 	case "update-binary":
 		installer := s.updateInstaller()
 		log.Debug("Resolved update-binary executor",
-			"installer", installer.Name(), "github_repo", mc.GitHubRepo,
-			"release_channel", mc.ReleaseChannel)
+			"installer", installer.Name(), "github_repo", mc.GitHubRepo)
 		return NewBinaryUpdateExecutor(BinaryUpdateOptions{
-			GitHubRepo: mc.GitHubRepo,
-			Channel:    mc.ReleaseChannel,
-			Installer:  installer,
+			GitHubRepo:     mc.GitHubRepo,
+			Installer:      installer,
+			Releases:       s.updateReleaseSource(),
+			Catalog:        s.updateReleaseCatalog(),
+			Snapshotter:    s.updateSnapshotter(context.Background()),
+			SettingsCheck:  s.requiredSettingsCheck,
+			PluginDir:      updatePluginDir(),
+			DowngradeFloor: downgradeFloor,
 		}), nil
 	default:
 		return nil, fmt.Errorf("no executor registered for operation %q", key)
 	}
+}
+
+// requiredSettingsCheck lists the required settings the server config the
+// hub was started with (ConfigPath) leaves unset, for the update
+// operations' "Settings check" log section: warnings only.
+func (s *Server) requiredSettingsCheck() []preflight.Finding {
+	return preflight.LoadRequiredSettingsFindings(s.config.ConfigPath)
 }
 
 // executeOperation starts execution of a routine operation by key.
@@ -474,6 +524,20 @@ func (s *Server) executeOperation(w http.ResponseWriter, r *http.Request, key st
 		defer func() { _ = r.Body.Close() }()
 		_ = json.NewDecoder(r.Body).Decode(&body)
 	}
+	// Check the request as sent, before the parameter parser trims or
+	// drops anything (for example the branch of a Rebuild from git, or
+	// force/rerunOf on rebuild-server).
+	forceReq, rej := rebuildpreflight.CheckRunRequest(key, body)
+	if rej != nil {
+		log.Debug("Rejected: invalid run request",
+			maintenanceLogAttrs(key, "status", rej.Status, "reason", rej.Message, "user", user.Email())...)
+		code := ErrCodeInvalidRequest
+		if rej.Status == http.StatusConflict {
+			code = ErrCodeConflict
+		}
+		writeError(w, rej.Status, code, rej.Message, nil)
+		return
+	}
 	params := parseMigrationParams(body) // reuse same param parser
 
 	// Operations with a parameter allowlist refuse anything else, whatever
@@ -481,6 +545,60 @@ func (s *Server) executeOperation(w http.ResponseWriter, r *http.Request, key st
 	if allowed, ok := operationParamAllowlist[key]; ok {
 		if err := maintenance.CheckAllowedParams(rawRequestParams(body), allowed); err != nil {
 			writeMaintenanceRequestError(w, err)
+			return
+		}
+	}
+	if stringParamOperations[key] {
+		if err := checkStringParams(body); err != nil {
+			writeMaintenanceRequestError(w, err)
+			return
+		}
+	}
+
+	// Build a typed ForceGrant when force="true" & rerunOf were requested
+	// (design 3.1 steps 2-5, S1, S2, R1).
+	var grant *rebuildpreflight.ForceGrant
+	if forceReq.RerunOf != "" {
+		targetRun, err := s.store.GetMaintenanceRun(ctx, forceReq.RerunOf)
+		var targetView rebuildpreflight.RunView
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				targetView = rebuildpreflight.RunView{Exists: false}
+			} else {
+				log.Error("Failed to get rerunOf run", maintenanceLogAttrs(key, "rerun_of", forceReq.RerunOf, "error", err)...)
+				writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to look up target run", nil)
+				return
+			}
+		} else {
+			targetView = rebuildpreflight.ParseRunView(true, targetRun.ID, targetRun.OperationKey, targetRun.Status, targetRun.Result)
+		}
+
+		latestRuns, err := s.store.ListMaintenanceRuns(ctx, key, 1)
+		if err != nil {
+			log.Error("Failed to list latest run for force check", maintenanceLogAttrs(key, "error", err)...)
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to check latest run", nil)
+			return
+		}
+		var latestID string
+		if len(latestRuns) > 0 {
+			latestID = latestRuns[0].ID
+		}
+		if rej := rebuildpreflight.CheckRerunTarget(targetView, latestID); rej != nil {
+			code := ErrCodeInvalidRequest
+			if rej.Status == http.StatusConflict {
+				code = ErrCodeConflict
+			}
+			writeError(w, rej.Status, code, rej.Message, nil)
+			return
+		}
+		var grantRej *rebuildpreflight.Reject
+		grant, grantRej = rebuildpreflight.NewGrant(targetView, user.ID(), user.Email())
+		if grantRej != nil {
+			code := ErrCodeInvalidRequest
+			if grantRej.Status == http.StatusConflict {
+				code = ErrCodeConflict
+			}
+			writeError(w, grantRej.Status, code, grantRej.Message, nil)
 			return
 		}
 	}
@@ -501,6 +619,30 @@ func (s *Server) executeOperation(w http.ResponseWriter, r *http.Request, key st
 		}
 	}
 
+	// Executors that record who started them get the caller's user ID.
+	if a, ok := executor.(maintenanceActorSetter); ok {
+		a.setMaintenanceActor(user.ID())
+	}
+
+	// Checks that need a release lookup (cross-channel order, the floor of
+	// a preview or stable target, the confirmation of an older target) are
+	// answered here too, so the 409 downgrade_requires_confirmation and its
+	// risk list reach the caller instead of a failed run. A lookup that
+	// fails is not a refusal: the run repeats every check.
+	if c, ok := executor.(maintenance.TargetChecker); ok {
+		checkCtx, cancel := context.WithTimeout(ctx, maintenanceTargetCheckTimeout)
+		err := c.CheckTarget(checkCtx, params)
+		cancel()
+		if _, refused := maintenance.IsRequestError(err); refused {
+			log.Debug("Rejected: target refused", maintenanceLogAttrs(key, "error", err)...)
+			writeMaintenanceRequestError(w, err)
+			return
+		} else if err != nil {
+			log.Warn("Could not check the target before the run; the run checks it again",
+				maintenanceLogAttrs(key, "error", err)...)
+		}
+	}
+
 	// Create a run record.
 	runID := api.NewUUID()
 	now := time.Now()
@@ -511,6 +653,25 @@ func (s *Server) executeOperation(w http.ResponseWriter, r *http.Request, key st
 		StartedAt:    now,
 		StartedBy:    user.Email(),
 	}
+	// CN5-c: record rerunOf at creation time so F1/F13 banners hold even
+	// before Write 1.
+	if grant != nil {
+		if enc, err := encodeRunResult(map[string]any{"rerunOf": grant.RerunOf}); err == nil {
+			run.Result = enc
+		}
+	}
+
+	buf := &runLogBuffer{}
+	if rs, ok := executor.(interface{ SetMaintenanceRunID(string) }); ok {
+		rs.SetMaintenanceRunID(runID)
+	}
+	checkpoint := s.makeMaintenanceCheckpoint(run, buf, grant)
+	if err := wireMaintenanceExecutor(executor, grant, checkpoint); err != nil {
+		log.Error("Failed to prepare executor", maintenanceLogAttrs(key, "error", err)...)
+		writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to prepare the operation", nil)
+		return
+	}
+
 	if blocking, err := s.createExclusiveMaintenanceRun(ctx, run); errors.Is(err, errHubRestartPending) {
 		log.Debug("Rejected: hub restart in progress", maintenanceLogAttrs(key, "user", user.Email())...)
 		writeHubRestartPending(w, key)
@@ -526,12 +687,151 @@ func (s *Server) executeOperation(w http.ResponseWriter, r *http.Request, key st
 
 	log.Info("Operation started", maintenanceLogAttrs(key, "run_id", runID, "user", user.Email())...)
 
-	s.launchMaintenanceRun(run, executor, params)
+	s.launchMaintenanceRunWithBuf(run, executor, params, buf)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"runId":  runID,
 		"status": "running",
 	})
+}
+
+// makeMaintenanceCheckpoint builds the checkpoint closure for a maintenance
+// run (design 3.5, 4.2, Guard A):
+//   - Write 1: persist the run's current Result and Log.
+//   - On a forced override (forced == true, overrideApplied == false):
+//   - Write 2 (Guard A): re-read the failed run; fail if forcedBy is
+//     already set ("the failed run was forced meanwhile"); otherwise write
+//     forcedBy = override verbatim + {runId} onto the failed run.
+//   - Write 1b: set overrideApplied = true on the forced run and persist.
+func (s *Server) makeMaintenanceCheckpoint(run *store.MaintenanceOperationRun, buf *runLogBuffer, grant *rebuildpreflight.ForceGrant) func(map[string]any) error {
+	return func(result map[string]any) error {
+		ctx, cancel := context.WithTimeout(context.Background(), maintenanceCleanupTimeout)
+		defer cancel()
+
+		// Copy so we don't mutate the caller's map unexpectedly.
+		cp := make(map[string]any, len(result))
+		for k, v := range result {
+			cp[k] = v
+		}
+
+		enc, err := encodeRunResult(cp)
+		if err != nil {
+			return fmt.Errorf("encode checkpoint result: %w", err)
+		}
+		run.Result = enc
+		run.Log = buf.String()
+		if err := s.store.UpdateMaintenanceRun(ctx, run); err != nil {
+			return fmt.Errorf("checkpoint write 1: %w", err)
+		}
+
+		// Forced override: perform Write 2 (Guard A) and Write 1b.
+		forced, _ := cp["forced"].(bool)
+		applied, hasApplied := cp["overrideApplied"].(bool)
+		if grant != nil && forced && hasApplied && !applied {
+			ov, ok := cp["override"].(*rebuildpreflight.Override)
+			if !ok || ov == nil {
+				return errors.New("internal: forced checkpoint missing override record")
+			}
+			failedRun, err := s.store.GetMaintenanceRun(ctx, grant.RerunOf)
+			if err != nil {
+				return fmt.Errorf("checkpoint write 2 read failed run: %w", err)
+			}
+			failedMap := map[string]any{}
+			if failedRun.Result != "" {
+				if err := json.Unmarshal([]byte(failedRun.Result), &failedMap); err != nil {
+					return fmt.Errorf("checkpoint write 2 decode failed run result: %w", err)
+				}
+			}
+			if failedMap["forcedBy"] != nil {
+				return errors.New("the failed run was forced meanwhile")
+			}
+			failedMap["forcedBy"] = rebuildpreflight.ForcedByRecord(ov, run.ID)
+			failedEnc, err := encodeRunResult(failedMap)
+			if err != nil {
+				return fmt.Errorf("checkpoint write 2 encode failed run result: %w", err)
+			}
+			failedRun.Result = failedEnc
+			if err := s.store.UpdateMaintenanceRun(ctx, failedRun); err != nil {
+				return fmt.Errorf("checkpoint write 2 update failed run: %w", err)
+			}
+
+			// Write 1b: mark overrideApplied: true on the forced run.
+			cp["overrideApplied"] = true
+			enc1b, err := encodeRunResult(cp)
+			if err != nil {
+				return fmt.Errorf("checkpoint write 1b encode: %w", err)
+			}
+			run.Result = enc1b
+			run.Log = buf.String()
+			if err := s.store.UpdateMaintenanceRun(ctx, run); err != nil {
+				return fmt.Errorf("checkpoint write 1b update: %w", err)
+			}
+		}
+		return nil
+	}
+}
+
+// wireMaintenanceExecutor hands an executor what its run needs before Run:
+// the force grant, only when the handler built one (an executor that cannot
+// take it is an error, so a forced run never runs unforced), then the
+// checkpoint, to an executor that takes one.
+func wireMaintenanceExecutor(executor MaintenanceExecutor, grant *rebuildpreflight.ForceGrant, checkpoint func(map[string]any) error) error {
+	if grant != nil {
+		fg, ok := executor.(maintenance.ForceGrantee)
+		if !ok {
+			return fmt.Errorf("internal: the %T executor does not take a force grant", executor)
+		}
+		fg.SetForceGrant(grant)
+	}
+	if cp, ok := executor.(maintenance.Checkpointer); ok {
+		cp.SetCheckpoint(checkpoint)
+	}
+	return nil
+}
+
+// reportedRunResult is the executor's RunResult, or nil when it does not
+// report one.
+func reportedRunResult(executor MaintenanceExecutor) map[string]any {
+	if rr, ok := executor.(maintenance.ResultReporter); ok {
+		return rr.RunResult()
+	}
+	return nil
+}
+
+// resultErrorKey marks a run Result the hub could not assemble in full.
+const resultErrorKey = "resultError"
+
+// panicRunResult is the Result of a run whose executor panicked. RunResult
+// is called inside its own recover, so a panic there cannot crash the hub:
+// the Result then keeps only the error, with resultError "internal", and
+// the recovered value is returned for the caller to log.
+func panicRunResult(executor MaintenanceExecutor, errText string) (result map[string]any, resultPanic any) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = map[string]any{rebuildpreflight.ErrorKey: errText, resultErrorKey: "internal"}
+			resultPanic = r
+		}
+	}()
+	return rebuildpreflight.MergeFinal(reportedRunResult(executor), errText), nil
+}
+
+// encodeRunResult is a run Result as stored: "" for none, else its JSON. A
+// Result that cannot be encoded keeps only its error, with resultError
+// "internal", and the encoding error is returned for the caller to log.
+func encodeRunResult(result map[string]any) (string, error) {
+	if result == nil {
+		return "", nil
+	}
+	b, err := json.Marshal(result)
+	if err != nil {
+		fallback := map[string]any{resultErrorKey: "internal"}
+		if errText, ok := result[rebuildpreflight.ErrorKey].(string); ok {
+			fallback[rebuildpreflight.ErrorKey] = errText
+		}
+		// The fallback holds only strings, so it always encodes.
+		b, _ = json.Marshal(fallback)
+	}
+	return string(b), err
 }
 
 // listOperationRuns returns the run history for a given operation key.
@@ -602,6 +902,9 @@ func (s *Server) listMaintenanceOperations(w http.ResponseWriter, r *http.Reques
 	devBinaries := os.Getenv("SCION_DEV_BINARIES") != ""
 	for _, op := range ops {
 		if op.Key == "rebuild-container-binaries" && !devBinaries {
+			continue
+		}
+		if !s.maintenanceOperationAvailable(op.Key) {
 			continue
 		}
 		if op.Category == store.MaintenanceCategoryMigration {
@@ -751,9 +1054,14 @@ func toMaintenanceRunResponse(run store.MaintenanceOperationRun) maintenanceRunR
 }
 
 // handleCheckForUpdates handles POST /api/v1/admin/maintenance/check-updates.
-// It dispatches to the appropriate update checker based on the deployment tier:
-//   - "binary": checks the effective channel's latest release (LATEST.json)
-//   - "source" (default): checks for git updates via origin fetch
+// The optional query parameter mode=release|git picks the checker (the
+// update card's mode toggle asks for the panel it shows); without it the
+// deployment tier does:
+//   - release ("binary" tier): checks the effective channel's latest
+//     release in the release catalog (refreshed, within the catalog's
+//     throttle)
+//   - git (otherwise): checks the maintenance repo for upstream commits
+//     via origin fetch
 //
 // Authorization: enforced by routeGuard via hub.maintenance.execute permission.
 func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
@@ -764,21 +1072,45 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 
 	mc := s.config.MaintenanceConfig
 
-	switch mc.DeploymentTier {
-	case "binary":
-		channel, _ := effectiveReleaseChannel(mc, version.Version)
+	checkRelease := mc.DeploymentTier == "binary"
+	switch mode := r.URL.Query().Get("mode"); mode {
+	case "":
+	case UpdateModeRelease:
+		checkRelease = true
+	case UpdateModeGit:
+		checkRelease = false
+	default:
+		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest,
+			fmt.Sprintf("invalid mode %q: expected %q or %q", mode, UpdateModeRelease, UpdateModeGit), nil)
+		return
+	}
+
+	switch {
+	case checkRelease:
+		sel, err := s.readReleaseSelection(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to read the release selection", nil)
+			return
+		}
+		channel, _ := effectiveReleaseChannel(mc, version.Version, sel)
 		opts := maintenance.ReleaseCheckOptions{
 			CurrentVersion: version.Version,
 			Channel:        channel,
 			Repo:           mc.GitHubRepo,
+			Catalog:        s.updateReleaseCatalog(),
+			Refresh:        true,
+			Releases:       s.updateReleaseSource(),
 		}
 		if t, err := time.Parse(time.RFC3339, version.BuildTime); err == nil {
 			opts.CurrentBuildTime = t
 		}
 		result, err := maintenance.CheckForReleaseUpdates(r.Context(), opts)
 		if err != nil {
+			// The error is the catalog's fetch error; it goes to the log,
+			// and the answer says what failed, as the releases endpoint does.
+			s.maintenanceLog.Warn("Release update check failed", "error", err)
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
-				"Failed to check for release updates: "+err.Error(), nil)
+				"Failed to check for release updates: the release list could not be fetched from GitHub; try again later", nil)
 			return
 		}
 		writeJSON(w, http.StatusOK, result)
@@ -791,7 +1123,11 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		result, err := CheckForUpdates(r.Context(), mc.RepoPath)
+		result, err := CheckForUpdates(r.Context(), maintenance.UpdateCheckOptions{
+			RepoPath:      mc.RepoPath,
+			Branch:        mc.RepoBranch,
+			RunningCommit: version.GetCommit(),
+		})
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 				"Failed to check for updates: "+err.Error(), nil)
@@ -803,6 +1139,7 @@ func (s *Server) handleCheckForUpdates(w http.ResponseWriter, r *http.Request) {
 			"tier":             "source",
 			"update_available": result.UpdateAvailable,
 			"current_commit":   result.CurrentCommit,
+			"compared":         result.Compared,
 			"latest_commit":    result.LatestCommit,
 			"current_branch":   result.CurrentBranch,
 			"tracking_ref":     result.TrackingRef,
@@ -893,7 +1230,7 @@ func (s *Server) handleUpdateAvailable(w http.ResponseWriter, r *http.Request) {
 // symlink layout exits the hub (SIGTERM to itself; systemd Restart=always
 // starts it again), which is requested only after the response is written;
 // sudo-install runs its allowed `sudo -n systemctl restart` rule. Where the
-// installer is unsupported the previous behaviour is kept: `sudo systemctl
+// installer is unsupported the previous behaviour is kept: `sudo -n systemctl
 // restart --no-block <service>`, which works only where the hub user has
 // such a sudo rule.
 //
@@ -990,10 +1327,28 @@ func (s *Server) handleAdminRestart(w http.ResponseWriter, r *http.Request) {
 	// deadlock.  With --no-block, systemd returns immediately, cmd.Run()
 	// completes, and we can send the response before the process is
 	// killed.
-	cmd := exec.Command("sudo", "systemctl", "restart", "--no-block", serviceName)
-	if err := cmd.Run(); err != nil {
+	// Detach from request cancellation (as with StrategySudoInstall) so a
+	// client disconnect does not abort a queued restart, while bounding the
+	// command with adminRestartTimeout and passing -n so sudo never prompts.
+	restartCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.effectiveLegacyRestartTimeout())
+	defer cancel()
+	if stderr, err := s.runLegacyRestart(restartCtx, serviceName); err != nil {
+		if restartCtx.Err() == nil && maintenance.IsStopSignalExit(err) {
+			log.Info("Hub restart command terminated by stop signal; restart is under way", "service", serviceName, "user", user.Email())
+			writeRestartAccepted(w)
+			return
+		}
 		s.releaseHubRestart(stamp)
-		log.Error("Failed to initiate hub restart", "error", err, "user", user.Email())
+		attrs := []any{"user", user.Email()}
+		if stderr != "" {
+			attrs = append(attrs, "stderr", stderr)
+		}
+		if restartCtx.Err() != nil {
+			attrs = append([]any{"error", restartCtx.Err(), "cause", err}, attrs...)
+		} else {
+			attrs = append([]any{"error", err}, attrs...)
+		}
+		log.Error("Failed to initiate hub restart", attrs...)
 		writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 			"Failed to initiate restart", nil)
 		return
@@ -1008,6 +1363,44 @@ const adminRestartSignalDelay = 250 * time.Millisecond
 
 // adminRestartTimeout bounds the installer's Restart for Restart Hub.
 const adminRestartTimeout = 30 * time.Second
+
+// legacyRestartMaxStderrBytes caps stderr captured from the legacy restart
+// sudo command so a noisy subprocess cannot bloat memory or logs.
+const legacyRestartMaxStderrBytes = 1024
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if rem := b.max - b.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (s *Server) runLegacyRestart(ctx context.Context, serviceName string) (string, error) {
+	if s.legacyRestartRunner != nil {
+		return "", s.legacyRestartRunner(ctx, "sudo", "-n", "systemctl", "restart", "--no-block", serviceName)
+	}
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "systemctl", "restart", "--no-block", serviceName)
+	stderr := &limitedBuffer{max: legacyRestartMaxStderrBytes}
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	return strings.TrimSpace(stderr.buf.String()), err
+}
+
+func (s *Server) effectiveLegacyRestartTimeout() time.Duration {
+	if s.legacyRestartTimeout > 0 {
+		return s.legacyRestartTimeout
+	}
+	return adminRestartTimeout
+}
 
 // writeRestartAccepted writes the Restart Hub response and flushes it.
 func writeRestartAccepted(w http.ResponseWriter) {

@@ -274,7 +274,7 @@ func (e *agentKeysEventSpy) PublishNotification(_ context.Context, _ *store.Noti
 func (e *agentKeysEventSpy) PublishUserNotification(_ context.Context, _ *store.Notification) {
 	e.record("PublishUserNotification")
 }
-func (e *agentKeysEventSpy) PublishUserMessage(_ context.Context, _ *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef) {
+func (e *agentKeysEventSpy) PublishUserMessage(_ context.Context, _ *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ ...ChatEventOption) {
 	e.record("PublishUserMessage")
 }
 func (e *agentKeysEventSpy) PublishAgentPorts(_ context.Context, _ *store.Agent) {
@@ -304,7 +304,7 @@ func (e *agentKeysEventSpy) PublishChatOwnReadStateEvent(_ context.Context, _, _
 func (e *agentKeysEventSpy) PublishChatOwnStateChanged(_ context.Context, _, _, _ string, _ *bool) {
 	e.record("PublishChatOwnStateChanged")
 }
-func (e *agentKeysEventSpy) PublishChatMemberMessage(_ context.Context, _ *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ []string) {
+func (e *agentKeysEventSpy) PublishChatMemberMessage(_ context.Context, _ *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ []string, _ ...ChatEventOption) {
 	e.record("PublishChatMemberMessage")
 }
 func (e *agentKeysEventSpy) PublishChatMessageEdited(_ context.Context, _, _ string, _ ChatMessageEditedEvent) {
@@ -321,6 +321,12 @@ func (e *agentKeysEventSpy) PublishChatScheduledEvent(_ context.Context, _ strin
 }
 func (e *agentKeysEventSpy) PublishChatStarsChanged(_ context.Context, _ string) {
 	e.record("PublishChatStarsChanged")
+}
+func (e *agentKeysEventSpy) PublishUserInboxHint(_ context.Context, _ string, _ InboxHint) {
+	e.record("PublishUserInboxHint")
+}
+func (e *agentKeysEventSpy) PublishChatSendProgress(_ context.Context, _ string, _ ChatSendProgressEvent) {
+	e.record("PublishChatSendProgress")
 }
 func (e *agentKeysEventSpy) PublishRaw(_ string, _ interface{}) {
 	e.record("PublishRaw")

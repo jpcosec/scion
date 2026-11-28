@@ -143,10 +143,6 @@ func (m *mockMessageStore) ListMessages(_ context.Context, filter store.MessageF
 	return result, nil
 }
 
-func (m *mockMessageStore) LatestMessagesByThreadIDs(_ context.Context, ids []string, opts store.LatestMessageOptions) (map[string]*store.Message, error) {
-	return m.latestBy(ids, opts, func(msg *store.Message) string { return msg.ThreadID }), nil
-}
-
 func (m *mockMessageStore) LatestMessagesByConversationIDs(_ context.Context, ids []string, opts store.LatestMessageOptions) (map[string]*store.Message, error) {
 	return m.latestBy(ids, opts, func(msg *store.Message) string { return msg.ConversationID }), nil
 }
@@ -179,14 +175,6 @@ func (m *mockMessageStore) MarkMessageRead(_ context.Context, _ string) error { 
 
 func (m *mockMessageStore) MarkAllMessagesRead(_ context.Context, _ string) error { return nil }
 
-func (m *mockMessageStore) PurgeOldMessages(_ context.Context, _, _ time.Time) (int, error) {
-	return 0, nil
-}
-
-func (m *mockMessageStore) PurgeFailedMessages(_ context.Context, _ time.Time) (int, error) {
-	return 0, nil
-}
-
 func (m *mockMessageStore) SetMessageConversationID(_ context.Context, messageID, conversationID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -217,6 +205,18 @@ func (m *mockMessageStore) CountUnreachableUnbackfilledMessages(_ context.Contex
 	// The mock does not track project existence, so it returns 0.
 	// Tests that need this behaviour use a real store.
 	return 0, nil
+}
+
+func (m *mockMessageStore) ConversationHeadSeq(_ context.Context, _ string) (int64, error) {
+	return 0, nil
+}
+
+func (m *mockMessageStore) MessageConversationSeq(_ context.Context, _, _ string) (int64, error) {
+	return 0, store.ErrNotFound
+}
+
+func (m *mockMessageStore) ListConversationFeed(_ context.Context, _ store.ConversationFeedQuery) (store.ConversationFeedPage, error) {
+	return store.ConversationFeedPage{}, nil
 }
 
 // mockConversationStore is an in-memory ConversationStore used by backfill tests.

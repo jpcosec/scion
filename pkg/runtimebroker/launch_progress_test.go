@@ -652,10 +652,21 @@ func TestClassifyStartError_LaunchFailure(t *testing.T) {
 		code, step, reason, want string
 	}{
 		{api.LaunchCodeImagePullFailed, api.LaunchStepContainerCreate, "ErrImagePull", "the agent image could not be pulled (ErrImagePull)"},
+		{api.LaunchCodeImagePullFailed, api.LaunchStepImagePull, "", "the agent image could not be pulled"},
 		{api.LaunchCodeInvalidImage, api.LaunchStepContainerCreate, "InvalidImageName", "the agent image reference is not valid (InvalidImageName)"},
+		{api.LaunchCodeInvalidImage, api.LaunchStepImagePull, "", "the agent image reference is not valid"},
+		{api.LaunchCodeRuntimeUnavailable, api.LaunchStepLaunching, "", "the container runtime is not running or could not be reached; start the container runtime and retry"},
+		{api.LaunchCodeRuntimeUnavailable, api.LaunchStepImagePull, "", "the container runtime is not running or could not be reached; start the container runtime and retry"},
+		{api.LaunchCodeImageLacksNetnsSetup, api.LaunchStepContainerStart, "", "the agent image does not support runtime-managed metadata interception required by this broker; update the agent image to match the broker, or set the metadata mode to passthrough"},
+		{api.LaunchCodeImageLacksNetnsSetup, api.LaunchStepLaunching, "", "the agent image does not support runtime-managed metadata interception required by this broker; update the agent image to match the broker, or set the metadata mode to passthrough"},
+		{api.LaunchCodeFirewallRequiresMetadataInterception, api.LaunchStepLaunching, "", "the init firewall (SCION_INIT_FIREWALL) requires metadata mode block or assign on Docker/Podman (firewall-only mode is not supported)"},
+		{api.LaunchCodePodmanHostGatewayUnsupported, api.LaunchStepLaunching, "", "podman does not support --add-host host-gateway; upgrade to Podman 4.7 or newer"},
 		{api.LaunchCodeContainerConfig, api.LaunchStepContainerCreate, "CreateContainerConfigError", "the agent container could not be configured (CreateContainerConfigError)"},
 		{api.LaunchCodeCrashLoop, api.LaunchStepContainerStart, "CrashLoopBackOff", "the agent container keeps crashing on start (CrashLoopBackOff)"},
 		{api.LaunchCodeInitContainerFailed, api.LaunchStepInitContainers, "Error", "an init container of the agent pod failed (Error)"},
+		{api.LaunchCodeVolumeMountFailed, api.LaunchStepContainerCreate, "FailedMount", "an agent volume could not be mounted (FailedMount)"},
+		{api.LaunchCodeVolumeUnhealthy, api.LaunchStepContainerStart, "ShareNotWritable", "an agent volume is mounted but not usable (ShareNotWritable)"},
+		{api.LaunchCodeUnsupportedVolumeType, api.LaunchStepLaunching, "", "an agent volume uses a type not supported by this runtime"},
 		{api.LaunchCodeUnschedulable, api.LaunchStepScheduling, "Unschedulable", "the agent pod cannot be scheduled (Unschedulable)"},
 		{api.LaunchCodePodDisrupted, api.LaunchStepScheduling, "PreemptionByScheduler", "the agent pod was preempted, evicted or deleted while starting: it was preempted (PreemptionByScheduler)"},
 		{api.LaunchCodePodDisrupted, api.LaunchStepContainerCreate, "Evicted", "the agent pod was preempted, evicted or deleted while starting: it was evicted (Evicted)"},
@@ -666,12 +677,13 @@ func TestClassifyStartError_LaunchFailure(t *testing.T) {
 		// A non-enum reason is dropped whole, so no preempted/evicted suffix.
 		{api.LaunchCodePodDisrupted, api.LaunchStepContainerCreate, "preempted by ns-secret/agent-secret-pod", "the agent pod was preempted, evicted or deleted while starting"},
 		{api.LaunchCodeLaunchTimeout, api.LaunchStepAwaitingCapacity, "", "launch timed out waiting for the agent pod to be ready"},
+		{api.LaunchCodeWorkspaceNotPermitted, api.LaunchStepLaunching, "", "the agent workspace path is not permitted"},
 		// A reason that is not an enum (free text) is never reported.
 		{api.LaunchCodeCrashLoop, api.LaunchStepContainerStart, "back-off restarting ns-secret/agent-secret-pod", "the agent container keeps crashing on start"},
 	} {
 		t.Run(c.code+"/"+c.reason, func(t *testing.T) {
 			err := fmt.Errorf("start agent: %w", &scionrt.LaunchFailure{Code: c.code, Step: c.step, Reason: c.reason, Err: raw})
-			code, step, msg := classifyStartError(context.Background(), err, "", api.LaunchStepScheduling)
+			code, step, msg := classifyStartError(context.Background(), err, "", api.LaunchStepScheduling, store.LaunchKindCreate)
 			if code != c.code || step != c.step || msg != c.want {
 				t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", code, step, msg, c.code, c.step, c.want)
 			}
@@ -685,15 +697,39 @@ func TestClassifyStartError_LaunchFailure(t *testing.T) {
 
 	t.Run("unknown code is runtime_error", func(t *testing.T) {
 		err := &scionrt.LaunchFailure{Code: "something_new", Step: api.LaunchStepContainerCreate, Err: raw}
-		code, step, msg := classifyStartError(context.Background(), err, "", api.LaunchStepScheduling)
+		code, step, msg := classifyStartError(context.Background(), err, "", api.LaunchStepScheduling, store.LaunchKindCreate)
 		if code != api.LaunchCodeRuntimeError || step != api.LaunchStepScheduling || strings.Contains(msg, "secret") {
 			t.Fatalf("got (%q, %q, %q), want runtime_error in scheduling with fixed text", code, step, msg)
 		}
 	})
 	t.Run("no step falls back to launching", func(t *testing.T) {
-		_, step, _ := classifyStartError(context.Background(), errors.New("boom"), "", "")
+		_, step, _ := classifyStartError(context.Background(), errors.New("boom"), "", "", store.LaunchKindCreate)
 		if step != api.LaunchStepLaunching {
 			t.Fatalf("step = %q, want launching", step)
+		}
+	})
+	t.Run("config-time unsupported volume type classifies cleanly", func(t *testing.T) {
+		err := fmt.Errorf("volumes[0] (target /mnt/x): %w", &scionrt.UnsupportedVolumeTypeError{Index: 0, Type: "cloudrun-volume", Target: "/mnt/x", Runtime: "docker"})
+		code, step, msg := classifyStartError(context.Background(), err, "", api.LaunchStepLaunching, store.LaunchKindCreate)
+		wantMsg := "an agent volume uses a type not supported by this runtime"
+		if code != api.LaunchCodeUnsupportedVolumeType || step != api.LaunchStepLaunching || msg != wantMsg {
+			t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", code, step, msg, api.LaunchCodeUnsupportedVolumeType, api.LaunchStepLaunching, wantMsg)
+		}
+	})
+	t.Run("wrapped post-run image_lacks_netns_setup failure", func(t *testing.T) {
+		inner := &scionrt.LaunchFailure{
+			Code: api.LaunchCodeImageLacksNetnsSetup,
+			Step: api.LaunchStepContainerStart,
+			Err:  fmt.Errorf("%w: Error: unknown command \"netns-setup\" for \"sciontool\" (image gcr.io/secret-proj/secret-image:old)", scionrt.ErrImageLacksNetnsSetup),
+		}
+		wrapped := fmt.Errorf("metadata network setup failed: %w", inner)
+		code, step, msg := classifyStartError(context.Background(), wrapped, "", api.LaunchStepLaunching, store.LaunchKindStart)
+		wantMsg := launchFailureText[api.LaunchCodeImageLacksNetnsSetup]
+		if code != api.LaunchCodeImageLacksNetnsSetup || step != api.LaunchStepContainerStart || msg != wantMsg {
+			t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", code, step, msg, api.LaunchCodeImageLacksNetnsSetup, api.LaunchStepContainerStart, wantMsg)
+		}
+		if strings.Contains(msg, "secret-image") || strings.Contains(msg, "secret-proj") {
+			t.Fatalf("message %q leaked raw image reference", msg)
 		}
 	})
 }
@@ -706,13 +742,13 @@ func TestClassifyStartError_TimeoutInAwaitingCapacity(t *testing.T) {
 	defer cancel()
 	<-ctx.Done()
 
-	code, step, msg := classifyStartError(ctx, errors.New("context deadline exceeded"), "", api.LaunchStepAwaitingCapacity)
+	code, step, msg := classifyStartError(ctx, errors.New("context deadline exceeded"), "", api.LaunchStepAwaitingCapacity, store.LaunchKindCreate)
 	if code != api.LaunchCodeLaunchTimeout || step != api.LaunchStepAwaitingCapacity || msg != "timed out waiting for node capacity" {
 		t.Fatalf("got (%q, %q, %q), want (launch_timeout, awaiting_capacity, timed out waiting for node capacity)", code, step, msg)
 	}
 
 	typed := &scionrt.LaunchFailure{Code: api.LaunchCodeImagePullFailed, Step: api.LaunchStepContainerCreate, Reason: "ImagePullBackOff", Err: errors.New("x")}
-	code, step, msg = classifyStartError(ctx, typed, "", api.LaunchStepContainerCreate)
+	code, step, msg = classifyStartError(ctx, typed, "", api.LaunchStepContainerCreate, store.LaunchKindCreate)
 	if code != api.LaunchCodeLaunchTimeout || step != api.LaunchStepContainerCreate || msg != "launch timed out before the agent started" {
 		t.Fatalf("typed failure under an expired ctx: got (%q, %q, %q), want launch_timeout in container_create", code, step, msg)
 	}

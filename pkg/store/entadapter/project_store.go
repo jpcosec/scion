@@ -17,8 +17,10 @@ package entadapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -28,6 +30,8 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/brokerjointoken"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/brokersecret"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/brokersetting"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/brokertargetinventory"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/predicate"
@@ -35,6 +39,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectcontributor"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectsyncstate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/runtimebroker"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/systemoneinstance"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 )
@@ -128,8 +133,11 @@ func entProjectToStore(p *ent.Project) *store.Project {
 		sp.SharedDirs = dirs
 	}
 	if p.GithubPermissions != "" {
-		sp.GitHubPermissions = &store.GitHubTokenPermissions{}
-		unmarshalRawJSON(p.GithubPermissions, sp.GitHubPermissions)
+		var perms store.GitHubTokenPermissions
+		unmarshalRawJSON(p.GithubPermissions, &perms)
+		if perms != (store.GitHubTokenPermissions{}) {
+			sp.GitHubPermissions = &perms
+		}
 	}
 	if p.GithubAppStatus != "" {
 		sp.GitHubAppStatus = &store.GitHubAppProjectStatus{}
@@ -441,6 +449,26 @@ func (s *ProjectStore) SetProjectOwnerID(ctx context.Context, projectID, ownerID
 	return nil
 }
 
+// UpdateProjectGitHubAppStatus updates only the github_app_status column of a
+// project, leaving every other column untouched so concurrent admin unbinds or
+// remote/permission changes are never reverted by a stale snapshot writer.
+func (s *ProjectStore) UpdateProjectGitHubAppStatus(ctx context.Context, projectID string, status *store.GitHubAppProjectStatus) error {
+	uid, err := parseUUID(projectID)
+	if err != nil {
+		return err
+	}
+	update := s.client.Project.UpdateOneID(uid)
+	if status != nil {
+		update.SetGithubAppStatus(marshalRawJSON(status))
+	} else {
+		update.ClearGithubAppStatus()
+	}
+	if err := update.Exec(ctx); err != nil {
+		return mapError(err)
+	}
+	return nil
+}
+
 // UpdateProjectMessagingPolicy atomically updates the cross-project inbound
 // policy using optimistic concurrency on the revision counter. Returns the
 // updated project or ErrRevisionConflict if expectedRevision does not match.
@@ -491,6 +519,218 @@ func (s *ProjectStore) UpdateProjectMessagingPolicy(ctx context.Context, project
 		return nil, err
 	}
 	return sp, nil
+}
+
+func normalizeSystemOneInstanceAllowlist(names []string) ([]string, error) {
+	if len(names) == 0 {
+		return []string{}, nil
+	}
+	seen := make(map[string]struct{}, len(names))
+	out := make([]string, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if !store.IsValidSystemOneInstanceName(name) {
+			return nil, store.ErrInvalidInput
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	if len(out) > store.MaxProjectSystemOneInstances {
+		return nil, store.ErrSystemOneAllowlistLimitExceeded
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func cloneSortedStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	sort.Strings(out)
+	return out
+}
+
+func (s *ProjectStore) lockProjectRowForUpdate(ctx context.Context, tx *ent.Tx, uid uuid.UUID) (*ent.Project, error) {
+	q := tx.Project.Query().Where(project.IDEQ(uid))
+	if s.client.Driver().Dialect() == dialect.Postgres {
+		q = q.ForUpdate()
+	}
+	p, err := q.Only(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return p, nil
+}
+
+// GetProjectSystemOneInstances returns the sorted, deduplicated list of System
+// One hub instance names allowed for projectID (empty by default).
+func (s *ProjectStore) GetProjectSystemOneInstances(ctx context.Context, projectID string) ([]string, error) {
+	uid, err := parseUUID(projectID)
+	if err != nil {
+		return nil, err
+	}
+	p, err := s.client.Project.Get(ctx, uid)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return cloneSortedStrings(p.SystemOneAllowedInstances), nil
+}
+
+// verifySystemOneInstancesExistTx locks and verifies that every instance name
+// in sortedNames exists in system_one_instances inside tx. Locking
+// system_one_instances (in sorted name order) BEFORE projects maintains the
+// canonical lock order shared with DeleteSystemOneInstance so concurrent
+// add/set and delete cannot deadlock or leave orphan allowlist entries.
+func (s *ProjectStore) verifySystemOneInstancesExistTx(ctx context.Context, tx *ent.Tx, sortedNames []string) error {
+	useLocks := s.client.Driver().Dialect() == dialect.Postgres
+	for _, name := range sortedNames {
+		q := tx.SystemOneInstance.Query().Where(systemoneinstance.NameEQ(name))
+		if useLocks {
+			q = q.ForUpdate()
+		}
+		if _, err := q.Only(ctx); err != nil {
+			if ent.IsNotFound(err) {
+				return fmt.Errorf("%w: %s", store.ErrSystemOneInstanceNotFound, name)
+			}
+			return mapError(err)
+		}
+	}
+	return nil
+}
+
+// SetProjectSystemOneInstances atomically verifies that all named instances
+// exist and replaces the project's System One instance allowlist with a
+// validated, deduplicated, sorted list.
+func (s *ProjectStore) SetProjectSystemOneInstances(ctx context.Context, projectID string, instances []string) ([]string, []string, error) {
+	uid, err := parseUUID(projectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	clean, err := normalizeSystemOneInstanceAllowlist(instances)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		return nil, nil, mapError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.verifySystemOneInstancesExistTx(ctx, tx, clean); err != nil {
+		return nil, nil, err
+	}
+
+	p, err := s.lockProjectRowForUpdate(ctx, tx, uid)
+	if err != nil {
+		return nil, nil, err
+	}
+	before := cloneSortedStrings(p.SystemOneAllowedInstances)
+
+	upd := tx.Project.UpdateOneID(uid)
+	if len(clean) == 0 {
+		upd.ClearSystemOneAllowedInstances()
+	} else {
+		upd.SetSystemOneAllowedInstances(clean)
+	}
+	if _, err := upd.Save(ctx); err != nil {
+		return nil, nil, mapError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, mapError(err)
+	}
+	return before, clean, nil
+}
+
+// AddProjectSystemOneInstance atomically verifies instanceName exists and adds
+// it to the project's System One instance allowlist (idempotent).
+func (s *ProjectStore) AddProjectSystemOneInstance(ctx context.Context, projectID string, instanceName string) ([]string, []string, error) {
+	uid, err := parseUUID(projectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	name := strings.TrimSpace(instanceName)
+	if !store.IsValidSystemOneInstanceName(name) {
+		return nil, nil, store.ErrInvalidInput
+	}
+
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		return nil, nil, mapError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.verifySystemOneInstancesExistTx(ctx, tx, []string{name}); err != nil {
+		return nil, nil, err
+	}
+
+	p, err := s.lockProjectRowForUpdate(ctx, tx, uid)
+	if err != nil {
+		return nil, nil, err
+	}
+	before := cloneSortedStrings(p.SystemOneAllowedInstances)
+	combined := append(append([]string(nil), p.SystemOneAllowedInstances...), name)
+	clean, err := normalizeSystemOneInstanceAllowlist(combined)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := tx.Project.UpdateOneID(uid).SetSystemOneAllowedInstances(clean).Save(ctx); err != nil {
+		return nil, nil, mapError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, mapError(err)
+	}
+	return before, clean, nil
+}
+
+// RemoveProjectSystemOneInstance atomically removes instanceName from the
+// project's System One instance allowlist (idempotent).
+func (s *ProjectStore) RemoveProjectSystemOneInstance(ctx context.Context, projectID string, instanceName string) ([]string, []string, error) {
+	uid, err := parseUUID(projectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	name := strings.TrimSpace(instanceName)
+	if !store.IsValidSystemOneInstanceName(name) {
+		return nil, nil, store.ErrInvalidInput
+	}
+
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		return nil, nil, mapError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	p, err := s.lockProjectRowForUpdate(ctx, tx, uid)
+	if err != nil {
+		return nil, nil, err
+	}
+	before := cloneSortedStrings(p.SystemOneAllowedInstances)
+	filtered := make([]string, 0, len(p.SystemOneAllowedInstances))
+	for _, existing := range p.SystemOneAllowedInstances {
+		if existing != name {
+			filtered = append(filtered, existing)
+		}
+	}
+	sort.Strings(filtered)
+	upd := tx.Project.UpdateOneID(uid)
+	if len(filtered) == 0 {
+		upd.ClearSystemOneAllowedInstances()
+	} else {
+		upd.SetSystemOneAllowedInstances(filtered)
+	}
+	if _, err := upd.Save(ctx); err != nil {
+		return nil, nil, mapError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, mapError(err)
+	}
+	return before, filtered, nil
 }
 
 // DeleteProject removes a project by ID.
@@ -552,6 +792,9 @@ func (s *ProjectStore) listProjects(ctx context.Context, filter store.ProjectFil
 		query.Where(project.GitRemoteEQ(filter.GitRemote))
 	} else if filter.GitRemotePrefix != "" {
 		query.Where(project.GitRemoteHasPrefix(filter.GitRemotePrefix))
+	}
+	if filter.GitHubInstallationID != nil {
+		query.Where(project.GithubInstallationIDEQ(*filter.GitHubInstallationID))
 	}
 	if filter.BrokerID != "" {
 		brokerUID, err := parseUUID(filter.BrokerID)
@@ -782,6 +1025,7 @@ func entBrokerToStore(b *ent.RuntimeBroker) *store.RuntimeBroker {
 		ConnectionState: b.ConnectionState,
 		Endpoint:        b.Endpoint,
 		AutoProvide:     b.AutoProvide,
+		AdminManaged:    b.AdminManaged,
 		Created:         b.Created,
 		Updated:         b.Updated,
 		CreatedBy:       b.CreatedBy,
@@ -815,6 +1059,7 @@ func entBrokerToStore(b *ent.RuntimeBroker) *store.RuntimeBroker {
 	sb.DefaultProfile = b.DefaultProfile
 	unmarshalRawJSON(b.WorkspaceStorage, &sb.WorkspaceStorage)
 	unmarshalRawJSON(b.Health, &sb.Health)
+	unmarshalRawJSON(b.WorkloadIdentityTargets, &sb.WorkloadIdentityTargets)
 	sb.Labels = b.Labels
 	if sb.Labels == nil {
 		sb.Labels = make(map[string]string)
@@ -833,6 +1078,9 @@ func entBrokerToStore(b *ent.RuntimeBroker) *store.RuntimeBroker {
 	unmarshalRawJSON(b.RuntimeTargetPresentation, &sb.RuntimeTargetPresentation)
 	sb.RuntimeTargetPresentationHash = b.RuntimeTargetPresentationHash
 	sb.RuntimeTargetPresentationObservedAt = b.PresentationObservedAt
+	unmarshalRawJSON(b.ConversionPlanPresentation, &sb.ConversionPlanPresentation)
+	sb.ConversionPlanHash = b.ConversionPlanPresentationHash
+	sb.ConversionPlanObservedAt = b.ConversionPlanObservedAt
 	sb.PresentationEpoch = b.PresentationEpoch
 	sb.PresentationSeq = b.PresentationSeq
 	sb.PresentationFencedAt = b.PresentationFencedAt
@@ -845,23 +1093,71 @@ func (s *ProjectStore) CreateRuntimeBroker(ctx context.Context, b *store.Runtime
 	if err != nil {
 		return err
 	}
+	return createRuntimeBroker(ctx, s.client, uid, b)
+}
+
+// CreateRuntimeBrokerClearingCredentials creates a new runtime broker record
+// and, in the same transaction (the caller's, when called inside
+// store.WithTx), deletes any broker secret and join token stored for its ID
+// (broker_secrets and broker_join_tokens have no FK to runtime_brokers). A
+// row created with an ID that an earlier row had then starts without that
+// row's credential.
+func (s *ProjectStore) CreateRuntimeBrokerClearingCredentials(ctx context.Context, b *store.RuntimeBroker) error {
+	uid, err := parseUUID(b.ID)
+	if err != nil {
+		return err
+	}
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		if !errors.Is(err, ent.ErrTxStarted) {
+			return fmt.Errorf("create runtime broker: begin tx: %w", err)
+		}
+		// Already inside store.WithTx: run on the caller's transaction.
+		return createRuntimeBrokerClearingCredentials(ctx, s.client, uid, b)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := createRuntimeBrokerClearingCredentials(ctx, tx.Client(), uid, b); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("create runtime broker: commit: %w", err)
+	}
+	return nil
+}
+
+func createRuntimeBrokerClearingCredentials(ctx context.Context, client *ent.Client, uid uuid.UUID, b *store.RuntimeBroker) error {
+	if err := createRuntimeBroker(ctx, client, uid, b); err != nil {
+		return err
+	}
+	if _, err := client.BrokerSecret.Delete().Where(brokersecret.IDEQ(uid)).Exec(ctx); err != nil {
+		return fmt.Errorf("create runtime broker: delete broker secret: %w", err)
+	}
+	if _, err := client.BrokerJoinToken.Delete().Where(brokerjointoken.IDEQ(uid)).Exec(ctx); err != nil {
+		return fmt.Errorf("create runtime broker: delete join token: %w", err)
+	}
+	return nil
+}
+
+func createRuntimeBroker(ctx context.Context, client *ent.Client, uid uuid.UUID, b *store.RuntimeBroker) error {
 
 	profiles, defaultProfile := b.Profiles, b.DefaultProfile
 	if b.IsFlat() {
 		// Profiles never persist on a flat Runtime Broker row.
 		profiles, defaultProfile = nil, ""
 	}
-	create := s.client.RuntimeBroker.Create().
+	create := client.RuntimeBroker.Create().
 		SetID(uid).
 		SetName(b.Name).
 		SetSlug(b.Slug).
 		SetEndpoint(b.Endpoint).
 		SetAutoProvide(b.AutoProvide).
+		SetAdminManaged(b.AdminManaged).
 		SetCapabilities(marshalRawJSON(b.Capabilities)).
 		SetRuntimes(marshalRawJSON(profiles)).
 		SetDefaultProfile(defaultProfile).
 		SetWorkspaceStorage(marshalRawJSON(b.WorkspaceStorage)).
 		SetHealth(marshalRawJSON(b.Health)).
+		SetWorkloadIdentityTargets(marshalRawJSON(b.WorkloadIdentityTargets)).
 		SetLabels(b.Labels).
 		SetAnnotations(b.Annotations)
 	// The six presentation columns are never written at creation; only
@@ -970,7 +1266,9 @@ func (s *ProjectStore) UpdateRuntimeBroker(ctx context.Context, b *store.Runtime
 		// presentation_epoch, presentation_seq, presentation_fenced_at,
 		// presentation_observed_at): only SetRuntimeBrokerPresentation
 		// writes them, so a write-back of a copy read before a presentation
-		// write cannot roll it back. Do not add them to this list.
+		// write cannot roll it back. Do not add them to this list. The
+		// same holds for the three conversion plan columns, written only
+		// by SetRuntimeBrokerConversionPlan.
 		profiles, defaultProfile := b.Profiles, b.DefaultProfile
 		if cur.RuntimeTargetID != nil && *cur.RuntimeTargetID != "" {
 			if len(profiles) > 0 || defaultProfile != "" {
@@ -993,6 +1291,7 @@ func (s *ProjectStore) UpdateRuntimeBroker(ctx context.Context, b *store.Runtime
 			SetDefaultProfile(defaultProfile).
 			SetWorkspaceStorage(marshalRawJSON(b.WorkspaceStorage)).
 			SetHealth(marshalRawJSON(b.Health)).
+			SetWorkloadIdentityTargets(marshalRawJSON(b.WorkloadIdentityTargets)).
 			SetLabels(b.Labels).
 			SetAnnotations(b.Annotations).
 			SetEndpoint(b.Endpoint).
@@ -1014,6 +1313,7 @@ func (s *ProjectStore) UpdateRuntimeBroker(ctx context.Context, b *store.Runtime
 		} else {
 			update.ClearConnectedAt()
 		}
+		// admin_managed is never written here; see SetRuntimeBrokerAdminManaged.
 		// The GCP host pair and its source are never written here; see
 		// SetRuntimeBrokerGCPHost*.
 		affected, err := update.Save(ctx)
@@ -1061,6 +1361,7 @@ func (s *ProjectStore) RefreshRuntimeBrokerState(ctx context.Context, id string,
 			SetWorkspaceStorage(marshalRawJSON(b.WorkspaceStorage)).
 			SetDefaultProfile(defaultProfile).
 			SetHealth(marshalRawJSON(b.Health)).
+			SetWorkloadIdentityTargets(marshalRawJSON(b.WorkloadIdentityTargets)).
 			SetRuntimes(marshalRawJSON(profiles)).
 			SetVersion(b.Version).
 			SetUpdated(time.Now()).
@@ -1105,6 +1406,34 @@ func (s *ProjectStore) SetRuntimeBrokerCreatedByIfEmpty(ctx context.Context, id,
 		return false, mapError(err)
 	}
 	return affected == 1, nil
+}
+
+// SetRuntimeBrokerAdminManaged sets admin_managed on a runtime broker as a
+// compare-and-set on lock_version and returns the value it replaced.
+func (s *ProjectStore) SetRuntimeBrokerAdminManaged(ctx context.Context, id string, adminManaged bool) (bool, error) {
+	uid, err := parseUUID(id)
+	if err != nil {
+		return false, err
+	}
+	for attempt := 0; attempt < maxCASRetries; attempt++ {
+		cur, err := s.client.RuntimeBroker.Get(ctx, uid)
+		if err != nil {
+			return false, mapError(err)
+		}
+		affected, err := s.client.RuntimeBroker.Update().
+			Where(runtimebroker.IDEQ(uid), runtimebroker.LockVersionEQ(cur.LockVersion)).
+			SetAdminManaged(adminManaged).
+			SetUpdated(time.Now()).
+			AddLockVersion(1).
+			Save(ctx)
+		if err != nil {
+			return false, mapError(err)
+		}
+		if affected == 1 {
+			return cur.AdminManaged, nil
+		}
+	}
+	return false, store.ErrVersionConflict
 }
 
 // gcpHostEmailUnset and the other predicates below match both an empty
@@ -1305,6 +1634,11 @@ func (s *ProjectStore) RecordRuntimeBrokerHostObservation(ctx context.Context, i
 // (ptone/scion#2061 P2, AC-P2-4). Both deletes run in one transaction so a
 // failure partway through never orphans a settings row for an ID that no
 // longer has a broker (ptone/scion#2061 P2 review round 1, F10).
+//
+// The broker's HMAC secret and any unconsumed join token (broker_secrets and
+// broker_join_tokens, keyed by the broker ID with no FK) are deleted in the
+// same transaction: once the row is gone, no credential for its ID is left
+// that a later row with the same ID could inherit.
 func (s *ProjectStore) DeleteRuntimeBroker(ctx context.Context, id string) error {
 	uid, err := parseUUID(id)
 	if err != nil {
@@ -1331,6 +1665,12 @@ func (s *ProjectStore) DeleteRuntimeBroker(ctx context.Context, id string) error
 	// broker_target_inventory has no FK to runtime_brokers either.
 	if _, err := tx.BrokerTargetInventory.Delete().Where(brokertargetinventory.BrokerIDEQ(uid.String())).Exec(ctx); err != nil {
 		return fmt.Errorf("delete runtime broker: delete target inventory: %w", err)
+	}
+	if _, err := tx.BrokerSecret.Delete().Where(brokersecret.IDEQ(uid)).Exec(ctx); err != nil {
+		return fmt.Errorf("delete runtime broker: delete broker secret: %w", err)
+	}
+	if _, err := tx.BrokerJoinToken.Delete().Where(brokerjointoken.IDEQ(uid)).Exec(ctx); err != nil {
+		return fmt.Errorf("delete runtime broker: delete join token: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("delete runtime broker: commit: %w", err)
@@ -1508,13 +1848,19 @@ func (s *ProjectStore) UpdateRuntimeBrokerHeartbeat(ctx context.Context, id stri
 		if err != nil {
 			return mapError(err)
 		}
-		affected, err := s.client.RuntimeBroker.Update().
+		upd := s.client.RuntimeBroker.Update().
 			Where(runtimebroker.IDEQ(uid), runtimebroker.LockVersionEQ(cur.LockVersion)).
 			SetStatus(status).
 			SetLastHeartbeat(now).
 			SetUpdated(now).
-			AddLockVersion(1).
-			Save(ctx)
+			AddLockVersion(1)
+		switch status {
+		case store.BrokerStatusOnline:
+			upd.SetConnectionState("connected")
+		case store.BrokerStatusOffline:
+			upd.SetConnectionState("disconnected")
+		}
+		affected, err := upd.Save(ctx)
 		if err != nil {
 			return mapError(err)
 		}
@@ -1549,6 +1895,7 @@ func (s *ProjectStore) ClaimRuntimeBrokerConnection(ctx context.Context, brokerI
 			SetConnectedSessionID(sessionID).
 			SetConnectedAt(now).
 			SetStatus(store.BrokerStatusOnline).
+			SetConnectionState("connected").
 			SetLastHeartbeat(now).
 			SetUpdated(now).
 			AddLockVersion(1).
@@ -1635,6 +1982,7 @@ func (s *ProjectStore) ReleaseAndMarkBrokerOffline(ctx context.Context, brokerID
 			ClearConnectedSessionID().
 			ClearConnectedAt().
 			SetStatus(store.BrokerStatusOffline).
+			SetConnectionState("disconnected").
 			SetLastHeartbeat(now).
 			SetUpdated(now).
 			AddLockVersion(1).
@@ -1649,9 +1997,10 @@ func (s *ProjectStore) ReleaseAndMarkBrokerOffline(ctx context.Context, brokerID
 	return false, store.ErrVersionConflict
 }
 
-// MarkBrokerOffline sets a broker's status to offline. Used during startup
-// repair to ensure stale broker records that were never properly shut down are
-// explicitly marked offline. Uses the version-CAS loop for safe concurrency.
+// MarkBrokerOffline sets a broker's status to offline and marks its project
+// contributor records offline atomically. Used during startup repair to ensure
+// stale broker records that were never properly shut down are explicitly marked
+// offline. Uses the version-CAS loop for safe concurrency.
 // Returns ErrNotFound if the broker doesn't exist.
 func (s *ProjectStore) MarkBrokerOffline(ctx context.Context, brokerID string) error {
 	uid, err := parseUUID(brokerID)
@@ -1661,28 +2010,73 @@ func (s *ProjectStore) MarkBrokerOffline(ctx context.Context, brokerID string) e
 
 	now := time.Now()
 	for attempt := 0; attempt < maxCASRetries; attempt++ {
-		cur, err := s.client.RuntimeBroker.Get(ctx, uid)
+		done, err := s.markBrokerOfflineAttempt(ctx, uid, now)
 		if err != nil {
-			return mapError(err)
+			return err
 		}
-		// Already offline — nothing to do.
-		if cur.Status == store.BrokerStatusOffline {
-			return nil
-		}
-		affected, err := s.client.RuntimeBroker.Update().
-			Where(runtimebroker.IDEQ(uid), runtimebroker.LockVersionEQ(cur.LockVersion)).
-			SetStatus(store.BrokerStatusOffline).
-			SetUpdated(now).
-			AddLockVersion(1).
-			Save(ctx)
-		if err != nil {
-			return mapError(err)
-		}
-		if affected == 1 {
+		if done {
 			return nil
 		}
 	}
 	return store.ErrVersionConflict
+}
+
+func (s *ProjectStore) markBrokerOfflineAttempt(ctx context.Context, uid uuid.UUID, now time.Time) (bool, error) {
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		if !errors.Is(err, ent.ErrTxStarted) {
+			return false, mapError(err)
+		}
+		// Already inside store.WithTx: run on the caller's transaction.
+		return markBrokerOfflineOnClient(ctx, s.client, uid, now)
+	}
+	defer func() { _ = tx.Rollback() }()
+	done, err := markBrokerOfflineOnClient(ctx, tx.Client(), uid, now)
+	if err != nil || !done {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, mapError(err)
+	}
+	return true, nil
+}
+
+func markBrokerOfflineOnClient(ctx context.Context, client *ent.Client, uid uuid.UUID, now time.Time) (bool, error) {
+	cur, err := client.RuntimeBroker.Get(ctx, uid)
+	if err != nil {
+		return false, mapError(err)
+	}
+	alreadyOffline := cur.Status == store.BrokerStatusOffline && cur.ConnectionState == "disconnected" &&
+		cur.ConnectedHubID == nil && cur.ConnectedSessionID == nil && cur.ConnectedAt == nil
+	if !alreadyOffline {
+		affected, err := client.RuntimeBroker.Update().
+			Where(runtimebroker.IDEQ(uid), runtimebroker.LockVersionEQ(cur.LockVersion)).
+			SetStatus(store.BrokerStatusOffline).
+			SetConnectionState("disconnected").
+			ClearConnectedHubID().
+			ClearConnectedSessionID().
+			ClearConnectedAt().
+			SetUpdated(now).
+			AddLockVersion(1).
+			Save(ctx)
+		if err != nil {
+			return false, mapError(err)
+		}
+		if affected != 1 {
+			return false, nil
+		}
+	}
+	if _, err := client.ProjectContributor.Update().
+		Where(
+			projectcontributor.BrokerIDEQ(uid),
+			projectcontributor.StatusNEQ(store.BrokerStatusOffline),
+		).
+		SetStatus(store.BrokerStatusOffline).
+		SetLastSeen(now).
+		Save(ctx); err != nil {
+		return false, mapError(err)
+	}
+	return true, nil
 }
 
 // ReapStaleBrokerAffinity clears affinity (connected_hub_id/connected_session_id/
@@ -1726,6 +2120,7 @@ func (s *ProjectStore) MarkStaleBrokersOffline(ctx context.Context, threshold ti
 		affected, err := s.client.RuntimeBroker.Update().
 			Where(runtimebroker.IDEQ(b.ID), runtimebroker.LockVersionEQ(b.LockVersion)).
 			SetStatus(store.BrokerStatusOffline).
+			SetConnectionState("disconnected").
 			ClearConnectedHubID().
 			ClearConnectedSessionID().
 			ClearConnectedAt().

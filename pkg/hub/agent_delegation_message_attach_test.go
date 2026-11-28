@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/grant"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/wsprotocol"
@@ -455,7 +456,7 @@ func TestAgentDelegatedMessage_SuperAdminIssuerPiercesNoMode(t *testing.T) {
 	require.Len(t, calls, 1)
 	assert.Equal(t, "agent:"+adminAgent.Slug, calls[0].StructuredMessage.Sender)
 
-	for _, mode := range []string{store.MessageModeNone, store.MessageModeLineage, store.MessageModeBranch} {
+	for _, mode := range []string{store.MessageModeNone, store.MessageModeOwner, store.MessageModeDirect} {
 		t.Run(mode, func(t *testing.T) {
 			f.mutateAgent(t, f.agentB.ID, func(a *store.Agent) { a.MessageMode = mode })
 			defer func() {
@@ -626,10 +627,10 @@ func TestAgentDelegatedMessage_OnlyTheRouteTarget(t *testing.T) {
 	}{
 		{"same project, hub", f.agentA.ProjectID, store.MessageModeHub, true, ""},
 		{"same project, project", f.agentA.ProjectID, store.MessageModeProject, true, ""},
-		{"same project, empty", f.agentA.ProjectID, "", false, ""},
-		{"same project, lineage", f.agentA.ProjectID, store.MessageModeLineage, false, ""},
+		{"same project, empty", f.agentA.ProjectID, "", false, MessageDenialCode(ReasonModeIncompatible)},
+		{"same project, owner", f.agentA.ProjectID, store.MessageModeOwner, false, MessageDenialCode(ReasonModeIncompatible)},
 		{"same project, none", f.agentA.ProjectID, store.MessageModeNone, false, ""},
-		{"other project, lineage", b.ProjectID, store.MessageModeLineage, false, MessageDenialCrossProjectTargetMode},
+		{"other project, owner", b.ProjectID, store.MessageModeOwner, false, MessageDenialCrossProjectTargetMode},
 		{"other project, hub", b.ProjectID, store.MessageModeHub, true, ""},
 	} {
 		moded := *b
@@ -827,6 +828,35 @@ func TestAgentDelegatedAttach_IssuerAncestorAttaches(t *testing.T) {
 	assert.Equal(t, e.Slug, open.Slug)
 }
 
+// TestAgentDelegatedAttach_ShellAgentDenied (AC7, S1, G3): even when Alice
+// holds an ancestor relationship to a shell agent and issues an agent:attach
+// delegation grant on the project, a delegated agent credential is refused
+// with 403 on both PTY preflight and WebSocket upgrade.
+func TestAgentDelegatedAttach_ShellAgentDenied(t *testing.T) {
+	f := newADTFixture(t, "adt-att-shell")
+	e, _ := f.adtAttachTarget(t, "adt-att-shell")
+	e.AppliedConfig = &store.AgentAppliedConfig{HarnessConfig: "shell"}
+	require.NoError(t, f.store.UpdateAgent(context.Background(), e))
+	got, err := f.store.GetAgent(context.Background(), e.ID)
+	require.NoError(t, err)
+	require.True(t, isShellAgent(got), "target must be persisted as a shell agent")
+
+	grant := f.adtIssueGrant(t, map[string]string{"kind": "project", "projectId": f.proj.ID}, "agent:attach")
+	cred := f.delegated(t, grant.ID)
+
+	// Preflight GET on real PTY route -> 403.
+	rec := f.do(t, http.MethodGet, adtPTYPath(e.ID), nil, adtBearer(cred.Token))
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "execution container: human principals only")
+
+	// WebSocket upgrade on real PTY route -> 403.
+	hub := httptest.NewServer(f.srv.Handler())
+	t.Cleanup(hub.Close)
+	conn, status := dialDelegatedPTY(t, hub, cred.Token, e.ID)
+	assert.Nil(t, conn)
+	assert.Equal(t, http.StatusForbidden, status)
+}
+
 // TestAgentDelegatedAttach_SessionOutlivesRevocationAndExpiry documents
 // .design/agent-delegation.md §16.6: an attach is authorized at the
 // handshake only. An established session keeps carrying input after its
@@ -1004,11 +1034,12 @@ func TestAgentDelegatedAttach_ConduitPathRefusedBeforeUpgrade(t *testing.T) {
 
 // adtConduitDelegatedToken has the conduit fixture's owner issue a project
 // grant for agent:attach to its agent f.agent, and returns the delegated
-// credential f.agent exchanges for it.
+// credential f.agent exchanges for it. The caller must enable
+// hub.agent_delegation on f.srv before starting the conduit relay.
 func adtConduitDelegatedToken(t *testing.T, f *ptyConduitFixture) string {
 	t.Helper()
 	ctx := context.Background()
-	adtSetExperiment(t, f.srv, true)
+	require.True(t, f.srv.experimentEnabled(experiments.AgentDelegation), "caller must enable hub.agent_delegation before starting the relay")
 	if f.agent.RunID == "" {
 		_, err := f.store.SetAgentRunID(ctx, f.agent.ID, uuid.NewString(), nil)
 		require.NoError(t, err)
@@ -1052,7 +1083,9 @@ func adtConduitDelegatedToken(t *testing.T, f *ptyConduitFixture) string {
 // the same 503, and no terminal is spawned on the agent. The fixture owner
 // itself still attaches over that path.
 func TestAgentDelegatedAttach_ConduitPathRefusedThroughTheHandler(t *testing.T) {
-	f := newPTYConduitFixture(t)
+	f := newPTYConduitFixtureServer(t, func(srv *Server) {
+		adtSetExperiment(t, srv, true)
+	})
 	f.setBrokerRow(t, attachCaps(false), "")
 	f.startPTYAgent(t, f.public.URL)
 	status, path, _ := f.preflight(t)

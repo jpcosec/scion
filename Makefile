@@ -20,7 +20,7 @@ GOLANGCI_LINT         ?= $(GOLANGCI_LINT_PATCHED)
 
 .DEFAULT_GOAL := help
 
-.PHONY: all build build-a2a-bridge test-a2a-integration install test test-fast test-hub-sqlite test-sqlite-nonhub test-cmd-sqlite test-fast-ci test-launch-store-postgres test-store-postgres test-store-postgres-others test-store-postgres-env-check test-store-postgres-integrationtest test-store-postgres-entadapter test-store-postgres-tail testpart-selftest hubshard-skip-summary-selftest test-hub-postgres test-hub-postgres-env-check test-hub-postgres-default test-hub-postgres-integration hub-postgres-integration-shards test-webchat-postgres test-conduit-authz-postgres test-artifacts-postgres test-fixture-coverage hubshard-parity build-hub-shard test-hub-shard test-hub-shards vet-hub-shard vet lint lint-ci vet-integration vet-integration-ci vet-integration-extras compat-literals check-annotation-prefix check-authz-guards check-conversation-upsert-guard check-hub-store-reassign check-store-delete-callers check-scan-coverage check-security-marker-gates cli-time-zones time-literals check-setenv-guard check-harness-coverage check-image-go-dirs check-authorization-catalog check-route-authz-manifest check-method-not-allowed check-entsql-driver-assert check-debug-defaults check-sqlite-coverage sqlite-ci-pkgs check-extras-go-images check-custom golangci-lint golangci-lint-build golangci-lint-split-selftest web web-budget web-typecheck web-lint web-test fmt fmt-check tidy-extras ci ci-full clean help container-sciontool container-scion container-binaries proto proto-check ent-check tidy-check
+.PHONY: all build build-a2a-bridge test-a2a-integration install test test-fast test-hub-sqlite test-sqlite-nonhub test-cmd-sqlite test-fast-ci test-launch-store-postgres test-store-postgres test-store-postgres-others test-store-postgres-env-check test-store-postgres-integrationtest test-store-postgres-entadapter test-store-postgres-tail testpart-selftest hubshard-skip-summary-selftest hubshard-shard-run-selftest test-hub-postgres test-hub-postgres-env-check test-hub-postgres-default test-hub-postgres-integration hub-postgres-integration-shards test-webchat-postgres test-conduit-authz-postgres test-artifacts-postgres test-fixture-coverage hubshard-parity hub-dupcheck build-hub-shard test-hub-shard test-hub-shards vet-hub-shard vet lint lint-ci vet-integration vet-integration-ci vet-integration-extras compat-literals check-annotation-prefix check-authz-guards check-conversation-upsert-guard check-hub-store-reassign check-store-delete-callers check-root-open check-scan-coverage check-security-marker-gates check-agent-mutators cli-time-zones time-literals check-raw-sql-predicates check-setenv-guard check-harness-coverage test-image-scripts check-image-go-dirs check-authorization-catalog check-route-authz-manifest check-method-not-allowed check-debug-defaults check-sqlite-coverage sqlite-ci-pkgs check-extras-go-images check-downgrade-floor-selftest check-docs-links check-custom golangci-lint golangci-lint-build golangci-lint-split-selftest web web-budget web-typecheck web-lint web-test fmt fmt-check tidy-extras ci ci-full clean help container-sciontool container-scion container-binaries proto proto-check ent-check tidy-check check-entsql-driver-assert
 
 ## all: Build the web frontend and compile the Go binary (run 'make install' separately to install)
 all: web build
@@ -147,7 +147,7 @@ SQLITE_NONHUB_PKGS := ./pkg/hub/... ./perf/bench/seed/... ./pkg/conduit/... \
 	./pkg/store/entadapter/... ./pkg/artifacts/... ./pkg/brokerownership/... \
 	./pkg/brokerregistration/... ./pkg/ent/entc/... ./pkg/secret/... \
 	./pkg/store/storetest/... ./pkg/store/relaydb ./pkg/testinfra/... \
-	./pkg/observability/txdiag
+	./pkg/observability/txdiag ./pkg/agent/tmuxdeliver ./pkg/durablequeue/...
 SQLITE_NONHUB_PKGS_CMD = go list $(SQLITE_NONHUB_PKGS) | grep -vx '$(HUB_PKG)'
 
 # SQLITE_CI_PKGS are the package patterns that blocking CI jobs test with
@@ -194,6 +194,16 @@ test-cmd-sqlite:
 hubshard-parity:
 	@./hack/hubshard/hubshard.sh -parity
 
+## hub-dupcheck: Fail on a duplicate top-level declaration in pkg/hub plus its test files under any CI tag set (parse only)
+# The shards compile apart, so two test files in different shards can each
+# declare the same helper: every shard builds, and every whole-package build
+# (go vet ./pkg/hub/) fails. HUB_DUPCHECK_TAGS are the tag sets CI compiles
+# pkg/hub with: shard tests (default, no_sqlite; race-detection adds race),
+# shard vets and the integration Postgres jobs. See hack/dupdecl/main.go.
+HUB_DUPCHECK_TAGS := "" no_sqlite no_sqlite,race integration integration,tzcontract
+hub-dupcheck:
+	@go run ./hack/dupdecl $(foreach t,$(HUB_DUPCHECK_TAGS),-tags $(t)) ./pkg/hub
+
 ## testpart-selftest: Test hack/testpart.sh, which splits the T1 entadapter Postgres tests over CI jobs (bash only)
 testpart-selftest:
 	@./hack/test-testpart.sh
@@ -202,12 +212,16 @@ testpart-selftest:
 hubshard-skip-summary-selftest:
 	@./hack/hubshard/test-skip-summary.sh
 
-## test-hub-shard: Run pkg/hub test shard SHARD=K (NOSQLITE=1: with -tags no_sqlite; RACE=1: with -race)
+## hubshard-shard-run-selftest: Test shard.sh -run zero-test detection and shard hints
+hubshard-shard-run-selftest:
+	@./hack/hubshard/test-shard-run.sh
+
+## test-hub-shard: Run pkg/hub test shard SHARD=K (NOSQLITE=1: with -tags no_sqlite; RACE=1: with -race; RUN=pattern: -run pattern)
 # Generates the shard overlay in a temp dir (the tree is not modified),
 # compiles the shard, checks its test list against hubshard -list, then
 # runs it. The common files' tests run only in shard 1.
 test-hub-shard:
-	@./hack/hubshard/shard.sh test $(SHARD) $(if $(NOSQLITE),--nosqlite) $(if $(RACE),--race)
+	@./hack/hubshard/shard.sh test $(SHARD) $(if $(NOSQLITE),--nosqlite) $(if $(RACE),--race) $(if $(value RUN),-run '$(subst ','\'',$(value RUN))')
 
 ## test-hub-shards: Run every pkg/hub test shard in turn (NOSQLITE=1, RACE=1 as for test-hub-shard)
 # The shard list comes from hack/hubshard/hubshard.sh -shards. Every shard
@@ -364,12 +378,13 @@ MEMBERSHIP_LOSS_POSTGRES_TESTS := TestMembershipLossProcessor_vs_ProjectDelete_P
 # new skip in that package still fails the target.
 #
 # The pkg/ent/entc run covers the SQLite-to-Postgres `scion server migrate`
-# path (TestMigrateBeta_SQLiteToPostgres, ptone/scion#4366) and skill creation
+# path (TestMigrateBeta_SQLiteToPostgres, ptone/scion#4366), skill creation
 # against a pre-existing `visibility` column
 # (TestSkillStore_CreateAgainstOldSchemaWithVisibilityColumn_Postgres,
-# ptone/scion#4370). Each works in its own throwaway schema, so neither
-# disturbs the shared database. Any skip fails the target first, then each
-# test must print its own PASS line.
+# ptone/scion#4370), and the core-to-global skill scope startup migration
+# (TestMigrateSkillCoreScope_Postgres, ptone/scion#1713). Each works in its
+# own throwaway schema, so none disturbs the shared database. Any skip fails
+# the target first, then each test must print its own PASS line.
 #
 # The cmd run covers the PostgreSQL search_path shadow guard in every
 # standalone command that migrates the hub database (server migrate,
@@ -497,12 +512,38 @@ test-store-postgres-entadapter: test-store-postgres-env-check
 		fi; \
 	fi
 
-# test-store-postgres-tail: the storetest, pkg/store/enttest, pkg/ent/entc,
-# pkg/testinfra and cmd runs of test-store-postgres (after entadapter). The enttest run
-# includes TestSchemaSnapshot_MatchesAutoMigrate, which checks that the
-# schema snapshot the harness provisions test schemas from matches
-# entc.AutoMigrate.
+# test-store-postgres-tail: the storetest, pkg/store/enttest, pkg/durablequeue,
+# pkg/ent/entc, pkg/testinfra and cmd runs of test-store-postgres (after
+# entadapter). The enttest run includes TestSchemaSnapshot_MatchesAutoMigrate,
+# which checks that the schema snapshot the harness provisions test schemas
+# from matches entc.AutoMigrate.
 test-store-postgres-tail: test-store-postgres-env-check
+	@go test -tags integration -count=1 -timeout 10m -v \
+		./pkg/durablequeue/... > /tmp/test-launch-store-postgres-durablequeue.log 2>&1; \
+	status=$$?; \
+	cat /tmp/test-launch-store-postgres-durablequeue.log; \
+	if [ $$status -ne 0 ]; then exit $$status; fi; \
+	if grep -qE '^[[:space:]]*--- SKIP' /tmp/test-launch-store-postgres-durablequeue.log; then \
+		echo "ERROR: one or more pkg/durablequeue Postgres tests were skipped -- see '--- SKIP' lines above." >&2; \
+		exit 1; \
+	fi; \
+	if ! grep -qE '^--- PASS: TestEchoConsumer_TwoConcurrentDrainers ' /tmp/test-launch-store-postgres-durablequeue.log; then \
+		echo "ERROR: the pkg/durablequeue two-drainer Postgres test did not run." >&2; \
+		exit 1; \
+	fi
+	@go test -tags integration -count=1 -timeout 10m -v \
+		./pkg/hub/trigger/... > /tmp/test-launch-store-postgres-trigger.log 2>&1; \
+	status=$$?; \
+	cat /tmp/test-launch-store-postgres-trigger.log; \
+	if [ $$status -ne 0 ]; then exit $$status; fi; \
+	if grep -qE '^[[:space:]]*--- SKIP' /tmp/test-launch-store-postgres-trigger.log; then \
+		echo "ERROR: one or more pkg/hub/trigger Postgres tests were skipped -- see '--- SKIP' lines above." >&2; \
+		exit 1; \
+	fi; \
+	if ! grep -qE '^--- PASS: TestDispatcher_TwoConcurrentDrainers_UniqueTriggerFire ' /tmp/test-launch-store-postgres-trigger.log; then \
+		echo "ERROR: the pkg/hub/trigger two-drainer uniqueness Postgres test did not run." >&2; \
+		exit 1; \
+	fi
 	@go test -tags integration -count=1 -timeout 10m -v \
 		-run '^TestCompositeStore_CRUDParity$$/^group$$/^MembershipCleanup$$' \
 		./pkg/store/storetest/... > /tmp/test-launch-store-postgres-storetest.log 2>&1; \
@@ -531,7 +572,7 @@ test-store-postgres-tail: test-store-postgres-env-check
 		exit 1; \
 	fi
 	@go test -tags integration -count=1 -timeout 10m -v \
-		-run '^(TestMigrateBeta_SQLiteToPostgres|TestSkillStore_CreateAgainstOldSchemaWithVisibilityColumn_Postgres)$$' \
+		-run '^(TestMigrateBeta_SQLiteToPostgres|TestSkillStore_CreateAgainstOldSchemaWithVisibilityColumn_Postgres|TestMigrateSkillCoreScope_Postgres|TestMigrateMessageModeRename_Postgres)$$' \
 		./pkg/ent/entc/ > /tmp/test-launch-store-postgres-entc.log 2>&1; \
 	status=$$?; \
 	cat /tmp/test-launch-store-postgres-entc.log; \
@@ -546,6 +587,14 @@ test-store-postgres-tail: test-store-postgres-env-check
 	fi; \
 	if ! grep -qE '^--- PASS: TestSkillStore_CreateAgainstOldSchemaWithVisibilityColumn_Postgres ' /tmp/test-launch-store-postgres-entc.log; then \
 		echo "ERROR: the skill-visibility old-schema Postgres test did not run." >&2; \
+		exit 1; \
+	fi; \
+	if ! grep -qE '^--- PASS: TestMigrateSkillCoreScope_Postgres ' /tmp/test-launch-store-postgres-entc.log; then \
+		echo "ERROR: the core-to-global skill scope Postgres migration test did not run." >&2; \
+		exit 1; \
+	fi; \
+	if ! grep -qE '^--- PASS: TestMigrateMessageModeRename_Postgres ' /tmp/test-launch-store-postgres-entc.log; then \
+		echo "ERROR: the message_mode rename Postgres migration test did not run." >&2; \
 		exit 1; \
 	fi
 	@go test -tags integration -count=1 -timeout 10m -v \
@@ -604,11 +653,30 @@ BROKER_RESERVATION_TRANSFER_POSTGRES_TESTS := TestMoveBrokerQuota_SourceAtCapTar
 # USER_DELETION_POSTGRES_TESTS are the forced user delete concurrency tests
 # (ptone/scion#2143): a restore racing the delete request, a restore racing
 # the completion, two hub processes completing one deletion, and a finalize
-# racing the completion's reopen of a blocking agent.
+# racing the completion's reopen of a blocking agent; and a token's user
+# delete refused in its transaction for a system-scope binding the
+# pre-check did not see.
 USER_DELETION_POSTGRES_TESTS := TestForceDeleteUser_RestoreRacesRequest_Postgres \
 	TestForceDeleteUser_RestoreRacesCompletion_Postgres \
 	TestForceDeleteUser_TwoReconcilersOneCompletion_Postgres \
-	TestForceDeleteUser_FinalizeRacesCompletionReopen_Postgres
+	TestForceDeleteUser_FinalizeRacesCompletionReopen_Postgres \
+	TestUserDeleteToken_InTransactionBindingRefused_Postgres
+
+# INTEGRATIONS_HA_POSTGRES_TESTS are the pkg/hub integrations HA tests
+# (ptone/scion#6947) that require a Postgres backend via enttest.Active().
+# TestUpdateConfig_NoStoredConfigStoresNewKeys is listed by its top-level
+# name so its postgres_null_config_row subtest runs under -tags integration.
+INTEGRATIONS_HA_POSTGRES_TESTS := TestUpdateIntegration_HA_Accepted \
+	TestGetUpdateStatus_ByID \
+	TestGetUpdateStatus_Latest \
+	TestGetUpdateStatus_NotFound \
+	TestGetUpdateStatus_InvalidID \
+	TestGetUpdateStatus_CrossIntegrationRejected \
+	TestUpdateConfig_HA_Integration \
+	TestUpdateConfig_HA_SetsUpdatedBy \
+	TestUpdateConfig_HA_SkipsReconfigure \
+	TestGetIntegration_HA_ReadsFromPostgres \
+	TestUpdateConfig_NoStoredConfigStoresNewKeys
 
 # HUB_INTEGRATION_POSTGRES_TESTS are the pkg/hub Postgres tests that need
 # -tags integration (the integration TestMain sets up the ent test
@@ -617,8 +685,11 @@ USER_DELETION_POSTGRES_TESTS := TestForceDeleteUser_RestoreRacesRequest_Postgres
 # the broker presence registry test (its conduit registry runs on the ent
 # test database), the agent delegation issuance vs reincarnation claim
 # race, the broker reservation transfer tests
-# (BROKER_RESERVATION_TRANSFER_POSTGRES_TESTS) and the forced user delete
-# tests (USER_DELETION_POSTGRES_TESTS).
+# (BROKER_RESERVATION_TRANSFER_POSTGRES_TESTS), the forced user delete
+# tests (USER_DELETION_POSTGRES_TESTS), the integrations HA tests
+# (INTEGRATIONS_HA_POSTGRES_TESTS), the chat retention cascade and
+# replica race and deleted-conversation tests, and the two-replica project
+# quota admission test.
 # Each must print a PASS line, and any skip fails (shard.sh postgres).
 HUB_INTEGRATION_POSTGRES_TESTS := TestProjectDeletionService_LockOrderNoDeadlock \
 	TestScheduledSend_TwoHubReplicasPostgres_OneDelivery \
@@ -628,7 +699,22 @@ HUB_INTEGRATION_POSTGRES_TESTS := TestProjectDeletionService_LockOrderNoDeadlock
 	$(TEST_IDENTITY_POSTGRES_TESTS) \
 	$(BROKER_RESERVATION_TRANSFER_POSTGRES_TESTS) \
 	$(USER_DELETION_POSTGRES_TESTS) \
-	TestHubInternal_ReplayAcrossHubReplicas
+	$(INTEGRATIONS_HA_POSTGRES_TESTS) \
+	TestHubInternal_ReplayAcrossHubReplicas \
+	TestChatRetention_Postgres_CascadeAndReplicaRace \
+	TestChatRetention_Postgres_DeletedConversationsAndAttachments \
+	TestChatRetention_Postgres_DeleteTopicSweep \
+	TestProjectQuota_TwoHubReplicasPostgres_OneAdmission \
+	TestEncryptionScan_ClassifiesByAuthenticatingKey \
+	TestEncryptionScan_PagesCoverEveryRow \
+	TestEncryptionAudit_CountsAuthenticatedKeysOnly \
+	TestVerifyEncryption_PolicyAllowedSet \
+	TestVerifyEncryption_AllV2Passes \
+	TestInvitedUser_HubRoleGuard_ConcurrentGroupBindAndAdd_Postgres \
+	TestCustomDefaultUserRole_ConcurrentFirstSignIn_Postgres \
+	TestTriggers_ConcurrentCaps_Postgres \
+	TestWebhookIngress_ConcurrentPendingCap_Postgres \
+	TestNeverSuspend_QuotaConcurrencyAndIsolation_Postgres
 
 ## test-hub-postgres: Run the pkg/hub Postgres tests of shard SHARD=K (SHARD=all: every shard holding one)
 # Requires SCION_TEST_POSTGRES_URL (integration tests) and
@@ -691,7 +777,16 @@ WEBCHAT_POSTGRES_TESTS := TestListTopicsByProjects_Postgres \
 	TestWebChatStore_Postgres_ThreadMigrationsWaitForMessagesTable \
 	TestWebChatStore_Postgres_ThreadMigrationsRunOnce \
 	TestUserPrefsThreadGroupsMarker_Postgres \
-	TestUserPrefsThreadGroupsMigratedAt_Postgres_PreExistingDB
+	TestUserPrefsThreadGroupsMigratedAt_Postgres_PreExistingDB \
+	TestChatSearchLiteralWildcards_Postgres \
+	TestChatSearchDeletedAndEdited_Postgres \
+	TestChatSearchDifferential_Postgres \
+	TestChatSearchStatementTimeout_Postgres \
+	TestChatSearchVisibility_Postgres \
+	TestChatSearchStoreTimeoutStopsStatement_Postgres \
+	TestPromoteDM_ReallocatesConversationSeqWithoutCollision_Postgres \
+	TestTopicIdentityOwnership_Postgres \
+	TestTopicReconcile_Postgres
 
 test-webchat-postgres:
 	@if [ -z "$$SCION_TEST_POSTGRES_DSN" ]; then \
@@ -827,13 +922,15 @@ vet-integration-extras:
 compat-literals:
 	@./hack/check-project-compat-literals.sh
 
-## check-authz-guards: Verify no authorization-bypass patterns exist in handler code
+## check-authz-guards: Verify no authorization-bypass patterns exist in handler code, and that the scan reaches every hack/area-dirs.txt directory
 # NOTE: make reports its own failure code (2) rather than the recipe's, so the
-# script's exit 1 (violations found) and exit 2 (nothing was analysed — skipped,
-# not clean) are indistinguishable to anything reading this target's exit status.
-# The messages still differ on stderr. Any caller that needs to tell those two
-# apart must invoke ./hack/check-authz-guards.sh directly, as CI does.
+# script's exit 1 (violations found, or the --self-test-dirs self-test failed)
+# and exit 3, 4 or 5 (nothing was analysed —
+# skipped, not clean) are indistinguishable to anything reading this target's
+# exit status. The messages still differ on stderr. Any caller that needs to
+# tell them apart must invoke ./hack/check-authz-guards.sh directly, as CI does.
 check-authz-guards:
+	@./hack/check-authz-guards.sh --self-test-dirs
 	@./hack/check-authz-guards.sh
 
 ## check-annotation-prefix: Flag new scion.io/ annotation keys (migration to scion.dev/)
@@ -855,6 +952,15 @@ check-hub-store-reassign:
 ## check-store-delete-callers: Flag direct store DeleteAgent/DeleteProject calls outside hack/store-delete-callers-allowlist.txt
 check-store-delete-callers:
 	@./hack/check-store-delete-callers.sh
+
+## check-root-open: Flag direct (*os.Root).Open/OpenFile/Create calls outside hack/root-open-allowlist.txt
+check-root-open:
+	@./hack/check-root-open.sh --self-test
+	@./hack/check-root-open.sh
+
+## check-agent-mutators: Verify no package outside pkg/store mutates agent rows directly (WP1 lifecycle observer; type-checks pkg/hub, so ci-full and the CI workflow, not make ci)
+check-agent-mutators:
+	@./hack/check-agent-mutators.sh
 
 ## check-scan-coverage: Every enumeration call in a pkg/hub source-scanning test needs a pkg/hub-wide scan-covers claim (self-test first)
 check-scan-coverage:
@@ -879,12 +985,30 @@ cli-time-zones:
 time-literals:
 	@./hack/check-time-literals.sh
 
+## check-raw-sql-predicates: Verify raw SQL predicates (entsql.P / entsql.ExprP) do not emit unparenthesized top-level OR
+# NOTE: same caveat as check-authz-guards above -- make collapses the
+# script's exit 1 (violations) and exit 3/4 (nothing was analysed) into one
+# code. CI invokes the script directly to tell those apart.
+check-raw-sql-predicates:
+	@./hack/check-raw-sql-predicates.sh --self-test
+	@./hack/check-raw-sql-predicates.sh
+
 ## check-harness-coverage: Verify every harnesses/<name>/Dockerfile has a build step in each full-catalog cloudbuild-*.yaml
 # NOTE: same caveat as check-authz-guards above -- make collapses the
 # script's exit 1 (a harness is out of sync) and exit 2 (could not run) into
 # one code. CI invokes the script directly to tell those apart.
 check-harness-coverage:
 	@./image-build/scripts/check-harness-coverage.sh
+
+## test-image-scripts: Test the release image driver (build-release-images.sh), the build-images.sh guards, install-release-binaries.sh, verify-registry.sh error classification, the assert-no-cgo.sh exit contract, the Cloud Build digest recorder, and the GKE CD pipeline scripts with stubs; no docker, no network
+test-image-scripts:
+	@bash ./image-build/scripts/test-build-release-images.sh
+	@bash ./image-build/scripts/test-build-images.sh
+	@bash ./image-build/scripts/test-install-release-binaries.sh
+	@bash ./image-build/scripts/test-verify-registry.sh
+	@bash ./image-build/scripts/test-assert-no-cgo.sh
+	@bash ./image-build/scripts/test-buildx-record-digest.sh
+	@bash ./deploy/cd/scripts/test-cd-scripts.sh
 
 ## check-image-go-dirs: Verify every Dockerfile that builds the root Go module copies all of its top-level Go dirs (ptone/scion#5453)
 # NOTE: same caveat as check-authz-guards above -- make collapses the
@@ -931,8 +1055,20 @@ check-extras-go-images:
 	@./hack/check-extras-go-images.sh --self-test
 	@./hack/check-extras-go-images.sh
 
+## check-downgrade-floor-selftest: Test scripts/release/check-downgrade-floor.sh
+check-downgrade-floor-selftest:
+	@./scripts/release/test-check-downgrade-floor.sh
+
+## check-docs-links: Check docs-site internal links, #heading anchors, /scion/ base prefixes, and legacy redirects
+# NOTE: same caveat as check-authz-guards above -- make collapses the
+# script's exit codes. CI invokes the script directly.
+check-docs-links:
+	@command -v node >/dev/null 2>&1 || { echo "check-docs-links: required tool 'node' not found" >&2; exit 3; }
+	@node ./hack/check-docs-links.mjs --self-test
+	@node ./hack/check-docs-links.mjs
+
 ## check-custom: Run all custom CI lint checks (see hack/LINT-CONVENTIONS.md)
-check-custom: hubshard-parity hubshard-skip-summary-selftest testpart-selftest compat-literals check-annotation-prefix check-authz-guards check-setenv-guard check-conversation-upsert-guard check-hub-store-reassign check-store-delete-callers check-scan-coverage check-security-marker-gates check-image-go-dirs check-authorization-catalog check-route-authz-manifest cli-time-zones time-literals check-method-not-allowed check-entsql-driver-assert check-debug-defaults check-sqlite-coverage check-extras-go-images
+check-custom: hubshard-parity hub-dupcheck hubshard-skip-summary-selftest hubshard-shard-run-selftest testpart-selftest compat-literals check-annotation-prefix check-authz-guards check-setenv-guard check-conversation-upsert-guard check-hub-store-reassign check-store-delete-callers check-root-open check-scan-coverage check-security-marker-gates check-image-go-dirs check-authorization-catalog check-route-authz-manifest cli-time-zones time-literals check-raw-sql-predicates check-method-not-allowed check-entsql-driver-assert check-debug-defaults check-sqlite-coverage check-extras-go-images check-downgrade-floor-selftest check-docs-links test-image-scripts
 	@echo "All custom checks passed."
 
 ## golangci-lint-build: Build the patched golangci-lint CI uses into ./build/tools/ (skipped when up to date)
@@ -968,6 +1104,7 @@ container-sciontool:
 	@GOOS=$(CONTAINER_OS) GOARCH=$(CONTAINER_ARCH) CGO_ENABLED=0 \
 		go build -buildvcs=false -ldflags "$(SCIONTOOL_LDFLAGS)" \
 		-o $(CONTAINER_DIR)/sciontool ./cmd/sciontool
+	@bash image-build/lib/assert-no-cgo.sh $(CONTAINER_DIR)/sciontool
 	@echo "Built: $(CONTAINER_DIR)/sciontool"
 
 ## container-scion: Cross-compile scion CLI for Linux containers
@@ -1048,7 +1185,7 @@ ci: fmt-check lint check-custom test-fast build
 	@echo "CI passed."
 
 ## ci-full: Run the full CI pipeline locally (mirrors GitHub Actions, includes web + golangci-lint)
-ci-full: fmt-check web web-budget web-typecheck web-lint web-test lint vet-integration vet-integration-extras check-custom golangci-lint-split-selftest golangci-lint test-fast test-fixture-coverage build
+ci-full: fmt-check web web-budget web-typecheck web-lint web-test lint vet-integration vet-integration-extras check-custom check-agent-mutators golangci-lint-split-selftest golangci-lint test-fast test-fixture-coverage build
 	@echo ""
 	@echo "CI (full) passed."
 

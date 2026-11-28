@@ -21,9 +21,10 @@
  */
 
 import { apiFetch, extractApiError } from './api.js';
+import { wakeOfferFromErrorBody } from './wake-offer.js';
+import type { WakeOffer } from './wake-offer.js';
 
-/** Feature flag that gates every artifact surface in the web UI. */
-export const ARTIFACTS_FLAG = 'hub.artifacts';
+export { ARTIFACTS_FLAG } from './artifacts-flag.js';
 
 export interface ArtifactFile {
   path: string;
@@ -72,6 +73,10 @@ export interface Artifact {
    * ptone/scion#4529). The artifact is otherwise unchanged.
    */
   ownerDeleted?: boolean;
+  /** Most recent ownership transfer, omitted when never transferred. */
+  formerOwnerKind?: string;
+  formerOwnerRef?: string;
+  transferredAt?: string;
 }
 
 export interface ArtifactResponse {
@@ -87,13 +92,6 @@ export interface ArtifactResponse {
    * (ptone/scion#4538). Never set with canPublish.
    */
   canReview?: boolean;
-  /**
-   * On a GET: the caller may not manage the artifact but may give a user
-   * review access (a review grant): the delegating user of the agent that
-   * owns it, the project owners and admins of its home project, and
-   * super-admins. Never set with canManage.
-   */
-  canGrantReview?: boolean;
   /**
    * On a GET: the caller may share the artifact: canManage, or a steward of
    * an artifact owned by an agent (design D25, ptone/scion#5144), who may
@@ -113,10 +111,157 @@ export interface ArtifactResponse {
    */
   canRetire?: boolean;
   /**
+   * On a GET: true when hub.artifacts_transfer is on, the owner is an agent,
+   * the caller holds a steward authority with a session or dev credential, and
+   * the live-owner rule passes. Advisory only; POST /{id}/transfer decides
+   * again.
+   */
+  canTransfer?: boolean;
+  /**
    * On a GET: the artifact's home project was deleted. Advisory: absent when
    * the hub cannot tell.
    */
   scopeDeleted?: boolean;
+  /**
+   * On a GET, only while the hub's zip download is on (ptone/scion#7106):
+   * whether the version's files can be downloaded as one zip.
+   */
+  archive?: ArtifactArchive;
+  /**
+   * On a finalized review of an agent-owned artifact whose owner was
+   * suspended (ptone/scion#8946): whether the agent is being woken, was
+   * woken, or remains suspended.
+   */
+  reviewDelivery?: ReviewDeliveryInfo;
+  /**
+   * On a GET of the artifact or one of its versions while
+   * hub.artifacts_review_requests or hub.artifacts_review_drafts is enabled
+   * (ptone/scion#9296): viewer-specific review request and draft state.
+   * Omitted while both experiments are off.
+   */
+  reviewState?: ReviewStateInfo;
+}
+
+/** Summary of the caller's saved review draft on an artifact (no body or note). */
+export interface ReviewDraftSummary {
+  base: number;
+  savedAt: string;
+}
+
+/** Viewer-specific review state on ArtifactResponse (pkg/artifacts/api.go). */
+export interface ReviewStateInfo {
+  reviewOnLatest?: boolean;
+  requestedOfMe?: ReviewRequestInfo | null;
+  myDraft?: ReviewDraftSummary | null;
+  draftsInProgress?: number;
+}
+
+/** A reviewer or requester principal in review-request responses. */
+export interface ReviewRequestPrincipal {
+  kind?: string;
+  ref: string;
+  displayName?: string;
+}
+
+/** One artifact review request (pkg/artifacts/api.go). */
+export interface ReviewRequestInfo {
+  id: string;
+  reviewer: ReviewRequestPrincipal;
+  requester: ReviewRequestPrincipal;
+  requestedSeq: number;
+  note?: string;
+  access: string;
+  state: string;
+  responseNote?: string;
+  resolvedSeq?: number;
+  createdAt: string;
+  remindedAt?: string;
+  resolvedAt?: string;
+}
+
+/** Per-reviewer outcome returned by POST /api/v1/artifacts/{id}/review-requests. */
+export type ReviewRequestOutcome = 'created' | 'reminded' | 'unchanged' | 'refused';
+
+/** Body of POST /api/v1/artifacts/{id}/review-requests. */
+export interface CreateReviewRequestsBody {
+  reviewers: string[];
+  note?: string;
+}
+
+/** One per-reviewer result inside CreateReviewRequestsResponse. */
+export interface ReviewRequestResult {
+  reviewer: string;
+  outcome: ReviewRequestOutcome;
+  code?: string;
+  access?: string;
+  request?: ReviewRequestInfo;
+  notified: boolean;
+  notifySkipped?: string;
+}
+
+/** Response of POST /api/v1/artifacts/{id}/review-requests. */
+export interface CreateReviewRequestsResponse {
+  requests: ReviewRequestResult[];
+}
+
+/** Body of POST /api/v1/artifacts/{id}/review-request/dismiss. */
+export interface DismissReviewRequestBody {
+  note?: string;
+}
+
+/** Response of POST /api/v1/artifacts/{id}/review-request/dismiss. */
+export interface DismissReviewRequestResponse {
+  request: ReviewRequestInfo;
+  authorNotified: boolean;
+}
+
+/** Maximum reviewers accepted in one POST /review-requests call. */
+export const MAX_REVIEW_REQUEST_REVIEWERS = 10;
+
+/** Maximum Unicode runes accepted in a review-request or dismiss note. */
+export const MAX_REVIEW_REQUEST_NOTE_RUNES = 1000;
+
+/** Counts Unicode code points (runes), matching Go's utf8.RuneCountInString. */
+export function countRunes(s: string): number {
+  return [...s].length;
+}
+
+/** Human-readable explanation for a per-reviewer refusal code. */
+export function reviewRequestRefusalText(code?: string): string {
+  switch (code) {
+    case 'reviewer_cannot_review':
+      return 'Cannot review this artifact';
+    case 'reviewer_unavailable':
+      return 'Reviewer unavailable';
+    case 'request_closed':
+      return 'Request already closed';
+    case 'agent_cannot_request_review':
+      return 'Only users can request reviews';
+    default:
+      return code ? `Refused (${code})` : 'Refused';
+  }
+}
+
+export type ReviewDeliveryStatus =
+  | 'auto_waking'
+  | 'woken'
+  | 'waking'
+  | 'suspended'
+  | 'wake_refused'
+  | 'wake_failed';
+
+export interface ReviewDeliveryInfo {
+  status: ReviewDeliveryStatus;
+  agentId?: string;
+  agentSlug?: string;
+  message?: string;
+}
+
+/** ArtifactResponse.archive: the hub's answer for the version's zip download. */
+export interface ArtifactArchive {
+  available: boolean;
+  /** Why the zip is not available: "too_large" or "unsupported_name". */
+  reason?: string;
 }
 
 /** GET /api/v1/artifacts/{id}/versions: ready versions, newest first, without files. */
@@ -180,6 +325,8 @@ export interface CreateVersionRequest {
   entry: string;
   note?: string;
   files: ManifestFile[];
+  /** Publish even when reviews of the current version are open. */
+  force?: boolean;
 }
 
 /** Answer to a request that created a pending version. */
@@ -187,6 +334,8 @@ export interface PendingVersionResponse {
   artifact: Artifact;
   version: ArtifactVersion;
   upload: { required: string[] };
+  /** Notes about the create that did not fail it (a forced publish). */
+  warnings?: string[];
 }
 
 /** Remote image rows the hub adds to a version; not part of what was published. */
@@ -270,6 +419,21 @@ export function artifactFileUrl(id: string, seq: number, path: string, stream = 
 }
 
 /**
+ * URL that forces a file download (Content-Disposition: attachment) for every
+ * media type, including types the browser would otherwise show inline and
+ * cross-origin object-storage redirects where the HTML download attribute is
+ * ignored (ptone/scion#8958).
+ */
+export function artifactDownloadUrl(id: string, seq: number, path: string): string {
+  return `${artifactFileUrl(id, seq, path)}?download=1`;
+}
+
+/** The zip of every file of version seq (ptone/scion#7106). */
+export function artifactArchiveUrl(id: string, seq: number): string {
+  return `/api/v1/artifacts/${encodeURIComponent(id)}/versions/${seq}/archive`;
+}
+
+/**
  * Media types the hub serves with Content-Disposition: inline (mirrors
  * inlineSafe in pkg/artifacts/media.go). The browser displays these rather
  * than downloading them, so the page offers "Open raw" for them and
@@ -333,13 +497,10 @@ export async function listProjectArtifacts(
     cursor?: string;
     limit?: number;
     signal?: AbortSignal;
-    /** Only artifacts homed elsewhere and shared with the project. */
-    sharedOnly?: boolean;
   } = {}
 ): Promise<ArtifactListResponse> {
   const params = new URLSearchParams({ mine: '1', scope: projectId });
   if (opts.q) params.set('q', opts.q);
-  if (opts.sharedOnly) params.set('shared', '1');
   if (opts.cursor) params.set('cursor', opts.cursor);
   if (opts.limit) params.set('limit', String(opts.limit));
   return okJSON(
@@ -562,6 +723,22 @@ export interface PublishRequest {
    * created.
    */
   resume?: PendingPublish | null | undefined;
+  /**
+   * Publish even when someone is reviewing the current version. Without
+   * it the hub may refuse the publish (ReviewOpenError).
+   */
+  force?: boolean | undefined;
+  /**
+   * For a review finalize, ask the hub to offer a wake confirmation (409
+   * ReviewWakeOfferError) when the owning agent is user-suspended and the
+   * caller may wake it.
+   */
+  offerWake?: boolean | undefined;
+  /**
+   * For a review finalize, ask the hub to wake a suspended owning agent
+   * before delivering the review notice.
+   */
+  wake?: boolean | undefined;
 }
 
 /** A pending version that a failed publish left behind. */
@@ -593,6 +770,81 @@ export class PublishError extends Error {
   }
 }
 
+/** One open review named in a review_open refusal. */
+export interface ReviewOpenEntry {
+  /** Display name, or "a reviewer"; never an id. */
+  reviewer: string;
+  /** Last activity, to the minute. */
+  lastActivityAt: string;
+  unsavedChanges: boolean;
+}
+
+/**
+ * The hub refused a publish because reviews of the current version are
+ * open (409 review_open). Nothing was created: publishing again with
+ * force skips this check.
+ */
+export class ReviewOpenError extends PublishError {
+  constructor(
+    message: string,
+    readonly reviews: ReviewOpenEntry[],
+    readonly truncated: boolean,
+    readonly base: number
+  ) {
+    super(message, null, 'review_open');
+    this.name = 'ReviewOpenError';
+  }
+}
+
+/** Reads a 409 review_open answer, or returns null for any other answer. */
+async function reviewOpenError(res: Response): Promise<ReviewOpenError | null> {
+  if (res.status !== 409) return null;
+  let body: {
+    error?: {
+      code?: string;
+      message?: string;
+      details?: { reviews?: unknown; truncated?: unknown; base?: unknown };
+    };
+  } = {};
+  try {
+    body = (await res.clone().json()) as typeof body;
+  } catch {
+    return null;
+  }
+  if (body.error?.code !== 'review_open') return null;
+  const details = body.error.details ?? {};
+  const reviews = (Array.isArray(details.reviews) ? details.reviews : [])
+    .filter((r): r is Record<string, unknown> => typeof r === 'object' && r !== null)
+    .map((r) => ({
+      reviewer: typeof r.reviewer === 'string' && r.reviewer ? r.reviewer : 'a reviewer',
+      lastActivityAt: typeof r.lastActivityAt === 'string' ? r.lastActivityAt : '',
+      unsavedChanges: r.unsavedChanges === true,
+    }));
+  return new ReviewOpenError(
+    body.error.message || 'Someone is reviewing this version.',
+    reviews,
+    details.truncated === true,
+    typeof details.base === 'number' ? details.base : 0
+  );
+}
+
+/**
+ * The hub paused a review finalize because the owning agent is user-suspended
+ * and the caller may wake it (409 agent_not_running with canWake=true).
+ * The pending version stays intact in `pending` so the caller can retry
+ * finalize with `wake: true` (confirmed) or `offerWake: false` (declined).
+ */
+export class ReviewWakeOfferError extends PublishError {
+  constructor(
+    message: string,
+    readonly offer: WakeOffer,
+    pending: PendingPublish | null
+  ) {
+    super(message, pending, 'agent_not_running');
+    this.name = 'ReviewWakeOfferError';
+  }
+}
+
 /** How long the hub keeps a version that was never finalized. */
 export const PENDING_VERSION_LIFETIME = '24 hours';
 
@@ -618,22 +870,28 @@ export async function publishFiles(req: PublishRequest): Promise<ArtifactRespons
   if (req.note) body.note = req.note;
   if (req.kind === 'review') body.kind = 'review';
   if (!req.artifactId && req.scope) body.scope = req.scope;
+  // force decides only whether the create may go ahead; it is not part of
+  // what is published, so a resumed version matches either way.
   const fingerprint = JSON.stringify([req.artifactId ?? '', body]);
+  if (req.force) body.force = true;
 
   let pending: PendingPublish;
+  let createWarnings: string[] = [];
   if (req.resume && req.resume.fingerprint === fingerprint) {
     pending = req.resume;
   } else {
     const createPath = req.artifactId
       ? `${artifactPath(req.artifactId)}/versions`
       : '/api/v1/artifacts';
-    const created = await okJSON<PendingVersionResponse>(
-      await apiFetch(createPath, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-    );
+    const createRes = await apiFetch(createPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const refused = await reviewOpenError(createRes);
+    if (refused) throw refused;
+    const created = await okJSON<PendingVersionResponse>(createRes);
+    createWarnings = created.warnings ?? [];
     const asked = created.upload.required ?? [];
     pending = {
       artifactId: created.artifact.id,
@@ -668,6 +926,14 @@ export async function publishFiles(req: PublishRequest): Promise<ArtifactRespons
         null,
         code
       );
+    }
+    if (res.status === 409) {
+      const offer = wakeOfferFromErrorBody(body);
+      if (offer) {
+        const msg =
+          (body as { error?: { message?: string } }).error?.message || 'Agent is suspended';
+        throw new ReviewWakeOfferError(msg, offer, left());
+      }
     }
     const message = prefix + (await extractApiError(res, `HTTP ${res.status}`));
     // The version is gone (404), no longer pending (409 conflict), or not
@@ -714,13 +980,18 @@ export async function publishFiles(req: PublishRequest): Promise<ArtifactRespons
   }
   let res: Response;
   try {
+    const finalizeBody: { base?: number | undefined; offer_wake?: boolean; wake?: boolean } = {
+      base: req.base,
+    };
+    if (req.offerWake) finalizeBody.offer_wake = true;
+    if (req.wake) finalizeBody.wake = true;
     res = await apiFetch(
       `${artifactPath(id)}/versions/${seq}/finalize`,
       req.kind === 'review'
         ? {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ base: req.base }),
+            body: JSON.stringify(finalizeBody),
           }
         : { method: 'POST' }
     );
@@ -728,7 +999,326 @@ export async function publishFiles(req: PublishRequest): Promise<ArtifactRespons
     throw new PublishError(err instanceof Error ? err.message : 'finalize failed', left());
   }
   if (!res.ok) await fail(res, '');
-  return (await res.json()) as ArtifactResponse;
+  const finalized = (await res.json()) as ArtifactResponse;
+  // The create's warnings (a publish forced over open reviews) come first.
+  if (createWarnings.length > 0) {
+    finalized.warnings = [...createWarnings, ...(finalized.warnings ?? [])];
+  }
+  return finalized;
+}
+
+/** The answer to a review heartbeat. */
+export interface ReviewBeatResponse {
+  /** The artifact's current version. */
+  currentSeq: number;
+}
+
+/** What a review heartbeat reports. */
+export interface ReviewBeat {
+  /** The version under review. */
+  base: number;
+  /** The review text changed since the last beat. */
+  edited: boolean;
+  /** The review text differs from the text the review started from. */
+  dirty: boolean;
+}
+
+/**
+ * A new review session id: 128 random bits, base64url, 22 characters of
+ * [A-Za-z0-9_-] (the hub accepts 22 to 64 such characters).
+ */
+export function newReviewSessionId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function reviewSessionPath(artifactId: string, sessionId: string): string {
+  return `${artifactPath(artifactId)}/review-sessions/${encodeURIComponent(sessionId)}`;
+}
+
+/** Sends one heartbeat of the caller's open review of an artifact. */
+export async function putReviewSession(
+  artifactId: string,
+  sessionId: string,
+  beat: ReviewBeat
+): Promise<ReviewBeatResponse> {
+  return okJSON<ReviewBeatResponse>(
+    await apiFetch(reviewSessionPath(artifactId, sessionId), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(beat),
+    })
+  );
+}
+
+/**
+ * Tells the hub the caller's review ended: the review was closed (Save,
+ * Cancel) or its page left. With keepalive the request outlives the page,
+ * for pagehide. Failures are ignored: the hub stops counting a session at
+ * most five minutes after its last beat anyway.
+ */
+export async function endReviewSession(
+  artifactId: string,
+  sessionId: string,
+  opts: { keepalive?: boolean } = {}
+): Promise<void> {
+  try {
+    await apiFetch(reviewSessionPath(artifactId, sessionId), {
+      method: 'DELETE',
+      keepalive: opts.keepalive === true,
+    });
+  } catch {
+    // Best effort.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Durable artifact review drafts (ptone/scion#7116, ptone/scion#8471)
+// ---------------------------------------------------------------------------
+
+/** Maximum UTF-8 byte length of a saved draft body or carried body (1 MiB). */
+export const MAX_DRAFT_BODY_BYTES = 1 << 20;
+
+/** Maximum serialized request size sent with fetch keepalive on tab hide (60 KiB). */
+export const DRAFT_KEEPALIVE_LIMIT_BYTES = 60 * 1024;
+
+/** Read-only earlier review text kept when a draft was moved to a newer version. */
+export interface CarriedReviewDraft {
+  base: number;
+  body: string;
+}
+
+/** The caller's saved draft review of an artifact. */
+export interface ReviewDraft {
+  rev: number;
+  base: number;
+  entry: string;
+  body: string;
+  note: string;
+  carried: CarriedReviewDraft | null;
+  savedAt: string;
+  createdAt: string;
+}
+
+/** Body of GET /api/v1/artifacts/{id}/review-draft. */
+export interface ReviewDraftResponse {
+  draft: ReviewDraft | null;
+  currentSeq: number;
+}
+
+/** Body of PUT /api/v1/artifacts/{id}/review-draft. */
+export interface PutReviewDraftRequest {
+  rev: number;
+  base: number;
+  entry: string;
+  body: string;
+  note: string;
+  carried?: CarriedReviewDraft | null;
+  clientSavedAt?: string;
+}
+
+/** Body of 200 response from PUT /api/v1/artifacts/{id}/review-draft. */
+export interface PutReviewDraftResponse {
+  rev: number;
+  savedAt: string;
+  currentSeq: number;
+}
+
+/**
+ * Thrown when PUT or conditional DELETE /review-draft fails with 409
+ * draft_conflict because another device or tab wrote a newer revision.
+ * The server never returns the draft body in a 409; the client calls
+ * getReviewDraft if the user chooses to load it.
+ */
+export class DraftConflictError extends Error {
+  readonly status = 409;
+  readonly code = 'draft_conflict';
+  readonly rev: number;
+  readonly savedAt: string | null;
+  readonly base: number;
+
+  constructor(message: string, rev: number, savedAt: string | null, base: number) {
+    super(message);
+    this.name = 'DraftConflictError';
+    this.rev = rev;
+    this.savedAt = savedAt;
+    this.base = base;
+  }
+}
+
+/** Structured error for non-conflict review-draft API failures. */
+export class DraftApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly limit: number | undefined;
+  readonly retryAfterMs: number | undefined;
+
+  constructor(
+    message: string,
+    status: number,
+    code: string,
+    opts?: { limit?: number | undefined; retryAfterMs?: number | undefined }
+  ) {
+    super(message);
+    this.name = 'DraftApiError';
+    this.status = status;
+    this.code = code;
+    this.limit = opts?.limit;
+    this.retryAfterMs = opts?.retryAfterMs;
+  }
+}
+
+function reviewDraftPath(artifactId: string, rev?: number): string {
+  const base = `${artifactPath(artifactId)}/review-draft`;
+  return typeof rev === 'number' && rev > 0
+    ? `${base}?rev=${encodeURIComponent(String(rev))}`
+    : base;
+}
+
+/** Parses an HTTP Retry-After header (seconds or HTTP-date) into milliseconds. */
+export function parseRetryAfterMs(header: string | null, nowMs = Date.now()): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed) * 1000;
+  }
+  const ts = Date.parse(trimmed);
+  if (Number.isFinite(ts)) {
+    return Math.max(0, ts - nowMs);
+  }
+  return undefined;
+}
+
+async function throwDraftError(res: Response): Promise<never> {
+  let body: {
+    error?: {
+      code?: string;
+      message?: string;
+      details?: {
+        rev?: unknown;
+        savedAt?: unknown;
+        base?: unknown;
+        limit?: unknown;
+      };
+    };
+  } = {};
+  try {
+    body = (await res.clone().json()) as typeof body;
+  } catch {
+    // Not JSON; fall through with status.
+  }
+  const code = body.error?.code ?? '';
+  const details = body.error?.details ?? {};
+  if (res.status === 409 && code === 'draft_conflict') {
+    throw new DraftConflictError(
+      body.error?.message || 'This draft review was changed elsewhere.',
+      typeof details.rev === 'number' ? details.rev : 0,
+      typeof details.savedAt === 'string' && details.savedAt ? details.savedAt : null,
+      typeof details.base === 'number' ? details.base : 0
+    );
+  }
+  const message = body.error?.message || (await extractApiError(res, `HTTP ${res.status}`));
+  const limit = typeof details.limit === 'number' ? details.limit : undefined;
+  const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'));
+  throw new DraftApiError(message, res.status, code, { limit, retryAfterMs });
+}
+
+/** Reads the caller's saved review draft for an artifact (null when none exists). */
+export async function getReviewDraft(
+  artifactId: string,
+  opts: { signal?: AbortSignal } = {}
+): Promise<ReviewDraftResponse> {
+  const res = await apiFetch(reviewDraftPath(artifactId), {
+    method: 'GET',
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
+  if (!res.ok) await throwDraftError(res);
+  return (await res.json()) as ReviewDraftResponse;
+}
+
+/** Creates (rev=0) or updates (rev=N) the caller's saved review draft. */
+export async function putReviewDraft(
+  artifactId: string,
+  req: PutReviewDraftRequest,
+  opts: { keepalive?: boolean; signal?: AbortSignal } = {}
+): Promise<PutReviewDraftResponse> {
+  const res = await apiFetch(reviewDraftPath(artifactId), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    keepalive: opts.keepalive === true,
+    ...(opts.signal && !opts.keepalive ? { signal: opts.signal } : {}),
+  });
+  if (!res.ok) await throwDraftError(res);
+  return (await res.json()) as PutReviewDraftResponse;
+}
+
+/** Deletes the caller's saved review draft, optionally conditional on rev. */
+export async function deleteReviewDraft(
+  artifactId: string,
+  opts: { rev?: number; signal?: AbortSignal } = {}
+): Promise<void> {
+  const res = await apiFetch(reviewDraftPath(artifactId, opts.rev), {
+    method: 'DELETE',
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
+  if (res.status === 204 || res.ok) return;
+  await throwDraftError(res);
+}
+
+/**
+ * Derives a safe local download filename from an untrusted hub entry_path
+ * (security condition C6): uses only the final path element (splitting on
+ * both '/' and '\\'), refuses empty/'.'/'..'/volume/control-char names, and
+ * falls back to `review-of-v<base>.md`.
+ */
+export function safeReviewDownloadName(entryPath: string, base: number): string {
+  const fallback = `review-of-v${base}.md`;
+  if (!entryPath) return fallback;
+  // Reject control characters anywhere in the path, absolute/volume/UNC paths,
+  // or trailing separators.
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(entryPath)) return fallback;
+  if (
+    entryPath.startsWith('/') ||
+    entryPath.startsWith('\\') ||
+    /^[A-Za-z]:/.test(entryPath) ||
+    entryPath.endsWith('/') ||
+    entryPath.endsWith('\\')
+  ) {
+    return fallback;
+  }
+  const parts = entryPath.split(/[/\\]/);
+  const last = parts[parts.length - 1] ?? '';
+  if (!last || last === '.' || last === '..' || last.includes(':') || /^[A-Za-z]:/.test(last)) {
+    return fallback;
+  }
+  const stem = last.replace(/\.md$/i, '');
+  if (!stem || stem === '.' || stem === '..') {
+    return fallback;
+  }
+  return `${stem}-review-of-v${base}.md`;
+}
+
+/** Triggers a browser download of plain text without touching browser storage. */
+export function downloadTextFile(filename: string, text: string): void {
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 100);
+  }
 }
 
 /** A file of a review the hub refused (code unmarked_changes). */
@@ -773,7 +1363,11 @@ export function publishErrorMessage(err: unknown): string {
 /** One row of GET /api/v1/artifacts?mine=1 (pkg/artifacts/list.go). */
 export interface ArtifactListItem extends Artifact {
   /** The current version is a review awaiting the owner. */
-  reviewPending: boolean;
+  reviewOnLatest: boolean;
+  /** The caller has an open review request on this artifact (when gate is on). */
+  reviewRequested?: boolean;
+  /** The caller has a saved review draft on this artifact (when drafts gate is on). */
+  reviewInDraft?: boolean;
   /** Why the caller sees the artifact. */
   access?: ArtifactAccess;
   /** In a list narrowed to a project: homed elsewhere and shared with it. */
@@ -801,14 +1395,10 @@ export interface ArtifactListResponse {
 
 /** Filters of the artifact list. */
 export interface ArtifactListFilters {
-  /** Title or key contains this text. */
+  /** Unified filter query (`?q=`). */
   q?: string;
-  /** Only artifacts whose current version is a review. */
-  reviewPending?: boolean;
-  /** Only artifacts the caller owns. */
+  /** Only artifacts the caller owns (used by chat artifact picker). */
   ownedOnly?: boolean;
-  /** Only artifacts a grant shares with the caller. */
-  sharedOnly?: boolean;
   /**
    * Only artifacts homed in this project, plus those shared with it when
    * the caller may read there (the list endpoint's scope filter).
@@ -824,9 +1414,7 @@ export function artifactListUrl(filters: ArtifactListFilters, cursor?: string): 
   const params = new URLSearchParams({ mine: '1' });
   const q = filters.q?.trim();
   if (q) params.set('q', q);
-  if (filters.reviewPending) params.set('review_pending', '1');
   if (filters.ownedOnly) params.set('owner', 'me');
-  if (filters.sharedOnly) params.set('shared', '1');
   if (filters.scope) params.set('scope', filters.scope);
   if (cursor) params.set('cursor', cursor);
   return `/api/v1/artifacts?${params.toString()}`;
@@ -836,9 +1424,37 @@ export function artifactListUrl(filters: ArtifactListFilters, cursor?: string): 
  * Path of an artifact's page in the web UI; seq above 0 names one of its
  * versions, 0 the current one.
  */
-export function artifactPagePath(a: Pick<Artifact, 'id' | 'scopeRef'>, seq = 0): string {
+export function artifactPagePath(
+  a: Pick<Artifact, 'id' | 'scopeRef'>,
+  seq = 0,
+  origin: ArtifactOrigin = 'project'
+): string {
   const base = `/projects/${encodeURIComponent(a.scopeRef)}/artifacts/${encodeURIComponent(a.id)}`;
-  return seq > 0 ? `${base}/v/${seq}` : base;
+  const path = seq > 0 ? `${base}/v/${seq}` : base;
+  return origin === 'artifacts' ? `${path}?${ARTIFACT_ORIGIN_PARAM}=artifacts` : path;
+}
+
+/**
+ * Where an artifact's page was opened from (ptone/scion#6847): the
+ * hub-wide Artifacts list, or (by default) the artifact's project. Its
+ * page goes back there, after a delete too.
+ */
+export type ArtifactOrigin = 'artifacts' | 'project';
+
+/**
+ * The query parameter that records an Artifacts-list origin on the page's
+ * URL, so a reload or a link opened in a new tab keeps it.
+ */
+export const ARTIFACT_ORIGIN_PARAM = 'from';
+
+/** The origin an artifact page path records; a path without one is the project's. */
+export function artifactOriginOf(path: string): ArtifactOrigin {
+  const q = path.indexOf('?');
+  if (q < 0) return 'project';
+  const query = path.slice(q + 1).split('#')[0];
+  return new URLSearchParams(query).get(ARTIFACT_ORIGIN_PARAM) === 'artifacts'
+    ? 'artifacts'
+    : 'project';
 }
 
 // ---------------------------------------------------------------------------
@@ -860,14 +1476,21 @@ export interface CreateLinkResponse {
   link: ShareLink;
   /** Hub-relative path of the link; shown once, never retrievable later. */
   url: string;
+  /**
+   * The absolute link on the hub's content host
+   * (server.hub.content_url), present only when the hub has one; built by the
+   * hub from its configuration, never from the request.
+   */
+  shareUrl?: string;
   /** The link ends earlier than asked because the artifact expires then. */
   clampedToArtifactExpiry?: boolean;
 }
 
 /**
- * Grant permissions. Review (a user only) lets someone who can already read
- * the artifact publish reviews of it, and nothing else; it gives no read
- * access (ptone/scion#4538).
+ * Grant permissions. The levels form a ladder, read, review, write, admin:
+ * each includes the ones before it. Review (a user only) lets someone read
+ * the artifact and publish reviews of it (ptone/scion#4538,
+ * ptone/scion#5145).
  */
 export type GrantPermission = 'read' | 'review' | 'write' | 'admin';
 
@@ -957,7 +1580,7 @@ export const PERMISSION_LABELS: Record<GrantPermission, string> = {
 
 /**
  * The permissions the Share dialog's permission menus offer, weakest first.
- * Review is given through Grant review access, and a review grant is shown
+ * Review is given from a steward's add row, and a review grant is shown
  * with its label only.
  */
 export const SELECTABLE_PERMISSIONS: readonly GrantPermission[] = ['read', 'write', 'admin'];
@@ -1019,6 +1642,104 @@ export class ArtifactDeleteError extends Error {
   }
 }
 
+/** One eligible target agent from GET /api/v1/artifacts/{id}/transfer-targets. */
+export interface TransferCandidate {
+  id: string;
+  slug: string;
+  name: string;
+  phase: string;
+}
+
+/** GET /api/v1/artifacts/{id}/transfer-targets. */
+export interface TransferTargetsResponse {
+  agents: TransferCandidate[];
+  truncated: boolean;
+}
+
+/** POST /api/v1/artifacts/{id}/transfer request body. */
+export interface TransferArtifactRequest {
+  to: string;
+  expectOwner: string;
+  clearKey?: boolean;
+}
+
+/** Best-effort notification outcomes from POST /api/v1/artifacts/{id}/transfer. */
+export interface TransferNoticeResult {
+  newOwner: boolean;
+  formerOwner: boolean;
+}
+
+/** POST /api/v1/artifacts/{id}/transfer response body. */
+export interface TransferArtifactResponse {
+  artifact: ArtifactResponse;
+  notified: TransferNoticeResult;
+}
+
+/** A refused or failed ownership transfer or target listing, with HTTP status and hub code. */
+export class ArtifactTransferError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string
+  ) {
+    super(message);
+    this.name = 'ArtifactTransferError';
+  }
+}
+
+async function throwTransferError(res: Response): Promise<never> {
+  let code = '';
+  let message = '';
+  try {
+    const body = (await res.clone().json()) as {
+      error?: { code?: string; message?: string };
+    };
+    if (typeof body.error?.code === 'string') code = body.error.code;
+    if (typeof body.error?.message === 'string') message = body.error.message;
+  } catch {
+    // Fall back to extractApiError below.
+  }
+  if (!message) {
+    message = await extractApiError(res, `HTTP ${res.status}`);
+  }
+  throw new ArtifactTransferError(message, res.status, code);
+}
+
+/** Lists agents eligible to take ownership of an artifact. */
+export async function listTransferTargets(
+  id: string,
+  signal?: AbortSignal
+): Promise<TransferTargetsResponse> {
+  const res = await apiFetch(`${artifactPath(id)}/transfer-targets`, {
+    signal: signal ?? null,
+  });
+  if (!res.ok) await throwTransferError(res);
+  const body = (await res.json()) as TransferTargetsResponse;
+  return {
+    agents: body.agents ?? [],
+    truncated: body.truncated === true,
+  };
+}
+
+/** Transfers ownership of an agent-owned artifact to another agent. */
+export async function transferArtifact(
+  id: string,
+  req: TransferArtifactRequest
+): Promise<TransferArtifactResponse> {
+  const body: TransferArtifactRequest = {
+    to: req.to,
+    expectOwner: req.expectOwner,
+  };
+  if (req.clearKey) body.clearKey = true;
+  const res = await apiFetch(`${artifactPath(id)}/transfer`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) await throwTransferError(res);
+  return (await res.json()) as TransferArtifactResponse;
+}
+
 /** Lists an artifact's grants, the home project's first. */
 export async function listGrants(id: string): Promise<GrantListResponse> {
   const body = await okJSON<GrantListResponse>(await apiFetch(`${artifactPath(id)}/grants`));
@@ -1050,6 +1771,72 @@ export async function deleteGrant(id: string, grantId: string): Promise<void> {
   if (!res.ok) throw new Error(await extractApiError(res, `HTTP ${res.status}`));
 }
 
+/** Requests review of an artifact from one or more user principals (ptone/scion#9306). */
+export async function createReviewRequests(
+  id: string,
+  body: CreateReviewRequestsBody
+): Promise<CreateReviewRequestsResponse> {
+  const payload: CreateReviewRequestsBody = { reviewers: body.reviewers };
+  if (body.note !== undefined && body.note !== '') {
+    payload.note = body.note;
+  }
+  const res = await okJSON<CreateReviewRequestsResponse>(
+    await apiFetch(`${artifactPath(id)}/review-requests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  );
+  return { requests: res.requests ?? [] };
+}
+
+/** A failed review-request dismiss, carrying HTTP status and hub error code. */
+export class DismissReviewRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string
+  ) {
+    super(message);
+    this.name = 'DismissReviewRequestError';
+  }
+}
+
+/** Dismisses the caller's open review request on an artifact (ptone/scion#9306). */
+export async function dismissReviewRequest(
+  id: string,
+  note?: string
+): Promise<DismissReviewRequestResponse> {
+  const payload: DismissReviewRequestBody = {};
+  if (note !== undefined && note !== '') {
+    payload.note = note;
+  }
+  const res = await apiFetch(`${artifactPath(id)}/review-request/dismiss`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    let code = '';
+    try {
+      const body = (await res.clone().json()) as {
+        code?: string;
+        error?: { code?: string };
+      };
+      if (typeof body?.error?.code === 'string') code = body.error.code;
+      else if (typeof body?.code === 'string') code = body.code;
+    } catch {
+      // non-JSON error body
+    }
+    throw new DismissReviewRequestError(
+      await extractApiError(res, `HTTP ${res.status}`),
+      res.status,
+      code
+    );
+  }
+  return (await res.json()) as DismissReviewRequestResponse;
+}
+
 /**
  * Changes an artifact: expiresAt sets its expiry (null clears it), scopeRef
  * moves it to another home project.
@@ -1070,6 +1857,18 @@ export async function patchArtifact(
 /** The absolute URL of a share link from the hub-relative path it was created with. */
 export function shareLinkUrl(path: string, origin: string): string {
   return new URL(path, origin).toString();
+}
+
+/**
+ * The link to show and copy for a created share link: the hub's shareUrl on
+ * its content host when it sent one, otherwise the hub-relative url
+ * made absolute on origin.
+ */
+export function createdLinkUrl(
+  created: Pick<CreateLinkResponse, 'url' | 'shareUrl'>,
+  origin: string
+): string {
+  return created.shareUrl || shareLinkUrl(created.url, origin);
 }
 
 /**

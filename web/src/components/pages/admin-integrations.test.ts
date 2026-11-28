@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
-import type { ScionPageAdminIntegrations } from './admin-integrations.js';
+import { clearAdminStatus } from '../../client/admin-status.js';
+import type { ScionAdminIntegrationsChat } from './admin-integrations-chat.js';
 import { integrationSettingsPayload } from './admin-integrations.js';
 
 // ── Mock data builders ──
@@ -98,8 +99,8 @@ async function createComponent(
   });
 
   vi.stubGlobal('fetch', vi.fn(fetchHandler));
-  const el = document.createElement('scion-page-admin-integrations') as InstanceType<
-    typeof ScionPageAdminIntegrations
+  const el = document.createElement('scion-admin-integrations-chat') as InstanceType<
+    typeof ScionAdminIntegrationsChat
   >;
   document.body.appendChild(el);
   await el.updateComplete;
@@ -128,7 +129,7 @@ describe('scion-page-admin-integrations — Discord guild_ids', () => {
       value: { pathname: '/admin/integrations/discord' },
       writable: true,
     });
-    await import('./admin-integrations.js');
+    await import('./admin-integrations-chat.js');
   });
 
   afterEach(() => {
@@ -473,8 +474,8 @@ describe('scion-page-admin-integrations — cleared config save (ptone/scion#392
           })
         )
       );
-      await import('./admin-integrations.js');
-      element = document.createElement('scion-page-admin-integrations');
+      await import('./admin-integrations-chat.js');
+      element = document.createElement('scion-admin-integrations-chat');
       document.body.appendChild(element);
       const el = element as any;
       await el.updateComplete;
@@ -560,8 +561,8 @@ describe('scion-page-admin-integrations — Telegram webhook secret requirement 
       writable: true,
     });
     vi.stubGlobal('fetch', vi.fn(createFetchHandler(detail)));
-    await import('./admin-integrations.js');
-    element = document.createElement('scion-page-admin-integrations');
+    await import('./admin-integrations-chat.js');
+    element = document.createElement('scion-admin-integrations-chat');
     document.body.appendChild(element);
     const el = element as any;
     await el.updateComplete;
@@ -636,8 +637,8 @@ describe('scion-page-admin-integrations — plugin defaults are placeholders (pt
         })
       )
     );
-    await import('./admin-integrations.js');
-    element = document.createElement('scion-page-admin-integrations');
+    await import('./admin-integrations-chat.js');
+    element = document.createElement('scion-admin-integrations-chat');
     document.body.appendChild(element);
     const el = element as any;
     await el.updateComplete;
@@ -754,5 +755,509 @@ describe('integrationSettingsPayload (ptone/scion#3913)', () => {
       extra: null,
     });
     expect(integrationSettingsPayload({ extra: 'w' }, {}, fields)).toEqual({ extra: 'w' });
+  });
+});
+
+describe('scion-page-admin-integrations — plugin Update relocation notice and warnings (ptone/scion#8126)', () => {
+  let element: HTMLElement | null = null;
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    vi.restoreAllMocks();
+  });
+
+  async function renderWithUpdateQueue(
+    updateResponses: Array<Record<string, unknown> | (() => Response)>
+  ): Promise<ScionAdminIntegrationsChat> {
+    const base = createFetchHandler(makeDiscordDetail());
+    let callIdx = 0;
+
+    const handler = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+      if (init?.method === 'POST' && path.endsWith('/api/v1/admin/integrations/discord/update')) {
+        const entry = updateResponses[Math.min(callIdx, updateResponses.length - 1)] ?? {
+          status: 'ok',
+        };
+        callIdx++;
+        if (typeof entry === 'function') {
+          return Promise.resolve(entry());
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(entry), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      }
+      return base(url, init);
+    };
+
+    await import('./admin-integrations-chat.js');
+    const el = await createComponent(handler);
+    element = el;
+    return el;
+  }
+
+  async function clickUpdate(el: ScionAdminIntegrationsChat): Promise<void> {
+    const updateBtn = queryAll(el, 'sl-button').find((b) => b.textContent?.trim() === 'Update') as
+      | HTMLElement
+      | undefined;
+    expect(updateBtn, 'Update button').toBeDefined();
+    updateBtn!.click();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await el.updateComplete;
+  }
+
+  it('shows a non-alarming relocation notice without a duplicate yellow warning alert for the server relocation warning', async () => {
+    const oldPath = '/usr/local/bin/scion-plugin-discord';
+    const newPath = '/var/lib/scion/.scion/plugins/broker/scion-plugin-discord';
+    const relocationWarn = `plugin "discord" binary in /usr/local/bin could not be overwritten; installed updated binary to ${newPath} (stale copy at ${oldPath} was left untouched)`;
+    const el = await renderWithUpdateQueue([
+      {
+        status: 'ok',
+        relocated_from: oldPath,
+        binary_path: newPath,
+        warnings: [relocationWarn],
+      },
+    ]);
+
+    await clickUpdate(el);
+
+    expect(shadowText(el)).toContain('Integration updated successfully');
+    const relocationAlerts = queryAll(el, 'sl-alert.update-relocation-notice');
+    expect(relocationAlerts).toHaveLength(1);
+    expect(relocationAlerts[0].getAttribute('variant')).toBe('primary');
+    const noticeText = relocationAlerts[0].textContent ?? '';
+    expect(noticeText).toContain(oldPath);
+    expect(noticeText).toContain(newPath);
+    expect(queryAll(el, 'sl-alert.update-warnings-notice')).toHaveLength(0);
+  });
+
+  it('surfaces warnings when Update returns warnings without relocation', async () => {
+    const warningMsg =
+      'plugin "discord" updated, but its message routing was not fully restored: broker offline';
+    const el = await renderWithUpdateQueue([
+      {
+        status: 'ok',
+        warnings: [warningMsg],
+      },
+    ]);
+
+    await clickUpdate(el);
+
+    expect(shadowText(el)).toContain('Integration updated successfully');
+    expect(queryAll(el, 'sl-alert.update-relocation-notice')).toHaveLength(0);
+    const warningAlerts = queryAll(el, 'sl-alert.update-warnings-notice');
+    expect(warningAlerts).toHaveLength(1);
+    expect(warningAlerts[0].getAttribute('variant')).toBe('warning');
+    expect(warningAlerts[0].textContent ?? '').toContain(warningMsg);
+  });
+
+  it('suppresses only the server relocation warning while showing other warnings alongside the relocation notice', async () => {
+    const oldPath = '/usr/local/bin/scion-plugin-discord';
+    const newPath = '/var/lib/scion/.scion/plugins/broker/scion-plugin-discord';
+    const relocationWarn = `plugin "discord" binary in /usr/local/bin could not be overwritten; installed updated binary to ${newPath} (stale copy at ${oldPath} was left untouched)`;
+    const routingWarn =
+      'plugin "discord" updated, but its message routing was not fully restored: timeout';
+    const wiringWarn = 'plugin "discord" is not wired into the FanOut event bus';
+    const el = await renderWithUpdateQueue([
+      {
+        status: 'ok',
+        relocated_from: oldPath,
+        binary_path: newPath,
+        warnings: [relocationWarn, routingWarn, wiringWarn],
+      },
+    ]);
+
+    await clickUpdate(el);
+
+    const relocationAlerts = queryAll(el, 'sl-alert.update-relocation-notice');
+    expect(relocationAlerts).toHaveLength(1);
+    expect(relocationAlerts[0].textContent ?? '').toContain(oldPath);
+    expect(relocationAlerts[0].textContent ?? '').toContain(newPath);
+
+    const warningAlerts = queryAll(el, 'sl-alert.update-warnings-notice');
+    expect(warningAlerts).toHaveLength(1);
+    const warningsText = warningAlerts[0].textContent ?? '';
+    expect(warningsText).not.toContain('could not be overwritten; installed updated binary to');
+    expect(warningsText).toContain(routingWarn);
+    expect(warningsText).toContain(wiringWarn);
+  });
+
+  it('shows no relocation notice or warning alert when neither relocated_from nor warnings is returned', async () => {
+    const el = await renderWithUpdateQueue([
+      {
+        status: 'ok',
+        binary_path: '/var/lib/scion/.scion/plugins/broker/scion-plugin-discord',
+      },
+    ]);
+
+    await clickUpdate(el);
+
+    expect(shadowText(el)).toContain('Integration updated successfully');
+    expect(queryAll(el, 'sl-alert.update-relocation-notice')).toHaveLength(0);
+    expect(queryAll(el, 'sl-alert.update-warnings-notice')).toHaveLength(0);
+  });
+
+  it('treats an empty or non-JSON 200 Update response body as plain success with no extra notices or errors', async () => {
+    const el = await renderWithUpdateQueue([(): Response => new Response('', { status: 200 })]);
+
+    await clickUpdate(el);
+
+    expect(shadowText(el)).toContain('Integration updated successfully');
+    expect(queryAll(el, '.status-message.error')).toHaveLength(0);
+    expect(queryAll(el, 'sl-alert.update-relocation-notice')).toHaveLength(0);
+    expect(queryAll(el, 'sl-alert.update-warnings-notice')).toHaveLength(0);
+  });
+
+  it('clears prior relocation notice and warnings on a subsequent in-place Update', async () => {
+    const oldPath = '/usr/local/bin/scion-plugin-discord';
+    const newPath = '/var/lib/scion/.scion/plugins/broker/scion-plugin-discord';
+    const el = await renderWithUpdateQueue([
+      {
+        status: 'ok',
+        relocated_from: oldPath,
+        binary_path: newPath,
+        warnings: [
+          'plugin "discord" updated, but its message routing was not fully restored: timeout',
+        ],
+      },
+      {
+        status: 'ok',
+        binary_path: newPath,
+      },
+    ]);
+
+    await clickUpdate(el);
+    expect(queryAll(el, 'sl-alert.update-relocation-notice')).toHaveLength(1);
+    expect(queryAll(el, 'sl-alert.update-warnings-notice')).toHaveLength(1);
+
+    await clickUpdate(el);
+    expect(queryAll(el, 'sl-alert.update-relocation-notice')).toHaveLength(0);
+    expect(queryAll(el, 'sl-alert.update-warnings-notice')).toHaveLength(0);
+  });
+});
+
+describe('scion-page-admin-integrations — tab shell and routing (M2.1)', () => {
+  let element: HTMLElement | null = null;
+  const originalLocation = window.location;
+
+  beforeAll(async () => {
+    await import('./admin-integrations.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    clearAdminStatus();
+    Object.defineProperty(window, 'location', {
+      value: originalLocation,
+      writable: true,
+      configurable: true,
+    });
+    vi.restoreAllMocks();
+  });
+
+  function stubLocation(pathname: string) {
+    Object.defineProperty(window, 'location', {
+      value: { pathname, search: '' },
+      writable: true,
+      configurable: true,
+    });
+    vi.spyOn(window.history, 'replaceState').mockImplementation((_s, _t, url) => {
+      if (typeof url === 'string') {
+        (window.location as { pathname: string }).pathname = url;
+      }
+    });
+    vi.spyOn(window.history, 'pushState').mockImplementation((_s, _t, url) => {
+      if (typeof url === 'string') {
+        (window.location as { pathname: string }).pathname = url;
+      }
+    });
+  }
+
+  it('shows Chat and GitHub tabs on /admin/integrations when GET /api/v1/github-app succeeds', async () => {
+    stubLocation('/admin/integrations');
+    const base = createFetchHandler(makeDiscordDetail());
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.endsWith('/api/v1/github-app')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ configured: true, app_id: 42 }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          );
+        }
+        return base(url, init);
+      })
+    );
+
+    element = document.createElement('scion-page-admin-integrations');
+    document.body.appendChild(element);
+
+    await vi.waitFor(() => {
+      expect(queryAll(element!, 'sl-tab').map((t) => t.getAttribute('panel'))).toEqual([
+        'chat',
+        'github',
+      ]);
+      expect(element!.shadowRoot?.querySelector('scion-admin-integrations-chat')).not.toBeNull();
+    });
+  });
+
+  it('hides the GitHub tab when GET /api/v1/github-app returns 403', async () => {
+    stubLocation('/admin/integrations');
+    const base = createFetchHandler(makeDiscordDetail());
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.endsWith('/api/v1/github-app')) {
+          return Promise.resolve(new Response('forbidden', { status: 403 }));
+        }
+        return base(url, init);
+      })
+    );
+
+    element = document.createElement('scion-page-admin-integrations');
+    document.body.appendChild(element);
+
+    await vi.waitFor(() => {
+      expect(queryAll(element!, 'sl-tab').map((t) => t.getAttribute('panel'))).toEqual(['chat']);
+    });
+  });
+
+  it('redirects legacy /admin/integrations/{name} to /admin/integrations/chat/{name} and renders Chat detail', async () => {
+    stubLocation('/admin/integrations/discord');
+    const base = createFetchHandler(makeDiscordDetail());
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.endsWith('/api/v1/github-app')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ configured: false }), { status: 200 })
+          );
+        }
+        return base(url, init);
+      })
+    );
+
+    element = document.createElement('scion-page-admin-integrations');
+    document.body.appendChild(element);
+
+    await vi.waitFor(() => {
+      expect(window.location.pathname).toBe('/admin/integrations/chat/discord');
+      const chatEl = element!.shadowRoot?.querySelector(
+        'scion-admin-integrations-chat'
+      ) as HTMLElement | null;
+      expect(chatEl).not.toBeNull();
+      expect((chatEl as unknown as { integrationName: string | null }).integrationName).toBe(
+        'discord'
+      );
+    });
+  });
+
+  it('legacyIntegrationRedirect redirects unknown segments and leaves tab ids untouched', async () => {
+    const { legacyIntegrationRedirect, parseIntegrationsRoute } =
+      await import('./admin-integrations-tabs.js');
+    expect(legacyIntegrationRedirect('/admin/integrations/telegram')).toBe(
+      '/admin/integrations/chat/telegram'
+    );
+    expect(legacyIntegrationRedirect('/admin/integrations/chat')).toBeNull();
+    expect(legacyIntegrationRedirect('/admin/integrations/github')).toBeNull();
+    expect(legacyIntegrationRedirect('/admin/integrations')).toBeNull();
+    // Malformed percent-encoding does not throw and does not match.
+    expect(legacyIntegrationRedirect('/admin/integrations/%E0')).toBeNull();
+    expect(parseIntegrationsRoute('/admin/integrations/%E0')).toEqual({
+      tabId: null,
+      subPath: null,
+    });
+    // Sub-paths under github do not enter detail view.
+    expect(parseIntegrationsRoute('/admin/integrations/github/extra')).toEqual({
+      tabId: 'github',
+      subPath: null,
+    });
+  });
+
+  it('403 on /admin/integrations/github falls back to /admin/integrations/chat using replaceState without adding history', async () => {
+    stubLocation('/admin/integrations/github');
+    const historyLengthBefore = window.history.length;
+    const base = createFetchHandler(makeDiscordDetail());
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.endsWith('/api/v1/github-app')) {
+          return Promise.resolve(new Response('forbidden', { status: 403 }));
+        }
+        return base(url, init);
+      })
+    );
+
+    element = document.createElement('scion-page-admin-integrations');
+    document.body.appendChild(element);
+
+    await vi.waitFor(() => {
+      expect(window.location.pathname).toBe('/admin/integrations/chat');
+    });
+    expect(window.history.length).toBe(historyLengthBefore);
+    expect(window.history.pushState).not.toHaveBeenCalled();
+    expect(window.history.replaceState).toHaveBeenCalled();
+  });
+
+  it('keeps the GitHub tab visible on transient 500 so the card can show its own load error', async () => {
+    stubLocation('/admin/integrations');
+    const base = createFetchHandler(makeDiscordDetail());
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.endsWith('/api/v1/github-app')) {
+          return Promise.resolve(new Response('boom', { status: 500 }));
+        }
+        return base(url, init);
+      })
+    );
+
+    element = document.createElement('scion-page-admin-integrations');
+    document.body.appendChild(element);
+
+    await vi.waitFor(() => {
+      expect(queryAll(element!, 'sl-tab').map((t) => t.getAttribute('panel'))).toEqual([
+        'chat',
+        'github',
+      ]);
+    });
+  });
+
+  it('R1: github-only caller (hub.github_app.read, no hub.integrations.read) sees only the GitHub tab', async () => {
+    stubLocation('/admin/integrations');
+    const base = createFetchHandler(makeDiscordDetail());
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.endsWith('/api/v1/auth/admin-status')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                isAdmin: true,
+                isSuperAdmin: false,
+                permissions: ['hub.github_app.read'],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        if (path.endsWith('/api/v1/github-app')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ configured: true, app_id: 42 }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          );
+        }
+        return base(url, init);
+      })
+    );
+
+    element = document.createElement('scion-page-admin-integrations');
+    (element as unknown as { pageData: unknown }).pageData = {
+      path: '/admin/integrations',
+      title: 'Integrations',
+      user: { id: 'u-gh-only', email: 'gh@example.com', name: 'GH Admin', role: 'admin' },
+    };
+    document.body.appendChild(element);
+
+    await vi.waitFor(() => {
+      expect(queryAll(element!, 'sl-tab').map((t) => t.getAttribute('panel'))).toEqual(['github']);
+      expect(element!.shadowRoot?.querySelector('scion-admin-integrations-github')).not.toBeNull();
+    });
+  });
+
+  it('R1: integrations-only caller (hub.integrations.read, 403 on github-app) sees only the Chat tab', async () => {
+    stubLocation('/admin/integrations');
+    const base = createFetchHandler(makeDiscordDetail());
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.endsWith('/api/v1/auth/admin-status')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                isAdmin: true,
+                isSuperAdmin: false,
+                permissions: ['hub.integrations.read'],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        if (path.endsWith('/api/v1/github-app')) {
+          return Promise.resolve(new Response('forbidden', { status: 403 }));
+        }
+        return base(url, init);
+      })
+    );
+
+    element = document.createElement('scion-page-admin-integrations');
+    (element as unknown as { pageData: unknown }).pageData = {
+      path: '/admin/integrations',
+      title: 'Integrations',
+      user: { id: 'u-chat-only', email: 'chat@example.com', name: 'Chat Admin', role: 'admin' },
+    };
+    document.body.appendChild(element);
+
+    await vi.waitFor(() => {
+      expect(queryAll(element!, 'sl-tab').map((t) => t.getAttribute('panel'))).toEqual(['chat']);
+      expect(element!.shadowRoot?.querySelector('scion-admin-integrations-chat')).not.toBeNull();
+    });
+  });
+
+  it('renders Chat immediately without waiting on a slow GET /api/v1/github-app probe', async () => {
+    stubLocation('/admin/integrations/chat');
+    const base = createFetchHandler(makeDiscordDetail());
+    let releaseProbe!: (res: Response) => void;
+    const pendingProbe = new Promise<Response>((resolve) => {
+      releaseProbe = resolve;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.endsWith('/api/v1/github-app')) {
+          return pendingProbe;
+        }
+        return base(url, init);
+      })
+    );
+
+    element = document.createElement('scion-page-admin-integrations');
+    document.body.appendChild(element);
+
+    // Chat mounts while the GitHub probe is still unresolved.
+    await vi.waitFor(() => {
+      expect(queryAll(element!, 'sl-tab').map((t) => t.getAttribute('panel'))).toEqual(['chat']);
+      expect(element!.shadowRoot?.querySelector('scion-admin-integrations-chat')).not.toBeNull();
+    });
+
+    // Once the probe resolves 200, the GitHub tab appears alongside Chat.
+    releaseProbe(
+      new Response(JSON.stringify({ configured: true, app_id: 42 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    await vi.waitFor(() => {
+      expect(queryAll(element!, 'sl-tab').map((t) => t.getAttribute('panel'))).toEqual([
+        'chat',
+        'github',
+      ]);
+    });
   });
 });

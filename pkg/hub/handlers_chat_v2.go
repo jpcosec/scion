@@ -265,6 +265,7 @@ type chatSpaceRollup struct {
 	threadCount    int
 	unreadCount    int
 	lastActivityAt time.Time
+	unreadTopics   []WebChatTopic
 }
 
 // chatSpaceRollups computes the thread count, unread count and newest
@@ -276,23 +277,27 @@ type chatSpaceRollup struct {
 // no threads, and a failed read-state read leaves its threads with no
 // read state. batch sets the batch sizes; zero fields take the defaults.
 func chatSpaceRollups(ctx context.Context, wcs WebChatStore, userID string, projects []*store.Project, tracked map[string]bool, batch chatSpacesBatchSizes) map[string]chatSpaceRollup {
-	out, _ := chatSpaceRollupsMode(ctx, wcs, userID, projects, tracked, batch, false)
+	out, _ := chatSpaceRollupsMode(ctx, wcs, userID, projects, tracked, batch, false, false)
 	return out
 }
 
 // chatSpaceRollupsStrict is chatSpaceRollups, except that a failed batch
-// read fails the whole computation instead of degrading. The unread count
-// uses it: a guessed count is worse than keeping the last one.
+// read fails the whole computation instead of degrading, and each space
+// rollup records the unread topics that incremented unreadCount. The unread
+// count and inbox summary use it: a guessed count is worse than keeping the
+// last one.
 func chatSpaceRollupsStrict(ctx context.Context, wcs WebChatStore, userID string, projects []*store.Project, tracked map[string]bool, batch chatSpacesBatchSizes) (map[string]chatSpaceRollup, error) {
-	return chatSpaceRollupsMode(ctx, wcs, userID, projects, tracked, batch, true)
+	return chatSpaceRollupsMode(ctx, wcs, userID, projects, tracked, batch, true, true)
 }
 
 // chatSpaceRollupsMode implements chatSpaceRollups and
 // chatSpaceRollupsStrict. With strict set, the first failed batch read is
-// returned as an error. Unread is counted only in the projects in tracked
-// (the caller's member projects); other projects get thread counts and
-// activity but no unread, and their read states are not read.
-func chatSpaceRollupsMode(ctx context.Context, wcs WebChatStore, userID string, projects []*store.Project, tracked map[string]bool, batch chatSpacesBatchSizes, strict bool) (map[string]chatSpaceRollup, error) {
+// returned as an error. With collectUnread set, each space rollup records the
+// unread topics that incremented unreadCount. Unread is counted only in the
+// projects in tracked (the caller's member projects); other projects get
+// thread counts and activity but no unread, and their read states are not
+// read.
+func chatSpaceRollupsMode(ctx context.Context, wcs WebChatStore, userID string, projects []*store.Project, tracked map[string]bool, batch chatSpacesBatchSizes, strict, collectUnread bool) (map[string]chatSpaceRollup, error) {
 	batch = batch.withDefaults()
 	out := make(map[string]chatSpaceRollup, len(projects))
 	if len(projects) == 0 {
@@ -366,6 +371,9 @@ func chatSpaceRollupsMode(ctx context.Context, wcs WebChatStore, userID string, 
 		if (!ok || !rs.Muted) && t.LastMessageID != "" &&
 			(!ok || rs.LastReadMessageID == "" || t.LastMessageID != rs.LastReadMessageID) {
 			ru.unreadCount++
+			if collectUnread {
+				ru.unreadTopics = append(ru.unreadTopics, t)
+			}
 		}
 		out[t.ProjectID] = ru
 	}
@@ -467,6 +475,8 @@ func (s *Server) handleChatConversationRoutes(w http.ResponseWriter, r *http.Req
 		s.handleConversationPin(w, r, key)
 	case "promote":
 		s.handleConversationPromote(w, r, key)
+	case "decisions":
+		s.handleConversationDecisions(w, r, key)
 	default:
 		http.NotFound(w, r)
 	}
@@ -595,9 +605,19 @@ func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request, proje
 		mentionKeys = nil
 	}
 
+	// What the caller may do in a thread of this space. Every topic of the
+	// space has the same project, and chatThreadAccess decides a user by
+	// project alone, so it is decided once for the list.
+	threadAccess, err := s.chatThreadAccess(r.Context(), user, chatThreadRef{Project: project})
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+
 	entries := make([]chatTopicEntry, 0, len(topics))
 	for _, t := range topics {
 		entry := chatTopicEntry{
+			Capabilities:   threadCapabilities(threadAccess),
 			ID:             t.ID,
 			ProjectID:      t.ProjectID,
 			Name:           t.Name,
@@ -699,6 +719,21 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request, proj
 		return
 	}
 
+	// What the caller may do: a default agent on create needs
+	// set_default_agent in a thread of the space (chatThreadAccess), decided
+	// first, so a caller who could not set it afterwards cannot set it here;
+	// creating the thread is the space's create_thread action
+	// (chatSpaceAccess). Both are decided after the token checks above and
+	// before the body is validated, so a refused caller learns nothing about
+	// names or agents and nothing is written.
+	if strings.TrimSpace(body.DefaultAgent) != "" &&
+		!s.requireChatThreadAction(w, r, user, chatThreadRef{Project: project}, "Project", ChatActionSetDefaultAgent) {
+		return
+	}
+	if !s.requireChatSpaceAction(w, r, user, project, "Project", ChatActionCreateThread) {
+		return
+	}
+
 	validatedName, err := validateThreadName(body.Name)
 	if err != nil {
 		ValidationError(w, err.Error(), nil)
@@ -789,6 +824,7 @@ func (s *Server) handleTopicGet(w http.ResponseWriter, r *http.Request, topicID 
 		return
 	}
 
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, topic)
 }
 
@@ -843,6 +879,21 @@ func (s *Server) handleTopicPatch(w http.ResponseWriter, r *http.Request, topicI
 		return
 	}
 
+	// What the caller may do in the thread (chatThreadAccess): a name needs
+	// rename, a default agent set_default_agent. Decided before the body is
+	// validated, so a refused caller learns nothing about agents or names
+	// and nothing is changed.
+	var patchActions []string
+	if body.Name != nil {
+		patchActions = append(patchActions, ChatActionRename)
+	}
+	if body.DefaultAgent != nil {
+		patchActions = append(patchActions, ChatActionSetDefaultAgent)
+	}
+	if len(patchActions) > 0 && !s.requireChatThreadAction(w, r, user, chatThreadRef{Key: topicID, Project: project}, "Thread", patchActions...) {
+		return
+	}
+
 	updates := TopicUpdate{}
 
 	if body.Name != nil {
@@ -857,7 +908,7 @@ func (s *Server) handleTopicPatch(w http.ResponseWriter, r *http.Request, topicI
 			return
 		}
 		if !threadNameRegexp.MatchString(name) {
-			ValidationError(w, "name contains invalid characters", nil)
+			ValidationError(w, threadNameInvalidCharsMessage, nil)
 			return
 		}
 		updates.Name = &name
@@ -948,6 +999,10 @@ func (s *Server) handleTopicDelete(w http.ResponseWriter, r *http.Request, topic
 		return
 	}
 	if !s.authorizeChatTokenProject(w, r, token, permInboxWrite, project.ID, chatRefuseForbidden) {
+		return
+	}
+	// Deleting the thread is its delete action (chatThreadAccess).
+	if !s.requireChatThreadAction(w, r, user, chatThreadRef{Key: topicID, Project: project}, "Thread", ChatActionDelete) {
 		return
 	}
 
@@ -1084,10 +1139,19 @@ func (s *Server) handleConversationSend(w http.ResponseWriter, r *http.Request, 
 
 	ctx := r.Context()
 
-	// A token posts on its holder's behalf only with inbox:write.
-	token, ok := s.requireChatSelector(w, r, permInboxWrite)
-	if !ok {
-		return
+	// A token posts on its holder's behalf only with inbox:write. For a DM
+	// that is checked here, before any lookup. For a topic it is the
+	// token-scope step of chatThreadAccess, inside authorizeChatSend: a
+	// token that may read the topic but not write chat gets 403
+	// chat_post_denied with reason token_scope, and one that may not read
+	// it gets "Thread not found".
+	isDM := strings.HasPrefix(key, "dm:")
+	var token *ScopedUserIdentity
+	if isDM {
+		var ok bool
+		if token, ok = s.requireChatSelector(w, r, permInboxWrite); !ok {
+			return
+		}
 	}
 
 	// --- Authorize ---
@@ -1099,10 +1163,9 @@ func (s *Server) handleConversationSend(w http.ResponseWriter, r *http.Request, 
 		serr.write(w)
 		return
 	}
-	// A token also needs inbox:write for the conversation's project: the
-	// topic's project, or the project of the peer agent of a DM. A DM
-	// between users has no project and needs a hub boundary. A refusal is
-	// answered as a missing thread, as authorizeChatSend answers.
+	// A DM token also needs inbox:write for the project of the peer agent;
+	// a DM between users has no project and needs a hub boundary. A refusal
+	// is answered as a missing thread, as authorizeChatSend answers.
 	if token != nil {
 		allowed, err := s.chatTokenMaySend(ctx, token, key, target.ProjectID)
 		if err != nil {
@@ -1160,13 +1223,15 @@ func (s *Server) handleConversationSend(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	in := chatSendInput{
-		Content:     body.Content,
-		Attachments: body.Attachments,
-		ReplyToID:   body.ReplyToID,
-		Metadata:    body.Metadata,
-		Interrupt:   body.Interrupt,
-		Wake:        body.Wake,
-		OfferWake:   body.OfferWake,
+		Content:        body.Content,
+		Attachments:    body.Attachments,
+		ReplyToID:      body.ReplyToID,
+		Metadata:       body.Metadata,
+		Interrupt:      body.Interrupt,
+		Wake:           body.Wake,
+		DetachWake:     true,
+		OfferWake:      body.OfferWake,
+		IdempotencyKey: body.IdempotencyKey,
 	}
 
 	// Validated before the idempotency lookup, so an invalid body is never
@@ -1484,6 +1549,12 @@ const (
 	// (the agent looked reachable) but dispatchWithBrokerRetry returned an
 	// error synchronously.
 	dispatchFailureCodeDispatchError = "dispatch_error"
+	// dispatchFailureCodeDeliveryUnconfirmed is derived when a pending message
+	// row expired past stuckMessageExpireTTL (store.MessageExpiredStuckPendingReason,
+	// ptone/scion#7405): delivery may already have occurred (AC-3 or an
+	// interrupted dispatch), so UI surfaces must show "Delivery unconfirmed"
+	// rather than "Failed".
+	dispatchFailureCodeDeliveryUnconfirmed = "delivery_unconfirmed"
 )
 
 // dispatchFailureCodeFromReason derives a machine-readable dispatchFailureCode
@@ -1492,7 +1563,9 @@ const (
 // only thing available (nc-delivery-unreachable review R2, events.go
 // PublishUserMessage). Mirrors the frontend's own history-row fallback in
 // chat-message.ts renderDeliveryState: a reason with the "Agent unreachable"
-// prefix implies the agent_unreachable code. Anything else is left empty —
+// prefix implies the agent_unreachable code, and
+// store.MessageExpiredStuckPendingReason implies delivery_unconfirmed
+// (ptone/scion#7405). Anything else is left empty —
 // in particular the synchronous dispatch_error branch's raw dispatch-error
 // text, which does not follow this prefix and is out of scope here (its SSE
 // publish happens before that reason is even set; see the FYI note in the
@@ -1500,6 +1573,9 @@ const (
 func dispatchFailureCodeFromReason(reason string) string {
 	if strings.HasPrefix(reason, "Agent unreachable") {
 		return dispatchFailureCodeAgentUnreachable
+	}
+	if reason == store.MessageExpiredStuckPendingReason {
+		return dispatchFailureCodeDeliveryUnconfirmed
 	}
 	return ""
 }
@@ -1521,10 +1597,14 @@ var unreachablePhases = map[string]bool{
 	string(state.PhaseHalted):    true,
 }
 
-// agentGoneReason is the failure reason recorded when the primary agent no
-// longer resolves to a live agent. A soft-deleted agent and an agent whose
-// record is missing get this same reason, so the two cases read alike.
+// agentGoneReason is the failure reason recorded when an agent no longer
+// resolves to a live agent on paths that do not distinguish deletion (such as
+// decision answers).
 const agentGoneReason = "Agent unreachable"
+
+// agentDeletedReason is the failure reason recorded in chat v2 when the target
+// agent has been deleted (soft-deleted or missing from the store).
+const agentDeletedReason = "Agent unreachable (deleted)"
 
 // agentUnreachableReason returns the failure reason for an unreachable
 // primary given the suffix from isAgentUnreachable.
@@ -1538,18 +1618,28 @@ func agentUnreachableReason(suffix string) string {
 // isAgentUnreachable reports whether agent is unreachable for chat v2 primary
 // dispatch: soft-deleted, or in a phase whose container cannot accept a
 // buffered message (suspended, stopping, stopped, error). The returned string
-// is a short reason suffix for agentUnreachableReason: the phase name, or
-// empty for a soft-deleted agent (reported like a missing one) and when
+// is a short reason suffix for agentUnreachableReason: "deleted" for a
+// soft-deleted agent, the phase name for an unreachable phase, or empty when
 // reachable.
 func isAgentUnreachable(agent *store.Agent) (bool, string) {
 	if agent == nil {
 		return false, ""
 	}
 	if !agent.DeletedAt.IsZero() {
-		return true, ""
+		return true, "deleted"
 	}
 	if unreachablePhases[agent.Phase] {
 		return true, agent.Phase
+	}
+	return false, ""
+}
+
+func (s *Server) isAgentUnreachable(agent *store.Agent) (bool, string) {
+	if unreachable, why := isAgentUnreachable(agent); unreachable {
+		return true, why
+	}
+	if agent != nil && agent.IdleSuspendClaimActive {
+		return true, string(state.PhaseSuspended)
 	}
 	return false, ""
 }
@@ -1569,12 +1659,22 @@ type chatSendOptions struct {
 	// with 403 when the caller lacks the lifecycle permission the start
 	// route requires, and a failed wake persists nothing.
 	Wake bool
+	// DetachWake detaches a wake send from caller cancellation with
+	// context.WithoutCancel, bounded by chatWakeSendBudget, so a dropped
+	// HTTP client does not abort an in-progress wake. Server-driven callers
+	// (scheduled sends) leave it false so their own deadline and shutdown
+	// abort stay attached.
+	DetachWake bool
 	// OfferWake makes a suspended primary that the caller may wake answer
 	// 409 agent_not_running with details canWake=true, persisting nothing,
 	// instead of a failed "Agent unreachable (suspended)" row. The client
 	// then asks the user and resends with Wake. Without the permission the
 	// failed row is kept, so the user sees the ordinary non-wake error.
 	OfferWake bool
+	// IdempotencyKey is the client-supplied send key used to correlate
+	// transient auto-resume progress SSE events (user.<id>.send-progress)
+	// to the sender's optimistic message bubble. Empty for non-interactive callers.
+	IdempotencyKey string
 	// OnPersisted, when set, is called with the message ID right after the
 	// row is stored and before any dispatch. The caller notes the message
 	// against its idempotency key while keeping the key in flight (the
@@ -1586,6 +1686,11 @@ type chatSendOptions struct {
 	// number of agent recipients. The HTTP handler uses it to extend the
 	// connection's write deadline past the server-wide WriteTimeout.
 	BeforeWake func(recipients int)
+	// HumanMentionNames, when HumanMentionsResolved is true, supplies the
+	// prose @mention names (including wrapped mentions) not matching any
+	// project agent for recording human mention dots.
+	HumanMentionNames     []string
+	HumanMentionsResolved bool
 }
 
 const (
@@ -1648,6 +1753,16 @@ func (s *Server) suspendedPrimaryWakeable(ctx context.Context, user UserIdentity
 	return s.agentLifecycleAllowed(ctx, user, agent)
 }
 
+// isWakeRefusal reports whether a wakeAgentForDM error is a policy or standing
+// refusal (no permission, or a held agent / held ancestor / standing refusal
+// from startGate) rather than an operational wake failure.
+func isWakeRefusal(wakeErr *AgentDMError) bool {
+	if wakeErr == nil {
+		return false
+	}
+	return wakeErr.HTTPStatus == http.StatusForbidden || wakeErr.StandingRefused
+}
+
 // sendAgentRouted sends a message through the existing agent dispatch path.
 // It returns the response body of the persisted message, or the error
 // the send handler answers with.
@@ -1660,14 +1775,31 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 		return nil, newChatSendError(http.StatusInternalServerError, "INTERNAL", "no agent to route to", nil)
 	}
 
+	// Skip shell execution containers silently when other routed agents exist;
+	// only refuse when every routed agent is a shell container (ptone/scion#8812 §3.4 S5).
+	originalPrimaryIsShell := isShellAgent(agents[0])
+	nonShell := make([]*store.Agent, 0, len(agents))
+	for _, a := range agents {
+		if !isShellAgent(a) {
+			nonShell = append(nonShell, a)
+		}
+	}
+	if len(nonShell) == 0 {
+		dmErr := shellAgentNotMessageableError(agents[0])
+		return nil, newChatSendError(dmErr.HTTPStatus, dmErr.Code, dmErr.Message, nil)
+	}
+	agents = nonShell
 	primaryAgent := agents[0]
 
-	// The primary agent (agents[0]) always gets TypeInstruction. Secondaries
-	// (agents[1:]) get TypeMention via the fan-out path. The primary is the
-	// thread's implicit agent or the first-mentioned agent — it is never a
-	// "mention" recipient regardless of how the list was assembled.
+	// The primary agent (agents[0]) normally gets TypeInstruction (or TypeReply).
+	// Secondaries (agents[1:]) get TypeMention via the fan-out path. If the
+	// original primary was a dropped shell execution container, keep
+	// TypeMention so dropping the shell recipient does not change the remaining
+	// agents' message type.
 	msgType := messages.TypeInstruction
-	if replyToID != "" {
+	if originalPrimaryIsShell {
+		msgType = messages.TypeMention
+	} else if replyToID != "" {
 		msgType = messages.TypeReply
 	}
 
@@ -1755,6 +1887,8 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 	var artifactWarning string
 	msg.Metadata, artifactRefs, artifactWarning = s.admitMessageArtifacts(ctx, msg.Metadata, directAgentRecipient(primaryAgent, ""))
 	msg.ArtifactRefsAdmitted = len(artifactRefs) > 0
+	// The sender's profile time zone travels with the message.
+	msg.Metadata = s.stampSenderTimezone(ctx, msg.Metadata, msg.Sender, msg.SenderID)
 
 	// Phase gate (nc-delivery-unreachable): a primary that is soft-deleted or
 	// in a lifecycle phase where the container cannot accept a buffered
@@ -1765,7 +1899,7 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 	// are unaffected: dispatch proceeds normally because buffered messages
 	// land once the agent comes up. Modeled on the phase check in
 	// dispatchRoutedRecipient (handlers_broker_inbound_routed.go).
-	primaryUnreachable, primaryUnreachableReason := isAgentUnreachable(primaryAgent)
+	primaryUnreachable, primaryUnreachableReason := s.isAgentUnreachable(primaryAgent)
 	// A held primary (ptone/scion#3433) is unreachable whatever its phase:
 	// the row is kept, never dispatched. A lookup fault is treated the same.
 	if !primaryUnreachable && primaryAgent != nil {
@@ -1806,17 +1940,28 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 	// validation, so a denied or invalid send can neither be offered a
 	// wake nor resume an agent. The wake itself runs later, right before
 	// persistence (see wakePrimary below).
+	//
+	// A primary the hub suspended (shouldAutoWake, ptone/scion#7826) is
+	// woken without a wake request and without the lifecycle permission:
+	// the send authorization suffices. A held primary is never woken; it
+	// keeps the unreachable handling above.
 	wakePrimary := false
-	if !primaryReincarnating && state.Phase(primaryAgent.Phase) == state.PhaseSuspended &&
-		primaryAgent.DeletedAt.IsZero() && (opts.Wake || opts.OfferWake) {
+	autoWakePrimary := !primaryReincarnating && primaryAgent.DeletedAt.IsZero() &&
+		s.shouldQueueAutoWake(primaryAgent) && !s.agentHeldOrUnknown(ctx, primaryAgent.ID)
+	if !primaryReincarnating && (state.Phase(primaryAgent.Phase) == state.PhaseSuspended || autoWakePrimary) &&
+		primaryAgent.DeletedAt.IsZero() && (opts.Wake || opts.OfferWake || autoWakePrimary) {
 		switch {
+		case autoWakePrimary:
+			wakePrimary = true
 		case opts.Wake && !s.agentLifecycleAllowed(ctx, user, primaryAgent):
-			return nil, newChatSendError(http.StatusForbidden, ErrCodeForbidden,
+			serr := newChatSendError(http.StatusForbidden, ErrCodeForbidden,
 				"You do not have permission to wake this agent", map[string]interface{}{
 					"agentId":   primaryAgent.ID,
 					"agentSlug": primaryAgent.Slug,
 					"phase":     primaryAgent.Phase,
 				})
+			serr.wakeFailure = wakeFailureRefused
+			return nil, serr
 		case opts.Wake:
 			wakePrimary = true
 		case s.suspendedPrimaryWakeable(ctx, user, primaryAgent):
@@ -1830,7 +1975,13 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 		}
 	}
 
-	// Persist the message.
+	// Persist the message (translating any @<email> matching a human member of
+	// the project into @<display-slug> for human-facing display while keeping
+	// agentContent untouched for agent dispatch — ptone/scion#8133).
+	displayContent := content
+	if len(humanMembers) > 0 {
+		displayContent = translateMentionsInboundWithOptions(content, humanMembers, s.mentionOptions())
+	}
 	storeMsg := &store.Message{
 		ID:            api.NewUUID(),
 		ProjectID:     projectID,
@@ -1838,7 +1989,7 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 		SenderID:      msg.SenderID,
 		Recipient:     msg.Recipient,
 		RecipientID:   msg.RecipientID,
-		Msg:           content,
+		Msg:           displayContent,
 		Type:          msgType,
 		AgentID:       primaryAgent.ID,
 		Channel:       "web",
@@ -1855,6 +2006,11 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 		storeMsg.DispatchFailureReason = &unreachableReason
 		dispatchFailureCode = dispatchFailureCodeAgentUnreachable
 	}
+	prePersistErr := func(serr *chatSendError) *chatSendError {
+		serr.notPersisted = wakePrimary
+		return serr
+	}
+
 	// B15 dual-write: resolve-or-create conversation for web chat user→agent messages.
 	// chatV2ConvResult is declared outside the block so Phase 9b(ii)
 	// rendering can read it after persistence.
@@ -1876,37 +2032,41 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 			var convErr error
 			convResult, convErr = messaging.ResolveOrCreateThreadConversation(ctx, s.store, s.messageLog, key, projectID, threadOpts...)
 			if convErr != nil {
-				if s.writeDenyEnabled() {
-					messaging.WriteDenialMetrics.Inc("chat_v2.agent_routed.thread")
-					s.messageLog.Error("conversation resolution failed", "error", convErr)
-					return nil, newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil)
-				}
-				s.messageLog.Warn("conversation resolution failed (write-deny OFF, continuing)", "error", convErr)
+				messaging.WriteDenialMetrics.Inc("chat_v2.agent_routed.thread")
+				s.messageLog.Error("conversation resolution failed", "error", convErr)
+				return nil, prePersistErr(newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil))
 			}
 		} else if user.ID() != "" && primaryAgent.ID != "" {
 			var convErr error
 			convResult, convErr = messaging.ResolveOrCreateDMConversation(ctx, s.store, s.store, s.messageLog, "user", user.ID(), "agent", primaryAgent.ID)
 			if convErr != nil {
-				if s.writeDenyEnabled() {
-					messaging.WriteDenialMetrics.Inc("chat_v2.agent_routed.dm")
-					s.messageLog.Error("conversation resolution failed", "error", convErr)
-					return nil, newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil)
-				}
-				s.messageLog.Warn("conversation resolution failed (write-deny OFF, continuing)", "error", convErr)
+				messaging.WriteDenialMetrics.Inc("chat_v2.agent_routed.dm")
+				s.messageLog.Error("conversation resolution failed", "error", convErr)
+				return nil, prePersistErr(newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil))
 			}
 		}
 		if convResult != nil {
 			storeMsg.ConversationID = convResult.ConversationID
 			if err := messaging.ValidateAttributed(storeMsg.ConversationID); err != nil {
-				if s.writeDenyEnabled() {
-					messaging.WriteDenialMetrics.Inc("chat_v2.agent_routed.validate")
-					return nil, newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, err.Error(), nil)
-				}
-				s.messageLog.Warn("ValidateAttributed failed (write-deny OFF, continuing)", "error", err)
+				messaging.WriteDenialMetrics.Inc("chat_v2.agent_routed.validate")
+				return nil, prePersistErr(newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, err.Error(), nil))
 			}
 		}
 		chatV2ConvResult = convResult
 	}
+	// emitSendProgress publishes a transient sender-only auto-resume progress
+	// event (ptone/scion#9015) on user.<senderID>.send-progress.
+	emitSendProgress := func(stage string) {
+		if opts.IdempotencyKey == "" || user == nil || user.ID() == "" {
+			return
+		}
+		s.events.PublishChatSendProgress(ctx, user.ID(), ChatSendProgressEvent{
+			ConversationKey: key,
+			IdempotencyKey:  opts.IdempotencyKey,
+			Stage:           stage,
+		})
+	}
+
 	// Wake: after conversation resolution, so a resolution failure cannot
 	// leave the agent awake with no message, and before persistence, so a
 	// failed wake leaves no row behind and the client keeps the draft.
@@ -1918,34 +2078,69 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 		if opts.BeforeWake != nil {
 			opts.BeforeWake(len(agents))
 		}
-		// Detach from client cancellation: a dropped connection must not
-		// abort a wake in progress, nor the persist and dispatch after it.
-		// The send then runs to its end with its idempotency key in flight
-		// (a retry is told send_in_progress), so the client's retry finds
-		// the finished outcome. The detached context carries one overall
-		// deadline (chatWakeSendBudget), so a stalled store or event call
-		// ends the send instead of keeping the key in flight forever.
-		// Within it the wake (chatWakeResumeBudget) and each dispatch
-		// (30s) have their own bounds; markFailed uses its finalization
-		// timeout and still runs after the deadline.
-		var cancelSend context.CancelFunc
-		ctx, cancelSend = context.WithTimeout(context.WithoutCancel(ctx), chatWakeSendBudget(len(agents)))
-		defer cancelSend()
+		// For HTTP requests (opts.DetachWake), detach from client
+		// cancellation: a dropped connection must not abort a wake in
+		// progress, nor the persist and dispatch after it. The send then
+		// runs to its end with its idempotency key in flight (a retry is
+		// told send_in_progress), so the client's retry finds the finished
+		// outcome. The detached context carries one overall deadline
+		// (chatWakeSendBudget), so a stalled store or event call ends the
+		// send instead of keeping the key in flight forever. Server-driven
+		// callers (scheduled sends) keep their own context so shutdown
+		// aborts and their delivery budget remain attached.
+		if opts.DetachWake {
+			var cancelSend context.CancelFunc
+			ctx, cancelSend = context.WithTimeout(context.WithoutCancel(ctx), chatWakeSendBudget(len(agents)))
+			defer cancelSend()
+		}
 		wakeCtx, cancelWake := context.WithTimeout(ctx, chatWakeResumeBudget)
 		// wakeAgentForDM reports managed runtimes, a missing broker, the
 		// start gate and readiness failures as typed errors.
-		_, wakeErr := s.wakeAgentForDM(wakeCtx, primaryAgent)
+		var wakeRes *WakeResult
+		var wakeErr *AgentDMError
+		if autoWakePrimary {
+			emitSendProgress(ChatSendProgressResuming)
+			// A hub-suspended primary whose wake another start already
+			// holds is waited for and delivered to (wakeOrAwaitStart);
+			// a wait that ends without a ready agent answers as a
+			// deferred wake does below.
+			var awaitErr error
+			wakeErr, awaitErr = s.wakeOrAwaitStart(wakeCtx, primaryAgent)
+			if wakeErr == nil && awaitErr != nil {
+				wakeRes = &WakeResult{Outcome: WakeDeferred}
+			}
+		} else {
+			wakeRes, wakeErr = s.wakeAgentForDM(wakeCtx, primaryAgent)
+		}
 		cancelWake()
 		if wakeErr != nil {
-			return nil, chatSendFromAgentDMError(wakeErr)
+			serr := chatSendFromAgentDMError(wakeErr)
+			if isWakeRefusal(wakeErr) {
+				serr.wakeFailure = wakeFailureRefused
+			} else {
+				serr.wakeFailure = wakeFailureFailed
+			}
+			return nil, serr
+		}
+		if wakeRes != nil && wakeRes.Outcome == WakeDeferred {
+			return nil, &chatSendError{
+				Status:      http.StatusServiceUnavailable,
+				Code:        ErrCodeUnavailable,
+				Message:     fmt.Sprintf("Failed to wake agent: %s; retry shortly", s.deferredReason(primaryAgent)),
+				RetryAfter:  5 * time.Second,
+				wakeFailure: wakeFailureFailed,
+			}
 		}
 		// wakeAgentForDM moved the agent to running in place: the row is
 		// no longer born failed.
-		primaryUnreachable, _ = isAgentUnreachable(primaryAgent)
+		primaryUnreachable, _ = s.isAgentUnreachable(primaryAgent)
 		if !primaryUnreachable {
 			storeMsg.DispatchState = store.MessageDispatchDispatched
 			storeMsg.DispatchFailureReason = nil
 			dispatchFailureCode = ""
+			if autoWakePrimary {
+				emitSendProgress(ChatSendProgressSending)
+			}
 		}
 		// The wake took a while: date the message (and everything sent
 		// after it, mentions included) at delivery, not at request time.
@@ -1955,7 +2150,7 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 	}
 	if err := s.store.CreateMessage(ctx, storeMsg); err != nil {
 		s.messageLog.Error("Failed to persist agent-routed message", "error", err)
-		return nil, newChatSendError(http.StatusInternalServerError, "INTERNAL", "failed to persist message", nil)
+		return nil, prePersistErr(newChatSendError(http.StatusInternalServerError, "INTERNAL", "failed to persist message", nil))
 	}
 	if opts.OnPersisted != nil {
 		opts.OnPersisted(storeMsg.ID)
@@ -1984,9 +2179,30 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 	// makes the idempotency key done. A row the gates already settled
 	// (failed or deferred) keeps its state.
 	primarySettled := false
+	pendingPublished := false
+	var settleMemberFanout func(*store.Message)
 	defer func() {
 		if !primarySettled && storeMsg.DispatchState == store.MessageDispatchDispatched {
 			_ = s.markFailed(ctx, storeMsg.ID, chatSendInterruptedReason)
+			if pendingPublished {
+				pubCtx := context.WithoutCancel(ctx)
+				failedMsg := *storeMsg
+				failedMsg.DispatchState = store.MessageDispatchFailed
+				reason := chatSendInterruptedReason
+				failedMsg.DispatchFailureReason = &reason
+				if cur, err := s.store.GetMessage(pubCtx, storeMsg.ID); err == nil && cur != nil {
+					failedMsg.DispatchState = cur.DispatchState
+					failedMsg.DispatchFailureReason = cur.DispatchFailureReason
+				}
+				s.events.PublishUserMessage(pubCtx, &failedMsg, attachmentRefs, recordedRefs)
+				if settleMemberFanout != nil {
+					settleMemberFanout(&failedMsg)
+					settleMemberFanout = nil
+				}
+			}
+		}
+		if settleMemberFanout != nil {
+			settleMemberFanout(nil)
 		}
 	}()
 
@@ -2032,7 +2248,11 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 	// translation, so this adds no lookup. Only names that matched no agent
 	// are candidates (agent slugs take precedence).
 	var mentionedHumans []string
-	if humanNames := unresolvedMentionNames(mentionResults); len(humanNames) > 0 {
+	humanNames := opts.HumanMentionNames
+	if !opts.HumanMentionsResolved {
+		humanNames = unresolvedMentionNames(mentionResults)
+	}
+	if len(humanNames) > 0 {
 		mentionedHumans = mentionedHumanIDs(humanMembers, humanNames, user.ID())
 		s.recordHumanMentions(ctx, key, storeMsg.ID, mentionedHumans)
 	}
@@ -2055,60 +2275,70 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 		}
 	}
 
-	s.events.PublishUserMessage(ctx, storeMsg, attachmentRefs, recordedRefs)
-
-	// Thread membership, then the member fan-out, in one background job:
-	// the sender and the human project members they @mentioned become
-	// members of the thread before the message is fanned out, so they
-	// receive it. Started here, not after agent dispatch, so dispatch
-	// retries do not delay it. Best effort.
-	if !strings.HasPrefix(key, "dm:") {
-		m := threadMembership{
+	// Prepare thread membership metadata for non-DM conversations.
+	isNonDM := !strings.HasPrefix(key, "dm:")
+	var threadMemberRec threadMembership
+	if isNonDM {
+		threadMemberRec = threadMembership{
 			ProjectID:        projectID,
 			ThreadKey:        key,
 			UserID:           user.ID(),
 			MentionedUserIDs: mentionedHumans,
 		}
 		if chatV2ConvResult != nil && chatV2ConvResult.Kind == "group" {
-			m.ConversationID = chatV2ConvResult.ConversationID
+			threadMemberRec.ConversationID = chatV2ConvResult.ConversationID
 		}
-		s.recordThreadMembersThenFanOutAsync(ctx, m, storeMsg, attachmentRefs, recordedRefs)
 	}
 
-	// Phase 9b(ii): render the delivery envelope from the persisted message
-	// row and conversation result when the envelope switch is ON.
+	// Dispatch to the primary agent — skipped entirely when the phase gate
+	// above already marked the row failed or deferred.
+	dispatcher := s.GetDispatcher()
+	primaryDispatchOK := !primaryReincarnating && !primaryUnreachable
+	willDispatchPrimary := primaryDispatchOK && dispatcher != nil
+
+	// When primary dispatch is about to run synchronously, publish a
+	// non-terminal "pending" copy immediately at persist time (and record
+	// thread membership + member fan-out) so co-members and the sender's other
+	// tabs see the message promptly without waiting on the broker call or a
+	// mid-dispatch auto-resume (ptone/scion#9015 M2). The sender's own tab
+	// ignores the pending self-echo while its optimistic bubble is in flight,
+	// and the settled state is published after holdOrDispatch returns below.
+	if willDispatchPrimary {
+		pendingMsg := *storeMsg
+		pendingMsg.DispatchState = store.MessageDispatchPending
+		s.events.PublishUserMessage(ctx, &pendingMsg, attachmentRefs, recordedRefs)
+		pendingPublished = true
+		if isNonDM {
+			settleMemberFanout = s.recordThreadMembersThenFanOutStagedAsync(ctx, threadMemberRec, &pendingMsg, attachmentRefs, recordedRefs)
+		}
+	}
+
+	// Render the delivery envelope from the persisted message row and
+	// conversation result.
 	// Additive model: the primary always gets IsMention=false (type:"message").
 	// When multiple agents are engaged, CoAddressees lists all of them so
 	// the primary's envelope includes a "to" field naming the full group.
 	// The attachments delivered with this message are planned for the
 	// primary once, before any render (ptone/scion#4596).
 	s.applyAttachmentPlan(ctx, primaryAgent, msg)
-	if s.writeDenyEnabled() {
-		renderInput := messaging.RenderDeliveryInput{
-			MessageID:  storeMsg.ID,
-			ConvResult: chatV2ConvResult,
-			Msg:        msg,
-			CreatedAt:  storeMsg.CreatedAt,
-			ReplyToID:  replyToID,
-			Plan:       msg.AttachmentPlan,
-		}
-		if len(agents) > 1 {
-			renderInput.CoAddressees = groupCoAddressees(agents)
-		}
-		msg.DeliveryText = messaging.RenderDeliveryText(renderInput)
+	renderInput := messaging.RenderDeliveryInput{
+		MessageID:  storeMsg.ID,
+		ConvResult: chatV2ConvResult,
+		Msg:        msg,
+		CreatedAt:  storeMsg.CreatedAt,
+		ReplyToID:  replyToID,
+		Plan:       msg.AttachmentPlan,
 	}
+	if len(agents) > 1 {
+		renderInput.CoAddressees = groupCoAddressees(agents)
+	}
+	msg.DeliveryText = messaging.RenderDeliveryText(renderInput)
 
 	// The hub's message record for the primary, written before the phase
 	// gate and the dispatch outcome (see logMessageRecord).
 	logMessageRecord(s.recordLog(), primaryAgent, msg)
 
-	// Dispatch to the primary agent — skipped entirely when the phase gate
-	// above already marked the row failed or deferred.
-	dispatcher := s.GetDispatcher()
-	primaryDispatchOK := true
-	if primaryReincarnating || primaryUnreachable {
-		primaryDispatchOK = false
-	} else if dispatcher != nil {
+	if willDispatchPrimary {
 		// withDispatchMessageID carries the hub message ID to the broker so a
 		// later buffered-delivery failure report (#1820) can mark this row
 		// failed even though this synchronous call returns nil (message_delivery_failures.go).
@@ -2132,7 +2362,50 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 		// dispatchWithBrokerRetry (effectiveInterrupt), the single place
 		// that decides it.
 		primaryInterrupt := interrupt && state.Phase(primaryAgent.Phase) == state.PhaseRunning
-		if err := dispatchWithBrokerRetry(retryCtx, nil, dispatcher, primaryAgent, agentContent, primaryInterrupt, msg); err != nil {
+		if _, err := s.holdOrDispatch(retryCtx, primaryAgent, storeMsg.ID, storeMsg, func() error {
+			return dispatchWithBrokerRetry(
+				retryCtx,
+				s.deliveryMarker(),
+				nil,
+				dispatcher,
+				primaryAgent,
+				agentContent,
+				primaryInterrupt,
+				msg,
+				withSyncAutoWakeHook(func(_ context.Context, target *store.Agent) (context.Context, context.CancelFunc, error) {
+					if !s.shouldQueueAutoWake(target) || s.agentHeldOrUnknown(ctx, target.ID) {
+						return nil, nil, &errAgentIdleSuspending{agent: target, claimActive: target.IdleSuspendClaimActive}
+					}
+					if opts.BeforeWake != nil {
+						opts.BeforeWake(len(agents))
+					}
+					emitSendProgress(ChatSendProgressResuming)
+					baseCtx := ctx
+					if opts.DetachWake {
+						baseCtx = context.WithoutCancel(ctx)
+					}
+					wakeCtx, cancelWake := context.WithTimeout(baseCtx, chatWakeResumeBudget)
+					dmErr, awaitErr := s.wakeOrAwaitStart(wakeCtx, target)
+					cancelWake()
+					if dmErr != nil {
+						return nil, nil, &errAutoWakeRefused{dmErr: dmErr}
+					}
+					if awaitErr != nil {
+						return nil, nil, &errAutoWakeRefused{dmErr: startInProgressDMError(target, awaitErr), awaitErr: awaitErr}
+					}
+					newCtx, newCancel := context.WithTimeout(withDispatchMessageID(baseCtx, storeMsg.ID), 30*time.Second)
+					if err := s.refreshHoldLaunchAfterWake(newCtx, target, storeMsg.ID, storeMsg); err != nil {
+						newCancel()
+						return nil, nil, err
+					}
+					emitSendProgress(ChatSendProgressSending)
+					return newCtx, newCancel, nil
+				}),
+				withAdjustUrgentAfterWake(func(target *store.Agent, _ bool) bool {
+					return interrupt && state.Phase(target.Phase) == state.PhaseRunning
+				}),
+			)
+		}); err != nil {
 			s.messageLog.Error("Failed to dispatch to agent", "agent", primaryAgent.Slug, "error", err)
 			_ = s.markFailed(ctx, storeMsg.ID, err.Error())
 			// Mirror the store update above in storeMsg so the response
@@ -2147,8 +2420,32 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 			primaryDispatchOK = false
 		}
 	}
-	// The row now holds the primary's real outcome.
+	// The row now holds the primary's real outcome. Re-read the current stored
+	// dispatch state before publishing so a fast broker delivery confirmation
+	// or async failure is never overwritten by a stale in-memory "dispatched"
+	// echo (ptone/scion#9015 M1).
 	primarySettled = true
+	if cur, err := s.store.GetMessage(ctx, storeMsg.ID); err == nil && cur != nil {
+		storeMsg.DispatchState = cur.DispatchState
+		storeMsg.DispatchFailureReason = cur.DispatchFailureReason
+		if cur.DispatchState == store.MessageDispatchDelivered {
+			dispatchFailureCode = ""
+		} else if cur.DispatchState == store.MessageDispatchFailed && dispatchFailureCode == "" && cur.DispatchFailureReason != nil {
+			dispatchFailureCode = dispatchFailureCodeFromReason(*cur.DispatchFailureReason)
+		}
+	}
+	s.events.PublishUserMessage(ctx, storeMsg, attachmentRefs, recordedRefs)
+	if isNonDM {
+		if settleMemberFanout != nil {
+			// Deliver the settled snapshot to the single ordered job started
+			// at persist time so membership recording and pending fan-out
+			// always complete before the settled fan-out runs.
+			settleMemberFanout(storeMsg)
+			settleMemberFanout = nil
+		} else if !willDispatchPrimary {
+			s.recordThreadMembersThenFanOutAsync(ctx, threadMemberRec, storeMsg, attachmentRefs, recordedRefs)
+		}
+	}
 	if primaryDispatchOK {
 		dispatchedAgents = append(dispatchedAgents, primaryAgent)
 	}
@@ -2156,6 +2453,9 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 	// Handle additional mentioned agents (fan-out).
 	if len(agents) > 1 {
 		for _, mentionAgent := range agents[1:] {
+			if isShellAgent(mentionAgent) {
+				continue
+			}
 			// Phase 3 msg-authz: Check message authorization on each mentioned agent.
 			// Replaces the ActionAttach check — chat v2 mention fan-out is messaging.
 			mentionAllowed, _, _ := s.authorizeAgentMessage(ctx, user, mentionAgent, false)
@@ -2185,6 +2485,7 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 			// already stripped above, so this is a defence-in-depth no-op
 			// today, not a load-bearing second strip.
 			mentionMsg.Metadata = messaging.StripReservedMetadata(mentionMsg.Metadata)
+			mentionMsg.Metadata = s.stampSenderTimezone(ctx, mentionMsg.Metadata, mentionMsg.Sender, mentionMsg.SenderID)
 
 			// Migration gate (design agent-reincarnate §3.7, F2 p2a-r2
 			// review): a mentioned (secondary) agent is a recipient in its
@@ -2232,23 +2533,17 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 					var convErr error
 					convResult, convErr = messaging.ResolveOrCreateThreadConversation(ctx, s.store, s.messageLog, key, projectID, threadOpts...)
 					if convErr != nil {
-						if s.writeDenyEnabled() {
-							messaging.WriteDenialMetrics.Inc("chat_v2.mention.thread")
-							s.messageLog.Error("conversation resolution failed for mention", "slug", mentionAgent.Slug, "error", convErr)
-							continue
-						}
-						s.messageLog.Warn("conversation resolution failed for mention (write-deny OFF, continuing)", "slug", mentionAgent.Slug, "error", convErr)
+						messaging.WriteDenialMetrics.Inc("chat_v2.mention.thread")
+						s.messageLog.Error("conversation resolution failed for mention", "slug", mentionAgent.Slug, "error", convErr)
+						continue
 					}
 				} else if user.ID() != "" && mentionAgent.ID != "" {
 					var convErr error
 					convResult, convErr = messaging.ResolveOrCreateDMConversation(ctx, s.store, s.store, s.messageLog, "user", user.ID(), "agent", mentionAgent.ID)
 					if convErr != nil {
-						if s.writeDenyEnabled() {
-							messaging.WriteDenialMetrics.Inc("chat_v2.mention.dm")
-							s.messageLog.Error("conversation resolution failed for mention", "slug", mentionAgent.Slug, "error", convErr)
-							continue
-						}
-						s.messageLog.Warn("conversation resolution failed for mention (write-deny OFF, continuing)", "slug", mentionAgent.Slug, "error", convErr)
+						messaging.WriteDenialMetrics.Inc("chat_v2.mention.dm")
+						s.messageLog.Error("conversation resolution failed for mention", "slug", mentionAgent.Slug, "error", convErr)
+						continue
 					}
 				}
 				if convResult != nil {
@@ -2289,7 +2584,7 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 			// and the same CoAddressees as the primary, so every agent sees the
 			// identical "to" list naming the full group.
 			s.applyAttachmentPlan(ctx, mentionAgent, mentionMsg)
-			if s.writeDenyEnabled() && mentionPersisted {
+			if mentionPersisted {
 				mentionMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
 					MessageID:    mentionStoreMsg.ID,
 					ConvResult:   mentionConvResult,
@@ -2340,6 +2635,22 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 				}
 				continue
 			}
+			// A secondary the hub suspended (shouldAutoWake,
+			// ptone/scion#7826) is woken in the background and gets its
+			// stored copy once ready; the send does not wait for it. A wake
+			// that fails marks the copy failed. A hub that is shutting down
+			// cannot start the wake, and the copy takes the dispatch below.
+			// It is registered as a group participant now, as the agent
+			// mention fan-out does for a queued wake, so a woken agent in
+			// lineage or branch mode can reply into the group. On purpose
+			// before delivery: a participant is a listing index, not an
+			// ACL, so one whose wake then fails stays listed harmlessly.
+			if mentionPersisted && dispatcher != nil && s.shouldQueueAutoWake(mentionAgent) &&
+				!s.agentHeldOrUnknown(ctx, mentionAgent.ID) &&
+				s.queueAutoWake(mentionAgent, s.chatSecondaryAutoWakeItem(mentionStoreMsg.ID, mentionAddressee, agentContent, mentionMsg)) {
+				dispatchedAgents = append(dispatchedAgents, mentionAgent)
+				continue
+			}
 			if dispatcher != nil {
 				// withDispatchMessageID: same rationale as the primary dispatch
 				// above, so a buffered-delivery failure on this mention row can
@@ -2350,7 +2661,23 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 				// stopped and error secondaries also take the buffered
 				// non-interrupt dispatch.
 				mentionInterrupt := interrupt && state.Phase(mentionAgent.Phase) == state.PhaseRunning
-				if err := dispatchWithBrokerRetry(retryCtx, nil, dispatcher, mentionAgent, agentContent, mentionInterrupt, mentionMsg); err != nil {
+				mentionID := ""
+				var mentionPtr *store.Message
+				if mentionPersisted {
+					mentionID = mentionStoreMsg.ID
+					mentionPtr = mentionStoreMsg
+				}
+				if _, err := s.holdOrDispatch(retryCtx, mentionAgent, mentionID, mentionPtr, func() error {
+					return dispatchWithBrokerRetry(retryCtx, s.deliveryMarker(), nil, dispatcher, mentionAgent, agentContent, mentionInterrupt, mentionMsg)
+				}); err != nil {
+					var idleErr *errAgentIdleSuspending
+					if errors.As(err, &idleErr) && mentionPersisted &&
+						s.shouldQueueAutoWake(mentionAgent) && !s.agentHeldOrUnknown(ctx, mentionAgent.ID) &&
+						s.queueAutoWake(mentionAgent, s.chatSecondaryAutoWakeItem(mentionStoreMsg.ID, mentionAddressee, agentContent, mentionMsg)) {
+						cancel()
+						dispatchedAgents = append(dispatchedAgents, mentionAgent)
+						continue
+					}
 					s.messageLog.Error("Failed to dispatch mention", "slug", mentionAgent.Slug, "error", err)
 					s.finishAttachmentAddressee(context.WithoutCancel(ctx), mentionAddressee, err)
 					mentionDispatchOK = false
@@ -2388,7 +2715,7 @@ func (s *Server) sendAgentRouted(ctx context.Context, key, projectID string, use
 
 	resp := chatMessageResponse{
 		ID:                  storeMsg.ID,
-		Content:             content,
+		Content:             displayContent,
 		Sender:              storeMsg.Sender,
 		SenderID:            storeMsg.SenderID,
 		Type:                storeMsg.Type,
@@ -2506,6 +2833,15 @@ func (s *Server) sendHumanToHuman(ctx context.Context, key, projectID string, us
 		msgType = messages.TypeReply
 	}
 
+	var humanMembers []chatMemberEntry
+	if projectID != "" && (len(mentionNames) > 0 || strings.Contains(content, "@")) {
+		humanMembers = s.resolveProjectHumanMembers(ctx, projectID)
+	}
+	displayContent := content
+	if len(humanMembers) > 0 {
+		displayContent = translateMentionsInboundWithOptions(content, humanMembers, s.mentionOptions())
+	}
+
 	storeMsg := &store.Message{
 		ID:            api.NewUUID(),
 		ProjectID:     msgProjectID,
@@ -2513,7 +2849,7 @@ func (s *Server) sendHumanToHuman(ctx context.Context, key, projectID string, us
 		SenderID:      user.ID(),
 		Recipient:     recipient,
 		RecipientID:   recipientID,
-		Msg:           content,
+		Msg:           displayContent,
 		Type:          msgType,
 		Channel:       "web",
 		ThreadID:      key,
@@ -2564,23 +2900,17 @@ func (s *Server) sendHumanToHuman(ctx context.Context, key, projectID string, us
 			var convErr error
 			convResult, convErr = messaging.ResolveOrCreateThreadConversation(ctx, s.store, s.messageLog, key, msgProjectID, threadOpts...)
 			if convErr != nil {
-				if s.writeDenyEnabled() {
-					messaging.WriteDenialMetrics.Inc(threadMetric)
-					s.messageLog.Error("conversation resolution failed", "error", convErr)
-					return nil, newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil)
-				}
-				s.messageLog.Warn("conversation resolution failed (write-deny OFF, continuing)", "error", convErr)
+				messaging.WriteDenialMetrics.Inc(threadMetric)
+				s.messageLog.Error("conversation resolution failed", "error", convErr)
+				return nil, newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil)
 			}
 		} else if user.ID() != "" && recipientID != "" {
 			var convErr error
 			convResult, convErr = messaging.ResolveOrCreateDMConversation(ctx, s.store, s.store, s.messageLog, "user", user.ID(), "user", recipientID)
 			if convErr != nil {
-				if s.writeDenyEnabled() {
-					messaging.WriteDenialMetrics.Inc("chat_v2.human.dm")
-					s.messageLog.Error("conversation resolution failed", "error", convErr)
-					return nil, newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil)
-				}
-				s.messageLog.Warn("conversation resolution failed (write-deny OFF, continuing)", "error", convErr)
+				messaging.WriteDenialMetrics.Inc("chat_v2.human.dm")
+				s.messageLog.Error("conversation resolution failed", "error", convErr)
+				return nil, newChatSendError(http.StatusConflict, ErrCodeConversationNotResolved, "conversation resolution failed", nil)
 			}
 		}
 		if convResult != nil {
@@ -2624,7 +2954,7 @@ func (s *Server) sendHumanToHuman(ctx context.Context, key, projectID string, us
 	// mention dots) on this event. Thread membership reuses the result.
 	var mentionedHumans []string
 	if len(mentionNames) > 0 && projectID != "" {
-		mentionedHumans = mentionedHumanIDs(s.resolveProjectHumanMembers(ctx, projectID), mentionNames, user.ID())
+		mentionedHumans = mentionedHumanIDs(humanMembers, mentionNames, user.ID())
 		s.recordHumanMentions(ctx, key, storeMsg.ID, mentionedHumans)
 	}
 
@@ -2659,7 +2989,7 @@ func (s *Server) sendHumanToHuman(ctx context.Context, key, projectID string, us
 
 	resp := chatMessageResponse{
 		ID:          storeMsg.ID,
-		Content:     content,
+		Content:     displayContent,
 		Sender:      storeMsg.Sender,
 		SenderID:    storeMsg.SenderID,
 		Type:        storeMsg.Type,
@@ -2743,6 +3073,11 @@ func (s *Server) handleMessageEdit(w http.ResponseWriter, r *http.Request, key, 
 		return
 	}
 
+	// Then what the caller may do in a topic (edit_own, chatThreadAccess).
+	if !s.requireChatMessageAction(w, r, user, wcs, key, ChatActionEditOwn) {
+		return
+	}
+
 	// Check no agent has replied after this message.
 	if hasAgentReplyAfter(ctx, s.store, key, msg.CreatedAt) {
 		writeError(w, http.StatusConflict, "AGENT_REPLIED", "Cannot edit: an agent has replied after this message", nil)
@@ -2763,10 +3098,15 @@ func (s *Server) handleMessageEdit(w http.ResponseWriter, r *http.Request, key, 
 		return
 	}
 
-	// Resolve projectID for event publishing.
+	// Resolve projectID for event publishing and mention translation.
 	projectID := msg.ProjectID
 	if projectID == uuid.Nil.String() {
 		projectID = ""
+	}
+	if projectID != "" && strings.Contains(content, "@") {
+		if editHumanMembers := s.resolveProjectHumanMembers(ctx, projectID); len(editHumanMembers) > 0 {
+			content = translateMentionsInboundWithOptions(content, editHumanMembers, s.mentionOptions())
+		}
 	}
 
 	// Update message content and mark as edited.
@@ -2860,6 +3200,11 @@ func (s *Server) handleMessageDelete(w http.ResponseWriter, r *http.Request, key
 		return
 	}
 
+	// Then what the caller may do in a topic (delete_own, chatThreadAccess).
+	if !s.requireChatMessageAction(w, r, user, wcs, key, ChatActionDeleteOwn) {
+		return
+	}
+
 	// Check no agent has replied after this message.
 	if hasAgentReplyAfter(ctx, s.store, key, msg.CreatedAt) {
 		writeError(w, http.StatusConflict, "AGENT_REPLIED", "Cannot delete: an agent has replied after this message", nil)
@@ -2920,7 +3265,8 @@ func hasAgentReplyAfter(ctx context.Context, s store.Store, threadID string, aft
 	const pageSize = 50
 	cursor := ""
 	for {
-		opts := store.ListOptions{Limit: pageSize}
+		// The scan reads only Items and NextCursor, so it skips the count.
+		opts := store.ListOptions{Limit: pageSize, SkipTotalCount: true}
 		if cursor != "" {
 			opts.Cursor = cursor
 		}
@@ -2944,6 +3290,16 @@ func hasAgentReplyAfter(ctx context.Context, s store.Store, threadID string, aft
 // ---------------------------------------------------------------------------
 // Message History
 // ---------------------------------------------------------------------------
+
+// errCodeMessageUnavailable is the code of the history around jump's 404
+// for an anchor message that cannot be shown.
+const errCodeMessageUnavailable = "message_unavailable"
+
+// writeAroundMessageUnavailable writes the history around jump's 404: the
+// usual "Message not found" with code message_unavailable.
+func writeAroundMessageUnavailable(w http.ResponseWriter) {
+	writeError(w, http.StatusNotFound, errCodeMessageUnavailable, "Message not found", nil)
+}
 
 // handleConversationHistory handles GET /api/v1/chat/conversations/{key}/messages.
 //
@@ -2973,10 +3329,12 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 	// Authorize.
 	isDM := strings.HasPrefix(key, "dm:")
 	var topic *WebChatTopic
-	// canPost tells the client whether the caller's account may post in a
-	// topic (chatMayPost), so the composer can show a read-only state
-	// before a send. It is left out for a DM.
+	// capabilities tells the client what the caller may do in a topic
+	// (chatThreadAccess), so the composer can show a read-only state before
+	// a send; canPost is its post action, kept as an alias for one release.
+	// Both are left out for a DM.
 	var canPost *bool
+	var capabilities *ChatAccess
 	if isDM {
 		// A DM is the caller's own record: a token needs inbox:read.
 		token, ok := s.requireChatSelector(w, r, permInboxRead)
@@ -2998,11 +3356,6 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 		}
 	} else {
 		if wcs == nil {
-			// G3-e: switch ON + non-DM key + no webChatStore → bypass.
-			// Track before returning so the VM run can see uncovered traffic.
-			if ops := s.GetOperationalSettings(); ops != nil && ops.ConversationEnvelopeSwitch() {
-				messaging.SwitchBypassMetrics.IncWcsNil()
-			}
 			writeJSON(w, http.StatusOK, chatHistoryResponse{Messages: []store.Message{}})
 			return
 		}
@@ -3014,8 +3367,27 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 			rerr.writeHistory(w)
 			return
 		}
-		allowed := s.chatMayPost(ctx, user, project).Allowed
+		// What the caller may do in the thread (ptone/scion#5519):
+		// authorizeChatThreadRead above decides read and the not-found
+		// answer; chatThreadAccess adds the actions behind _capabilities and
+		// canPost, reusing that read decision (readAllowed) instead of
+		// checking project read again.
+		access, err := s.chatThreadAccess(ctx, user, chatThreadRef{Key: key, Project: project, readAllowed: true})
+		if err != nil {
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		if !access.Can(ChatActionRead) {
+			// Unreachable today: authorizeChatThreadRead above already
+			// answers a missing authz service as not found. Kept as defence
+			// in depth, so a resolver without a read action still answers
+			// the thread as missing, like any refused read.
+			NotFound(w, "Thread")
+			return
+		}
+		allowed := access.Can(ChatActionPost)
 		canPost = &allowed
+		capabilities = &access
 	}
 
 	// Parse query params.
@@ -3028,8 +3400,8 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 	}
 
 	// The history selector: the web chat's channel (every channel for a
-	// project visitor's own DM) plus the conversation-ID or legacy
-	// thread-ID match chosen by the read switch (resolveChatReadTarget).
+	// project visitor's own DM) plus the conversation-ID match from
+	// resolveChatReadTarget.
 	target, rerr := s.resolveChatReadTarget(ctx, wcs, key, topic, GetIdentityFromContext(ctx))
 	if rerr != nil {
 		// A never-used DM (chatReadAbsent) is an empty page.
@@ -3037,11 +3409,16 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	filter := target.Filter
-	// historyConvID is the conversation the page is listed by, when the
-	// envelope switch resolved one; reply previews are matched against it.
+	// historyConvID is the conversation the page is listed by; reply
+	// previews are matched against it.
 	historyConvID := target.ConversationID
+	// No history caller reads totalCount, and counting costs a scan of
+	// the whole conversation on every page, so the page skips it
+	// (ptone/scion#6571). The around jump derives both of its queries from
+	// opts, so they skip it too.
 	opts := store.ListOptions{
-		Limit: limit,
+		Limit:          limit,
+		SkipTotalCount: true,
 		// Keyset pagination cursor. The client sends the opaque `nextCursor`
 		// from the previous page back as `cursor` (see chat-thread.ts
 		// fetchHistoryV2); reading any other parameter name silently drops it
@@ -3051,14 +3428,19 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 
 	var result *store.ListResult[store.Message]
 	if aroundID := q.Get("around"); aroundID != "" {
+		// Every anchor that cannot be shown here (no such message, one
+		// purged by chat retention or deleted, one in another
+		// conversation) gets the same not-found response, with code
+		// message_unavailable so the web can say so (design chat message
+		// retention §8.3); the response does not tell them apart.
 		if _, err := uuid.Parse(aroundID); err != nil {
-			NotFound(w, "Message")
+			writeAroundMessageUnavailable(w)
 			return
 		}
 		anchor, err := s.store.GetMessage(ctx, aroundID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				NotFound(w, "Message")
+				writeAroundMessageUnavailable(w)
 			} else {
 				writeError(w, http.StatusInternalServerError, "INTERNAL", "failed to fetch message", nil)
 			}
@@ -3067,7 +3449,7 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 		if (filter.Channel != "" && anchor.Channel != filter.Channel) ||
 			(filter.ConversationID != "" && anchor.ConversationID != filter.ConversationID) ||
 			(filter.ThreadID != "" && anchor.ThreadID != filter.ThreadID) {
-			NotFound(w, "Message")
+			writeAroundMessageUnavailable(w)
 			return
 		}
 
@@ -3077,7 +3459,10 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 		if olderLimit > 0 {
 			olderFilter := filter
 			olderFilter.Before = anchor.CreatedAt
-			older, err = s.store.ListMessages(ctx, olderFilter, store.ListOptions{Limit: olderLimit})
+			olderOpts := opts
+			olderOpts.Cursor = ""
+			olderOpts.Limit = olderLimit
+			older, err = s.store.ListMessages(ctx, olderFilter, olderOpts)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "INTERNAL", "failed to fetch messages", nil)
 				return
@@ -3088,10 +3473,11 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 		if newerLimit > 0 {
 			newerFilter := filter
 			newerFilter.After = anchor.CreatedAt
-			newer, err = s.store.ListMessages(ctx, newerFilter, store.ListOptions{
-				Limit:   newerLimit,
-				SortDir: "asc",
-			})
+			newerOpts := opts
+			newerOpts.Cursor = ""
+			newerOpts.Limit = newerLimit
+			newerOpts.SortDir = "asc"
+			newer, err = s.store.ListMessages(ctx, newerFilter, newerOpts)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "INTERNAL", "failed to fetch messages", nil)
 				return
@@ -3107,7 +3493,6 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 		result = &store.ListResult[store.Message]{
 			Items:      items,
 			NextCursor: older.NextCursor,
-			TotalCount: older.TotalCount + 1 + newer.TotalCount,
 		}
 	} else {
 		var err error
@@ -3124,7 +3509,12 @@ func (s *Server) handleConversationHistory(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	writeJSON(w, http.StatusOK, s.chatHistoryPage(ctx, wcs, key, historyConvID, result, canPost))
+	page := s.chatHistoryPage(ctx, wcs, key, historyConvID, result, canPost)
+	// What the caller may do in a topic (chatThreadAccess, above); nil for a
+	// DM. The starred-only variant has no composer and carries none.
+	page.Capabilities = capabilities
+	page.Retention = s.chatHistoryRetentionMarker(ctx, result, historyConvID, topic)
+	writeJSON(w, http.StatusOK, page)
 }
 
 // chatHistoryPage enriches one page of conversation history for the
@@ -3208,8 +3598,21 @@ func (s *Server) chatHistoryPage(ctx context.Context, wcs WebChatStore, key, his
 				}
 
 				refMsgs, err := s.store.GetMessagesByIDs(ctx, replyToIDs)
-				if err == nil && len(refMsgs) > 0 {
-					replyPreviews = make(map[string]chatReplyPreview, len(refMsgs))
+				if err == nil {
+					replyPreviews = make(map[string]chatReplyPreview, len(replyToIDs))
+					// A reply target that no longer exists (removed by
+					// chat retention or any other hard delete) gets a
+					// preview marked unavailable, so the client can show
+					// a muted quote instead of dropping it.
+					for _, id := range replyToIDs {
+						if _, ok := refMsgs[id]; !ok {
+							replyPreviews[id] = chatReplyPreview{
+								MessageID:   id,
+								Content:     chatReplyUnavailablePreview,
+								Unavailable: true,
+							}
+						}
+					}
 					for id, refMsg := range refMsgs {
 						// A preview shows only a message of this
 						// conversation, also for reply rows stored
@@ -3267,7 +3670,7 @@ func (s *Server) chatHistoryPage(ctx context.Context, wcs WebChatStore, key, his
 		}
 	}
 
-	return chatHistoryResponse{
+	resp := chatHistoryResponse{
 		Messages:                    result.Items,
 		NextCursor:                  result.NextCursor,
 		TotalCount:                  result.TotalCount,
@@ -3278,6 +3681,8 @@ func (s *Server) chatHistoryPage(ctx context.Context, wcs WebChatStore, key, his
 		MessageExtensions:           messageExtensions,
 		ReplyPreviews:               replyPreviews,
 	}
+	s.addDecisionHistoryViews(ctx, &resp)
+	return resp
 }
 
 // ---------------------------------------------------------------------------
@@ -3299,9 +3704,16 @@ func (s *Server) handleConversationInteragent(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	q := r.URL.Query()
+	messageID := q.Get("messageId")
+
 	// Only agent DMs are supported.
 	if !strings.HasPrefix(key, "dm:agent:") {
-		writeJSON(w, http.StatusOK, interagentResponse{Messages: []store.Message{}})
+		if messageID != "" {
+			NotFound(w, "Message")
+			return
+		}
+		writeJSON(w, http.StatusOK, interagentResponse{Messages: []interagentEntry{}})
 		return
 	}
 	if !validDMKey(key) {
@@ -3316,7 +3728,11 @@ func (s *Server) handleConversationInteragent(w http.ResponseWriter, r *http.Req
 	// Extract the agent UUID from the DM key.
 	agentID := parseAgentDMKey(key)
 	if agentID == "" {
-		writeJSON(w, http.StatusOK, interagentResponse{Messages: []store.Message{}})
+		if messageID != "" {
+			NotFound(w, "Message")
+			return
+		}
+		writeJSON(w, http.StatusOK, interagentResponse{Messages: []interagentEntry{}})
 		return
 	}
 
@@ -3327,7 +3743,15 @@ func (s *Server) handleConversationInteragent(w http.ResponseWriter, r *http.Req
 	// field like "agent:<slug>" was set).
 	agent, err := s.store.GetAgent(ctx, agentID)
 	if err != nil || agent == nil {
-		writeJSON(w, http.StatusOK, interagentResponse{Messages: []store.Message{}})
+		if messageID != "" {
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				writeErrorFromErr(w, err, "Agent")
+				return
+			}
+			NotFound(w, "Message")
+			return
+		}
+		writeJSON(w, http.StatusOK, interagentResponse{Messages: []interagentEntry{}})
 		return
 	}
 
@@ -3342,7 +3766,20 @@ func (s *Server) handleConversationInteragent(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	q := r.URL.Query()
+	if messageID != "" {
+		msg, err := s.store.GetMessage(ctx, messageID)
+		if err != nil {
+			writeErrorFromErr(w, err, "Message")
+			return
+		}
+		if !interagentMessageInvolvesAgent(msg, agent) {
+			NotFound(w, "Message")
+			return
+		}
+		entry := s.toInteragentEntry(ctx, user.ID(), msg, false, nil)
+		writeJSON(w, http.StatusOK, interagentResponse{Messages: []interagentEntry{entry}})
+		return
+	}
 
 	// Parse optional time-range bounds.
 	var after, before time.Time
@@ -3364,8 +3801,10 @@ func (s *Server) handleConversationInteragent(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	// The response carries no total, so neither query counts.
 	opts := store.ListOptions{
-		Limit: limit,
+		Limit:          limit,
+		SkipTotalCount: true,
 	}
 
 	// Query 1: messages where the DM agent's UUID appears in sender_id
@@ -3413,44 +3852,134 @@ func (s *Server) handleConversationInteragent(w http.ResponseWriter, r *http.Req
 	// A row whose provenance stamps name different projects but which has
 	// no conversation ID cannot be checked, so its body is stripped too.
 	seen := make(map[string]bool, len(result.Items))
-	filtered := make([]store.Message, 0, len(result.Items)+len(senderResult.Items))
-	viewerID := user.ID()
-	addMsg := func(m store.Message) {
-		if !strings.HasPrefix(m.Sender, "agent:") || !strings.HasPrefix(m.Recipient, "agent:") {
+	candidates := make([]store.Message, 0, len(result.Items)+len(senderResult.Items))
+	addCandidate := func(m store.Message) {
+		if !interagentMessageInvolvesAgent(&m, agent) {
 			return
 		}
 		if seen[m.ID] {
 			return
 		}
 		seen[m.ID] = true
-		switch {
-		case isCrossProjectRow(&m) && m.ConversationID == "":
-			// No conversation to check participation against: fail closed.
-			m.Msg = ""
-		case ClassifyLegacyViewQuery(&m) == LegacyViewCanonical && m.ConversationID != "":
+		candidates = append(candidates, m)
+	}
+	for _, m := range result.Items {
+		addCandidate(m)
+	}
+	for _, m := range senderResult.Items {
+		addCandidate(m)
+	}
+
+	slices.SortFunc(candidates, func(a, b store.Message) int {
+		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+
+	viewerID := user.ID()
+	allowedByConv := make(map[string]bool)
+	entries := make([]interagentEntry, len(candidates))
+	for i := range candidates {
+		entries[i] = s.toInteragentEntry(ctx, viewerID, &candidates[i], true, allowedByConv)
+	}
+
+	writeJSON(w, http.StatusOK, interagentResponse{Messages: entries})
+}
+
+const interagentPreviewRunes = 300
+
+// interagentMessageInvolvesAgent reports whether m is an agent-to-agent
+// message involving agent (either via canonical SenderID/RecipientID or via
+// pre-SenderID legacy slug matching within the agent's project).
+func interagentMessageInvolvesAgent(m *store.Message, agent *store.Agent) bool {
+	if m == nil || agent == nil {
+		return false
+	}
+	if !strings.HasPrefix(m.Sender, "agent:") || !strings.HasPrefix(m.Recipient, "agent:") {
+		return false
+	}
+	if m.SenderID == agent.ID || m.RecipientID == agent.ID {
+		return true
+	}
+	return m.SenderID == "" && m.Sender == "agent:"+agent.Slug && m.ProjectID == agent.ProjectID
+}
+
+func (s *Server) toInteragentEntry(
+	ctx context.Context,
+	viewerID string,
+	m *store.Message,
+	truncate bool,
+	allowedByConv map[string]bool,
+) interagentEntry {
+	body := ""
+	msgTruncated := false
+	if s.interagentBodyVisible(ctx, viewerID, m, allowedByConv) {
+		body = m.Msg
+		if truncate && utf8.RuneCountInString(body) > interagentPreviewRunes {
+			body = truncatePreview(body, interagentPreviewRunes)
+			msgTruncated = true
+		}
+	}
+	return interagentEntry{
+		ID:                 m.ID,
+		Sender:             m.Sender,
+		Recipient:          m.Recipient,
+		Msg:                body,
+		MsgTruncated:       msgTruncated,
+		CreatedAt:          m.CreatedAt,
+		SenderProjectID:    m.SenderProjectID,
+		RecipientProjectID: m.RecipientProjectID,
+	}
+}
+
+// interagentBodyVisible reports whether viewerID may see the body of an
+// inter-agent message row, memoizing per-conversation cross-project decisions
+// in allowedByConv when non-nil.
+func (s *Server) interagentBodyVisible(
+	ctx context.Context,
+	viewerID string,
+	m *store.Message,
+	allowedByConv map[string]bool,
+) bool {
+	switch {
+	case isCrossProjectRow(m) && m.ConversationID == "":
+		// No conversation to check participation against: fail closed.
+		return false
+	case ClassifyLegacyViewQuery(m) == LegacyViewCanonical && m.ConversationID != "":
+		allowed, ok := allowedByConv[m.ConversationID]
+		if !ok {
 			decision := s.AuthorizeCrossProjectContentAccess(
 				ctx, viewerID, m.ConversationID, ContentSurfaceInteragentView,
 			)
-			if !decision.Allowed {
-				// Strip body — participation not verified.
-				m.Msg = ""
+			allowed = decision.Allowed
+			if allowedByConv != nil {
+				allowedByConv[m.ConversationID] = allowed
 			}
 		}
-		filtered = append(filtered, m)
+		return allowed
+	default:
+		return true
 	}
-	for _, m := range result.Items {
-		addMsg(m)
-	}
-	for _, m := range senderResult.Items {
-		addMsg(m)
-	}
-
-	writeJSON(w, http.StatusOK, interagentResponse{Messages: filtered})
 }
 
 // interagentResponse is the response for the interagent endpoint.
 type interagentResponse struct {
-	Messages []store.Message `json:"messages"`
+	Messages []interagentEntry `json:"messages"`
+}
+
+type interagentEntry struct {
+	ID                 string    `json:"id"`
+	Sender             string    `json:"sender"`
+	Recipient          string    `json:"recipient"`
+	Msg                string    `json:"msg"`
+	MsgTruncated       bool      `json:"msgTruncated,omitempty"`
+	CreatedAt          time.Time `json:"createdAt"`
+	SenderProjectID    *string   `json:"senderProjectId,omitempty"`
+	RecipientProjectID *string   `json:"recipientProjectId,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -3534,9 +4063,8 @@ func (s *Server) handleConversationRead(w http.ResponseWriter, r *http.Request, 
 	// The watermark must be a persisted message of this conversation:
 	// clients must never set a client-local placeholder, and a message of
 	// another conversation gets the same answer as a missing one. History
-	// lists by ConversationID when the envelope switch is on, and a visible
-	// row's ThreadID may then differ from key, so a match on either counts
-	// (sameConversation).
+	// lists by ConversationID, and a visible row's ThreadID may differ
+	// from key, so a match on either counts (sameConversation).
 	const watermarkNotInConversation = "messageId does not refer to a message in this conversation"
 	targetMsg, err := s.store.GetMessage(ctx, body.MessageID)
 	if err != nil {
@@ -3630,17 +4158,12 @@ func (s *Server) writeConversationReadState(
 // recent messages, newest first — the (created_at, id) DESC order
 // ListMessages uses by default, the same order handleConversationRead's
 // monotonic guard reasons in. It resolves the same filter
-// handleConversationHistory and the DM list (nativeDMLastMessages) use,
-// honouring the
-// ConversationEnvelopeSwitch when it is on so mark-unread sees the same
-// message set the history view and the DM list's "last message" do.
+// handleConversationHistory and the DM list (nativeDMLastMessages) use so
+// mark-unread sees the same message set the history view and the DM list's
+// "last message" do.
 //
-// That equivalence is exact for DMs: an unresolved conversation under the
-// switch returns (nil, nil) here, the same empty result history's DM branch
-// returns. For topics it is not quite exact — an unresolved topic falls back
-// to a ThreadID filter here, where history instead returns a 409 — but that
-// is harmless: an unresolved topic has nothing a ThreadID filter would match
-// either, so both paths agree there is nothing to show or act on.
+// That equivalence is exact for DMs: an unresolved conversation returns
+// (nil, nil) here, the same empty result history's DM branch returns.
 func (s *Server) conversationRecentMessages(
 	ctx context.Context, key string, isDM bool, wcs WebChatStore, limit int,
 ) ([]store.Message, error) {
@@ -3649,30 +4172,26 @@ func (s *Server) conversationRecentMessages(
 		// Mention fan-out copies are excluded, matching nativeDMLastMessages —
 		// chat-thread does not display them, so they must not count as the
 		// "latest message" mark-unread reasons about.
-		filter = store.MessageFilter{Channel: nativeDMMessageScope.Channel, ThreadID: key,
-			ExcludeType: nativeDMMessageScope.ExcludeType}
-		if ops := s.GetOperationalSettings(); ops != nil && ops.ConversationEnvelopeSwitch() {
-			parts := strings.Split(key, ":")
-			if len(parts) != 5 {
-				return nil, fmt.Errorf("invalid DM key: %q", key)
-			}
-			conv, err := messaging.ResolveDMConversationForRead(ctx, s.store, s.messageLog, parts[1], parts[2], parts[3], parts[4])
-			if err != nil {
-				return nil, err
-			}
-			if conv == nil {
-				// Never-used DM: matches nativeDMLastMessages' prior
-				// behaviour exactly (nil, nil) rather than falling back to
-				// a ThreadID filter, which would show unrelated legacy rows
-				// once envelope mode is the source of truth.
-				return nil, nil
-			}
-			filter.ThreadID = ""
-			filter.ConversationID = conv.ConversationID
+		parts := strings.Split(key, ":")
+		if len(parts) != 5 {
+			return nil, fmt.Errorf("invalid DM key: %q", key)
+		}
+		conv, err := messaging.ResolveDMConversationForRead(ctx, s.store, s.messageLog, parts[1], parts[2], parts[3], parts[4])
+		if err != nil {
+			return nil, err
+		}
+		if conv == nil {
+			// Never-used DM: matches nativeDMLastMessages' behaviour exactly.
+			return nil, nil
+		}
+		filter = store.MessageFilter{
+			Channel:        nativeDMMessageScope.Channel,
+			ConversationID: conv.ConversationID,
+			ExcludeType:    nativeDMMessageScope.ExcludeType,
 		}
 	} else {
 		filter = store.MessageFilter{Channel: "web", ThreadID: key}
-		if ops := s.GetOperationalSettings(); ops != nil && ops.ConversationEnvelopeSwitch() && wcs != nil {
+		if wcs != nil {
 			if topic, err := wcs.GetTopic(ctx, key); err == nil && topic != nil {
 				if convResult := messaging.ResolveThreadConversationForRead(ctx, s.store, s.messageLog, key, topic.ProjectID,
 					messaging.WithReadTopicLookup(wcs)); convResult != nil {
@@ -3789,7 +4308,12 @@ func (s *Server) authorizeConversationAccess(
 		}
 	}
 	ctx := r.Context()
-	audience, topic := chatKeyReadAudience(ctx, wcs, key)
+	audience, topic, err := chatKeyReadAudience(ctx, wcs, key)
+	if err != nil {
+		logChatStoreFault(ctx, slog.Default(), "chat conversation: topic lookup failed", key, err)
+		InternalError(w)
+		return false
+	}
 	if audience == chatAudienceParticipants {
 		if !validDMKey(key) {
 			BadRequest(w, "invalid DM key format")
@@ -3809,8 +4333,16 @@ func (s *Server) authorizeConversationAccess(
 	}
 	project, err := s.store.GetProject(ctx, topic.ProjectID)
 	if err != nil {
-		logReferenceRefused(ctx, logging.RequestPath(r), "topic project lookup failed: "+err.Error(), GetIdentityFromContext(ctx))
-		NotFound(w, "Thread")
+		// A missing project is answered as a missing thread, so the answer
+		// reveals nothing; any other store error is the generic 500, with
+		// the error in the server log only.
+		if errors.Is(err, store.ErrNotFound) {
+			logReferenceRefused(ctx, logging.RequestPath(r), "topic project lookup failed: "+err.Error(), GetIdentityFromContext(ctx))
+			NotFound(w, "Thread")
+			return false
+		}
+		logChatStoreFault(ctx, slog.Default(), "chat conversation: topic project lookup failed", key, err)
+		InternalError(w)
 		return false
 	}
 	// Mute, pin and read state are per-user settings on a conversation the
@@ -3983,11 +4515,11 @@ func (s *Server) handleConversationPromote(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	// Promotion moves the DM's messages into a new thread of the project,
-	// so the caller's account must be able to post there (chatMayPost).
+	// so the caller must be able to create threads there (chatSpaceAccess).
 	// Checked after the token's own checks, so a token refusal comes first.
-	if decision := s.chatMayPost(ctx, user, project); !decision.Allowed {
-		logAuthzDenial(r, user, projectResource(project), chatPostAction, decision.Reason)
-		chatSendPostDenied().write(w)
+	if access := s.chatSpaceAccess(ctx, user, project); !access.Can(ChatActionCreateThread) {
+		logAuthzDenial(r, user, projectResource(project), ActionChatPost, access.postDenial.Reason)
+		chatSendPostDenied(access.Reason).write(w)
 		return
 	}
 
@@ -4049,7 +4581,7 @@ func (s *Server) handleConversationPromote(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if !threadNameRegexp.MatchString(body.Name) {
-		ValidationError(w, "thread name contains invalid characters", nil)
+		ValidationError(w, "thread "+threadNameInvalidCharsMessage, nil)
 		return
 	}
 
@@ -4331,9 +4863,9 @@ var nativeDMMessageScope = store.LatestMessageOptions{Channel: "web", ExcludeTyp
 // nativeDMLastMessages returns the last visible message of each DM for the
 // DM list — for every key, the message conversationRecentMessages(key,
 // isDM, limit 1) would return — with a constant number of store queries:
-// one latest-message lookup, plus one conversation lookup when the
-// conversation envelope switch is on. The result maps a conversation key to
-// its last visible message; keys with no visible message are absent.
+// one conversation lookup plus one latest-message lookup. The result maps
+// a conversation key to its last visible message; keys with no visible
+// message are absent.
 //
 // A failed batched read is logged and degrades rather than failing the
 // list: every DM it covered is listed without last-message enrichment.
@@ -4357,23 +4889,8 @@ func (s *Server) nativeDMLastMessagesStrict(ctx context.Context, keys []string) 
 		return result, nil
 	}
 
-	ops := s.GetOperationalSettings()
-	if ops == nil || !ops.ConversationEnvelopeSwitch() {
-		latest, err := s.store.LatestMessagesByThreadIDs(ctx, keys, nativeDMMessageScope)
-		if err != nil {
-			return nil, fmt.Errorf("latest DM messages: %w", err)
-		}
-		for _, key := range keys {
-			if msg := latest[key]; msg != nil {
-				result[key] = msg
-			}
-		}
-		return result, nil
-	}
-
-	// Envelope mode: resolve each key to its DM conversation exactly as
-	// conversationRecentMessages does, then read by conversation ID. A key
-	// that does not resolve (malformed, or a never-used DM) has no last
+	// Resolve each key to its DM conversation, then read by conversation ID.
+	// A key that does not resolve (malformed, or a never-used DM) has no last
 	// message.
 	refByKey := make(map[string]string, len(keys))
 	refs := make([]string, 0, len(keys))
@@ -4534,8 +5051,6 @@ func (s *Server) handleChatDMs(w http.ResponseWriter, r *http.Request) {
 		}
 		if lastMessage := lastMessages[dm.ConversationKey]; lastMessage != nil {
 			entry.LastMessageID = lastMessage.ID
-			entry.LastMessagePreview = truncatePreview(lastMessage.Msg, 120)
-			entry.LastMessageSender = lastMessage.Sender
 		}
 
 		switch dm.PeerKind {
@@ -4543,7 +5058,6 @@ func (s *Server) handleChatDMs(w http.ResponseWriter, r *http.Request) {
 			if peerUser := peerUsers[dm.PeerID]; peerUser != nil {
 				entry.PeerName = peerUser.DisplayName
 				entry.PeerEmail = peerUser.Email
-				entry.PeerAvatar = peerUser.AvatarURL
 			}
 		case "agent":
 			if peerAgent := peerAgents[dm.PeerID]; peerAgent != nil {
@@ -4579,6 +5093,10 @@ func (s *Server) handleChatDMs(w http.ResponseWriter, r *http.Request) {
 // collected so far.
 var spaceMembersMaxAgents = 10000
 
+// spaceMembersMessageRunes bounds the freeform agent status detail carried on
+// each agent member entry (rendered only in the sidebar row tooltip).
+const spaceMembersMessageRunes = 280
+
 // handleSpaceMembers handles GET /api/v1/chat/spaces/{projectId}/members.
 func (s *Server) handleSpaceMembers(w http.ResponseWriter, r *http.Request, projectID string) {
 	if r.Method != http.MethodGet {
@@ -4609,38 +5127,62 @@ func (s *Server) handleSpaceMembers(w http.ResponseWriter, r *http.Request, proj
 	s.mu.RUnlock()
 
 	// --- Humans: list project members via role bindings (PM1) ---
-	var humans []chatMemberEntry
 	projectMembers, err := s.store.ListProjectMembers(ctx, project.ID)
 	if err != nil {
 		slog.Error("chat members: failed to list project members", "project", project.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "failed to list project members", nil)
 		return
 	}
-	seen := make(map[string]bool)
+	type uniqueMember struct {
+		userID string
+		role   string
+	}
+	uniqueMembers := make([]uniqueMember, 0, len(projectMembers))
+	memberIDs := make([]string, 0, len(projectMembers))
+	seen := make(map[string]bool, len(projectMembers))
 	for _, m := range projectMembers {
-		if seen[m.UserID] {
+		if m == nil || seen[m.UserID] {
 			continue
 		}
 		seen[m.UserID] = true
-		u, err := s.store.GetUser(ctx, m.UserID)
+		uniqueMembers = append(uniqueMembers, uniqueMember{userID: m.UserID, role: m.Role})
+		memberIDs = append(memberIDs, m.UserID)
+	}
+
+	var usersByID map[string]*store.User
+	if len(memberIDs) > 0 {
+		usersByID, err = s.store.GetUsersByIDs(ctx, memberIDs)
 		if err != nil {
+			slog.Error("chat members: failed to load project member users", "project", project.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "INTERNAL", "failed to list project members", nil)
+			return
+		}
+	}
+
+	humans := make([]chatHumanMemberEntry, 0, len(uniqueMembers))
+	for _, m := range uniqueMembers {
+		u := usersByID[m.userID]
+		if u == nil {
 			continue
 		}
-		entry := chatMemberEntry{
+		entry := chatHumanMemberEntry{
 			ID:          u.ID,
-			Kind:        "user",
 			DisplayName: u.DisplayName,
 			Email:       u.Email,
 			AvatarURL:   u.AvatarURL,
-			Role:        m.Role,
+			Role:        m.role,
 		}
 		if pm != nil {
 			entry.PresenceState = string(pm.GetState(u.ID))
 		}
 		humans = append(humans, entry)
 	}
-	if humans == nil {
-		humans = []chatMemberEntry{}
+
+	if r.URL.Query().Get("include") == "humans" {
+		writeJSON(w, http.StatusOK, chatMembersHumansResponse{
+			Humans: humans,
+		})
+		return
 	}
 
 	// --- Agents: list agents for the project ---
@@ -4655,12 +5197,11 @@ func (s *Server) handleSpaceMembers(w http.ResponseWriter, r *http.Request, proj
 	if !agentsVisible {
 		writeJSON(w, http.StatusOK, chatMembersResponse{
 			Humans: humans,
-			Agents: []chatMemberEntry{},
+			Agents: []chatAgentMemberEntry{},
 		})
 		return
 	}
 
-	var agents []chatMemberEntry
 	projectAgents, truncated, err := walkProjectAgentPages(ctx, s.store, project.ID, spaceMembersMaxAgents)
 	if err != nil {
 		// A client that has gone away is not a server failure, and nothing
@@ -4682,31 +5223,32 @@ func (s *Server) handleSpaceMembers(w http.ResponseWriter, r *http.Request, proj
 	// and access constraints load once instead of once per agent. Every
 	// decision still runs, and is audited, individually.
 	attachCtx := withAuthzInputMemo(ctx)
-	for _, a := range projectAgents {
+	now := time.Now()
+	seesDeletionDetail := callerSeesDeletionDetail(ctx)
+	agents := make([]chatAgentMemberEntry, 0, len(projectAgents))
+	for i := range projectAgents {
+		a := &projectAgents[i]
 		// Each attach check reads the store and may write an audit record,
 		// so stop once the client has gone rather than finishing the list.
 		if ctx.Err() != nil {
 			return
 		}
-		entry := chatMemberEntry{
-			ID:          a.ID,
-			Kind:        "agent",
-			DisplayName: a.Name,
-			Slug:        a.Slug,
-			Phase:       a.Phase,
-			Activity:    a.Activity,
-			ProjectID:   a.ProjectID,
-			Message:     a.Message,
+		entry := chatAgentMemberEntry{
+			ID:            a.ID,
+			DisplayName:   a.Name,
+			Slug:          a.Slug,
+			Phase:         a.Phase,
+			Activity:      a.Activity,
+			SuspendReason: a.SuspendReason,
+			Message:       truncatePreview(a.Message, spaceMembersMessageRunes),
+			Deletion:      deletionViewForCaller(a, now, seesDeletionDetail),
 		}
 		// Whether this viewer may open a terminal on this agent. The PTY
 		// route gates on authorizeAgentLifecycle, which decides
 		// ActionAttach for a user identity, so ask the same question here
 		// rather than offering a control the server will refuse.
 		entry.CanAttach = s.authzService.CheckAccess(
-			attachCtx, user, agentResource(&a), ActionAttach).Allowed
-		if !a.LastSeen.IsZero() {
-			entry.LastSeen = a.LastSeen.UTC().Format(time.RFC3339)
-		}
+			attachCtx, user, agentResource(a), ActionAttach).Allowed
 		switch {
 		case !a.LastActivityEvent.IsZero():
 			entry.LastActivityEvent = a.LastActivityEvent.UTC().Format(time.RFC3339)
@@ -4714,9 +5256,6 @@ func (s *Server) handleSpaceMembers(w http.ResponseWriter, r *http.Request, proj
 			entry.LastActivityEvent = a.Updated.UTC().Format(time.RFC3339)
 		}
 		agents = append(agents, entry)
-	}
-	if agents == nil {
-		agents = []chatMemberEntry{}
 	}
 
 	writeJSON(w, http.StatusOK, chatMembersResponse{
@@ -5085,8 +5624,13 @@ func (s *Server) handleChatSearch(w http.ResponseWriter, r *http.Request) {
 		ValidationError(w, "q is required", nil)
 		return
 	}
-	if len([]rune(query)) < 2 {
+	termLen := len([]rune(query))
+	if termLen < 2 {
 		ValidationError(w, "q must be at least 2 characters", nil)
+		return
+	}
+	if termLen > ChatSearchMaxQueryRunes {
+		ValidationError(w, fmt.Sprintf("q must be at most %d characters", ChatSearchMaxQueryRunes), nil)
 		return
 	}
 
@@ -5097,6 +5641,56 @@ func (s *Server) handleChatSearch(w http.ResponseWriter, r *http.Request) {
 	if wcs == nil {
 		writeJSON(w, http.StatusOK, chatSearchResponse{Results: []ChatSearchResult{}})
 		return
+	}
+
+	// Gate before cost (design v3 section 9 item 7): after authentication
+	// and the validation of q, before project enumeration and the query.
+	// The caller gets a slot at once or a 429; nothing queues.
+	shape := chatSearchShape{
+		backend:   chatSearchBackend(wcs),
+		path:      "like",
+		scope:     chatSearchScope(q.Get("key"), q.Get("projectId")),
+		termLen:   termLen,
+		hasCursor: q.Get("cursor") != "",
+	}
+	searchStart := time.Now()
+	release, ok := s.chatSearchGateFor(wcs).tryAcquire(user.ID())
+	if !ok {
+		s.recordChatSearchBusy(ctx, shape)
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "SEARCH_BUSY",
+			"Another search is still running. Try again in a moment.", nil)
+		return
+	}
+	defer release()
+
+	// The time limit starts with the gate slot and covers project
+	// enumeration, the store call and the DM post-filters (design v4 6.2,
+	// erratum E1), so a search ends within the limit from the caller's side.
+	// SQLite is interrupted when searchCtx ends; Postgres runs under SET
+	// LOCAL statement_timeout derived from the same deadline.
+	searchCtx, cancel := context.WithTimeout(ctx, s.chatSearchTimeout())
+	defer cancel()
+	// finishCtxErr ends the request when the search's context has ended:
+	// a client that went away gets no body (outcome canceled), and a
+	// passed deadline gets 503 SEARCH_TIMEOUT (outcome timeout). No
+	// deadline path answers 500. It reports whether it ended the request.
+	finishCtxErr := func() bool {
+		switch {
+		case r.Context().Err() != nil:
+			shape.outcome = chatSearchOutcomeCanceled
+		case errors.Is(searchCtx.Err(), context.DeadlineExceeded):
+			shape.outcome = chatSearchOutcomeTimeout
+		default:
+			return false
+		}
+		shape.duration = time.Since(searchStart)
+		s.recordChatSearch(ctx, slog.Default(), shape)
+		if shape.outcome == chatSearchOutcomeTimeout {
+			// No partial results: the whole search is refused.
+			writeChatSearchTimeout(w)
+		}
+		return true
 	}
 
 	// Parse limit.
@@ -5142,13 +5736,19 @@ func (s *Server) handleChatSearch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			topic, err := wcs.GetTopic(ctx, conversationKey)
+			topic, err := wcs.GetTopic(searchCtx, conversationKey)
 			if err != nil || topic == nil {
+				if finishCtxErr() {
+					return
+				}
 				NotFound(w, "Thread")
 				return
 			}
-			project, err := s.store.GetProject(ctx, topic.ProjectID)
+			project, err := s.store.GetProject(searchCtx, topic.ProjectID)
 			if err != nil {
+				if finishCtxErr() {
+					return
+				}
 				NotFound(w, "Project")
 				return
 			}
@@ -5159,8 +5759,11 @@ func (s *Server) handleChatSearch(w http.ResponseWriter, r *http.Request) {
 		filter.ConversationKey = conversationKey
 	} else if projectID != "" {
 		// Scope to one project — authorize access.
-		project, err := s.store.GetProject(ctx, projectID)
+		project, err := s.store.GetProject(searchCtx, projectID)
 		if err != nil {
+			if finishCtxErr() {
+				return
+			}
 			NotFound(w, "Project")
 			return
 		}
@@ -5168,10 +5771,14 @@ func (s *Server) handleChatSearch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		filter.ProjectID = projectID
+		shape.projectCount = 1
 	} else {
 		// Search all visible projects. Filter by user's accessible projects.
-		allProjects, err := s.store.ListProjects(ctx, store.ProjectFilter{}, store.ListOptions{Limit: 1000})
+		allProjects, err := s.store.ListProjects(searchCtx, store.ProjectFilter{}, store.ListOptions{Limit: 1000})
 		if err != nil {
+			if finishCtxErr() {
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "INTERNAL", "failed to list projects", nil)
 			return
 		}
@@ -5181,7 +5788,12 @@ func (s *Server) handleChatSearch(w http.ResponseWriter, r *http.Request) {
 		for i := range allProjects.Items {
 			resources[i] = projectResource(&allProjects.Items[i])
 		}
-		caps := s.authzService.ComputeCapabilitiesBatch(ctx, identity, resources, "project")
+		caps := s.authzService.ComputeCapabilitiesBatch(searchCtx, identity, resources, "project")
+		// A capability batch cut short by the deadline is not a smaller
+		// visible set: the search ends as a timeout.
+		if finishCtxErr() {
+			return
+		}
 
 		var visibleIDs []string
 		for i, p := range allProjects.Items {
@@ -5194,14 +5806,32 @@ func (s *Server) handleChatSearch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		filter.ProjectIDs = visibleIDs
+		shape.projectCount = len(visibleIDs)
 	}
 
-	results, nextCursor, err := wcs.SearchChatMessages(ctx, filter)
-	if errors.Is(err, ErrInvalidSearchCursor) {
-		writeInvalidCursor(w)
-		return
-	}
+	results, nextCursor, err := wcs.SearchChatMessages(searchCtx, filter)
 	if err != nil {
+		if errors.Is(err, ErrInvalidSearchCursor) {
+			// A client error that ran no query: no metric sample and no
+			// slow line, so it cannot drown the 6.5 signal (round-2 R2-02).
+			writeInvalidCursor(w)
+			return
+		}
+		if finishCtxErr() {
+			return
+		}
+		if isChatSearchTimeout(err) {
+			// Postgres statement_timeout (57014) can fire just before the
+			// context deadline does.
+			shape.outcome = chatSearchOutcomeTimeout
+			shape.duration = time.Since(searchStart)
+			s.recordChatSearch(ctx, slog.Default(), shape)
+			writeChatSearchTimeout(w)
+			return
+		}
+		shape.outcome = chatSearchOutcomeError
+		shape.duration = time.Since(searchStart)
+		s.recordChatSearch(ctx, slog.Default(), shape)
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "search failed", nil)
 		return
 	}
@@ -5210,23 +5840,35 @@ func (s *Server) handleChatSearch(w http.ResponseWriter, r *http.Request) {
 	// token may read that DM under inbox:read; with no inbox:read it keeps
 	// none.
 	if token := chatToken(ctx); token != nil && filter.ConversationKey == "" {
-		check := s.newSelfScopeCheck(ctx, token, permInboxRead)
+		check := s.newSelfScopeCheck(searchCtx, token, permInboxRead)
 		kept := results[:0]
 		for _, res := range results {
-			if strings.HasPrefix(res.ConversationKey, "dm:") && !s.chatTokenDMVisible(ctx, token, check, res.ConversationKey) {
+			if strings.HasPrefix(res.ConversationKey, "dm:") && !s.chatTokenDMVisible(searchCtx, token, check, res.ConversationKey) {
 				continue
 			}
 			kept = append(kept, res)
 		}
 		results = kept
 	}
+	// The DM post-filters are inside the limit: a filter cut short by the
+	// deadline must not decide visibility, so the search ends as a timeout.
+	if finishCtxErr() {
+		return
+	}
 
-	// Enrich results with thread/DM names.
-	s.enrichSearchResults(ctx, wcs, results)
+	// Enrich results with thread/DM names. Best-effort under the same
+	// context: if the deadline passes here, the results the caller may see
+	// go back with whatever names resolved (design v4 erratum E1).
+	s.enrichSearchResults(searchCtx, wcs, results)
 
 	if results == nil {
 		results = []ChatSearchResult{}
 	}
+
+	shape.outcome = chatSearchOutcomeOK
+	shape.results = len(results)
+	shape.duration = time.Since(searchStart)
+	s.recordChatSearch(ctx, slog.Default(), shape)
 
 	writeJSON(w, http.StatusOK, chatSearchResponse{
 		Results:    results,
@@ -5803,6 +6445,19 @@ type chatTopicEntry struct {
 	// HasUnreadMention is true when an unread message (after the caller's
 	// read watermark) in this thread mentions the caller.
 	HasUnreadMention bool `json:"hasUnreadMention"`
+	// Capabilities lists what the caller may do in this thread
+	// (chatThreadAccess).
+	Capabilities *ChatAccess `json:"_capabilities,omitempty"`
+}
+
+// threadCapabilities returns a copy of access for one thread entry, or nil
+// when it allows nothing (the entry then carries no _capabilities).
+func threadCapabilities(access ChatAccess) *ChatAccess {
+	if len(access.Actions) == 0 {
+		return nil
+	}
+	c := ChatAccess{Actions: slices.Clone(access.Actions), Reason: access.Reason}
+	return &c
 }
 
 type chatMessageResponse struct {
@@ -5835,10 +6490,16 @@ type chatMessageResponse struct {
 type chatHistoryResponse struct {
 	Messages   []store.Message `json:"messages"`
 	NextCursor string          `json:"nextCursor,omitempty"`
-	TotalCount int             `json:"totalCount"`
-	// CanPost reports, for a topic, whether the caller's account may post
-	// in it (project.chat_post). Omitted for a DM.
-	CanPost            *bool                      `json:"canPost,omitempty"`
+	// TotalCount is 0 on an ordinary history page, which skips the count.
+	// The starred-only variant (handleStarredHistory) reports its matches.
+	TotalCount int `json:"totalCount"`
+	// CanPost reports, for a topic, whether the caller may post in it: the
+	// post action of Capabilities, kept as an alias for one release
+	// (ptone/scion#5519). Omitted for a DM.
+	CanPost *bool `json:"canPost,omitempty"`
+	// Capabilities lists what the caller may do in a topic
+	// (chatThreadAccess). Omitted for a DM.
+	Capabilities       *ChatAccess                `json:"_capabilities,omitempty"`
 	MessageAttachments map[string][]AttachmentRef `json:"messageAttachments,omitempty"` // W7: keyed by message ID
 	// MessageArtifacts are artifact references keyed by message ID, as the
 	// viewer sees them (ptone/scion#3224).
@@ -5850,6 +6511,29 @@ type chatHistoryResponse struct {
 	MessageArtifactsUnavailable []string                      `json:"messageArtifactsUnavailable,omitempty"`
 	MessageExtensions           map[string]*WebChatMessageExt `json:"messageExtensions,omitempty"` // Phase-3: keyed by message ID
 	ReplyPreviews               map[string]chatReplyPreview   `json:"replyPreviews,omitempty"`     // Phase-3: keyed by reply-to message ID
+	// Retention marks where the conversation's history now starts because
+	// of the hub's chat retention policy (hub.chat_retention). Set only on
+	// the oldest page (no nextCursor); see chatHistoryRetentionMarker.
+	Retention *chatHistoryRetention `json:"retention,omitempty"`
+
+	// MessageDecisions and MessageDecisionIntros (decision-prompt rows) and
+	// MessageDecisionResponses (decision-response rows) are keyed by message
+	// ID, set only while web.decisions is on (design choices v4, 4.4).
+	// The intro is the agent's body without the markdown fallback.
+	MessageDecisions         map[string][]DecisionView       `json:"messageDecisions,omitempty"`
+	MessageDecisionIntros    map[string]string               `json:"messageDecisionIntros,omitempty"`
+	MessageDecisionResponses map[string]DecisionResponseView `json:"messageDecisionResponses,omitempty"`
+	// MessageDecisionAnswerModes (decision-prompt rows: "single" or "set") and
+	// MessageDecisionResponseSets (the response rows of set submits) are set
+	// under the same rule (design choices v5, 5.1 and 5.2).
+	MessageDecisionAnswerModes  map[string]string                  `json:"messageDecisionAnswerModes,omitempty"`
+	MessageDecisionResponseSets map[string]DecisionResponseSetView `json:"messageDecisionResponseSets,omitempty"`
+}
+
+// chatHistoryRetention is the history page's retention marker: messages
+// before PurgedBefore are removed by the hub's retention policy.
+type chatHistoryRetention struct {
+	PurgedBefore time.Time `json:"purgedBefore"`
 }
 
 // chatReplyPreview provides a truncated preview of the message being replied to.
@@ -5857,27 +6541,32 @@ type chatReplyPreview struct {
 	MessageID  string `json:"messageId"`
 	SenderName string `json:"senderName"`
 	Content    string `json:"content"` // truncated to 100 chars
+	// Unavailable is true when the replied-to message no longer exists
+	// (for example removed by chat retention). SenderName is then empty
+	// and Content is chatReplyUnavailablePreview.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
+
+// chatReplyUnavailablePreview is the content of a reply preview whose
+// target message no longer exists.
+const chatReplyUnavailablePreview = "[no longer available]"
 
 type chatDMListResponse struct {
 	DMs []chatDMEntry `json:"dms"`
 }
 
 type chatDMEntry struct {
-	ConversationKey    string    `json:"conversationKey"`
-	PeerID             string    `json:"peerId"`
-	PeerKind           string    `json:"peerKind"`
-	PeerName           string    `json:"peerName,omitempty"`
-	PeerEmail          string    `json:"peerEmail,omitempty"`
-	PeerSlug           string    `json:"peerSlug,omitempty"`
-	PeerAvatar         string    `json:"peerAvatar,omitempty"`
-	LastMessageID      string    `json:"lastMessageId,omitempty"`
-	LastActivityAt     time.Time `json:"lastActivityAt"`
-	LastReadMessageID  string    `json:"lastReadMessageId,omitempty"`
-	HasUnread          bool      `json:"hasUnread"`
-	Muted              bool      `json:"muted"`
-	LastMessagePreview string    `json:"lastMessagePreview,omitempty"`
-	LastMessageSender  string    `json:"lastMessageSender,omitempty"`
+	ConversationKey   string    `json:"conversationKey"`
+	PeerID            string    `json:"peerId"`
+	PeerKind          string    `json:"peerKind"`
+	PeerName          string    `json:"peerName,omitempty"`
+	PeerEmail         string    `json:"peerEmail,omitempty"`
+	PeerSlug          string    `json:"peerSlug,omitempty"`
+	LastMessageID     string    `json:"lastMessageId,omitempty"`
+	LastActivityAt    time.Time `json:"lastActivityAt"`
+	LastReadMessageID string    `json:"-"`
+	HasUnread         bool      `json:"hasUnread"`
+	Muted             bool      `json:"muted"`
 
 	// PeerDeleted is true when the peer is an agent that has been deleted
 	// (soft-deleted, or no longer has an agent row). Such a DM is kept
@@ -5887,8 +6576,51 @@ type chatDMEntry struct {
 }
 
 type chatMembersResponse struct {
-	Humans []chatMemberEntry `json:"humans"`
-	Agents []chatMemberEntry `json:"agents"`
+	Humans []chatHumanMemberEntry `json:"humans"`
+	Agents []chatAgentMemberEntry `json:"agents"`
+}
+
+// chatMembersHumansResponse is the `?include=humans` wire shape: `agents` is
+// omitted so "not requested" cannot be mistaken for "zero agents".
+type chatMembersHumansResponse struct {
+	Humans []chatHumanMemberEntry `json:"humans"`
+}
+
+type chatHumanMemberEntry struct {
+	ID            string `json:"id"`
+	DisplayName   string `json:"displayName"`
+	Email         string `json:"email,omitempty"`
+	AvatarURL     string `json:"avatarUrl,omitempty"`
+	Role          string `json:"role,omitempty"`
+	PresenceState string `json:"presenceState,omitempty"`
+}
+
+type chatAgentMemberEntry struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"displayName"`
+	Slug        string `json:"slug,omitempty"`
+	Phase       string `json:"phase,omitempty"`
+	Activity    string `json:"activity,omitempty"`
+	// SuspendReason is why a suspended agent was suspended (see
+	// state.SuspendReason), as on the agent; agents only.
+	SuspendReason string `json:"suspendReason,omitempty"`
+	// Message is the agent's freeform status detail, truncated to
+	// spaceMembersMessageRunes runes for tooltip display.
+	Message string `json:"message,omitempty"`
+	// LastActivityEvent is when the agent last changed state, RFC3339, with
+	// the record's update time as a fallback.
+	LastActivityEvent string `json:"lastActivityEvent,omitempty"`
+	// Deletion is the redacted client-facing deletion view when an async
+	// delete is active or failed within the display TTL; omitted otherwise.
+	Deletion *store.DeletionInfo `json:"deletion,omitempty"`
+	// CanAttach reports whether the requesting user may open a terminal on
+	// this agent, mirroring the ActionAttach decision the PTY route makes.
+	//
+	// Deliberately NOT omitempty: false is the value the client most needs to
+	// receive. With omitempty a denied agent serialises to nothing, the client
+	// cannot distinguish "not allowed" from "field absent", and the control it
+	// gates stays visible — which is the exact case this field exists for.
+	CanAttach bool `json:"canAttach"`
 }
 
 type chatSearchResponse struct {
@@ -5907,6 +6639,9 @@ type chatMemberEntry struct {
 	Phase         string `json:"phase,omitempty"`
 	Activity      string `json:"activity,omitempty"`
 	PresenceState string `json:"presenceState,omitempty"`
+	// SuspendReason is why a suspended agent was suspended (see
+	// state.SuspendReason), as on the agent; agents only.
+	SuspendReason string `json:"suspendReason,omitempty"`
 	// Agent-only fields. LastSeen is RFC3339; empty when the agent has
 	// never reported in.
 	LastSeen  string `json:"lastSeen,omitempty"`
@@ -6027,9 +6762,14 @@ func (s *Server) handleAttachmentUpload(w http.ResponseWriter, r *http.Request) 
 	// through the messages that reference it.
 	projectID := r.FormValue("project_id")
 
-	// Authorize: user must have read access to the project (same as sending
-	// messages). A project-less upload is a profile write: it needs no
-	// project access, and it is refused to a federated caller.
+	// Authorize: an upload to a space is a chat write, decided as for a
+	// send: read access to the project, then the token's inbox:write for
+	// it, then the post action of a thread of the project
+	// (chatThreadAccess). A reader who may not post gets 403
+	// chat_post_denied. A project-less upload is a profile
+	// write: it needs no project access, and it is refused to a federated
+	// caller; it binds to a conversation only through a send, which makes
+	// the send's decision.
 	if projectID != "" {
 		project, err := s.store.GetProject(ctx, projectID)
 		if err != nil {
@@ -6040,6 +6780,16 @@ func (s *Server) handleAttachmentUpload(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if !s.authorizeChatTokenProject(w, r, token, permInboxWrite, project.ID, chatRefuseForbidden) {
+			return
+		}
+		access, err := s.chatThreadAccess(ctx, user, chatThreadRef{Project: project})
+		if err != nil {
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		if !access.Can(ChatActionPost) {
+			logAuthzDenial(r, user, projectResource(project), ActionChatPost, access.postDenial.Reason)
+			chatSendPostDenied(access.Reason).write(w)
 			return
 		}
 	} else if !requireProfileWriter(w, r) {

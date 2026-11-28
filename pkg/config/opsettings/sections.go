@@ -38,6 +38,8 @@ type AccessSettings struct {
 type LifecycleSettings struct {
 	AutoSuspendStalled         *bool  `json:"auto_suspend_stalled,omitempty"`
 	StalledThreshold           string `json:"stalled_threshold,omitempty"`
+	AutoSuspendIdle            *bool  `json:"auto_suspend_idle,omitempty"`
+	IdleSuspendAfter           string `json:"idle_suspend_after,omitempty"`
 	SoftDeleteRetention        string `json:"soft_delete_retention,omitempty"`
 	SoftDeleteRetainFiles      *bool  `json:"soft_delete_retain_files,omitempty"`
 	StartClaimLeaseTTL         string `json:"start_claim_lease_ttl,omitempty"`
@@ -56,6 +58,18 @@ type MaintenanceSettings struct {
 // It reuses the existing V1TelemetryConfig to preserve full fidelity.
 type TelemetrySettings struct {
 	config.V1TelemetryConfig
+	// Enforced makes telemetry mandatory for every agent this hub dispatches:
+	// project policy and requester on/off cannot disable it. Requires Enabled=true.
+	Enforced bool `json:"enforced,omitempty"`
+}
+
+// Resolve validates the telemetry operational settings and returns the resolved
+// value. Enforced requires Enabled=true (fail closed).
+func (t TelemetrySettings) Resolve() (TelemetrySettings, error) {
+	if t.Enforced && (t.Enabled == nil || !*t.Enabled) {
+		return TelemetrySettings{}, fmt.Errorf("telemetry.enforced requires telemetry.enabled=true")
+	}
+	return t, nil
 }
 
 // AutoExposePortsSettings holds Layer-1 auto-expose ports configuration.
@@ -93,9 +107,17 @@ type AgentDefaultsSettings struct {
 
 // EndpointsSettings holds Layer-1 endpoint configuration.
 type EndpointsSettings struct {
-	PublicURL     string `json:"public_url,omitempty"`
-	HubName       string `json:"hub_name,omitempty"`
-	ImageRegistry string `json:"image_registry,omitempty"`
+	PublicURL string `json:"public_url,omitempty"`
+	HubName   string `json:"hub_name,omitempty"`
+	// ContentURL is server.hub.content_url, the hub's content host
+	// (config.ValidateContentURL); it applies without a restart.
+	ContentURL string `json:"content_url,omitempty"`
+	// ContentURLAllowSameSite is server.hub.content_url_allow_same_site, the
+	// override that lets ContentURL be on public_url's registrable domain
+	// (refused without it); it applies without a restart. A pointer, so a
+	// stored false can override a true from settings.yaml or the environment.
+	ContentURLAllowSameSite *bool  `json:"content_url_allow_same_site,omitempty"`
+	ImageRegistry           string `json:"image_registry,omitempty"`
 	// MonitoringDashboardURL is the optional link to an external monitoring
 	// dashboard shown on the Health page (config.ValidateMonitoringDashboardURL).
 	MonitoringDashboardURL string `json:"monitoring_dashboard_url,omitempty"`
@@ -104,11 +126,13 @@ type EndpointsSettings struct {
 // GitHubAppSettings holds the Layer-1 GitHub App configuration.
 // Secret material (private_key, webhook_secret) is excluded — stays in secret backend.
 type GitHubAppSettings struct {
-	AppID           int64  `json:"app_id,omitempty"`
-	APIBaseURL      string `json:"api_base_url,omitempty"`
-	WebhooksEnabled *bool  `json:"webhooks_enabled,omitempty"`
-	InstallationURL string `json:"installation_url,omitempty"`
-	PrivateKeyPath  string `json:"private_key_path,omitempty"`
+	AppID                 int64    `json:"app_id,omitempty"`
+	APIBaseURL            string   `json:"api_base_url,omitempty"`
+	WebhooksEnabled       *bool    `json:"webhooks_enabled,omitempty"`
+	InstallationURL       string   `json:"installation_url,omitempty"`
+	PrivateKeyPath        string   `json:"private_key_path,omitempty"`
+	AppSlug               string   `json:"app_slug,omitempty"`
+	CommandMentionAliases []string `json:"command_mention_aliases,omitempty"`
 }
 
 // NotificationsSettings holds the Layer-1 notification channel configuration.
@@ -453,21 +477,23 @@ type AgentSecretsSettings struct {
 	UserScopeOnly *bool `json:"user_scope_only,omitempty" koanf:"user_scope_only"`
 }
 
+// BrokerPolicySettings holds Layer-1 hub policy for Runtime Brokers
+// (ptone/scion#7829). AdminManagedOnly is nil when unset (default false).
+type BrokerPolicySettings struct {
+	// AdminManagedOnly, when true (and experiment hub.admin_managed_brokers is
+	// enabled), restricts Runtime Broker registration, attachment, placement,
+	// and agent starts to admin-managed brokers.
+	AdminManagedOnly *bool `json:"admin_managed_only,omitempty" koanf:"admin_managed_only"`
+}
+
 // MessagingSettings holds Layer-1 messaging configuration.
 // DB-only (runtime state), no settings.yaml representation.
 //
-// ConversationEnvelopeSwitch is the consolidated switch that replaces the
-// former conversation_read_switch and conversation_write_deny_switch.
-// It defaults ON when absent or omitted, and OFF when the document is
-// malformed (Phase 9a §4.6).
-//
-// The two stale fields are retained for deserialization of existing rows
-// (Go's json.Unmarshal ignores unknown fields, but keeping them lets us
-// read old documents cleanly). They are never written by new code and
-// self-clean on first PUT via the admin endpoint.
+// Stale switch keys (conversation_envelope_switch, conversation_read_switch,
+// conversation_write_deny_switch) are ignored on deserialization (Go's
+// json.Unmarshal skips unknown fields) and self-clean on first PUT via the
+// admin endpoint.
 type MessagingSettings struct {
-	ConversationEnvelopeSwitch *bool `json:"conversation_envelope_switch,omitempty"`
-
 	// CrossProjectMessagingEnabled controls whether agents may communicate
 	// across project boundaries on this Hub. Default false (off).
 	// This is a security-critical flag requiring revision/ETag concurrency.
@@ -494,10 +520,11 @@ type MessagingSettings struct {
 	// as the default.
 	AttachmentInboxRetentionDays *int `json:"attachment_inbox_retention_days,omitempty"`
 
-	// Stale fields — kept for backward-compatible deserialization only.
-	// New code must not read or write these.
-	ConversationReadSwitch      *bool `json:"conversation_read_switch,omitempty"`
-	ConversationWriteDenySwitch *bool `json:"conversation_write_deny_switch,omitempty"`
+	// FailedMessageRetentionDays is how long a message to an agent whose
+	// dispatch failed is kept before the failed-message purge deletes it,
+	// with its dependent rows. Compiled default 7; values below 1 are
+	// treated as the default.
+	FailedMessageRetentionDays *int `json:"failed_message_retention_days,omitempty"`
 }
 
 // ProfilingSettings holds the operational switches for in-app profiling.
@@ -538,4 +565,67 @@ func ParseExperimentsDoc(raw json.RawMessage) (doc ExperimentsSettings, malforme
 		return ExperimentsSettings{}, true
 	}
 	return doc, false
+}
+
+// BrandingSectionName is the Layer-1 opsettings section name for server.hub.branding.
+const BrandingSectionName = "branding"
+
+// BrandingSettings holds Layer-1 Hub-wide UI branding configuration
+// (server.hub.branding). It embeds config.BrandingConfig to preserve full
+// fidelity across settings.yaml, koanf, and the hub_settings DB store.
+type BrandingSettings struct {
+	config.BrandingConfig
+}
+
+// BrandingKoanfPaths lists every koanf path owned by the "branding" section.
+var BrandingKoanfPaths = []string{
+	"server.hub.branding",
+	"server.hub.branding.name",
+	"server.hub.branding.short_name",
+	"server.hub.branding.subtitle",
+	"server.hub.branding.attribution",
+	"server.hub.branding.corners",
+	"server.hub.branding.font_sans",
+	"server.hub.branding.logo",
+	"server.hub.branding.logo.light",
+	"server.hub.branding.logo.dark",
+	"server.hub.branding.icons",
+	"server.hub.branding.icons.favicon",
+	"server.hub.branding.icons.apple_touch_icon",
+	"server.hub.branding.icons.icon_192",
+	"server.hub.branding.icons.icon_512",
+	"server.hub.branding.icons.icon_maskable_512",
+	"server.hub.branding.accent_color",
+	"server.hub.branding.palette",
+	"server.hub.branding.palette.primary",
+	"server.hub.branding.palette.neutral",
+	"server.hub.branding.palette.success",
+	"server.hub.branding.palette.warning",
+	"server.hub.branding.palette.danger",
+	"server.hub.branding.palette.light",
+	"server.hub.branding.palette.light.bg",
+	"server.hub.branding.palette.light.bg_subtle",
+	"server.hub.branding.palette.light.surface",
+	"server.hub.branding.palette.light.surface_raised",
+	"server.hub.branding.palette.light.text",
+	"server.hub.branding.palette.light.text_secondary",
+	"server.hub.branding.palette.light.text_muted",
+	"server.hub.branding.palette.light.border",
+	"server.hub.branding.palette.light.primary",
+	"server.hub.branding.palette.light.primary_hover",
+	"server.hub.branding.palette.light.primary_active",
+	"server.hub.branding.palette.light.primary_text",
+	"server.hub.branding.palette.dark",
+	"server.hub.branding.palette.dark.bg",
+	"server.hub.branding.palette.dark.bg_subtle",
+	"server.hub.branding.palette.dark.surface",
+	"server.hub.branding.palette.dark.surface_raised",
+	"server.hub.branding.palette.dark.text",
+	"server.hub.branding.palette.dark.text_secondary",
+	"server.hub.branding.palette.dark.text_muted",
+	"server.hub.branding.palette.dark.border",
+	"server.hub.branding.palette.dark.primary",
+	"server.hub.branding.palette.dark.primary_hover",
+	"server.hub.branding.palette.dark.primary_active",
+	"server.hub.branding.palette.dark.primary_text",
 }

@@ -25,10 +25,10 @@
  */
 
 import { LitElement, html, css, nothing } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import { customElement, property, state } from 'lit/decorators.js';
 import { apiFetch } from '../../client/api.js';
 
-import type { Project } from '../../shared/types.js';
+import type { PageData, Project } from '../../shared/types.js';
 
 import '../shared/token-list.js';
 
@@ -39,6 +39,9 @@ interface GitHubAppInfo {
 
 @customElement('scion-page-profile-tokens')
 export class ScionPageProfileTokens extends LitElement {
+  @property({ type: Object })
+  pageData: PageData | null = null;
+
   @state()
   private githubAppLink: string | null = null;
 
@@ -125,8 +128,13 @@ export class ScionPageProfileTokens extends LitElement {
         <div class="page-header-info">
           <h1>Access Tokens</h1>
           <p>
-            Create and manage personal access tokens for CI/CD pipelines and automation. Tokens are
-            scoped to a specific project with limited permissions.
+            Create and manage user access tokens for CI/CD and automation. A token works in one
+            project, or across every project you can currently access (hub).
+          </p>
+          <p>
+            Scopes set the most a token can do. Each request is allowed only if the token has the
+            scope and your account currently has that access. If your access changes, the token's
+            reach changes with it.
           </p>
         </div>
       </div>
@@ -144,7 +152,9 @@ export class ScionPageProfileTokens extends LitElement {
           `
         : nothing}
 
-      <scion-token-list></scion-token-list>
+      <scion-token-list
+        ?viewAsMember=${this.pageData?.user?.viewAsMember === true}
+      ></scion-token-list>
     `;
   }
 }

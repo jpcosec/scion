@@ -45,7 +45,7 @@ def _capture_auth_json(quiet: bool = False, scope: str = "project") -> bool:
         return False
 
     cmd = [
-        "sciontool", "secret", "set", "OPENCODE_AUTH",
+        "scion", "secret", "set", "OPENCODE_AUTH",
         f"@{_OPENCODE_AUTH}",
         "--type", "file",
         "--target", _OPENCODE_AUTH,
@@ -56,18 +56,22 @@ def _capture_auth_json(quiet: bool = False, scope: str = "project") -> bool:
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except FileNotFoundError:
-        print("capture-auth: sciontool not found in PATH", file=sys.stderr)
+        print("capture-auth: scion not found in PATH", file=sys.stderr)
         return False
     except subprocess.TimeoutExpired:
-        print("capture-auth: sciontool timed out setting OPENCODE_AUTH", file=sys.stderr)
+        print("capture-auth: scion timed out setting OPENCODE_AUTH", file=sys.stderr)
         return False
 
-    if result.returncode != 0:
+    outcome = scion_harness.secret_set_outcome(result, scope)
+    if outcome == "held":
+        print(scion_harness.held_message("OPENCODE_AUTH"))
+        return False
+    if outcome not in ("pending", "stored"):
         print(f"capture-auth: failed to set OPENCODE_AUTH: {result.stderr.strip()}", file=sys.stderr)
         return False
 
     if not quiet:
-        print(f"capture-auth: OPENCODE_AUTH: captured from {_OPENCODE_AUTH}")
+        print(scion_harness.captured_message("OPENCODE_AUTH", _OPENCODE_AUTH, outcome))
     return True
 
 

@@ -27,6 +27,11 @@ import type { User } from '../../shared/types.js';
 import { clearAdminStatus } from '../../client/admin-status.js';
 import { requestUrl } from '../../client/__fixtures__/request-url.js';
 import type { AdminStatus } from '../../lib/admin-permissions.js';
+import {
+  ACCESS_CONSTRAINTS_FLAG,
+  resetServerFlagStateForTests,
+  setServerFlags,
+} from '../../utils/feature-flags.js';
 import type { ScionNav } from './nav.js';
 
 let adminStatusBody: AdminStatus | null = null;
@@ -43,11 +48,9 @@ async function mount(user: Pick<User, 'id' | 'role'>): Promise<ScionNav> {
   el.user = { email: `${user.id}@test.com`, name: user.id, ...user };
   document.body.appendChild(el);
   await el.updateComplete;
-  if (user.role !== 'admin') {
-    await vi.waitFor(() => expect(adminStatusRequested()).toBe(true));
-    // Let the admin-status response resolve and the nav re-render.
-    await new Promise((r) => setTimeout(r, 0));
-  }
+  await vi.waitFor(() => expect(adminStatusRequested()).toBe(true));
+  // Let the admin-status response resolve and the nav re-render.
+  await new Promise((r) => setTimeout(r, 0));
   await el.updateComplete;
   await el.updateComplete;
   return el;
@@ -82,6 +85,8 @@ describe('sidebar Admin section permission gating', () => {
     document.body.innerHTML = '';
     adminStatusBody = null;
     localStorage.clear();
+    delete window.__SCION_FEATURES__;
+    resetServerFlagStateForTests();
   });
 
   it('shows the page a member holds a permission for, even though isAdmin is false', async () => {
@@ -109,11 +114,20 @@ describe('sidebar Admin section permission gating', () => {
   });
 
   it('shows a super admin every admin page, including Diagnostics and Maintenance', async () => {
+    adminStatusBody = { isAdmin: true, isSuperAdmin: true, permissions: [] };
     const el = await mount({ id: 'u-admin', role: 'admin' });
     const links = adminLinks(el);
     expect(links).toContain('/settings');
     expect(links).toContain('/admin/quotas');
     expect(links).toContain('/admin/diagnostics');
     expect(links).toContain('/admin/maintenance');
+    expect(links).not.toContain('/admin/access-boundaries');
+  });
+
+  it('shows Access Constraints in admin nav only when hub.access_constraints is enabled', async () => {
+    adminStatusBody = { isAdmin: true, isSuperAdmin: true, permissions: [] };
+    setServerFlags({ [ACCESS_CONSTRAINTS_FLAG]: true });
+    const el = await mount({ id: 'u-admin', role: 'admin' });
+    expect(adminLinks(el)).toContain('/admin/access-boundaries');
   });
 });

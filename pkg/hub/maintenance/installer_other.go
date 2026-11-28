@@ -25,6 +25,9 @@ func signalSelf() error {
 	return fmt.Errorf("restarting the hub: %w on this platform", errors.ErrUnsupported)
 }
 
+// IsStopSignalExit reports whether err is a child process exit caused by SIGTERM.
+func IsStopSignalExit(error) bool { return false }
+
 func fileOwnerUID(os.FileInfo) (int, bool) { return 0, false }
 
 func isWritableDir(string) bool { return false }
@@ -46,4 +49,9 @@ func newSymlinkInstaller(DetectOptions) *symlinkInstaller {
 
 func copyExecutable(string, string) error {
 	return fmt.Errorf("installing a binary: %w on this platform", errors.ErrUnsupported)
+}
+
+// ReconcilePluginsAfterRollback is unix-only (plugin_reconcile_unix.go).
+func ReconcilePluginsAfterRollback(string, string) ([]string, error) {
+	return nil, fmt.Errorf("reconciling broker plugins: %w on this platform", errors.ErrUnsupported)
 }

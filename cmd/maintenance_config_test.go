@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
@@ -52,6 +53,9 @@ func TestResolveMaintenanceConfig_Defaults(t *testing.T) {
 	// self-update unless the operator chose auto).
 	if mc.UpdatePolicy != "notify" {
 		t.Errorf("UpdatePolicy = %q, want %q (binary tier → notify)", mc.UpdatePolicy, "notify")
+	}
+	if mc.UpdatePolicyExplicit {
+		t.Errorf("UpdatePolicyExplicit = true, want false for default binary policy")
 	}
 
 	if mc.InstallRoot != config.DefaultMaintenanceInstallRoot {
@@ -99,6 +103,9 @@ func TestResolveMaintenanceConfig_SourceTierDefault(t *testing.T) {
 
 	if mc.UpdatePolicy != "disabled" {
 		t.Errorf("UpdatePolicy = %q, want %q (source tier → disabled)", mc.UpdatePolicy, "disabled")
+	}
+	if mc.UpdatePolicyExplicit {
+		t.Errorf("UpdatePolicyExplicit = true, want false for implicit source-tier disabled")
 	}
 }
 
@@ -213,15 +220,75 @@ func TestResolveMaintenanceConfig_ExplicitAutoHonoured(t *testing.T) {
 	if mc.DeploymentTier != "binary" || mc.UpdatePolicy != "auto" {
 		t.Errorf("tier/policy = %q/%q, want binary/auto", mc.DeploymentTier, mc.UpdatePolicy)
 	}
+	if !mc.UpdatePolicyExplicit {
+		t.Errorf("UpdatePolicyExplicit = false, want true when update_policy is set in settings.yaml")
+	}
+}
+
+func TestResolveMaintenanceConfig_UpdatePolicyExplicit(t *testing.T) {
+	cases := []struct {
+		name         string
+		cfg          *config.V1MaintenanceConfig
+		wantPolicy   string
+		wantExplicit bool
+	}{
+		{
+			name:         "explicit disabled in binary tier",
+			cfg:          &config.V1MaintenanceConfig{DeploymentTier: "binary", UpdatePolicy: "disabled"},
+			wantPolicy:   "disabled",
+			wantExplicit: true,
+		},
+		{
+			name:         "explicit disabled in source tier",
+			cfg:          &config.V1MaintenanceConfig{DeploymentTier: "source", UpdatePolicy: "disabled"},
+			wantPolicy:   "disabled",
+			wantExplicit: true,
+		},
+		{
+			name:         "implicit disabled in source tier",
+			cfg:          &config.V1MaintenanceConfig{DeploymentTier: "source"},
+			wantPolicy:   "disabled",
+			wantExplicit: false,
+		},
+		{
+			name:         "explicit notify in binary tier",
+			cfg:          &config.V1MaintenanceConfig{DeploymentTier: "binary", UpdatePolicy: "notify"},
+			wantPolicy:   "notify",
+			wantExplicit: true,
+		},
+		{
+			name:         "implicit notify in binary tier",
+			cfg:          &config.V1MaintenanceConfig{DeploymentTier: "binary"},
+			wantPolicy:   "notify",
+			wantExplicit: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeMaintenanceSettings(t, tc.cfg)
+			mc := resolveMaintenanceConfig(&config.GlobalConfig{})
+			if mc.UpdatePolicy != tc.wantPolicy || mc.UpdatePolicyExplicit != tc.wantExplicit {
+				t.Errorf("got policy=%q explicit=%v, want policy=%q explicit=%v",
+					mc.UpdatePolicy, mc.UpdatePolicyExplicit, tc.wantPolicy, tc.wantExplicit)
+			}
+		})
+	}
 }
 
 func TestResolveMaintenanceConfig_InstallRoot(t *testing.T) {
-	writeMaintenanceSettings(t, &config.V1MaintenanceConfig{InstallRoot: "/srv/scion"})
-	if got := resolveMaintenanceConfig(&config.GlobalConfig{}).InstallRoot; got != "/srv/scion" {
-		t.Errorf("InstallRoot = %q, want the setting /srv/scion", got)
+	// "/srv/..." is not absolute on Windows (filepath.IsAbs), where the
+	// install root would be ignored; use a drive-rooted path there and keep
+	// the unix literals unchanged (ptone/scion#6332).
+	setting, env := "/srv/scion", "/srv/env"
+	if runtime.GOOS == "windows" {
+		setting, env = `C:\srv\scion`, `C:\srv\env`
 	}
-	t.Setenv(config.EnvMaintenanceInstallRoot, "/srv/env")
-	if got := resolveMaintenanceConfig(&config.GlobalConfig{}).InstallRoot; got != "/srv/env" {
-		t.Errorf("InstallRoot = %q, want the env override /srv/env", got)
+	writeMaintenanceSettings(t, &config.V1MaintenanceConfig{InstallRoot: setting})
+	if got := resolveMaintenanceConfig(&config.GlobalConfig{}).InstallRoot; got != setting {
+		t.Errorf("InstallRoot = %q, want the setting %s", got, setting)
+	}
+	t.Setenv(config.EnvMaintenanceInstallRoot, env)
+	if got := resolveMaintenanceConfig(&config.GlobalConfig{}).InstallRoot; got != env {
+		t.Errorf("InstallRoot = %q, want the env override %s", got, env)
 	}
 }

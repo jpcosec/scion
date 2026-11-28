@@ -296,7 +296,7 @@ func TestMessageStarStore_SQLite(t *testing.T) {
 			}))
 		},
 		moveMsg: func(t *testing.T, id, threadID string) {
-			_, err := db.Exec(`UPDATE messages SET thread_id = ? WHERE id = ?`, threadID, id)
+			_, err := db.Exec(`UPDATE messages SET thread_id = ?, conversation_id = COALESCE((SELECT conversation_id FROM webchat_topic WHERE id = ?), conversation_id) WHERE id = ?`, threadID, threadID, id)
 			require.NoError(t, err)
 		},
 		addTopic: func(t *testing.T, id string) {
@@ -409,10 +409,10 @@ func TestMessageStarStore_Postgres(t *testing.T) {
 	_, err = db.ExecContext(ctx, "CREATE SCHEMA "+schema)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = db.Exec("DROP SCHEMA " + schema + " CASCADE") })
-	// The Ent-managed messages columns the chat store reads.
+	// The Ent-managed messages columns the chat store reads and updates.
 	_, err = db.ExecContext(ctx, `CREATE TABLE messages (
     id uuid PRIMARY KEY, project_id uuid, created timestamptz NOT NULL, channel text, thread_id text,
-    conversation_id uuid, msg text, sender text, sender_id text, recipient text, recipient_id text)`)
+    conversation_id uuid, conversation_seq bigint, msg text, sender text, sender_id text, recipient text, recipient_id text)`)
 	require.NoError(t, err)
 	// The Ent-managed tables the lifecycle contract reaches: users and
 	// projects (existence only) and conversations (a promotion creates one).
@@ -422,8 +422,8 @@ CREATE TABLE agents (id uuid PRIMARY KEY, name text, slug text);
 CREATE TABLE projects (id uuid PRIMARY KEY);
 CREATE TABLE conversations (
     id uuid PRIMARY KEY, project_id uuid, kind text, surface text, external_ref text, parent_ref text,
-    display_name text, default_agent_id uuid, drift_state text, last_activity_at timestamptz, created_at timestamptz,
-    deleted_at timestamptz)`)
+    display_name text, default_agent_id uuid, drift_state text, last_activity_at timestamptz,
+    last_message_seq bigint NOT NULL DEFAULT 0, created_at timestamptz, deleted_at timestamptz)`)
 	require.NoError(t, err)
 	projectID := uuid.NewString()
 	_, err = db.ExecContext(ctx, `INSERT INTO projects (id) VALUES ($1)`, projectID)
@@ -443,7 +443,7 @@ VALUES ($1, $2, $3, $4, $5, $6, 'user:x@test.com')`, id, created, channel, threa
 			require.NoError(t, err)
 		},
 		moveMsg: func(t *testing.T, id, threadID string) {
-			_, err := db.Exec(`UPDATE messages SET thread_id = $1 WHERE id = $2`, threadID, id)
+			_, err := db.Exec(`UPDATE messages SET thread_id = $1, conversation_id = COALESCE((SELECT NULLIF(conversation_id, '')::uuid FROM webchat_topic WHERE id = $2), conversation_id) WHERE id = $3`, threadID, threadID, id)
 			require.NoError(t, err)
 		},
 		addTopic: func(t *testing.T, id string) {

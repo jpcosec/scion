@@ -2321,3 +2321,182 @@ func TestClient_SetSecret_ServerError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "500")
 }
+
+func TestClient_SetSecret_PendingApproval(t *testing.T) {
+	expires := time.Date(2026, 1, 8, 0, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"key": "MY_SECRET", "scope": "user", "state": "pending", "pendingId": "pend-1",
+			"expiresAt": expires, "replacesExisting": true, "message": "awaiting user approval",
+		})
+	}))
+	defer server.Close()
+
+	client := NewClientWithConfig(server.URL, "test-token", "agent-123")
+	resp, err := client.SetSecret(context.Background(), "MY_SECRET", "c2VjcmV0", "", "", "user", false, boolPtr(true))
+	require.NoError(t, err)
+	assert.True(t, resp.Pending())
+	assert.Equal(t, "pend-1", resp.PendingID)
+	assert.True(t, resp.ReplacesExisting)
+	assert.True(t, resp.ExpiresAt.Equal(expires))
+	assert.Equal(t, "user", resp.Scope)
+}
+
+func TestClient_SetSecret_Conflicts(t *testing.T) {
+	cases := []struct {
+		name     string
+		code     string
+		contains string
+		excludes string
+	}{
+		{"held by another agent", ErrCodeSecretPendingHeldByOtherAgent, ErrCodeSecretPendingHeldByOtherAgent, "already exists"},
+		{"existing secret", "conflict", "already exists", ErrCodeSecretPendingHeldByOtherAgent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": map[string]string{"code": tc.code, "message": "conflict"},
+				})
+			}))
+			defer server.Close()
+			client := NewClientWithConfig(server.URL, "test-token", "agent-123")
+			_, err := client.SetSecret(context.Background(), "MY_SECRET", "c2VjcmV0", "", "", "user", true, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.contains)
+			assert.NotContains(t, err.Error(), tc.excludes)
+		})
+	}
+}
+
+func TestClient_SetSecret_PendingCap(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": map[string]interface{}{"code": ErrCodeSecretPendingCap, "message": "cap",
+				"details": map[string]interface{}{"cap": "agent", "limit": 10}},
+		})
+	}))
+	defer server.Close()
+	client := NewClientWithConfig(server.URL, "test-token", "agent-123")
+	_, err := client.SetSecret(context.Background(), "MY_SECRET", "c2VjcmV0", "", "", "user", false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), ErrCodeSecretPendingCap)
+	assert.Contains(t, err.Error(), "await your approval")
+	assert.NotContains(t, err.Error(), "already exists")
+}
+
+func TestClient_GetSelf_Provenance(t *testing.T) {
+	cleanup := SetHubTestSandboxed()
+	defer cleanup()
+
+	const digestImage = "us-docker.pkg.dev/proj/scion/claude:v2@sha256:abcdef0123456789"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/api/v1/agents/agent-123", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"phase":      "running",
+			"image":      digestImage,
+			"generation": 2,
+			"appliedConfig": map[string]any{
+				"image": "ghcr.io/example/fallback:latest",
+			},
+		})
+	}))
+	defer server.Close()
+
+	client := NewClientWithConfig(server.URL, "test-token", "agent-123")
+	self, err := client.GetSelf(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "running", self.Phase)
+	assert.Equal(t, digestImage, self.Image)
+	assert.Equal(t, 2, self.Generation)
+	require.NotNil(t, self.AppliedConfig)
+	assert.Equal(t, "ghcr.io/example/fallback:latest", self.AppliedConfig.Image)
+}
+
+func TestClient_GetHubID(t *testing.T) {
+	cleanup := SetHubTestSandboxed()
+	defer cleanup()
+
+	t.Run("success sends agent token and returns trimmed hub_id", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "/api/v1/agent/hub", r.URL.Path)
+			assert.Equal(t, "test-token", r.Header.Get("X-Scion-Agent-Token"))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"hub_id": "  hub-abc123  "})
+		}))
+		defer server.Close()
+
+		client := NewClientWithConfig(server.URL, "test-token", "agent-123")
+		id, err := client.GetHubID(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "hub-abc123", id)
+	})
+
+	t.Run("404 wraps ErrHubInfoUnsupported", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		client := NewClientWithConfig(server.URL, "test-token", "agent-123")
+		_, err := client.GetHubID(context.Background())
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrHubInfoUnsupported), "expected ErrHubInfoUnsupported, got %v", err)
+	})
+
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("HTTP %d does not wrap ErrHubInfoUnsupported", status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":{"code":"err","message":"denied"}}`))
+			}))
+			defer server.Close()
+
+			client := NewClientWithConfig(server.URL, "test-token", "agent-123")
+			_, err := client.GetHubID(context.Background())
+			require.Error(t, err)
+			assert.False(t, errors.Is(err, ErrHubInfoUnsupported), "status %d must not trigger older-hub fallback", status)
+		})
+	}
+
+	t.Run("empty hub_id returns error without ErrHubInfoUnsupported", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"hub_id":""}`))
+		}))
+		defer server.Close()
+
+		client := NewClientWithConfig(server.URL, "test-token", "agent-123")
+		_, err := client.GetHubID(context.Background())
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrHubInfoUnsupported))
+	})
+
+	t.Run("invalid JSON returns error without ErrHubInfoUnsupported", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("not json"))
+		}))
+		defer server.Close()
+
+		client := NewClientWithConfig(server.URL, "test-token", "agent-123")
+		_, err := client.GetHubID(context.Background())
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrHubInfoUnsupported))
+	})
+
+	t.Run("unconfigured client returns error", func(t *testing.T) {
+		var client *Client
+		_, err := client.GetHubID(context.Background())
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrHubInfoUnsupported))
+	})
+}

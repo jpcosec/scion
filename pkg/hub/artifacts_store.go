@@ -26,8 +26,54 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 )
+
+// artifactStoreState tracks the startup lifecycle of the server's artifact
+// store so /readyz and artifact HTTP routes can distinguish "still
+// initializing at startup" from "not configured" or "initialization failed"
+// (ptone/scion#5712).
+type artifactStoreState int
+
+const (
+	// artifactStoreUnconfigured is the zero value: no store has been
+	// installed and startup has not committed to initializing one.
+	artifactStoreUnconfigured artifactStoreState = iota
+	// artifactStoreInitializing means startup has committed to initializing
+	// the artifact store (ExpectArtifactStore) and SetArtifactStore has not
+	// completed yet.
+	artifactStoreInitializing
+	// artifactStoreReady means SetArtifactStore installed a non-nil store.
+	artifactStoreReady
+	// artifactStoreFailed means startup attempted to initialize the artifact
+	// store and Init failed (ArtifactStoreInitFailed).
+	artifactStoreFailed
+)
+
+// ExpectArtifactStore records that this server will initialize an artifact
+// store during startup (after the HTTP listener binds). Until SetArtifactStore
+// or ArtifactStoreInitFailed runs, /readyz returns 503 when artifacts are
+// enabled and artifact HTTP routes answer 503 with a starting-up message and
+// Retry-After (ptone/scion#5712).
+func (s *Server) ExpectArtifactStore() {
+	s.mu.Lock()
+	if s.artifactStore == nil {
+		s.artifactStoreState = artifactStoreInitializing
+	}
+	s.mu.Unlock()
+}
+
+// ArtifactStoreInitFailed records that startup failed to initialize the
+// expected artifact store. Artifact HTTP routes stop reporting "starting up"
+// (no Retry-After), while /readyz remains 503 when artifacts are enabled.
+func (s *Server) ArtifactStoreInitFailed() {
+	s.mu.Lock()
+	if s.artifactStore == nil {
+		s.artifactStoreState = artifactStoreFailed
+	}
+	s.mu.Unlock()
+}
 
 // SetArtifactStore installs the artifact service's store. The store owns the
 // artifact_* tables, created by its Init outside the Ent migration graph
@@ -35,7 +81,45 @@ import (
 func (s *Server) SetArtifactStore(st artifacts.Store) {
 	s.mu.Lock()
 	s.artifactStore = st
+	if st != nil {
+		s.artifactStoreState = artifactStoreReady
+	} else {
+		s.artifactStoreState = artifactStoreUnconfigured
+	}
 	s.mu.Unlock()
+}
+
+// artifactsEnabled reports whether any artifact-store-backed feature is
+// enabled on this server (hub.artifacts or hub.attachment_artifacts, with the
+// artifacts operational settings section enabled).
+func (s *Server) artifactsEnabled() bool {
+	if !s.artifactsConfig().Enabled {
+		return false
+	}
+	return s.experimentEnabled(experiments.Artifacts) || s.experimentEnabled(experiments.AttachmentArtifacts)
+}
+
+// artifactStoreNotReadyReason returns the /readyz reason when this server
+// expects an artifact store, artifacts are enabled, and the store is not yet
+// ready. Returns "" when /readyz should not be blocked on the artifact store.
+func (s *Server) artifactStoreNotReadyReason() string {
+	s.mu.RLock()
+	st := s.artifactStoreState
+	s.mu.RUnlock()
+	switch st {
+	case artifactStoreInitializing:
+		if !s.artifactsEnabled() {
+			return ""
+		}
+		return "artifact store initializing"
+	case artifactStoreFailed:
+		if !s.artifactsEnabled() {
+			return ""
+		}
+		return "artifact store not available"
+	default:
+		return ""
+	}
 }
 
 // ArtifactStore returns the artifact store, or nil when none is set.
@@ -59,6 +143,7 @@ func (s *Server) artifactsConfig() opsettings.ArtifactsConfig {
 // every write, so a limit change applies without a restart.
 func (s *Server) artifactLimits(context.Context) artifacts.Limits {
 	c := s.artifactsConfig()
+	e := s.HubEndpoints()
 	return artifacts.Limits{
 		MaxFileBytes: c.MaxFileBytes, MaxBundleBytes: c.MaxBundleBytes, MaxFiles: c.MaxFiles,
 		LinkDefaultTTL:   time.Duration(c.LinkDefaultTTLHours) * time.Hour,
@@ -71,6 +156,8 @@ func (s *Server) artifactLimits(context.Context) artifacts.Limits {
 			FetchTimeout: time.Duration(c.RemoteImageFetchTimeoutS) * time.Second,
 			TotalBudget:  time.Duration(c.RemoteImageTotalBudgetS) * time.Second,
 		},
+		ContentURL:   e.Content,
+		PublicOrigin: e.Public,
 	}
 }
 
@@ -87,19 +174,24 @@ func (s *Server) artifactsHandler() http.Handler {
 	svc.SetLimits(s.artifactLimits)
 	svc.SetBackendProvider(s.artifactBackend)
 	svc.SetReviewNotifier(s.notifyArtifactReview)
+	svc.SetReviewWakeOfferer(s.offerArtifactReviewWake)
+	svc.SetReviewDeliveryNotifier(s.notifyArtifactReviewWithDelivery)
+	svc.SetTransferNotifier(s.notifyArtifactTransfer)
 	svc.SetLogger(s.artifactLog)
+	svc.SetArchiveEnabled(func(context.Context) bool { return s.experimentEnabled(experiments.ArtifactArchive) })
 	// Share-link reads are rate limited per client, read through the
 	// hub's trusted proxies the same way as its other pre-auth limits.
-	trusted := parseTrustedProxies(s.config.TrustedProxies)
-	svc.SetClientKey(func(r *http.Request) string { return shareLinkClientKey(r, trusted) })
+	svc.SetClientKey(func(r *http.Request) string { return shareLinkClientKey(r, s.clientIPTrustedNets) })
 	return svc.Handler()
 }
 
 // artifactRefResolver returns the artifact service for resolving message
-// references (resolveArtifactRefs, its only caller). Like artifactsHandler
-// it is built over this server's artifacts.Host; resolveArtifactRefs
-// admits only request-authenticated contexts, so the host still sees only
-// identities derived from request credentials.
+// references (resolveArtifactRefs, artifactRecipientWarning) and the inbox
+// summary reviews category (inboxReviewsCategory). Like artifactsHandler it is
+// built over this server's artifacts.Host; every caller is pinned by
+// TestArtifactRefResolverReachableOnlyFromRequestContexts to check
+// requestCredentialBindsIdentity(ctx), so the host still sees only identities
+// derived from request credentials.
 func (s *Server) artifactRefResolver() *artifacts.Service {
 	svc := artifacts.NewService(newArtifactHost(s))
 	svc.SetBackendProvider(s.artifactBackend)
@@ -131,7 +223,13 @@ func (s *Server) attachmentService() *artifacts.Service {
 func (s *Server) artifactBackend() artifacts.Backend {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return artifacts.Backend{Store: s.artifactStore, Blobs: s.storage, HubID: s.hubID, ViewKeys: s.artifactViewKeys.viewKeys()}
+	return artifacts.Backend{
+		Store:        s.artifactStore,
+		Blobs:        s.storage,
+		HubID:        s.hubID,
+		ViewKeys:     s.artifactViewKeys.viewKeys(),
+		Initializing: s.artifactStoreState == artifactStoreInitializing,
+	}
 }
 
 // artifactReapInterval is how often the hub reaps abandoned pending
@@ -144,9 +242,16 @@ const artifactReapBatch = 500
 // startArtifactReaper runs the artifact maintenance pass
 // (reapArtifactVersions) every artifactReapInterval until ctx ends. It
 // runs whether or not the experiment is on: it only retires abandoned
-// uploads and expired artifacts and reclaims unreferenced blobs.
+// uploads and expired artifacts, deletes idle review session rows and
+// reclaims unreferenced blobs.
 func (s *Server) startArtifactReaper(ctx context.Context) {
 	go func() {
+		// The sponsor backfill runs once at start, so artifacts of agents
+		// that are live at upgrade time get their delegating user recorded
+		// before an agent can be purged; each pass retries it until done.
+		if st := s.ArtifactStore(); st != nil {
+			s.backfillArtifactSponsors(ctx, st)
+		}
 		ticker := time.NewTicker(artifactReapInterval)
 		defer ticker.Stop()
 		for {
@@ -160,14 +265,40 @@ func (s *Server) startArtifactReaper(ctx context.Context) {
 	}()
 }
 
+// artifactSponsorBatch is how many agents one page of the sponsor
+// backfill resolves.
+const artifactSponsorBatch = 200
+
+// backfillArtifactSponsors runs the sponsor backfill (ptone/scion#6028)
+// unless the artifact ledger records it as done: the delegating user of
+// every live agent that owns project artifacts with none recorded is
+// recorded on them, resolved by artifactHost.DelegatingUser. A lookup
+// fault stops the pass without recording it done, and the next pass
+// retries; agents that resolve to no one keep nothing recorded. After it
+// is done each call is one ledger read.
+func (s *Server) backfillArtifactSponsors(ctx context.Context, st artifacts.Store) {
+	res, err := artifacts.BackfillSponsors(ctx, st, newArtifactHost(s).DelegatingUser, artifactSponsorBatch, time.Now())
+	if err != nil {
+		slog.WarnContext(ctx, "artifacts: sponsor backfill stopped; it will be retried", "error", err,
+			"agents", res.Agents, "resolved", res.Resolved, "artifacts", res.Artifacts)
+		return
+	}
+	if res.Done {
+		slog.InfoContext(ctx, "artifacts: sponsor backfill done",
+			"agents", res.Agents, "resolved", res.Resolved, "artifacts", res.Artifacts)
+	}
+}
+
 // reapArtifactVersions runs one maintenance pass, in the order the blob
 // sweep relies on: abandoned pending versions are reaped and expired
 // artifacts deleted first, so their files stop counting as references,
 // then one blob sweep pass runs. Between the reap and the expiry sweep,
+// the sponsor backfill runs until it is done (backfillArtifactSponsors),
 // the owner liveness reconciler marks the artifacts of deleted agents and
 // users (and clears the mark of restored ones), and unsent uploads and the
-// attachments of messages that are gone are retired; a failure in either is
-// logged once and does not stop the rest of the pass.
+// attachments of messages that are gone are retired. Before them, review
+// session rows idle past ReviewSessionRetention are deleted. A failure in
+// any of them is logged once and does not stop the rest of the pass.
 func (s *Server) reapArtifactVersions(ctx context.Context) {
 	// Attachment retention (scratchpad projections, legacy blobs) does not
 	// depend on the artifact store; it paces itself to once an hour.
@@ -185,6 +316,28 @@ func (s *Server) reapArtifactVersions(ctx context.Context) {
 	if n > 0 {
 		slog.InfoContext(ctx, "artifacts: reaped abandoned pending versions", "count", n)
 	}
+	// Review sessions and review drafts are reaped whether or not their
+	// experiments are on, so turning an experiment off never leaves rows
+	// behind.
+	if n, err := st.ReapReviewSessions(ctx, now.Add(-artifacts.ReviewSessionRetention), artifactReapBatch); err != nil {
+		slog.WarnContext(ctx, "artifacts: reaping review sessions failed", "error", err)
+	} else if n > 0 {
+		slog.InfoContext(ctx, "artifacts: reaped idle review sessions", "count", n)
+	}
+	host := newArtifactHost(s)
+	if n, err := artifacts.ReapReviewDrafts(ctx, st, host, now, artifactReapBatch, s.artifactLog()); err != nil {
+		slog.WarnContext(ctx, "artifacts: reaping review drafts failed", "error", err)
+	} else if n > 0 {
+		slog.InfoContext(ctx, "artifacts: reaped expired review drafts", "count", n)
+	}
+	if res, err := artifacts.ReapLostAccessReviewDrafts(ctx, st, host, host, now, artifactReapBatch, s.artifactLog()); err != nil {
+		slog.WarnContext(ctx, "artifacts: reaping review drafts without access failed", "error", err,
+			"checked", res.Checked, "deleted", res.Deleted, "errors", res.Errors)
+	} else if res.Deleted > 0 {
+		slog.InfoContext(ctx, "artifacts: reaped review drafts without access",
+			"checked", res.Checked, "deleted", res.Deleted)
+	}
+	s.backfillArtifactSponsors(ctx, st)
 	s.reconcileArtifactOwners(ctx, st, now)
 	s.retireArtifactAttachments(ctx, st, now)
 	s.sweepDeliveryRedemptions(ctx)
@@ -299,13 +452,13 @@ func (s *Server) initArtifactViewKey(ctx context.Context) error {
 }
 
 // shareLinkClientKey is the client a share-link read is charged to: the
-// client address as geExchangeClientIP reads it through trusted proxies,
+// client address as trustedClientIP reads it through trusted proxies,
 // with an IPv6 address keyed on its /64 prefix (the usual allocation to
 // one network interface) and an IPv4 address keyed as is. A larger IPv6
 // allocation still spans many /64 prefixes; the service's limit across all
 // clients bounds those.
 func shareLinkClientKey(r *http.Request, trusted []*net.IPNet) string {
-	key := geExchangeClientIP(r, trusted)
+	key := trustedClientIP(r, trusted)
 	ip := net.ParseIP(key)
 	if ip == nil || ip.To4() != nil {
 		return key

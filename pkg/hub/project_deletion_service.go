@@ -24,8 +24,6 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
-	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
-	"github.com/GoogleCloudPlatform/scion/pkg/shareddirs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -49,13 +47,11 @@ import (
 
 // ProjectDeletionService is the bounded domain service for project deletion.
 type ProjectDeletionService struct {
-	store   store.Store
-	authz   *AuthzService
-	logger  *slog.Logger
-	nowFunc func() time.Time
-	// sharedDirLayout returns the hub's shared-dir Layout
-	// (Server.sharedDirLayout). Nil skips shared-dir cleanup on delete.
-	sharedDirLayout func() (projectfs.Layout, error)
+	store            store.Store
+	authz            *AuthzService
+	logger           *slog.Logger
+	nowFunc          func() time.Time
+	onProjectDeleted func(projectID string)
 }
 
 // NewProjectDeletionService creates a new ProjectDeletionService.
@@ -104,6 +100,14 @@ type ProjectDeleteDecision struct {
 type ProjectDeleteResult struct {
 	Project        *store.Project // The project record before deletion.
 	CascadeSummary CascadeSummary // Summary of cascade-deleted state.
+	// PendingSecretValueRefs are the held values of the deleted pending
+	// secrets, for the caller to release with the secret backend after
+	// the commit.
+	PendingSecretValueRefs []string
+	// AgentSecretKeys maps each deleted project agent's ID to the key names of
+	// its agent-scoped secrets that were removed in the transaction, for
+	// best-effort post-commit external backend cleanup (removeAgentScopedSecrets).
+	AgentSecretKeys map[string][]string
 }
 
 // CascadeSummary records what was cascade-deleted in the transaction.
@@ -118,6 +122,7 @@ type CascadeSummary struct {
 	HarnessConfigs    int `json:"harness_configs_deleted"`
 	UserAccessTokens  int `json:"user_access_tokens_deleted"`
 	Schedules         int `json:"schedules_deleted"`
+	Triggers          int `json:"triggers_deleted"`
 	AgentCredentials  int `json:"agent_credentials_deleted"`
 	LifecycleHooks    int `json:"lifecycle_hooks_deleted"`
 	PreStartHooks     int `json:"pre_start_hooks_deleted"`
@@ -134,6 +139,16 @@ type CascadeSummary struct {
 	// the project's agents revoked by the delete; their credentials are
 	// revoked with them.
 	AgentDelegationGrants int `json:"agent_delegation_grants_revoked"`
+	// PendingSecrets is the number of pending secrets written from the
+	// project that were deleted.
+	PendingSecrets int `json:"pending_secrets_deleted"`
+
+	// pendingSecretValueRefs are the value refs of the deleted pending
+	// secrets (never serialized).
+	pendingSecretValueRefs []string
+	// agentSecretKeys maps agent ID -> deleted agent-scope secret keys
+	// (never serialized).
+	agentSecretKeys map[string][]string
 }
 
 // ---------------------------------------------------------------------------
@@ -347,8 +362,10 @@ func (svc *ProjectDeletionService) Delete(ctx context.Context, req ProjectDelete
 		}
 
 		result = &ProjectDeleteResult{
-			Project:        project,
-			CascadeSummary: cascadeSummary,
+			Project:                project,
+			CascadeSummary:         cascadeSummary,
+			PendingSecretValueRefs: cascadeSummary.pendingSecretValueRefs,
+			AgentSecretKeys:        cascadeSummary.agentSecretKeys,
 		}
 		return nil
 	})
@@ -378,64 +395,17 @@ func (svc *ProjectDeletionService) Delete(ctx context.Context, req ProjectDelete
 		}
 	}
 
-	// Best-effort NFS shared-dir cleanup (ptone/scion#1802, Phase 2 item 3).
-	// This runs AFTER the transaction has committed: the DB row is the
-	// source of truth for "the project is deleted", and a filesystem
-	// cleanup failure must never roll that back or fail the request — it is
-	// logged and left for operator follow-up, exactly like the pre-existing
-	// (out of scope here) local-backend and workspace-dir leftover trees
-	// this same issue documents. NFS backend only: local-backend and
-	// workspace-dir cleanup remain out of scope, tracked on #1802 itself.
-	svc.cleanupNFSSharedDirTree(ctx, project.ID)
+	if svc.onProjectDeleted != nil {
+		svc.onProjectDeleted(req.ProjectID)
+	}
 
+	// The project's storage (its tree on the shared project storage, the
+	// legacy slug-keyed trees naming it, and its object-storage prefix) is
+	// removed by the caller after this commit, best-effort and audited
+	// (Server.startProjectStorageCleanup, ptone/scion#5835): the DB row is
+	// the source of truth for "the project is deleted", and a storage
+	// failure never rolls it back.
 	return result, nil
-}
-
-// cleanupNFSSharedDirTree removes projectID's shared-dir tree
-// (<subpath_root>/<projectID>/shared-dirs, and the project directory when
-// it is then empty) from the share when the hub's shared-dir Layout is on
-// a shared backend (ptone/scion#1802). The Layout is the hub's in-memory
-// one (Server.sharedDirLayout, from server.project_storage resolved at
-// startup), never a settings-file read, so a project's own settings can
-// never influence it. There is one backend for every agent (no per-agent
-// record), so a local Layout has no tree on any share and cleanup is a
-// no-op. Removing a missing tree is a no-op. The removal is
-// shareddirs.DeleteProjectTree's symlink-refusing, fd-based walk; a
-// failure is logged at ERROR and never blocks or rolls back the DB
-// deletion (deletion is best-effort here).
-func (svc *ProjectDeletionService) cleanupNFSSharedDirTree(ctx context.Context, projectID string) {
-	if svc.sharedDirLayout == nil {
-		return
-	}
-	layout, err := svc.sharedDirLayout()
-	if err != nil {
-		svc.logger.ErrorContext(ctx, "shared-dir storage layout unavailable; skipping shared-dir cleanup on project delete",
-			"project_id", projectID, "error", err)
-		return
-	}
-	if !layout.Backend.Shared() {
-		return
-	}
-	if !shareddirs.ValidProjectID(projectID) {
-		// Should be unreachable (hub project IDs are UUIDs it generates
-		// itself); checked before the filesystem is touched at all.
-		svc.logger.ErrorContext(ctx, "refusing shared-dir cleanup on project delete: project ID fails validation",
-			"project_id", projectID)
-		return
-	}
-	// ProjectRoot validates the project ID again (hub project IDs are UUIDs it
-	// generates itself, so a failure should be unreachable) before the
-	// filesystem is touched at all.
-	root, err := layout.ProjectRoot(projectID)
-	if err != nil {
-		svc.logger.ErrorContext(ctx, "refusing shared-dir cleanup on project delete",
-			"project_id", projectID, "error", err)
-		return
-	}
-	if err := shareddirs.DeleteProjectTree(root.HostBase, root.SubPathRoot, projectID); err != nil {
-		svc.logger.ErrorContext(ctx, "failed to remove project's shared-dir tree on delete",
-			"project_id", projectID, "backend", string(layout.Backend), "host_base", root.HostBase, "error", err)
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -517,7 +487,7 @@ func (svc *ProjectDeletionService) checkDeletionGovernanceFromStore(ctx context.
 		if rdErr != nil {
 			continue
 		}
-		if rd.Name == store.ProjectRoleOwner {
+		if builtInRoleName(rd) == store.ProjectRoleOwner {
 			return ProjectDeleteDecision{Allowed: true}
 		}
 	}
@@ -620,6 +590,30 @@ func (svc *ProjectDeletionService) cascadeSecurityState(ctx context.Context, tx 
 		cs.Secrets = n
 	}
 
+	// 3b. Pending secrets written by the project's agents. They are
+	// user-scope secrets awaiting their owners' decision; the project is
+	// their provenance, and a pending secret from a deleted project is
+	// not offered for approval. Their held values are released by the
+	// caller after the commit (ProjectDeleteResult.PendingSecretValueRefs).
+	if refs, err := tx.DeletePendingSecretsByProject(ctx, projectID); err != nil {
+		return cs, fmt.Errorf("cascade pending secrets: %w", err)
+	} else {
+		cs.PendingSecrets = len(refs)
+		cs.pendingSecretValueRefs = refs
+	}
+
+	// 3c. Agent-scoped secrets of every agent in the project (soft-deleted
+	// included). CompositeStore.DeleteProject removes the agent rows directly
+	// without invoking hardDeleteAgentTx, so we delete their agent-scope
+	// secret rows in the transaction here and return their keys for
+	// best-effort post-commit external backend cleanup (ptone/scion#8743).
+	if n, agentKeys, err := deleteProjectAgentSecretsTx(ctx, tx, projectID); err != nil {
+		return cs, fmt.Errorf("cascade agent secrets: %w", err)
+	} else {
+		cs.Secrets += n
+		cs.agentSecretKeys = agentKeys
+	}
+
 	// 4. Env vars — project-scoped environment variables.
 	if n, err := tx.DeleteEnvVarsByScope(ctx, store.ScopeProject, projectID); err != nil {
 		return cs, fmt.Errorf("cascade env vars: %w", err)
@@ -680,6 +674,14 @@ func (svc *ProjectDeletionService) cascadeSecurityState(ctx context.Context, tx 
 		return cs, fmt.Errorf("cascade schedules: %w", err)
 	} else {
 		cs.Schedules = n
+	}
+
+	// 10b. Triggers, webhook endpoints, trigger events/fires, and hub-scoped
+	// webhook endpoint internal secrets for the project (ptone/scion#8028).
+	if n, err := tx.DeleteTriggersByProject(ctx, projectID); err != nil {
+		return cs, fmt.Errorf("cascade triggers: %w", err)
+	} else {
+		cs.Triggers = n
 	}
 
 	// 11. Agent credentials — project-scoped agent auth tokens.
@@ -760,6 +762,7 @@ func (svc *ProjectDeletionService) cascadeSecurityState(ctx context.Context, tx 
 	// |   (+ project_visitor_exclusions and the rules' role_bindings)                       |          |
 	// | groups                 | Transactional: ListGroups + DeleteGroup (step 2)         | Auth     |
 	// | secrets                | Transactional: DeleteSecretsByScope (step 3)             | Cred     |
+	// | pending_secrets        | Transactional: DeletePendingSecretsByProject (step 3b)   | Cred     |
 	// | env_vars               | Transactional: DeleteEnvVarsByScope (step 4)             | Config   |
 	// | skill_injections       | Transactional: DeleteSkillInjectionsByScope (step 5)     | Config   |
 	// | gcp_service_accounts   | Transactional: List + DeleteGCPServiceAccount (step 6)   | Cred     |
@@ -767,6 +770,8 @@ func (svc *ProjectDeletionService) cascadeSecurityState(ctx context.Context, tx 
 	// | harness_configs        | Transactional: DeleteHarnessConfigsByScope (step 8)      | Config   |
 	// | user_access_tokens     | Transactional: DeleteUserAccessTokensByProject (step 9)  | Cred     |
 	// | schedules (+events)    | Transactional: DeleteSchedulesByProject (step 10)        | Job      |
+	// | triggers (+endpoints,  | Transactional: DeleteTriggersByProject (step 10b)        | Job/Cred |
+	// |   events, fires, internal webhook secrets)                                        |          |
 	// | agent_credentials      | Transactional: DeleteAgentCredentialsByProject (step 11) | Cred     |
 	// | lifecycle_hooks        | Transactional: DeleteLifecycleHooksByScope (step 12)     | Job      |
 	// | pre_start_hooks        | Transactional: DeletePreStartHooksByProject (step 13)    | Job      |
@@ -786,6 +791,52 @@ func (svc *ProjectDeletionService) cascadeSecurityState(ctx context.Context, tx 
 	// ---------------------------------------------------------------------------
 
 	return cs, nil
+}
+
+// deleteProjectAgentSecretsTx deletes agent-scoped secret rows for every
+// agent (soft-deleted or live) belonging to projectID inside tx, returning
+// the total rows deleted and a map of agentID -> secret key names for
+// best-effort post-commit external backend cleanup.
+func deleteProjectAgentSecretsTx(ctx context.Context, tx store.Store, projectID string) (int, map[string][]string, error) {
+	total := 0
+	var agentKeys map[string][]string
+	cursor := ""
+	for {
+		page, err := tx.ListAgents(ctx, store.AgentFilter{ProjectID: projectID, IncludeDeleted: true},
+			store.ListOptions{Limit: 100, Cursor: cursor, SkipTotalCount: true})
+		if err != nil {
+			return total, agentKeys, fmt.Errorf("list project agents for secret cleanup: %w", err)
+		}
+		if page == nil {
+			return total, agentKeys, fmt.Errorf("%w: nil agent page in deleteProjectAgentSecretsTx", store.ErrInvalidInput)
+		}
+		for _, a := range page.Items {
+			rows, err := tx.ListSecrets(ctx, store.SecretFilter{Scope: store.ScopeAgent, ScopeID: a.ID})
+			if err != nil {
+				return total, agentKeys, fmt.Errorf("list agent secrets for agent %s: %w", a.ID, err)
+			}
+			if len(rows) == 0 {
+				continue
+			}
+			keys := make([]string, 0, len(rows))
+			for _, r := range rows {
+				keys = append(keys, r.Key)
+			}
+			if agentKeys == nil {
+				agentKeys = make(map[string][]string)
+			}
+			agentKeys[a.ID] = keys
+			n, err := tx.DeleteSecretsByScope(ctx, store.ScopeAgent, a.ID)
+			if err != nil {
+				return total, agentKeys, fmt.Errorf("delete agent secrets for agent %s: %w", a.ID, err)
+			}
+			total += n
+		}
+		if page.NextCursor == "" {
+			return total, agentKeys, nil
+		}
+		cursor = page.NextCursor
+	}
 }
 
 // deactivateProjectAgentEdges deactivates every active delegation edge where

@@ -27,7 +27,6 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
-	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -44,9 +43,6 @@ import (
 // schedule time: the sender, the conversation (a topic and its project, or
 // a DM and its peer) and the sender's access are all checked again at fire
 // time.
-//
-// Everything here is gated by the web.chat_scheduled_send experiment: while
-// it is off the routes answer 404 and the sweeper holds pending rows.
 
 const (
 	// scheduledSendTick is how often each replica looks for due messages;
@@ -76,8 +72,8 @@ const (
 )
 
 // scheduledLateCutoff is how late a message may still be sent. A message
-// found due later than this (the hub was down, or the experiment was off)
-// fails as missed instead, and the sender may ask to send it now.
+// found due later than this (for example after hub downtime) fails as missed
+// instead, and the sender may ask to send it now.
 const scheduledLateCutoff = 60 * time.Minute
 
 // scheduledMissed reports whether m is more than scheduledLateCutoff past
@@ -86,14 +82,14 @@ func scheduledMissed(m *ScheduledChatMessage, now time.Time) bool {
 	return now.Sub(m.FireAt) > scheduledLateCutoff
 }
 
-// scheduledDeliveryBudget bounds the fire-time checks and the send of one
-// claimed message. A send dispatches to the primary agent and each
-// @mentioned agent one after another, each bounded by chatWakeDeliveryBudget
-// (as on the live path, where the request context has no deadline), so the
-// budget covers that worst case plus a margin for the checks and
-// persistence: a scheduled send is never cut shorter than a live one. It
-// is a variable so tests can shorten it.
-var scheduledDeliveryBudget = time.Duration(1+messages.MaxMentionRecipients)*chatWakeDeliveryBudget + 30*time.Second
+// scheduledDeliveryBudget bounds the fire-time checks, an optional primary
+// agent wake (chatWakeResumeBudget), and the send of one claimed message. A
+// send dispatches to the primary agent and each @mentioned agent one after
+// another, each bounded by chatWakeDeliveryBudget (as on the live path, where
+// the request context has no deadline), so the budget covers that worst case
+// plus a margin for the checks and persistence: a scheduled send is never cut
+// shorter than a live one. It is a variable so tests can shorten it.
+var scheduledDeliveryBudget = chatWakeResumeBudget + time.Duration(1+messages.MaxMentionRecipients)*chatWakeDeliveryBudget + 30*time.Second
 
 // ErrCodeScheduledLimit is returned when a sender already has the maximum
 // number of pending scheduled messages.
@@ -116,6 +112,7 @@ type scheduledMessageResponse struct {
 	Content         string    `json:"content"`
 	ReplyToID       string    `json:"replyToId,omitempty"`
 	FireAt          time.Time `json:"fireAt"`
+	Wake            bool      `json:"wake"`
 	Status          string    `json:"status"`
 	FailureReason   string    `json:"failureReason,omitempty"`
 	MessageID       string    `json:"messageId,omitempty"`
@@ -130,6 +127,7 @@ func newScheduledMessageResponse(m *ScheduledChatMessage) scheduledMessageRespon
 		Content:         m.Content,
 		ReplyToID:       m.ReplyToID,
 		FireAt:          m.FireAt.UTC(),
+		Wake:            m.Wake,
 		Status:          m.Status,
 		FailureReason:   m.FailureReason,
 		MessageID:       m.MessageID,
@@ -172,40 +170,38 @@ func (s *Server) scheduledMessageStore() ScheduledMessageStore {
 // handleConversationScheduledRoutes serves the scheduled-message routes of
 // a conversation. rest is the path after "scheduled" ("" or "/{id}").
 func (s *Server) handleConversationScheduledRoutes(w http.ResponseWriter, r *http.Request, key, rest string) {
-	s.requireExperiment(experiments.ChatScheduledSend, func(w http.ResponseWriter, r *http.Request) {
-		id := strings.TrimPrefix(rest, "/")
-		switch {
-		case rest == "":
-			switch r.Method {
-			case http.MethodGet:
-				s.handleScheduledList(w, r, key)
-			case http.MethodPost:
-				s.handleScheduledCreate(w, r, key)
-			default:
-				MethodNotAllowed(w, http.MethodGet, http.MethodPost)
-			}
-		case id != "" && !strings.Contains(id, "/"):
-			if r.Method != http.MethodDelete {
-				MethodNotAllowed(w, http.MethodDelete)
-				return
-			}
-			s.handleScheduledCancel(w, r, key, id)
-		case strings.HasSuffix(id, "/send-now") && scheduledRowID(id, "/send-now") != "":
-			if r.Method != http.MethodPost {
-				MethodNotAllowed(w, http.MethodPost)
-				return
-			}
-			s.handleScheduledSendNow(w, r, key, scheduledRowID(id, "/send-now"))
-		case strings.HasSuffix(id, "/dismiss") && scheduledRowID(id, "/dismiss") != "":
-			if r.Method != http.MethodPost {
-				MethodNotAllowed(w, http.MethodPost)
-				return
-			}
-			s.handleScheduledDismiss(w, r, key, scheduledRowID(id, "/dismiss"))
+	id := strings.TrimPrefix(rest, "/")
+	switch {
+	case rest == "":
+		switch r.Method {
+		case http.MethodGet:
+			s.handleScheduledList(w, r, key)
+		case http.MethodPost:
+			s.handleScheduledCreate(w, r, key)
 		default:
-			http.NotFound(w, r)
+			MethodNotAllowed(w, http.MethodGet, http.MethodPost)
 		}
-	})(w, r)
+	case id != "" && !strings.Contains(id, "/"):
+		if r.Method != http.MethodDelete {
+			MethodNotAllowed(w, http.MethodDelete)
+			return
+		}
+		s.handleScheduledCancel(w, r, key, id)
+	case strings.HasSuffix(id, "/send-now") && scheduledRowID(id, "/send-now") != "":
+		if r.Method != http.MethodPost {
+			MethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		s.handleScheduledSendNow(w, r, key, scheduledRowID(id, "/send-now"))
+	case strings.HasSuffix(id, "/dismiss") && scheduledRowID(id, "/dismiss") != "":
+		if r.Method != http.MethodPost {
+			MethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		s.handleScheduledDismiss(w, r, key, scheduledRowID(id, "/dismiss"))
+	default:
+		http.NotFound(w, r)
+	}
 }
 
 // scheduledSendCaller returns the caller of a scheduled-message route, or
@@ -214,33 +210,64 @@ func (s *Server) handleConversationScheduledRoutes(w http.ResponseWriter, r *htt
 // local dev) session, and scoped access tokens, federated identities,
 // broker requests on behalf of a user and agents are refused. A message is
 // sent later as the user, and only such a session matches that. action is
-// the route's action, for the denial log.
+// the route's action, for the denial log. The decision is
+// interactiveUserSessionCheck, shared with the Ask-for-review send check
+// (ptone/scion#5145, F6).
 func scheduledSendCaller(w http.ResponseWriter, r *http.Request, action Action) UserIdentity {
 	ctx := r.Context()
-	identity := GetIdentityFromContext(ctx)
-	user := GetUserIdentityFromContext(ctx)
-	if user == nil || user.ID() == "" {
+	user, refusal := interactiveUserSessionCheck(ctx)
+	switch refusal {
+	case "":
+		return user
+	case sessionRefusalNoUser:
 		Forbidden(w)
 		return nil
 	}
-	deny := func(reason string) UserIdentity {
-		logAuthzDenial(r, identity, Resource{Type: "chat_scheduled_message"}, action, reason)
-		writeError(w, http.StatusForbidden, ErrCodeForbidden,
-			"scheduled messages require a signed-in session", nil)
-		return nil
+	logAuthzDenial(r, GetIdentityFromContext(ctx), Resource{Type: "chat_scheduled_message"}, action, refusal)
+	writeError(w, http.StatusForbidden, ErrCodeForbidden,
+		"scheduled messages require a signed-in session", nil)
+	return nil
+}
+
+// sessionRefusalNoUser is interactiveUserSessionCheck's refusal of a
+// context without a user caller.
+const sessionRefusalNoUser = "no user caller"
+
+// interactiveUserSessionCheck decides whether the caller of ctx is an
+// interactive, unscoped user session (F6, ptone/scion#5145): a user whose
+// credential is an interactive or local dev session, and not a scoped
+// access token or a federated identity. Broker requests on behalf of a
+// user, agents and every other credential kind are refused. It returns the
+// user and "" when it is, and the refusal reason otherwise
+// (sessionRefusalNoUser when there is no user caller; the other reasons are
+// the denial-log text of scheduledSendCaller).
+func interactiveUserSessionCheck(ctx context.Context) (UserIdentity, string) {
+	user := GetUserIdentityFromContext(ctx)
+	if user == nil || user.ID() == "" {
+		return nil, sessionRefusalNoUser
 	}
 	switch GetCredentialContextFromContext(ctx).Kind {
 	case CredentialKindInteractive, CredentialKindDev:
 	default:
-		return deny("credential kind may not schedule chat messages")
+		return nil, "credential kind may not schedule chat messages"
 	}
 	if IsScopedUserIdentity(user) {
-		return deny("scoped user access token")
+		return nil, "scoped user access token"
 	}
 	if _, federated := user.(FederatedIdentity); federated {
-		return deny("federated identity")
+		return nil, "federated identity"
 	}
-	return user
+	return user, ""
+}
+
+// interactiveUserSession is the F6 predicate: the caller of ctx when it is
+// an interactive, unscoped user session (interactiveUserSessionCheck), and
+// false otherwise. scheduledSendCaller and the Ask-for-review send check
+// (artifactHost.MayNotifyGrant) decide through it, so the two gates are
+// the same gate (TestInteractiveUserSessionMatchesScheduledSendCaller).
+func interactiveUserSession(ctx context.Context) (UserIdentity, bool) {
+	user, refusal := interactiveUserSessionCheck(ctx)
+	return user, refusal == ""
 }
 
 // handleScheduledCreate implements POST …/{key}/scheduled.
@@ -273,6 +300,7 @@ func (s *Server) handleScheduledCreate(w http.ResponseWriter, r *http.Request, k
 		Content        string   `json:"content"`
 		ReplyToID      string   `json:"reply_to_id,omitempty"`
 		FireAt         string   `json:"fire_at"`
+		Wake           bool     `json:"wake,omitempty"`
 		IdempotencyKey string   `json:"idempotency_key,omitempty"`
 		Attachments    []string `json:"attachments,omitempty"`
 	}
@@ -282,6 +310,10 @@ func (s *Server) handleScheduledCreate(w http.ResponseWriter, r *http.Request, k
 	}
 	if len(body.Attachments) > 0 {
 		ValidationError(w, "attachments cannot be scheduled", nil)
+		return
+	}
+	if body.Wake && strings.HasPrefix(key, "dm:user:") {
+		ValidationError(w, "wake requires an agent conversation", nil)
 		return
 	}
 	if len(body.ReplyToID) > scheduledMaxReplyToIDLen {
@@ -357,6 +389,7 @@ func (s *Server) handleScheduledCreate(w http.ResponseWriter, r *http.Request, k
 		ReplyToID:       body.ReplyToID,
 		IdempotencyKey:  idemKey,
 		FireAt:          fireAt,
+		Wake:            body.Wake,
 		Status:          ScheduledMessagePending,
 		CreatedAt:       now,
 		UpdatedAt:       now,
@@ -542,7 +575,7 @@ func (s *Server) handleScheduledSendNow(w http.ResponseWriter, r *http.Request, 
 	}
 	if !scheduledSendNowAllowed(row) {
 		writeError(w, http.StatusConflict, ErrCodeConflict,
-			"only a missed or interrupted message can be sent now",
+			"only a missed, interrupted or wake-failed message can be sent now",
 			map[string]interface{}{"status": row.Status, "failureReason": row.FailureReason})
 		return
 	}
@@ -572,7 +605,7 @@ func (s *Server) handleScheduledSendNow(w http.ResponseWriter, r *http.Request, 
 	}
 	if !ok {
 		writeError(w, http.StatusConflict, ErrCodeConflict,
-			"only a missed or interrupted message can be sent now", nil)
+			"only a missed, interrupted or wake-failed message can be sent now", nil)
 		return
 	}
 	updated, err := sms.GetScheduledMessage(ctx, user.ID(), id)
@@ -587,10 +620,12 @@ func (s *Server) handleScheduledSendNow(w http.ResponseWriter, r *http.Request, 
 }
 
 // scheduledSendNowAllowed reports whether the sender may ask for m to be
-// sent now: only a message that failed as missed or interrupted.
+// sent now: only a message that failed as missed, interrupted or wake_failed.
 func scheduledSendNowAllowed(m *ScheduledChatMessage) bool {
 	return m.Status == ScheduledMessageFailed &&
-		(m.FailureReason == ScheduledFailureMissed || m.FailureReason == ScheduledFailureInterrupted)
+		(m.FailureReason == ScheduledFailureMissed ||
+			m.FailureReason == ScheduledFailureInterrupted ||
+			m.FailureReason == ScheduledFailureWakeFailed)
 }
 
 // handleScheduledDismiss implements POST …/{key}/scheduled/{id}/dismiss:
@@ -860,13 +895,8 @@ func (s *Server) waitScheduledDeliveries() {
 // that sender's due messages one after another, fetching the next one
 // after each delivery; at most scheduledSendWorkers senders are delivered
 // at a time, and a sender that already has a delivery in progress (from
-// an earlier tick) is skipped until it finishes. The experiment is checked
-// before each claim; while it is off nothing is claimed, so pending
-// messages are held, not sent or failed.
+// an earlier tick) is skipped until it finishes.
 func (s *Server) sweepScheduledMessages(ctx context.Context, now time.Time) int {
-	if !s.experimentEnabled(experiments.ChatScheduledSend) {
-		return 0
-	}
 	sms := s.scheduledMessageStore()
 	if sms == nil {
 		return 0
@@ -963,15 +993,15 @@ func (rt *scheduledSendRuntime) yieldedLast(due []ScheduledChatMessage) []Schedu
 
 // deliverSenderDue delivers one sender's due messages one after another,
 // starting with row, and returns how many it claimed. It stops when the
-// sweeper stops, the experiment is turned off, a claim fails, a row is
-// handed back to pending (it is retried next tick), or the sender has no
-// more due messages; after scheduledSendYieldAfter claims with more due, it
-// yields its slot (see scheduledSendYieldAfter).
+// sweeper stops, a claim fails, a row is handed back to pending (it is
+// retried next tick), or the sender has no more due messages; after
+// scheduledSendYieldAfter claims with more due, it yields its slot (see
+// scheduledSendYieldAfter).
 func (s *Server) deliverSenderDue(ctx context.Context, rt *scheduledSendRuntime, sms ScheduledMessageStore, row *ScheduledChatMessage, now time.Time) int {
 	claimed := 0
 	attempted := make(map[string]bool)
 	for row != nil && !attempted[row.ID] {
-		if ctx.Err() != nil || !s.experimentEnabled(experiments.ChatScheduledSend) {
+		if ctx.Err() != nil {
 			return claimed
 		}
 		attempted[row.ID] = true
@@ -1098,8 +1128,8 @@ func (s *Server) checkScheduledFire(ctx context.Context, m *ScheduledChatMessage
 }
 
 // checkScheduledTopicFire runs the topic checks of a claimed row: the
-// topic exists, and its current project exists, grants the sender read
-// access and lets the sender's account post (chatMayPost). done is false
+// topic exists, its current project exists, and chatThreadAccess lets the
+// sender post in it (which needs read access). done is false
 // when every check passed.
 func (s *Server) checkScheduledTopicFire(ctx context.Context, user UserIdentity, m *ScheduledChatMessage) (scheduledFireCheck, bool) {
 	s.mu.RLock()
@@ -1122,10 +1152,13 @@ func (s *Server) checkScheduledTopicFire(ctx context.Context, user UserIdentity,
 	if err != nil || project == nil {
 		return scheduledFireCheck{transient: true}, true
 	}
-	if !s.authzService.CheckAccess(ctx, user, projectResource(project), ActionRead).Allowed {
-		return scheduledFireCheck{reason: ScheduledFailureNoAccess}, true
+	// The same decision point as a live send (chatThreadAccess): the sender
+	// must still read the topic and may still post in it.
+	access, err := s.chatThreadAccess(ctx, user, chatThreadRef{Key: m.ConversationKey, Project: project})
+	if err != nil {
+		return scheduledFireCheck{transient: true}, true
 	}
-	if !s.chatMayPost(ctx, user, project).Allowed {
+	if !access.Can(ChatActionPost) {
 		return scheduledFireCheck{reason: ScheduledFailureNoAccess}, true
 	}
 	return scheduledFireCheck{}, false
@@ -1174,6 +1207,12 @@ func (s *Server) checkScheduledDMFire(ctx context.Context, user UserIdentity, m 
 // sendChatMessage also answers 404 for a store error while reading the
 // conversation.
 func scheduledFailureFromSendError(serr *chatSendError) string {
+	switch serr.wakeFailure {
+	case wakeFailureRefused:
+		return ScheduledFailureWakeRefused
+	case wakeFailureFailed:
+		return ScheduledFailureWakeFailed
+	}
 	if serr.Status == http.StatusForbidden || serr.accessRefused {
 		return ScheduledFailureNoAccess
 	}
@@ -1198,8 +1237,9 @@ func finalizeContext(ctx context.Context) (context.Context, context.CancelFunc) 
 }
 
 // fireScheduledMessage delivers a row this replica has claimed. Once
-// sendChatMessage has been called the row never returns to pending: it
-// ends sent or failed, so a message is sent at most once.
+// sendChatMessage has been called the row never returns to pending — except
+// when a cut-short wake send fails before persisting a message — so a
+// persisted message is sent at most once.
 //
 // The checks and the send run on a context detached from ctx's
 // cancellation (server shutdown) and bounded by scheduledDeliveryBudget;
@@ -1228,23 +1268,7 @@ func (s *Server) fireScheduledMessage(ctx context.Context, sms ScheduledMessageS
 		check.transient = true
 	}
 	if check.transient {
-		fctx, fcancel := finalizeContext(base)
-		defer fcancel()
-		now := time.Now().UTC()
-		ok, err := sms.ReleaseScheduledMessage(fctx, m.ID, scheduledClaimOf(m), now)
-		if err != nil {
-			scheduledSendLog().Warn("scheduled send: release failed", "id", m.ID, "error", err)
-			return
-		}
-		if !ok {
-			scheduledSendLog().Warn("scheduled send: row changed before release; not released", "id", m.ID)
-			return
-		}
-		m.Status = ScheduledMessagePending
-		m.ClaimedAt = nil
-		m.UpdatedAt = now
-		s.publishScheduledMessage(base, "released", m)
-		return true
+		return s.releaseScheduledMessage(base, sms, m)
 	}
 	if check.reason != "" {
 		s.failScheduledMessage(base, sms, m, check.reason)
@@ -1263,14 +1287,23 @@ func (s *Server) fireScheduledMessage(ctx context.Context, sms ScheduledMessageS
 				resp, serr = nil, newChatSendError(http.StatusInternalServerError, "INTERNAL", "panic during delivery", nil)
 			}
 		}()
-		// Never an interrupt and never a wake: a scheduled message reaches
-		// agents as an ordinary queued message.
+		// Never an interrupt; Wake follows the row's opt-in (for the primary
+		// agent recipient only, without detaching from shutdown).
 		resp, serr = s.sendChatMessage(ctx, check.user, m.ConversationKey, chatSendInput{
 			Content:   m.Content,
 			ReplyToID: check.replyToID,
+			Wake:      m.Wake,
 		})
 	}()
 	if serr != nil {
+		// On a wake send, wake errors and pre-persistence errors (such as
+		// CreateMessage failing on a delivery context aborted while the
+		// detached resume completed) leave no stored message row. If the
+		// sweeper was cut short, hand the row back to pending so the next
+		// sweep retries it instead of recording a false failure.
+		if (serr.wakeFailure != "" || serr.notPersisted) && cutShort() {
+			return s.releaseScheduledMessage(base, sms, m)
+		}
 		scheduledSendLog().Info("scheduled send: delivery refused", "id", m.ID, "status", serr.Status, "code", serr.Code)
 		// A refusal observed after an abort is a delivery error: an aborted
 		// delivery says nothing about access.
@@ -1306,6 +1339,28 @@ func scheduledClaimOf(m *ScheduledChatMessage) time.Time {
 		return time.Time{}
 	}
 	return *m.ClaimedAt
+}
+
+// releaseScheduledMessage hands a claimed row back to pending before any
+// message has been persisted, on a fresh context derived from base.
+func (s *Server) releaseScheduledMessage(base context.Context, sms ScheduledMessageStore, m *ScheduledChatMessage) bool {
+	fctx, fcancel := finalizeContext(base)
+	defer fcancel()
+	now := time.Now().UTC()
+	ok, err := sms.ReleaseScheduledMessage(fctx, m.ID, scheduledClaimOf(m), now)
+	if err != nil {
+		scheduledSendLog().Warn("scheduled send: release failed", "id", m.ID, "error", err)
+		return false
+	}
+	if !ok {
+		scheduledSendLog().Warn("scheduled send: row changed before release; not released", "id", m.ID)
+		return false
+	}
+	m.Status = ScheduledMessagePending
+	m.ClaimedAt = nil
+	m.UpdatedAt = now
+	s.publishScheduledMessage(base, "released", m)
+	return true
 }
 
 // failScheduledMessage records a claimed row as failed, on a fresh context

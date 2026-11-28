@@ -15,6 +15,7 @@
 package runtimebroker
 
 import (
+	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
 )
@@ -42,6 +43,7 @@ func StaticCapabilities(rt scionrt.Runtime, nodeImageRegistry string) *hubclient
 		AsyncLaunch:            true,
 		AsyncStart:             true, // async start of existing agents (ptone/scion#4669)
 		EmptyPerAgentWorkspace: scionrt.HasEmptyPerAgentSupport(rt),
+		EphemeralPersistence:   scionrt.HasEphemeralPersistenceSupport(rt),
 		// This broker honours localOnly deletes and confirms a moved
 		// agent's NFS workspace before provisioning it (agent move).
 		AgentMove: true,
@@ -49,17 +51,39 @@ func StaticCapabilities(rt scionrt.Runtime, nodeImageRegistry string) *hubclient
 		// has no files for the agent before provisioning it with a fresh
 		// workspace (ptone/scion#5441).
 		AgentMoveRecreate: true,
+		// This broker implements the portable workspace+$HOME bundle move
+		// endpoints (precheck, export, import) and WorkspaceSource="move-bundle"
+		// provision (ptone/scion#8960), advertised only when a supported
+		// runtime is configured.
+		AgentMoveBundle: moveBundleSupported(rt),
 		// This broker's reprovision reuses an empty-per-agent workspace in
 		// place (miller79/scion#167).
 		ReprovisionEmptyPerAgent: true,
+		// This broker's reprovision resets an agent home on the advertised
+		// runtimes (ptone/scion#7757).
+		ReprovisionResetHomeRuntimes: ReprovisionResetHomeRuntimes(),
+		RestartingRuntimes:           RestartingRuntimes(),
 		// This broker re-renders the provision-rendered keys the hub lists
 		// in changed_fields at start (ptone/scion#3982).
 		ChangedFields: true,
 		// This broker applies cleared_fields at start (ptone/scion#4890).
 		ClearedFields: true,
+		// This broker honours an explicit count limit of 0 as "no limit"
+		// (ptone/scion#5605).
+		UnlimitedCountLimits: true,
+		// This broker applies the resources sub-field entries of
+		// cleared_fields at start (ptone/scion#5676).
+		ClearedResourceSubfields: true,
 		// This broker redeems attachment delivery capabilities and writes
 		// the files into the agent's home (ptone/scion#4596).
 		AttachmentDelivery: true,
+		// This broker writes create-time HomeFiles entries into the newly
+		// provisioned agent's home directory (ptone/scion#8058).
+		HomeFiles: true,
+		// This broker honours githubTokenInstallationOnly by refusing host-env
+		// passthrough and non-Hub config injection for blocked GitHub token
+		// keys (ptone/scion#8058).
+		GitHubTokenInstallationOnly: true,
 	}
 }
 
@@ -100,6 +124,22 @@ func webPTYSupported(rt scionrt.Runtime) bool {
 	}
 }
 
+// moveBundleSupported reports whether rt is a runtime for which this broker
+// supports portable workspace+$HOME bundle moves (ptone/scion#8960).
+//
+// Dispatches through the single agent.MoveBundleRuntimeConfigured registry
+// keyed by runtime name, while explicitly excluding nil runtimes and degraded
+// *ErrorRuntime placeholders.
+func moveBundleSupported(rt scionrt.Runtime) bool {
+	if rt == nil {
+		return false
+	}
+	if _, isErr := rt.(*scionrt.ErrorRuntime); isErr {
+		return false
+	}
+	return agent.MoveBundleRuntimeConfigured(rt.Name())
+}
+
 // StaticCapabilityNames is StaticCapabilities as the capability names the
 // registration and join requests carry (the names the Hub's
 // capabilitiesFromStrings accepts).
@@ -118,11 +158,48 @@ func StaticCapabilityNames(rt scionrt.Runtime) []string {
 	add(c.AsyncLaunch, "asyncLaunch")
 	add(c.AsyncStart, "asyncStart")
 	add(c.EmptyPerAgentWorkspace, "emptyPerAgentWorkspace")
+	add(c.EphemeralPersistence, "ephemeralPersistence")
 	add(c.AgentMove, "agentMove")
 	add(c.AgentMoveRecreate, "agentMoveRecreate")
+	add(c.AgentMoveBundle, "agentMoveBundle")
 	add(c.ReprovisionEmptyPerAgent, "reprovisionEmptyPerAgent")
+	for _, rt := range c.ReprovisionResetHomeRuntimes {
+		names = append(names, ReprovisionResetHomeCapabilityPrefix+rt)
+	}
+	for _, rt := range c.RestartingRuntimes {
+		names = append(names, RestartingRuntimeCapabilityPrefix+rt)
+	}
 	add(c.ChangedFields, "changedFields")
 	add(c.ClearedFields, "clearedFields")
+	add(c.UnlimitedCountLimits, "unlimitedCountLimits")
+	add(c.ClearedResourceSubfields, "clearedResourceSubfields")
 	add(c.AttachmentDelivery, "attachmentDelivery")
+	add(c.HomeFiles, "homeFiles")
+	add(c.GitHubTokenInstallationOnly, "githubTokenInstallationOnly")
 	return names
+}
+
+// ReprovisionResetHomeCapabilityPrefix starts the registration capability
+// name of each runtime in ReprovisionResetHomeRuntimes
+// ("reprovisionResetHome:docker").
+const ReprovisionResetHomeCapabilityPrefix = "reprovisionResetHome:"
+
+// ReprovisionResetHomeRuntimes returns the runtimes on which this broker's
+// reprovision resets an agent home completely: both the broker directory
+// and any runtime home leaf (ptone/scion#7757). Runtimes that keep a
+// copy of the home elsewhere (an NFS leaf) are added once they clear it.
+func ReprovisionResetHomeRuntimes() []string {
+	return []string{"docker", "podman", "container", "cloudrun", "cloudrun-instances", "kubernetes"}
+}
+
+// RestartingRuntimeCapabilityPrefix starts the registration capability name
+// of each runtime in RestartingRuntimes ("restartingRuntime:cloudrun").
+const RestartingRuntimeCapabilityPrefix = "restartingRuntime:"
+
+// RestartingRuntimes returns the runtimes on which the platform may restart
+// an agent container that exited: Cloud Run Instances run under the
+// platform-default restart policy (ptone/scion#5141). Docker, Podman and
+// Kubernetes agents are never restarted (no restart policy, or Never).
+func RestartingRuntimes() []string {
+	return []string{"cloudrun", "cloudrun-instances"}
 }

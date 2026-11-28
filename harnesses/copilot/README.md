@@ -25,6 +25,23 @@ harnesses/copilot/
 scion harness-config install harnesses/copilot
 ```
 
+## Copilot CLI Version
+
+`Dockerfile` pins `ARG COPILOT_CLI_VERSION` to a known-good release of
+[`github/copilot-cli`](https://github.com/github/copilot-cli/releases) instead
+of defaulting to `latest`, and runs a build-time smoke check that parses the
+`command:` flags from `config.yaml` and verifies `copilot <flags> --version`
+exits 0 before the image is published.
+
+To bump the bundled CLI version:
+
+1. Update `ARG COPILOT_CLI_VERSION` in `harnesses/copilot/Dockerfile` to the
+   target release (without the leading `v`).
+2. Rebuild the image (or pass `--build-arg COPILOT_CLI_VERSION=<version>` for
+   ad-hoc testing; `--build-arg COPILOT_CLI_VERSION=latest` remains supported).
+   If the new release removed or renamed any configured launch flag, the
+   build-time smoke check fails the build immediately.
+
 ## Authentication
 
 The Copilot CLI requires a GitHub account with an active Copilot subscription.
@@ -45,12 +62,18 @@ Token precedence: `COPILOT_GITHUB_TOKEN` > `GH_TOKEN` > `GITHUB_TOKEN`.
 
 ### Interactive Login (No-Auth Fallback)
 
-If no token is provided, the agent drops to a shell. Run `copilot login` to
-authenticate via browser-based OAuth device flow, then capture credentials:
+If no token is provided, the agent starts a shell with sign-in instructions;
+it does not sign in automatically. Run `copilot login` to authenticate via
+browser-based OAuth device flow, then capture credentials:
 
 ```bash
 python3 /home/scion/.scion/harness/capture_auth.py
 ```
+
+In no-auth mode Copilot runs with no session bus (`no-auth-env.yaml` sets
+`DBUS_SESSION_BUS_ADDRESS` to a path that never exists), and the sign-in is
+kept in `~/.copilot/config.json`, the file the capture script reads. Starts
+with a token or a captured credential file do not set it.
 
 ### Credential File (`COPILOT_CONFIG`)
 

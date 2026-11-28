@@ -228,6 +228,13 @@ type Config struct {
 	// sends (lifetime, shutdown, supersede) ends by the cap. Must exceed
 	// LifetimeGoAwayLead.
 	LifetimeCap time.Duration
+	// JitterLifetimeCap, when set, maps LifetimeCap to the relay cap of
+	// one session, called once per session at the start of Serve, so
+	// sessions opened together do not all reach their cap together
+	// (ptone/scion#5245). A principal's own cap is applied after it and
+	// still only lowers the result. A result at or below
+	// LifetimeGoAwayLead is ignored (LifetimeCap is used).
+	JitterLifetimeCap func(time.Duration) time.Duration
 	// DeleteAttempts bounds DeleteSessionCAS retries (default 5).
 	DeleteAttempts int
 	// RPCTimeout caps internal RPCs (default 120s).
@@ -256,6 +263,10 @@ type Config struct {
 	// local sessions of a broker closed with 4409 superseded_incarnation
 	// because a newer incarnation of the broker was admitted here.
 	OnBrokerSessionsSuperseded func(brokerID string, closed int)
+	// OnAgentSessionAdmitted, when set, is called after an agent session is
+	// registered locally and passes Revalidate, with the agent ID and a copy
+	// of the session's advertised RPC routes (ptone/scion#7881).
+	OnAgentSessionAdmitted func(agentID string, rpcRoutes []string)
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -318,6 +329,12 @@ type Relay struct {
 	// handlers) so tests can prove none leak.
 	bridges       sync.WaitGroup
 	activeBridges atomic.Int64
+
+	// agentAdmitsLaunchID and agentAdmitsGeneration count the agent
+	// sessions admitted by this relay, by incarnation source
+	// (AgentSessionsAdmitted).
+	agentAdmitsLaunchID   atomic.Uint64
+	agentAdmitsGeneration atomic.Uint64
 	// testHookAfterOpen runs after the target accepted a bridged stream
 	// and before the late-accept check (test seam for the cancel race).
 	testHookAfterOpen func(hop *wsStream)
@@ -699,6 +716,20 @@ func sessionLifetimeCap(relayCap, principalCap time.Duration) time.Duration {
 	return relayCap
 }
 
+// sessionRelayCap is the relay's lifetime cap for one new session:
+// Config.LifetimeCap, passed through Config.JitterLifetimeCap when both are
+// set and the jittered value still exceeds LifetimeGoAwayLead.
+func (r *Relay) sessionRelayCap() time.Duration {
+	c := r.cfg.LifetimeCap
+	if c <= 0 || r.cfg.JitterLifetimeCap == nil {
+		return c
+	}
+	if j := r.cfg.JitterLifetimeCap(c); j > LifetimeGoAwayLead {
+		return j
+	}
+	return c
+}
+
 // lifetimeHint is Welcome.lifetime_hint_s for e: with a cap, the whole
 // seconds until its lifetime GoAway; otherwise Config.LifetimeHint.
 func (r *Relay) lifetimeHint(e *entry) time.Duration {
@@ -741,7 +772,7 @@ func (r *Relay) Serve(ctx context.Context, conn transport.Conn, p Principal) err
 		defer r.serves.Done()
 	}
 	e := &entry{principal: p, readyCh: make(chan struct{})}
-	if lifetimeCap := sessionLifetimeCap(r.cfg.LifetimeCap, p.LifetimeCap); lifetimeCap > 0 {
+	if lifetimeCap := sessionLifetimeCap(r.sessionRelayCap(), p.LifetimeCap); lifetimeCap > 0 {
 		e.capAt = r.clk.Now().Add(lifetimeCap)
 	}
 	adm := &admitter{r: r, p: p, transport: conn.Transport(), e: e}
@@ -819,8 +850,10 @@ func (r *Relay) Serve(ctx context.Context, conn transport.Conn, p Principal) err
 		r.stopLifetime(e)
 		r.goAway(e, r.drainOptions(e))
 	default:
-		r.revalidate(ctx, e)
-		r.admittedBroker(e)
+		if r.revalidate(ctx, e) {
+			r.admittedAgent(e)
+			r.admittedBroker(e)
+		}
 	}
 
 	<-ls.Done()
@@ -842,10 +875,11 @@ func (r *Relay) Serve(ctx context.Context, conn transport.Conn, p Principal) err
 }
 
 // revalidate runs Config.Revalidate for a newly registered session and
-// closes it with CloseUnauthenticated when the check fails.
-func (r *Relay) revalidate(ctx context.Context, e *entry) {
+// closes it with CloseUnauthenticated when the check fails. Returns true
+// when the session passed revalidation and remains admitted.
+func (r *Relay) revalidate(ctx context.Context, e *entry) bool {
 	if r.cfg.Revalidate == nil {
-		return
+		return true
 	}
 	rctx, cancel := context.WithTimeout(ctx, r.cfg.RPCTimeout)
 	defer cancel()
@@ -853,7 +887,28 @@ func (r *Relay) revalidate(ctx context.Context, e *entry) {
 		r.log.Info("conduit relay: session closed after admission: principal no longer valid",
 			"session_id", e.rec.SessionID, "principal_kind", e.principal.Kind, "principal_id", e.principal.ID, "error", err)
 		_ = e.sess.CloseWithCode(conduit.CloseUnauthenticated, ReasonUnauthenticated)
+		return false
 	}
+	return true
+}
+
+// admittedAgent notifies Config.OnAgentSessionAdmitted once an agent session
+// is registered locally and still open after revalidation (ptone/scion#7881).
+func (r *Relay) admittedAgent(e *entry) {
+	cb := r.cfg.OnAgentSessionAdmitted
+	if cb == nil {
+		return
+	}
+	rec := e.rec
+	if rec.PrincipalKind != registry.PrincipalAgent || rec.PrincipalID == "" {
+		return
+	}
+	select {
+	case <-e.sess.Done():
+		return
+	default:
+	}
+	cb(rec.PrincipalID, slices.Clone(rec.Capabilities.RPC))
 }
 
 // trackServe registers a Serve call with serves unless the relay has
@@ -1174,6 +1229,28 @@ func (r *Relay) NotifyGrantKeysChanged() int {
 		n++
 	}
 	return n
+}
+
+// AgentSessionsAdmitted returns how many agent sessions this relay has
+// admitted since it started, by incarnation source: IncarnationSourceLaunchID
+// (the Hello presented the agent's launch id) and IncarnationSourceGeneration
+// (the interim fallback for a Hello without one).
+func (r *Relay) AgentSessionsAdmitted() map[string]uint64 {
+	return map[string]uint64{
+		IncarnationSourceLaunchID:   r.agentAdmitsLaunchID.Load(),
+		IncarnationSourceGeneration: r.agentAdmitsGeneration.Load(),
+	}
+}
+
+// countAgentAdmit records one admitted agent session with incarnation
+// source src.
+func (r *Relay) countAgentAdmit(src string) {
+	switch src {
+	case IncarnationSourceLaunchID:
+		r.agentAdmitsLaunchID.Add(1)
+	case IncarnationSourceGeneration:
+		r.agentAdmitsGeneration.Add(1)
+	}
 }
 
 // Sessions returns the number of live local sessions.

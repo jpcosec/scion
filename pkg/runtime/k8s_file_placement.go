@@ -12,7 +12,7 @@ import (
 // Kubernetes file staging and placement.
 //
 // Agent pods run as the image's non-root user. When a file (a file-type
-// secret, a harness auth file, or secrets.json) is mounted with subPath at a
+// secret or a harness auth file) is mounted with subPath at a
 // path inside the agent home and the parent directory is not in the image,
 // the container runtime creates that directory owned by root. The home sync
 // (tar over exec, running as the pod user) then cannot create entries in it,
@@ -75,49 +75,17 @@ func (r *KubernetesRuntime) useGKESecretsPath(config RunConfig) bool {
 // k8sFileProjections lists every file that the secret and auth-file volumes
 // deliver to the agent container, in a stable order.
 func (r *KubernetesRuntime) k8sFileProjections(config RunConfig) []k8sFileProjection {
-	containerHome := util.GetHomeDir(config.UnixUsername)
+	gke := r.useGKESecretsPath(config)
 	var out []k8sFileProjection
-
-	if len(config.ResolvedSecrets) > 0 {
-		gke := r.useGKESecretsPath(config)
-		hasVariable := false
-		for _, s := range config.ResolvedSecrets {
-			switch s.Type {
-			case "file":
-				vol := k8sAgentSecretsVolume
-				if gke {
-					vol = k8sSecretsStoreVolume
-				}
-				out = append(out, k8sFileProjection{
-					Volume: vol,
-					Key:    s.Name,
-					Target: expandTildeTarget(s.Target, containerHome),
-				})
-			case "variable":
-				hasVariable = true
+	for _, f := range stagedFiles(config) {
+		vol := k8sAuthFilesVolume
+		if f.Kind == stagedFileSecret {
+			vol = k8sAgentSecretsVolume
+			if gke {
+				vol = k8sSecretsStoreVolume
 			}
 		}
-		// The CSI path does not deliver variable secrets (unchanged behaviour).
-		if hasVariable && !gke {
-			out = append(out, k8sFileProjection{
-				Volume: k8sAgentSecretsVolume,
-				Key:    "secrets.json",
-				Target: path.Join(containerHome, ".scion", "secrets.json"),
-			})
-		}
-	}
-
-	if config.ResolvedAuth != nil {
-		for i, f := range config.ResolvedAuth.Files {
-			if f.SourcePath == "" {
-				continue
-			}
-			out = append(out, k8sFileProjection{
-				Volume: k8sAuthFilesVolume,
-				Key:    fmt.Sprintf("auth-file-%d", i),
-				Target: expandTildeTarget(f.ContainerPath, containerHome),
-			})
-		}
+		out = append(out, k8sFileProjection{Volume: vol, Key: f.Key, Target: f.Target})
 	}
 	return out
 }

@@ -134,7 +134,11 @@ func TestHubRestartReservation_RefusesHubBinaryRuns(t *testing.T) {
 
 	srv, s := newTestServerWithStore(t)
 	srv.config.MaintenanceConfig = MaintenanceConfig{DeploymentTier: "binary", UpdatePolicy: "auto",
-		Installer: newTestInstaller(maintenance.StrategySudoInstall)}
+		Installer: newTestInstaller(maintenance.StrategySudoInstall),
+		// The POST checks the target with a release lookup first; keep it
+		// off the network.
+		ReleaseSource: &countingReleaseSource{rels: map[string]time.Time{
+			"nightly-20261024": time.Date(2026, 10, 24, 4, 0, 0, 0, time.UTC)}}}
 	if rr := postRestart(t, srv); rr.Code != http.StatusOK {
 		t.Fatalf("restart = %d %s", rr.Code, rr.Body.String())
 	}
@@ -157,7 +161,9 @@ func TestHubRestartReservation_RefusesHubBinaryRuns(t *testing.T) {
 	}
 
 	// The scheduled auto update is held back too.
-	srv.autoApplyUpdate(ctx, "nightly", newParamRecordingExecutor())
+	if runID, outcome := srv.autoApplyUpdate(ctx, "nightly", "nightly-20261024", newParamRecordingExecutor()); runID != "" || outcome != AutoUpdateOutcomeSkippedInFlight {
+		t.Fatalf("autoApplyUpdate during restart = (%q, %q), want skipped:in_flight", runID, outcome)
+	}
 	for _, key := range []string{"update-binary", "rebuild-server"} {
 		if runs, _ := s.ListMaintenanceRuns(ctx, key, 5); len(runs) != 0 {
 			t.Fatalf("%s run created during a restart: %+v", key, runs)

@@ -27,37 +27,53 @@ import type { TemplateResult } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
-import { invalidatePublicSettings } from '../../client/server-feature-flags.js';
+import { getPublicSettings, invalidatePublicSettings } from '../../client/server-feature-flags.js';
 import { KNOWN_HARNESS_NAMES, harnessDisplayName } from '../../shared/harness-utils.js';
 import { normalizeModelAlias } from '../../shared/model-utils.js';
+import { isKubernetesRuntimeType } from '../../shared/runtime-kind.js';
 import type { RuntimeBroker, GCPServiceAccount } from '../../shared/types.js';
 import { formatInstantWithZone, isValidTimeZone } from '../../utils/time.js';
 import { isHttpUrl } from '../../utils/http-url.js';
 import '../shared/timezone-picker.js';
+import type { UpdateStatus } from './admin-maintenance-update-card.js';
 import type { TimezoneChangeDetail } from '../shared/timezone-picker.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
 import {
-  fallbackFieldKey,
   fieldErrorMessages,
   genericSaveErrorText,
   readSettingsSaveError,
   sectionPathsFromSchema,
 } from '../../shared/settings-save-errors.js';
+import { dirtySectionsPayload, revisionsFromMetadata } from '../../shared/settings-dirty.js';
 import { diffPayload } from '../../shared/settings-diff.js';
 import type {
   SettingsConflict,
   SettingsFieldError,
-  SettingsSaveError,
   SettingsSkippedKey,
 } from '../../shared/settings-save-errors.js';
 import {
-  renderConflictNotice,
   renderFieldErrorMessages,
-  renderLayer0Notice,
   renderSectionErrorSummary,
   settingsErrorStyles,
 } from '../shared/settings-error-views.js';
 import './admin-experiments.js';
+import './admin-chat-retention.js';
+import './admin-decision-retention.js';
+import { showConfirm } from '../shared/confirm-dialog.js';
+import {
+  issuesAt,
+  parseQuantity,
+  validateResourceSpec,
+  type QuantityIssues,
+  type ResourceSpecInput,
+} from '../../shared/resource-quantity.js';
+import {
+  validateK8sRuntimeFields,
+  validateK8sRuntimeFieldsAt,
+  type K8sRuntimeFields,
+  type PlacementIssue,
+  type Toleration,
+} from '../../shared/k8s-placement.js';
 import {
   type ImageRegistryProvenance,
   hasOtherProfileEnvOverrides,
@@ -71,7 +87,28 @@ import {
   envValuesUnder,
   formatEnvValue,
   hasInEffect,
+  isLayer1Only,
 } from './admin-server-config-env-values.js';
+import {
+  type EnvNotInEffectCause,
+  envBadgeStyles,
+  readOnlyFieldStyles,
+  renderEnvBadge as envBadgeView,
+  renderEnvLockBadge,
+  renderEnvBadgeUnder as envBadgeUnderView,
+  renderEnvValueLine as envValueLineView,
+  renderEnvValuesList as envValuesListView,
+  renderKeysEnvBadge,
+} from '../shared/env-badge-views.js';
+import {
+  ADMIN_MANAGED_BROKERS_FLAG,
+  AGENT_LIMIT_CEILINGS_FLAG,
+  agentLimitCeilingsEnabled,
+  CUSTOM_DEFAULT_USER_ROLE_FLAG,
+  FEATURE_FLAGS_CHANGED_EVENT,
+  FLAT_BROKERS_FLAG,
+  isFeatureEnabled,
+} from '../../utils/feature-flags.js';
 
 /** GET /api/v1/admin/server-config returns this in place of each secret. */
 const MASKED_VALUE = '********';
@@ -154,6 +191,8 @@ interface V1ServerHubConfig {
   host?: string;
   public_url?: string;
   monitoring_dashboard_url?: string;
+  /** Read-only on this page (shown with content_url_status). */
+  content_url?: string;
   read_timeout?: string;
   write_timeout?: string;
   cors?: V1CORSConfig;
@@ -162,6 +201,12 @@ interface V1ServerHubConfig {
   soft_delete_retain_files?: boolean;
   auto_suspend_stalled?: boolean;
   stalled_threshold?: string;
+  auto_suspend_idle?: boolean;
+  idle_suspend_after?: string;
+  start_claim_lease_ttl?: string;
+  start_max_duration?: string;
+  start_unconfirmed_hold?: string;
+  start_create_unconfirmed_hold?: string;
   gcp_iam_check_mode?: string;
   gcp_iam_deny_unknown_policy?: string;
   observability?: V1ServerHubObservabilityConfig;
@@ -178,6 +223,22 @@ interface V1ServerHubObservabilityConfig {
   tracing_enabled?: boolean | null;
 }
 
+interface V1RuntimeTargetConfig extends K8sRuntimeFields {
+  type?: string;
+  display_name?: string;
+  context?: string;
+  namespace?: string;
+  [key: string]: unknown;
+}
+
+interface V1RuntimeBrokerInstanceConfig {
+  key?: string;
+  name?: string;
+  runtime_target?: V1RuntimeTargetConfig;
+  agent_defaults?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 interface V1BrokerConfig {
   enabled?: boolean;
   port?: number;
@@ -192,6 +253,7 @@ interface V1BrokerConfig {
   broker_token?: string;
   auto_provide?: boolean;
   cors?: V1CORSConfig;
+  instances?: V1RuntimeBrokerInstanceConfig[];
 }
 
 interface V1DatabaseConfig {
@@ -259,31 +321,6 @@ interface V1GitHubAppConfig {
   api_base_url?: string;
   webhooks_enabled?: boolean;
   installation_url?: string;
-}
-
-/**
- * The server.github_app block echoed by the main Server Config save. Every
- * non-secret field is present, so an empty one goes as an explicit clear (0
- * or ""): the server keeps the stored value for an omitted key, so dropping
- * an empty field would restore it.
- *
- * The echo is the state when the card last loaded or saved, so a save from a
- * stale tab can clear a value set elsewhere since then. That last-write-wins
- * risk applies to every field on this page; optimistic concurrency is
- * tracked in ptone/scion#3922.
- */
-function githubAppEcho(
-  appId: number | undefined,
-  apiBaseUrl: string | undefined,
-  installationUrl: string | undefined,
-  webhooksEnabled: boolean
-): V1GitHubAppConfig {
-  return {
-    app_id: appId || 0,
-    api_base_url: apiBaseUrl || '',
-    webhooks_enabled: webhooksEnabled,
-    installation_url: installationUrl || '',
-  };
 }
 
 interface V1ServerConfig {
@@ -360,6 +397,15 @@ interface V1RuntimeConfig {
   cloudrun?: V1CloudRunConfig;
   cloudrun_instances?: V1CloudRunInstancesConfig;
   safe_to_evict?: boolean;
+  // Kubernetes placement and identity (ptone/scion#6580).
+  node_selector?: Record<string, string>;
+  tolerations?: Toleration[];
+  runtime_class_name?: string;
+  kubernetes_service_account_mappings?: Record<string, string>;
+  kubernetes_block_service_account?: string;
+  priority_class_name?: string;
+  shared_dir_storage_class?: string;
+  shared_dir_size?: string;
 }
 
 // Sets or clears one key in a runtime's Cloud Run block, and drops the
@@ -391,6 +437,8 @@ interface V1ProfileConfig {
   env?: Record<string, string>;
   resources?: ResourceSpec;
   safe_to_evict?: boolean;
+  shared_dir_storage_class?: string;
+  shared_dir_size?: string;
   [key: string]: unknown;
 }
 
@@ -435,6 +483,10 @@ interface ServerConfigResponse {
 
   agent_secrets?: { user_scope_only?: boolean };
 
+  broker_policy?: { admin_managed_only?: boolean };
+
+  agent_limits?: { max_turns?: number; max_model_calls?: number; max_duration?: string };
+
   // Settings-DB metadata (DB-backed hubs, any driver; absent when the hub has no operational settings)
   settings_tier?: 'db' | 'file';
   // True on workstation hubs: Layer-0 and file-only settings are editable and
@@ -443,13 +495,35 @@ interface ServerConfigResponse {
   env_overrides?: string[];
   /** Per env_overrides key: the environment value (masked) and whether it is in effect. */
   env_values?: Record<string, EnvKeyValue>;
+  /**
+   * The value this node runs with for a server key that start-up sets
+   * (a workstation default or a start flag), where it differs from the
+   * value shown (ptone/scion#3722). A secret key never has an entry.
+   */
+  running_values?: Record<string, RunningKeyValue>;
   public_url_status?: PublicURLStatus;
+  content_url_status?: ContentURLStatus;
   observability_export?: HubObservabilityExport;
   /** Where the image_registry in effect comes from (read-only, ptone/scion#3916). */
   image_registry_provenance?: ImageRegistryProvenance;
   section_metadata?: Record<string, SectionMetadataInfo>;
   superseded_keys?: Record<string, SupersededKeyInfo[]>;
   deprecated_env_keys?: DeprecatedEnvKeyInfo[];
+  default_user_role_warning?: DefaultUserRoleWarning;
+  eligible_default_roles?: EligibleDefaultRole[];
+}
+
+interface DefaultUserRoleWarning {
+  code: string;
+  configured_role: string;
+  effective_role: string;
+  message: string;
+}
+
+interface EligibleDefaultRole {
+  id: string;
+  name: string;
+  description?: string;
 }
 
 interface HarnessConfigEntry {
@@ -482,6 +556,12 @@ interface ReloadResult {
   error?: string;
 }
 
+/** One running_values entry: the running value and its source ("startup"). */
+interface RunningKeyValue {
+  value: unknown;
+  source: string;
+}
+
 /**
  * How the hub resolved its endpoint (server.hub.public_url) at startup
  * (ptone/scion#3905). The endpoint is restart-required, so after a save the
@@ -491,6 +571,61 @@ interface PublicURLStatus {
   effective: string;
   source: string; // "env" | "flag" | "database" | "file" | a fallback label
   pinned_by?: string; // SCION_SERVER_HUB_ENDPOINT, --base-url or SCION_SERVER_BASE_URL
+}
+
+/**
+ * What the hub does with server.hub.content_url as applied (read-only,
+ * ptone/scion#7107): in effect, or why it is ignored.
+ */
+export interface ContentURLStatus {
+  state: string; // "unset" | "in_effect" | "ignored_invalid" | "refused_same_host" | "ignored_same_site" | "ignored_agent_endpoint_host"
+  effective?: string; // the content host in use, for in_effect
+  override_key?: string; // server.hub.content_url_allow_same_site, for ignored_same_site
+}
+
+/** The badge and one-line reason the page shows for a content URL status. */
+export function contentUrlStatusText(st: ContentURLStatus): {
+  badge: string;
+  variant: 'success' | 'neutral' | 'warning' | 'danger';
+  reason: string;
+} {
+  const hubOrigin = 'shared artifacts stay on the hub origin';
+  switch (st.state) {
+    case 'unset':
+      return { badge: 'Not set', variant: 'neutral', reason: `No content host; ${hubOrigin}.` };
+    case 'in_effect':
+      return {
+        badge: 'In effect',
+        variant: 'success',
+        reason: `Shared artifacts are served from ${st.effective ?? 'the content host'}.`,
+      };
+    case 'ignored_invalid':
+      return {
+        badge: 'Ignored',
+        variant: 'warning',
+        reason: `The value is invalid; ${hubOrigin}.`,
+      };
+    case 'refused_same_host':
+      return {
+        badge: 'Refused',
+        variant: 'danger',
+        reason: `The value is on the hub's own host name; ${hubOrigin}.`,
+      };
+    case 'ignored_same_site':
+      return {
+        badge: 'Ignored',
+        variant: 'danger',
+        reason: `The value shares the hub's registrable domain, so it is not a separate security origin for cookies; ${hubOrigin}. Use a content host on a different registrable domain, or set ${st.override_key ?? 'server.hub.content_url_allow_same_site'}.`,
+      };
+    case 'ignored_agent_endpoint_host':
+      return {
+        badge: 'Ignored',
+        variant: 'warning',
+        reason: `The value is on the host name of server.hub.agent_endpoint; ${hubOrigin}.`,
+      };
+    default:
+      return { badge: 'Unknown', variant: 'neutral', reason: `Unrecognised state "${st.state}".` };
+  }
 }
 
 /** The export project of the hub's own metrics and traces, as resolved at startup. */
@@ -553,57 +688,6 @@ interface ConflictInfo {
   skipped: SkippedKey[];
 }
 
-interface UpdateCommitInfo {
-  hash: string;
-  subject: string;
-}
-
-interface UpdateCheckResult {
-  // Common
-  tier?: string; // "source" or "binary"
-  update_available: boolean;
-
-  // Source/git tier
-  current_commit?: string;
-  latest_commit?: string;
-  current_branch?: string;
-  tracking_ref?: string;
-  commits_behind?: number;
-  new_commits?: UpdateCommitInfo[];
-
-  // Binary tier
-  current_version?: string;
-  latest_version?: string;
-  channel?: string;
-  release_url?: string;
-}
-
-interface GitHubInstallationInfo {
-  installation_id: number;
-  account_login: string;
-  account_type: string;
-  repositories: string[];
-  status: string;
-}
-
-interface RateLimitInfo {
-  limit: number;
-  remaining: number;
-  reset: string;
-  used: number;
-}
-
-interface GitHubAppConfigData {
-  app_id: number;
-  api_base_url?: string;
-  webhooks_enabled: boolean;
-  configured: boolean;
-  has_private_key: boolean;
-  has_webhook_secret: boolean;
-  installation_url?: string;
-  rate_limit?: RateLimitInfo;
-}
-
 /**
  * Mapping from koanf keys (as reported by env_overrides in the settings-db
  * GET response) to human-readable field labels. Keys present here get a
@@ -619,6 +703,12 @@ const KOANF_KEY_LABELS: Record<string, string> = {
   // lifecycle section
   'server.hub.auto_suspend_stalled': 'Auto-Suspend Stalled Agents',
   'server.hub.stalled_threshold': 'Stalled Threshold',
+  'server.hub.auto_suspend_idle': 'Auto-Suspend Idle Agents',
+  'server.hub.idle_suspend_after': 'Idle Suspend After',
+  'server.hub.start_claim_lease_ttl': 'Start Claim Lease',
+  'server.hub.start_max_duration': 'Start Deadline',
+  'server.hub.start_unconfirmed_hold': 'Unconfirmed Start Hold',
+  'server.hub.start_create_unconfirmed_hold': 'Unconfirmed Create Hold',
   'server.hub.soft_delete_retention': 'Soft Delete Retention',
   'server.hub.soft_delete_retain_files': 'Retain Files on Soft Delete',
   // gcp iam section
@@ -633,6 +723,12 @@ const KOANF_KEY_LABELS: Record<string, string> = {
   'quotas.enforce_broker_quotas': 'Enforce Broker Agent Quotas',
   // agent_secrets section
   'agent_secrets.user_scope_only': 'Agent Secrets: Profile Scope Only',
+  // broker_policy section
+  'broker_policy.admin_managed_only': 'Runtime Broker Policy: Admin-Managed Only',
+  // agent_limits section
+  'agent_limits.max_turns': 'Agent Limit Ceilings: Max Turns',
+  'agent_limits.max_model_calls': 'Agent Limit Ceilings: Max Model Calls',
+  'agent_limits.max_duration': 'Agent Limit Ceilings: Max Duration',
   // telemetry section
   'telemetry.enabled': 'Telemetry Enabled',
   'telemetry.cloud.enabled': 'Cloud Export Enabled',
@@ -692,6 +788,96 @@ const KEYS_REJECTED_CODES = new Set([
 /** Why a field is read-only: hosted Layer-0, env-pinned, workstation flag-managed, pinned, or read only at startup (DB-backed hubs). */
 type ReadOnlyReason = 'bootstrap' | 'env' | 'flag' | 'pinned' | 'startup';
 
+/** The agent start timing keys under server.hub (lifecycle section). */
+type StartTimingKey =
+  | 'start_claim_lease_ttl'
+  | 'start_max_duration'
+  | 'start_unconfirmed_hold'
+  | 'start_create_unconfirmed_hold';
+
+/**
+ * The agent start timing fields, in display order, with the coded default
+ * and the allowed range from the settings schema (ptone/scion#3925).
+ */
+export const START_TIMINGS: ReadonlyArray<{
+  key: StartTimingKey;
+  defaultValue: string;
+  hint: string;
+}> = [
+  {
+    key: 'start_claim_lease_ttl',
+    defaultValue: '90s',
+    hint: 'Lease of the claim each agent start holds; renewed every third of it. 30s to 5m.',
+  },
+  {
+    key: 'start_max_duration',
+    defaultValue: '12m',
+    hint: 'Hard deadline on any agent start, including a wait for another hub node. At least 11m.',
+  },
+  {
+    key: 'start_unconfirmed_hold',
+    defaultValue: '17m',
+    hint: 'Longest time a start with an unknown outcome blocks other starts of the agent. At least 16m.',
+  },
+  {
+    key: 'start_create_unconfirmed_hold',
+    defaultValue: '16m',
+    hint: "The same hold for a new agent's create-and-start. 16m up to the unconfirmed start hold.",
+  },
+];
+
+function emptyStartTimings(): Record<StartTimingKey, string> {
+  return {
+    start_claim_lease_ttl: '',
+    start_max_duration: '',
+    start_unconfirmed_hold: '',
+    start_create_unconfirmed_hold: '',
+  };
+}
+
+function startTimingsFrom(hub: V1ServerHubConfig): Record<StartTimingKey, string> {
+  const out = emptyStartTimings();
+  for (const t of START_TIMINGS) out[t.key] = hub[t.key] || '';
+  return out;
+}
+
+/**
+ * What wins over an environment value that is not in effect, for a field's
+ * read-only reason: a start-up default or flag for 'flag' and 'bootstrap',
+ * else the saved setting.
+ */
+function envCause(reason?: ReadOnlyReason): EnvNotInEffectCause {
+  return reason === 'flag' || reason === 'bootstrap' ? 'startup' : 'saved';
+}
+
+/** koanf path of the project default scratchpad toggle (ptone/scion#3837). */
+const SCRATCHPAD_KEY = 'project_defaults.default_scratchpad';
+
+/** The Agent Defaults sub-tabs, in order, with their labels. */
+type AgentDefaultsTab = 'general' | 'limits' | 'resources';
+const AGENT_DEFAULTS_TABS: ReadonlyArray<readonly [AgentDefaultsTab, string]> = [
+  ['general', 'General'],
+  ['limits', 'Limits'],
+  ['resources', 'Resources'],
+];
+
+/**
+ * The panel name of an Agent Defaults sub-tab. It is prefixed so it never
+ * equals a top-level panel name (the top-level General panel is
+ * "general"), and the panels bind active as well as the tabs, so the
+ * selected sub-tab shows without waiting for the tab group to initialise
+ * (ptone/scion#4109).
+ */
+export function agentDefaultsPanelName(tab: AgentDefaultsTab): string {
+  return `agent-defaults-${tab}`;
+}
+
+/** The sub-tab of an Agent Defaults panel name; an unknown name is General. */
+function agentDefaultsTabFromPanel(panel: string): AgentDefaultsTab {
+  const tab = AGENT_DEFAULTS_TABS.find(([t]) => agentDefaultsPanelName(t) === panel);
+  return tab ? tab[0] : 'general';
+}
+
 /**
  * The hub's direct Cloud Logging switch. The hub reads it only at startup,
  * from SCION_CLOUD_LOGGING or settings.yaml, before the settings database is
@@ -748,6 +934,103 @@ const REMOVED_STORAGE_OVERRIDE_KEYS = [
   'home_storage_leaf',
 ];
 
+// Runtime fields docker, podman and Kubernetes share; a switch between them
+// keeps them.
+const CONTAINER_HOST_KEYS = ['host', 'context'] as const;
+
+// Kubernetes-only runtime fields, cleared when a runtime switches to a
+// non-Kubernetes container type (docker, podman) or to Cloud Run, and hidden
+// on the card of a non-Kubernetes container type.
+const KUBERNETES_ONLY_RUNTIME_KEYS = [
+  'namespace',
+  'gke',
+  'list_all_namespaces',
+  'safe_to_evict',
+  'node_selector',
+  'tolerations',
+  'runtime_class_name',
+  'kubernetes_service_account_mappings',
+  'kubernetes_block_service_account',
+  'priority_class_name',
+  'shared_dir_storage_class',
+  'shared_dir_size',
+] as const;
+
+// Container and Kubernetes runtime fields, cleared when a runtime switches
+// to Cloud Run.
+const CONTAINER_RUNTIME_KEYS = [...CONTAINER_HOST_KEYS, ...KUBERNETES_ONLY_RUNTIME_KEYS];
+
+/**
+ * Whether a runtime type is a container type that is not Kubernetes (docker,
+ * podman): set, not a Cloud Run type and not a Kubernetes type. An empty type
+ * is not one, since an untyped entry can be Kubernetes by its name.
+ */
+function isNonKubernetesContainerType(type: string): boolean {
+  return (
+    type !== '' &&
+    type !== 'cloudrun' &&
+    type !== 'cloudrun-instances' &&
+    !isKubernetesRuntimeType(type)
+  );
+}
+
+/**
+ * Whether the shared-dir PVC fields are hidden for a runtime type: a
+ * non-Kubernetes container type (the predicate above) or a Cloud Run type.
+ * A runtime card renders the fields in its Kubernetes-only block, which both
+ * leave out; a profile card applies this to the type of its runtime.
+ */
+function hidesSharedDirFields(type: string): boolean {
+  if (type === 'cloudrun' || type === 'cloudrun-instances') return true;
+  return isNonKubernetesContainerType(type);
+}
+
+// A quantity is positive when it has no leading "-" and a non-zero digit
+// before any exponent or suffix. Read from the text, not a float: 1e-400 is
+// positive for the hub but underflows to 0 as a number.
+const POSITIVE_QUANTITY = /^[+]?[0-9.]*[1-9]/;
+
+/**
+ * The inline error for a shared_dir_size value, or null when it is valid:
+ * empty (unset) or a positive Kubernetes quantity, the hub's rule
+ * (config.ValidateSharedDirSize). The text names the field, never the value.
+ */
+export function sharedDirSizeError(value: string): string | null {
+  if (!value) return null;
+  if (parseQuantity(value) !== null && POSITIVE_QUANTITY.test(value)) return null;
+  return 'shared_dir_size must be a positive Kubernetes quantity, such as 10Gi or 1Ti.';
+}
+
+/**
+ * The runtime entry keys a switch to type clears: the container and
+ * Kubernetes fields and the other Cloud Run block when switching to a Cloud
+ * Run type; the Kubernetes-only fields and both Cloud Run blocks when
+ * switching to a non-Kubernetes container type (docker, podman), which keeps
+ * host and context; both Cloud Run blocks otherwise (a Kubernetes type or no
+ * type).
+ */
+export function runtimeTypeSwitchKeys(type: string): string[] {
+  if (type === 'cloudrun') return [...CONTAINER_RUNTIME_KEYS, 'cloudrun_instances'];
+  if (type === 'cloudrun-instances') return [...CONTAINER_RUNTIME_KEYS, 'cloudrun'];
+  if (isNonKubernetesContainerType(type)) {
+    return [...KUBERNETES_ONLY_RUNTIME_KEYS, 'cloudrun', 'cloudrun_instances'];
+  }
+  return ['cloudrun', 'cloudrun_instances'];
+}
+
+/** The keys of rt holding a value that a switch to type would clear. */
+export function runtimeTypeSwitchClears(rt: object, type: string): string[] {
+  const entry = rt as Record<string, unknown>;
+  return runtimeTypeSwitchKeys(type).filter((k) => {
+    const v = entry[k];
+    if (v === undefined || v === null || v === '') return false;
+    // false is unset for the switches; safe_to_evict false is a value.
+    if (v === false && k !== 'safe_to_evict') return false;
+    if (typeof v === 'object' && Object.keys(v).length === 0) return false;
+    return true;
+  });
+}
+
 export function stripRemovedStorageOverrides<T extends object>(
   entries: Record<string, T>
 ): Record<string, T> {
@@ -759,6 +1042,47 @@ export function stripRemovedStorageOverrides<T extends object>(
     }
   }
   return entries;
+}
+
+const RUNTIME_BROKER_INSTANCE_KEY_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+const INSTANCE_KUBERNETES_ONLY_TARGET_KEYS = [
+  'context',
+  'namespace',
+  'kubeconfig',
+  'kubernetes_block_service_account',
+  'shared_dir_storage_class',
+  'shared_dir_size',
+  'priority_class_name',
+  'runtime_class_name',
+  'kubernetes_service_account_mappings',
+  'gke',
+  'safe_to_evict',
+  'node_selector',
+  'tolerations',
+] as const;
+
+const INSTANCE_CLOUDRUN_ONLY_TARGET_KEYS = [
+  'project_id',
+  'region',
+  'service_account',
+  'network',
+  'subnetwork',
+  'credentials_file',
+] as const;
+
+function stripInstanceRemovedStorageOverrides(
+  instances: V1RuntimeBrokerInstanceConfig[]
+): V1RuntimeBrokerInstanceConfig[] {
+  for (const inst of instances) {
+    const rt = inst?.runtime_target;
+    if (rt && typeof rt === 'object') {
+      for (const key of REMOVED_STORAGE_OVERRIDE_KEYS) {
+        delete rt[key];
+      }
+    }
+  }
+  return instances;
 }
 
 @customElement('scion-page-admin-server-config')
@@ -778,14 +1102,12 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private scionCommit = '';
   @state() private scionBuildTime = '';
 
-  // ── Update check state ──
-  @state() private updateCheckLoading = false;
-  @state() private updateCheckError: string | null = null;
-  @state() private updateCheckResult: UpdateCheckResult | null = null;
-  @state() private updateRunning = false;
-  @state() private showUpdateConfirm = false;
-  /** Deployment tier ("binary" or "source"), learned from the update check response. */
-  @state() private deploymentTier: 'binary' | 'source' = 'source';
+  /**
+   * Running version and effective channel from GET
+   * /api/v1/admin/maintenance/update-status, or null when it is not loaded.
+   * Updates are managed on the Maintenance page only; this page shows them.
+   */
+  @state() private updateStatus: UpdateStatus | null = null;
 
   // ── Form state (mirrors settings.yaml) ──
 
@@ -804,6 +1126,13 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private defaultMaxTurns = 0;
   @state() private defaultMaxModelCalls = 0;
   @state() private defaultMaxDuration = '';
+  // Hub agent limit ceilings (DB-only agent_limits section; 0/empty = no ceiling)
+  @state() private agentLimitMaxTurns = 0;
+  @state() private agentLimitMaxModelCalls = 0;
+  @state() private agentLimitMaxDuration = '';
+  private loadedAgentLimitMaxTurns = 0;
+  private loadedAgentLimitMaxModelCalls = 0;
+  private loadedAgentLimitMaxDuration = '';
   @state() private defaultResCpuReq = '';
   @state() private defaultResMemReq = '';
   @state() private defaultResCpuLim = '';
@@ -846,7 +1175,7 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private hubGCPServiceAccounts: GCPServiceAccount[] = [];
 
   // Agent defaults sub-tab
-  @state() private agentDefaultsTab = 'general';
+  @state() private agentDefaultsTab: AgentDefaultsTab = 'general';
 
   // Project defaults
   @state() private scratchpadEnabled = true;
@@ -876,6 +1205,14 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private hubSoftDeleteRetainFiles = false;
   @state() private hubAutoSuspendStalled = false;
   @state() private hubStalledThreshold = '';
+  @state() private hubAutoSuspendIdle = false;
+  @state() private hubIdleSuspendAfter = '';
+  // Agent start timing (server.hub.start_*, lifecycle section;
+  // ptone/scion#3925). "" is unset: the hub's coded default applies.
+  @state() private hubStartTimings: Record<StartTimingKey, string> = emptyStartTimings();
+  // The start timings as loaded: the settings.yaml save sends only the
+  // ones that differ (buildFilePayload).
+  private loadedStartTimings: Record<StartTimingKey, string> = emptyStartTimings();
   @state() private hubGcpIamCheckMode = 'off';
   @state() private hubGcpIamDenyUnknownPolicy = 'fail-open';
   /** The GCP permission-check values as loaded, so a save sends only a changed key. */
@@ -891,6 +1228,13 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private brokerName = '';
   @state() private brokerNickname = '';
   @state() private brokerAutoProvide = true; // absent means on
+  @state() private brokerInstances: V1RuntimeBrokerInstanceConfig[] = [];
+  private loadedBrokerInstances: V1RuntimeBrokerInstanceConfig[] = [];
+  @state() private brokerInstancesTouched = false;
+  private brokerInstanceRowIds: number[] = [];
+  private loadedBrokerInstanceRowIds = new Set<number>();
+  private nextBrokerInstanceRowId = 1;
+  private brokerInstanceNodeSelectorRows = new Map<number, Array<[string, string]>>();
 
   // Database
   @state() private dbDriver = '';
@@ -902,6 +1246,8 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private authAuthorizedDomains = '';
   @state() private authUserAccessMode = 'open';
   @state() private authDefaultUserRole = 'member';
+  @state() private defaultUserRoleWarning: DefaultUserRoleWarning | null = null;
+  @state() private eligibleDefaultRoles: EligibleDefaultRole[] = [];
 
   // Storage
   @state() private storageProvider = '';
@@ -930,6 +1276,10 @@ export class ScionPageAdminServerConfig extends LitElement {
   // Agent Secrets (unset means permissive)
   @state() private agentSecretsUserScopeOnly: boolean | null = null;
   private loadedAgentSecretsUserScopeOnly: boolean | null = null;
+
+  // Runtime Broker Policy (unset means permissive)
+  @state() private brokerPolicyAdminManagedOnly: boolean | null = null;
+  private loadedBrokerPolicyAdminManagedOnly: boolean | null = null;
 
   // Telemetry
   @state() private telemetryEnabled: boolean | null = null;
@@ -965,6 +1315,13 @@ export class ScionPageAdminServerConfig extends LitElement {
    * Layer-0 leaves, whatever defaults the form filled in.
    */
   private layer0Snapshot: Record<string, unknown> = {};
+  /**
+   * DB-tier (and workstation) Layer-1 payload as loaded, and each section's
+   * revision at load (ptone/scion#3922): a save sends only the sections the
+   * user changed, each guarded by its revision. null in the file tier.
+   */
+  private layer1Baseline: Record<string, unknown> | null = null;
+  private loadedRevisions: Record<string, number> = {};
 
   // Cross-project agent messaging (from admin/messaging API, not server-config)
   @state() private crossProjectMessagingEnabled = false;
@@ -973,45 +1330,16 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private crossProjectMessagingError: string | null = null;
   @state() private crossProjectMessagingSuccess: string | null = null;
 
-  // GitHub App
-  @state() private githubAppConfigured = false;
-  /**
-   * True once GET /api/v1/github-app has succeeded, false after one fails.
-   * Until it is true the card's fields hold defaults, not the stored config,
-   * so the card cannot be saved and the main save does not echo
-   * server.github_app: either would send the defaults as explicit clears
-   * and wipe the stored App. A reload keeps the previous value while it is
-   * in flight (so the reload after a card save does not flash the "did not
-   * load" hint) and sets it from the result.
-   */
-  @state() private githubAppLoaded = false;
-  @state() private githubAppId = 0;
-  @state() private githubAppApiBaseUrl = '';
-  @state() private githubAppWebhooksEnabled = false;
-  @state() private githubAppHasPrivateKey = false;
-  @state() private githubAppHasWebhookSecret = false;
-  @state() private githubAppPrivateKey = '';
-  @state() private githubAppWebhookSecret = '';
-  @state() private githubAppInstallationUrl = '';
-  @state() private githubAppSaving = false;
-  @state() private githubAppError: string | null = null;
-  // Structured error from the last failed GitHub App card save
-  // (PUT /api/v1/github-app, ptone/scion#3923).
-  @state() private githubAppSaveError: SettingsSaveError | null = null;
-  @state() private githubAppSuccess: string | null = null;
-  @state() private githubAppInstallations: GitHubInstallationInfo[] = [];
-  @state() private githubAppInstallationsLoading = false;
-  @state() private githubAppSyncLoading = false;
-  @state() private githubAppSyncResult: string | null = null;
-  @state() private githubAppDiscoverLoading = false;
-  @state() private githubAppRateLimit: RateLimitInfo | null = null;
-
   // GCP Identity Quota
   @state() private gcpQuotaLoading = false;
   @state() private gcpQuotaData: GCPQuotaSummary | null = null;
 
   // Runtimes, Profiles & Harness Configs
   @state() private runtimes: Record<string, V1RuntimeConfig> = {};
+  // The runtimes as loaded. A save sends null for each key the form
+  // removed from a loaded entry, because the hub keeps a key a sent entry
+  // leaves out (ptone/scion#6580).
+  private loadedRuntimes: Record<string, V1RuntimeConfig> = {};
   @state() private profiles: Record<string, V1ProfileConfig> = {};
   @state() private harnessConfigsMap: Record<string, unknown> = {};
   @state() private harnessConfigsRaw: Record<string, string> = {};
@@ -1026,7 +1354,11 @@ export class ScionPageAdminServerConfig extends LitElement {
   // ── Settings-DB metadata (DB-backed hubs, any driver) ──
   @state() private envOverrides: string[] = [];
   @state() private envValues: Record<string, EnvKeyValue> = {};
+  @state() private runningValues: Record<string, RunningKeyValue> = {};
   @state() private publicUrlStatus: PublicURLStatus | null = null;
+  /** Stored server.hub.content_url and its status; read-only here (ptone/scion#7107). */
+  @state() private hubContentUrl = '';
+  @state() private contentUrlStatus: ContentURLStatus | null = null;
   @state() private imageRegistryProvenance: ImageRegistryProvenance | null = null;
   @state() private observabilityExport: HubObservabilityExport | null = null;
 
@@ -1038,6 +1370,9 @@ export class ScionPageAdminServerConfig extends LitElement {
   private loadedHubTracingEnabled: boolean | null = null;
   @state() private sectionMetadata: Record<string, SectionMetadataInfo> | null = null;
   @state() private ignoredKeysNotice: string[] | null = null;
+  // Warnings the last save returned (accepted values worth a look, such
+  // as a memory value without a unit).
+  @state() private saveWarningsNotice: string[] | null = null;
   @state() private supersededKeys: Record<string, SupersededKeyInfo[]> | null = null;
   @state() private deprecatedEnvKeys: DeprecatedEnvKeyInfo[] | null = null;
   @state() private resetConfirmSection: string | null = null;
@@ -1061,6 +1396,8 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   static override styles = css`
     ${settingsErrorStyles}
+    ${envBadgeStyles}
+    ${readOnlyFieldStyles}
 
     :host {
       display: block;
@@ -1228,6 +1565,17 @@ export class ScionPageAdminServerConfig extends LitElement {
       gap: 0.125rem;
     }
 
+    .start-timings {
+      margin-top: 1.25rem;
+    }
+
+    .start-timings .subsection-label {
+      display: block;
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--scion-text, #1e293b);
+    }
+
     .version-label {
       font-size: 0.75rem;
       font-weight: 500;
@@ -1246,96 +1594,26 @@ export class ScionPageAdminServerConfig extends LitElement {
       font-size: 0.8125rem;
       background: var(--scion-bg, #f8fafc);
       padding: 0.125rem 0.375rem;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
       border: 1px solid var(--scion-border, #e2e8f0);
     }
 
-    .version-actions {
+    .version-summary {
       display: flex;
-      align-items: center;
-      gap: 0.5rem;
-      margin-left: auto;
-      align-self: flex-start;
-    }
-
-    .update-banner {
-      margin-top: 0.75rem;
-      padding: 0.75rem 1rem;
-      border-radius: 0.375rem;
-      border: 1px solid var(--sl-color-primary-200, #bfdbfe);
-      background: var(--sl-color-primary-50, #eff6ff);
-    }
-
-    .update-banner-header {
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-      font-weight: 600;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.5rem 1rem;
+      margin-bottom: 0.75rem;
       font-size: 0.875rem;
-      color: var(--sl-color-primary-700, #1d4ed8);
-    }
-
-    .update-banner-header sl-icon {
-      font-size: 1rem;
-    }
-
-    .update-commits {
-      margin-top: 0.5rem;
-      max-height: 10rem;
-      overflow-y: auto;
-      font-size: 0.8125rem;
-      font-family: var(--sl-font-mono, monospace);
-      line-height: 1.5;
       color: var(--scion-text, #1e293b);
     }
 
-    .update-commits .commit-hash {
-      color: var(--sl-color-primary-600, #2563eb);
-      margin-right: 0.5rem;
-    }
-
-    .update-banner-actions {
-      margin-top: 0.75rem;
-      display: flex;
-      gap: 0.5rem;
-    }
-
-    .update-current {
-      margin-top: 0.5rem;
-      font-size: 0.8125rem;
-      color: var(--scion-text-muted, #64748b);
-    }
-
-    .update-error {
-      margin-top: 0.5rem;
-      font-size: 0.8125rem;
-      color: var(--sl-color-danger-700, #b91c1c);
-    }
-
-    .release-info {
-      display: flex;
-      flex-direction: column;
-      gap: 0.25rem;
-      margin-top: 0.375rem;
-      font-size: 0.8125rem;
-    }
-
-    .release-info .release-field {
-      display: flex;
-      gap: 0.5rem;
-    }
-
-    .release-info .release-label {
-      color: var(--scion-text-muted, #64748b);
-      min-width: 7rem;
-    }
-
-    .release-info a {
+    .version-summary a {
       color: var(--sl-color-primary-600, #2563eb);
       text-decoration: none;
     }
 
-    .release-info a:hover {
+    .version-summary a:hover {
       text-decoration: underline;
     }
 
@@ -1398,6 +1676,12 @@ export class ScionPageAdminServerConfig extends LitElement {
       background: var(--scion-error-bg, #fef2f2);
       color: var(--scion-error-text, #991b1b);
       border: 1px solid var(--scion-error-border, #fca5a5);
+    }
+
+    .status-message.warning {
+      background: var(--scion-warning-bg, #fefce8);
+      color: var(--scion-warning-text, #854d0e);
+      border: 1px solid var(--scion-warning-border, #fde047);
     }
 
     .reload-info {
@@ -1489,74 +1773,7 @@ export class ScionPageAdminServerConfig extends LitElement {
       font-size: 0.75rem;
       background: var(--sl-color-warning-100, #fef3c7);
       padding: 0.125rem 0.375rem;
-      border-radius: 0.25rem;
-    }
-
-    /* ── Layer-aware: read-only field rendering ── */
-
-    .read-only-value {
-      font-size: 0.875rem;
-      color: var(--scion-text, #1e293b);
-      padding: 0.5rem 0.75rem;
-      background: var(--scion-bg, #f8fafc);
-      border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: var(--scion-radius, 0.5rem);
-      min-height: 1.5em;
-    }
-
-    .read-only-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.25rem;
-      font-size: 0.6875rem;
-      font-weight: 500;
-      color: var(--sl-color-neutral-600, #475569);
-      background: var(--sl-color-neutral-100, #f1f5f9);
-      border: 1px solid var(--sl-color-neutral-200, #e2e8f0);
-      padding: 0.125rem 0.5rem;
-      border-radius: 9999px;
-      white-space: nowrap;
-      font-style: italic;
-    }
-
-    /* ── Settings-DB: per-field env badge ── */
-
-    .env-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.25rem;
-      font-size: 0.6875rem;
-      font-weight: 500;
-      color: var(--sl-color-warning-700, #b45309);
-      background: var(--sl-color-warning-50, #fffbeb);
-      border: 1px solid var(--sl-color-warning-200, #fde68a);
-      padding: 0.125rem 0.5rem;
-      border-radius: 9999px;
-      white-space: nowrap;
-    }
-
-    .env-value-in-effect {
-      display: block;
-      font-size: 0.8125rem;
-      font-weight: 600;
-      margin: 0.25rem 0;
-    }
-
-    .env-value-saved-label,
-    .env-value-saved,
-    .env-value-configured-label,
-    .env-value-not-in-effect {
-      display: block;
-    }
-
-    .env-values-under {
-      margin: 0.25rem 0;
-      padding-left: 1.25rem;
-      font-size: 0.75rem;
-    }
-
-    .env-badge sl-icon {
-      font-size: 0.75rem;
+      border-radius: var(--scion-radius-sm);
     }
 
     /* ── Settings-DB: section metadata caption ── */
@@ -1672,7 +1889,7 @@ export class ScionPageAdminServerConfig extends LitElement {
       font-size: 0.75rem;
       background: var(--sl-color-primary-100, #dbeafe);
       padding: 0.125rem 0.375rem;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
     }
 
     .superseded-source {
@@ -1719,7 +1936,7 @@ export class ScionPageAdminServerConfig extends LitElement {
       font-size: 0.75rem;
       background: var(--sl-color-warning-100, #fef3c7);
       padding: 0.125rem 0.375rem;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
     }
 
     /* ── Settings-DB: reset confirm dialog ── */
@@ -1742,12 +1959,41 @@ export class ScionPageAdminServerConfig extends LitElement {
       margin-bottom: 1rem;
     }
 
+    .k8s-placement {
+      margin-top: 0.75rem;
+    }
+    .k8s-placement summary {
+      cursor: pointer;
+      font-weight: 600;
+      margin-bottom: 0.5rem;
+    }
+    .k8s-row {
+      display: flex;
+      gap: 0.5rem;
+      align-items: center;
+      margin-bottom: 0.25rem;
+    }
+    .k8s-row sl-input,
+    .k8s-row sl-select {
+      flex: 1;
+    }
+
+    .field-warning {
+      display: block;
+      color: var(--sl-color-warning-700, #a16207);
+    }
+
+    .save-warnings-notice ul {
+      margin: 0.25rem 0 0;
+      padding-left: 1.25rem;
+    }
+
     .ignored-keys-notice code {
       font-family: var(--sl-font-mono, monospace);
       font-size: 0.75rem;
       background: var(--sl-color-neutral-100, #f1f5f9);
       padding: 0.125rem 0.375rem;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
     }
 
     /* ── Structured error handling (§3.6) ── */
@@ -1797,7 +2043,7 @@ export class ScionPageAdminServerConfig extends LitElement {
       font-size: 0.75rem;
       background: var(--sl-color-neutral-100, #f1f5f9);
       padding: 0.125rem 0.375rem;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
     }
 
     .validation-errors {
@@ -1848,7 +2094,7 @@ export class ScionPageAdminServerConfig extends LitElement {
       font-size: 0.75rem;
       background: rgba(0, 0, 0, 0.05);
       padding: 0.125rem 0.375rem;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
       margin-right: 0.25rem;
     }
 
@@ -1872,22 +2118,54 @@ export class ScionPageAdminServerConfig extends LitElement {
       font-family: var(--sl-font-mono, monospace);
       font-size: 0.75rem;
     }
+    .moved-notice {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.75rem 1rem;
+      margin-bottom: 1.25rem;
+      font-size: 0.875rem;
+      color: var(--scion-text, #1e293b);
+      background: var(--scion-bg-subtle, #f8fafc);
+      border: 1px solid var(--scion-border, #e2e8f0);
+      border-radius: var(--scion-radius, 0.5rem);
+    }
+
+    .moved-notice sl-icon {
+      color: var(--scion-primary, #3b82f6);
+      flex-shrink: 0;
+    }
+
+    .moved-notice span {
+      flex: 1;
+    }
   `;
+
+  private readonly onFlagsChanged = (): void => {
+    this.requestUpdate();
+  };
 
   override connectedCallback(): void {
     super.connectedCallback();
+    window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.onFlagsChanged);
     void this.loadConfig();
     void this.loadHarnessConfigs();
     void this.loadRuntimeBrokers();
     void this.loadHubGCPServiceAccounts();
-    void this.loadGitHubAppInstallations();
     void this.loadMessagingSettings();
+    void this.loadUpdateStatus();
+  }
+
+  override disconnectedCallback(): void {
+    window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.onFlagsChanged);
+    super.disconnectedCallback();
   }
 
   private async loadConfig(): Promise<void> {
     this.loading = true;
     this.error = null;
     this.ignoredKeysNotice = null;
+    this.saveWarningsNotice = null;
     try {
       const [res] = await Promise.all([
         apiFetch('/api/v1/admin/server-config'),
@@ -1902,9 +2180,15 @@ export class ScionPageAdminServerConfig extends LitElement {
       this.rawConfig = data;
       this.populateForm(data);
       this.layer0Snapshot = this.buildLayer0Candidate();
-      // Load GitHub App config before releasing the loading gate so values
-      // are present when the form first renders (avoids Shoelace timing issues).
-      await this.loadGitHubAppConfig();
+      // The baseline is taken after every field is loaded, so an unchanged
+      // form compares equal section by section.
+      if (this.settingsTier === 'db') {
+        this.layer1Baseline = this.buildLayer1Payload();
+        this.loadedRevisions = revisionsFromMetadata(data.section_metadata);
+      } else {
+        this.layer1Baseline = null;
+        this.loadedRevisions = {};
+      }
     } catch (e) {
       this.error = 'Failed to connect to server';
     } finally {
@@ -1982,6 +2266,13 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.defaultMaxTurns = data.default_max_turns || 0;
     this.defaultMaxModelCalls = data.default_max_model_calls || 0;
     this.defaultMaxDuration = data.default_max_duration || '';
+    // Hub agent limit ceilings
+    this.agentLimitMaxTurns = data.agent_limits?.max_turns || 0;
+    this.agentLimitMaxModelCalls = data.agent_limits?.max_model_calls || 0;
+    this.agentLimitMaxDuration = data.agent_limits?.max_duration || '';
+    this.loadedAgentLimitMaxTurns = this.agentLimitMaxTurns;
+    this.loadedAgentLimitMaxModelCalls = this.agentLimitMaxModelCalls;
+    this.loadedAgentLimitMaxDuration = this.agentLimitMaxDuration;
     const defRes = data.default_resources;
     this.defaultResCpuReq = defRes?.requests?.cpu || '';
     this.defaultResMemReq = defRes?.requests?.memory || '';
@@ -2031,6 +2322,7 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.hubHost = hubBlock.host || '';
     this.hubPublicUrl = hubBlock.public_url || '';
     this.hubMonitoringDashboardUrl = hubBlock.monitoring_dashboard_url || '';
+    this.hubContentUrl = hubBlock.content_url || '';
     this.loadedMonitoringDashboardUrl = this.hubMonitoringDashboardUrl;
     this.monitoringDashboardUrlTouched = false;
     this.hubReadTimeout = hubBlock.read_timeout || '';
@@ -2040,6 +2332,10 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.hubSoftDeleteRetainFiles = hubBlock.soft_delete_retain_files || false;
     this.hubAutoSuspendStalled = hubBlock.auto_suspend_stalled || false;
     this.hubStalledThreshold = hubBlock.stalled_threshold || '';
+    this.hubAutoSuspendIdle = hubBlock.auto_suspend_idle || false;
+    this.hubIdleSuspendAfter = hubBlock.idle_suspend_after || '';
+    this.hubStartTimings = startTimingsFrom(hubBlock);
+    this.loadedStartTimings = { ...this.hubStartTimings };
     this.hubGcpIamCheckMode = hubBlock.gcp_iam_check_mode || 'off';
     this.hubGcpIamDenyUnknownPolicy = hubBlock.gcp_iam_deny_unknown_policy || 'fail-open';
     this.loadedGcpIamCheckMode = this.hubGcpIamCheckMode;
@@ -2056,6 +2352,19 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.brokerNickname = brokerBlock.broker_nickname || '';
     // Absent means on (the server auto-provides when the key is unset).
     this.brokerAutoProvide = brokerBlock.auto_provide ?? true;
+    const rawInstances = Array.isArray(brokerBlock.instances)
+      ? stripInstanceRemovedStorageOverrides(
+          JSON.parse(JSON.stringify(brokerBlock.instances)) as V1RuntimeBrokerInstanceConfig[]
+        )
+      : [];
+    this.brokerInstances = rawInstances;
+    this.loadedBrokerInstances = JSON.parse(
+      JSON.stringify(rawInstances)
+    ) as V1RuntimeBrokerInstanceConfig[];
+    this.brokerInstancesTouched = false;
+    this.brokerInstanceNodeSelectorRows.clear();
+    this.brokerInstanceRowIds = rawInstances.map(() => this.nextBrokerInstanceRowId++);
+    this.loadedBrokerInstanceRowIds = new Set(this.brokerInstanceRowIds);
 
     // Database
     const dbBlock = srv.database ?? {};
@@ -2069,6 +2378,10 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.authAuthorizedDomains = (authBlock.authorized_domains || []).join(', ');
     this.authUserAccessMode = authBlock.user_access_mode || 'open';
     this.authDefaultUserRole = authBlock.default_user_role || 'member';
+    this.defaultUserRoleWarning = data.default_user_role_warning ?? null;
+    this.eligibleDefaultRoles = Array.isArray(data.eligible_default_roles)
+      ? data.eligible_default_roles
+      : [];
 
     // Storage
     const storageBlock = srv.storage ?? {};
@@ -2119,6 +2432,10 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.agentSecretsUserScopeOnly = data.agent_secrets?.user_scope_only ?? null;
     this.loadedAgentSecretsUserScopeOnly = this.agentSecretsUserScopeOnly;
 
+    // Runtime Broker Policy — absent means permissive (members may register brokers).
+    this.brokerPolicyAdminManagedOnly = data.broker_policy?.admin_managed_only ?? null;
+    this.loadedBrokerPolicyAdminManagedOnly = this.brokerPolicyAdminManagedOnly;
+
     // Hub observability export switches — absent means unset.
     const obs = data.server?.hub?.observability;
     this.hubMetricsEnabled = obs?.metrics_enabled ?? null;
@@ -2132,6 +2449,11 @@ export class ScionPageAdminServerConfig extends LitElement {
           JSON.parse(JSON.stringify(data.runtimes)) as Record<string, V1RuntimeConfig>
         )
       : {};
+    this.k8sRows.clear();
+    this.loadedRuntimes = JSON.parse(JSON.stringify(this.runtimes)) as Record<
+      string,
+      V1RuntimeConfig
+    >;
     this.profiles = data.profiles
       ? stripRemovedStorageOverrides(
           JSON.parse(JSON.stringify(data.profiles)) as Record<string, V1ProfileConfig>
@@ -2158,7 +2480,9 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.envOverrides = data.env_overrides || [];
     this.envKeys = new Set(this.envOverrides);
     this.envValues = data.env_values || {};
+    this.runningValues = data.running_values || {};
     this.publicUrlStatus = data.public_url_status || null;
+    this.contentUrlStatus = data.content_url_status || null;
     this.imageRegistryProvenance = data.image_registry_provenance || null;
     this.observabilityExport = data.observability_export || null;
     this.sectionMetadata = data.section_metadata || null;
@@ -2262,6 +2586,95 @@ export class ScionPageAdminServerConfig extends LitElement {
       : this.harnessConfigSelection;
   }
 
+  /**
+   * The runtimes to send on save: each entry as edited, plus null for each
+   * key the form removed from a loaded entry, so the hub clears it (the hub
+   * keeps a key a sent entry leaves out). An entry the form removed is left
+   * out, which deletes it.
+   */
+  private runtimesPayload(): Record<string, Record<string, unknown>> {
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const [name, rt] of Object.entries(this.runtimes)) {
+      const entry: Record<string, unknown> = { ...rt };
+      const loaded = hasOwn(this.loadedRuntimes, name) ? this.loadedRuntimes[name] : undefined;
+      if (loaded) {
+        for (const key of Object.keys(loaded)) {
+          if (!hasOwn(entry, key) || entry[key] === undefined) entry[key] = null;
+        }
+      }
+      out[name] = entry;
+    }
+    return out;
+  }
+
+  /** The default resources as the form would send them. */
+  private get defaultResourcesInput(): ResourceSpecInput {
+    return {
+      requests: { cpu: this.defaultResCpuReq, memory: this.defaultResMemReq },
+      limits: { cpu: this.defaultResCpuLim, memory: this.defaultResMemLim },
+      disk: this.defaultResDisk,
+    };
+  }
+
+  /**
+   * Resource quantity findings for default_resources and every profile's
+   * resources (the same rules as the hub's save check, ptone/scion#6581).
+   */
+  private get resourceQuantityIssues(): QuantityIssues {
+    const all: QuantityIssues = { errors: [], warnings: [] };
+    const add = (path: string, spec: ResourceSpecInput | undefined): void => {
+      const r = validateResourceSpec(path, spec);
+      all.errors.push(...r.errors);
+      all.warnings.push(...r.warnings);
+    };
+    add('default_resources', this.defaultResourcesInput);
+    for (const [name, profile] of Object.entries(this.profiles)) {
+      add(`profiles.${name}.resources`, profile.resources);
+      const overrides = profile['harness_overrides'] as
+        | Record<string, { resources?: ResourceSpecInput }>
+        | undefined;
+      for (const [harness, ho] of Object.entries(overrides ?? {})) {
+        add(`profiles.${name}.harness_overrides.${harness}.resources`, ho?.resources);
+      }
+    }
+    // shared_dir_size on the entries that show it (ptone/scion#2649).
+    const sharedDirSize = (path: string, value: string | undefined): void => {
+      const message = sharedDirSizeError(value ?? '');
+      if (message) all.errors.push({ path, message });
+    };
+    for (const [name, rt] of Object.entries(this.runtimes)) {
+      if (hidesSharedDirFields(rt.type || '')) continue;
+      sharedDirSize(`runtimes.${name}.shared_dir_size`, rt.shared_dir_size);
+    }
+    for (const [name, profile] of Object.entries(this.profiles)) {
+      if (hidesSharedDirFields(this.profileRuntimeType(profile))) continue;
+      sharedDirSize(`profiles.${name}.shared_dir_size`, profile.shared_dir_size);
+    }
+    return all;
+  }
+
+  /** The type of the runtime a profile names; empty when unset, unknown or untyped. */
+  private profileRuntimeType(profile: V1ProfileConfig): string {
+    const name = profile.runtime;
+    if (!name || !hasOwn(this.runtimes, name)) return '';
+    return this.runtimes[name]?.type || '';
+  }
+
+  private get hasResourceQuantityErrors(): boolean {
+    return this.resourceQuantityIssues.errors.length > 0;
+  }
+
+  /** Inline resource quantity errors and warnings for one field path. */
+  private renderQuantityIssues(path: string): typeof nothing | TemplateResult {
+    const { errors, warnings } = issuesAt(this.resourceQuantityIssues, path);
+    if (errors.length === 0 && warnings.length === 0) return nothing;
+    return html`${errors.map(
+      (m) => html`<span class="field-error" data-quantity-error=${path}>${m}</span>`
+    )}${warnings.map(
+      (m) => html`<span class="hint field-warning" data-quantity-warning=${path}>${m}</span>`
+    )}`;
+  }
+
   private get hasHarnessConfigErrors(): boolean {
     return Object.keys(this.harnessConfigErrors).length > 0;
   }
@@ -2272,7 +2685,7 @@ export class ScionPageAdminServerConfig extends LitElement {
    * and file-only keys to settings.yaml, so only env-pinned keys are locked.
    */
   private get layer1Only(): boolean {
-    return this.settingsTier === 'db' && !this.layer0Editable;
+    return isLayer1Only(this.settingsTier, this.layer0Editable);
   }
 
   private readOnlyReason(koanfKey: string): ReadOnlyReason | null {
@@ -2312,7 +2725,8 @@ export class ScionPageAdminServerConfig extends LitElement {
             ? '🔒 Managed via deployment configuration'
             : reason === 'flag'
               ? '🔒 Set by workstation startup defaults / server flags'
-              : '🔒 Set via environment variable';
+              : null;
+    if (text === null) return renderEnvLockBadge();
     return html`<span class="read-only-badge">${text}</span>`;
   }
 
@@ -2345,7 +2759,7 @@ export class ScionPageAdminServerConfig extends LitElement {
         placeholder=${WORKSTATION_BROKER_HOST_DEFAULT}
         @sl-input=${onInput}
       ></sl-input>`
-    )}${unset
+    )}${unset && !this.runningValues['server.broker.host']
       ? html`<span class="hint broker-host-effective"
           >Effective: ${WORKSTATION_BROKER_HOST_DEFAULT} (empty or 0.0.0.0 counts as unset)</span
         >`
@@ -2396,13 +2810,19 @@ export class ScionPageAdminServerConfig extends LitElement {
           : this.renderReadOnlyBadge(reason)}${this.envBadgeTemplate(
           false,
           cause
-        )}${configuredLabel}<span class="read-only-value">${displayValue || '—'}</span
+        )}${this.renderRunningValueLine(koanfKey)}${configuredLabel}<span class="read-only-value"
+          >${displayValue || '—'}</span
         >${this.renderEnvValueLine(env.ev, cause)}${this.renderFieldErrors(koanfKey)}`;
     }
     if (reason) {
-      return html`${this.renderReadOnlyBadge(reason)}<span class="read-only-value"
-          >${displayValue || '—'}</span
-        >${this.renderFieldErrors(koanfKey)}`;
+      const running = this.renderRunningValueLine(koanfKey);
+      return html`${this.renderReadOnlyBadge(reason)}${running}${running === nothing
+          ? nothing
+          : html`<span class="hint env-value-configured-label"
+              >Configured value (settings.yaml or default), not the value in effect:</span
+            >`}<span class="read-only-value">${displayValue || '—'}</span>${this.renderFieldErrors(
+          koanfKey
+        )}`;
     }
     // A key whose environment value is in effect is not superseded by the
     // saved value, whatever superseded_keys says.
@@ -2410,9 +2830,23 @@ export class ScionPageAdminServerConfig extends LitElement {
     const envInEffect = own !== null && hasInEffect(own.ev) && own.ev.in_effect;
     return html`${envInEffect
       ? nothing
-      : this.renderSupersededBadge(koanfKey)}${editableTemplate}${this.renderFieldErrors(
+      : this.renderSupersededBadge(koanfKey)}${editableTemplate}${this.renderRunningValueLine(
       koanfKey
-    )}`;
+    )}${this.renderFieldErrors(koanfKey)}`;
+  }
+
+  /**
+   * The value this node runs with for a key start-up sets (a workstation
+   * default or a start flag), when the server reports that it differs from
+   * the value shown (running_values, ptone/scion#3722). Nothing otherwise.
+   */
+  private renderRunningValueLine(koanfKey: string): typeof nothing | ReturnType<typeof html> {
+    const rv = this.runningValues[koanfKey];
+    if (!rv) return nothing;
+    const text = formatEnvValue({ value: rv.value }) || '—';
+    return html`<span class="env-value-in-effect running-value-in-effect"
+      >In effect on this node: <code>${text}</code> (start-up default or flag)</span
+    >`;
   }
 
   /**
@@ -2460,8 +2894,8 @@ export class ScionPageAdminServerConfig extends LitElement {
    * when the admin picks another mode in the form.
    *
    * When the mode itself is read-only (env-pinned or deployment-managed),
-   * the form mode is not the effective mode and the page cannot see the
-   * effective one, so the form mode must not drive clearing
+   * the form mode is not the effective mode (the account field follows
+   * effectiveGCPIdentityMode), so the form mode must not drive clearing
    * (ptone/scion#2720). In that case the account is sent only when the
    * admin edited it. An unchanged account is left out, so the server
    * neither clears it nor re-checks it on unrelated saves. In the db tier
@@ -2474,6 +2908,20 @@ export class ScionPageAdminServerConfig extends LitElement {
       return said === this.loadedGCPIdentitySAID ? undefined : said;
     }
     return this.defaultGCPIdentityMode === 'assign' ? said : '';
+  }
+
+  /**
+   * The hub default GCP identity mode this node runs with: the environment
+   * value when env_values reports it in effect (a file-tier hub), else the
+   * form value (ptone/scion#3071). It decides whether the account field
+   * shows; the save still sends the mode only when the form may edit it.
+   */
+  private get effectiveGCPIdentityMode(): string {
+    const env = envValueFor(this.envValues, ['default_gcp_identity_mode']);
+    if (env && hasInEffect(env.ev) && env.ev.in_effect && typeof env.ev.value === 'string') {
+      return env.ev.value;
+    }
+    return this.defaultGCPIdentityMode;
   }
 
   private buildLayer1Payload(): Record<string, unknown> {
@@ -2570,6 +3018,11 @@ export class ScionPageAdminServerConfig extends LitElement {
     if (ok('server.hub.auto_suspend_stalled'))
       hub.auto_suspend_stalled = this.hubAutoSuspendStalled;
     if (ok('server.hub.stalled_threshold')) hub.stalled_threshold = this.hubStalledThreshold;
+    if (ok('server.hub.auto_suspend_idle')) hub.auto_suspend_idle = this.hubAutoSuspendIdle;
+    if (ok('server.hub.idle_suspend_after')) hub.idle_suspend_after = this.hubIdleSuspendAfter;
+    for (const t of START_TIMINGS) {
+      if (ok(`server.hub.${t.key}`)) hub[t.key] = this.hubStartTimings[t.key];
+    }
     // The GCP permission-check keys are sent only when changed: each change
     // is checked and recorded by the server.
     if (
@@ -2606,19 +3059,15 @@ export class ScionPageAdminServerConfig extends LitElement {
     // Broker, database, storage, secrets, message_broker, native_chat —
     // all Layer-0, omitted
 
-    // Preserve notification channels and GitHub App from raw config
-    // (server.oauth is Layer-0 / secrets stack — excluded from DB payload).
+    // Preserve notification channels from raw config
+    // (server.oauth is Layer-0 / secrets stack — excluded from DB payload;
+    // server.github_app is managed under Integrations → GitHub and omitted
+    // here so the server keeps what it has stored).
     // A block still holding a masked secret is the unedited GET value: omit
     // it so the server keeps what it has stored.
     const ncDb = this.rawConfig?.server?.notification_channels;
     if (ncDb && !containsMaskedValue(ncDb)) {
       server.notification_channels = ncDb;
-    }
-    // github_app is echoed only once the card has loaded it (see
-    // githubAppLoaded); left out, the server keeps what it has stored.
-    const ghDb = this.githubAppLoaded ? this.rawConfig?.server?.github_app : undefined;
-    if (ghDb && !containsMaskedValue(ghDb)) {
-      server.github_app = ghDb;
     }
 
     if (Object.keys(server).length > 0) payload.server = server;
@@ -2658,7 +3107,7 @@ export class ScionPageAdminServerConfig extends LitElement {
 
     // Runtimes, profiles, harness_configs — always send edited state (including
     // empty objects) so the backend can distinguish "no change" from "cleared".
-    if (ok('runtimes')) payload.runtimes = this.runtimes;
+    if (ok('runtimes')) payload.runtimes = this.runtimesPayload();
     if (ok('harness_configs')) payload.harness_configs = this.harnessConfigsMap;
     if (ok('profiles')) payload.profiles = this.profiles;
 
@@ -2698,6 +3147,13 @@ export class ScionPageAdminServerConfig extends LitElement {
         this.agentSecretsUserScopeOnly,
         this.loadedAgentSecretsUserScopeOnly,
       ],
+      [
+        'broker_policy',
+        'admin_managed_only',
+        'broker_policy.admin_managed_only',
+        this.brokerPolicyAdminManagedOnly,
+        this.loadedBrokerPolicyAdminManagedOnly,
+      ],
     ];
     for (const [section, field, key, value, loaded] of sections) {
       if (!ok(key)) continue;
@@ -2705,6 +3161,26 @@ export class ScionPageAdminServerConfig extends LitElement {
       putTriState(block, field, value, loaded);
       if (Object.keys(block).length > 0) payload[section] = block;
     }
+  }
+
+  private addAgentLimitsToPayload(payload: Record<string, unknown>): void {
+    const duration = this.agentLimitMaxDuration.trim();
+    const changed =
+      this.agentLimitMaxTurns !== this.loadedAgentLimitMaxTurns ||
+      this.agentLimitMaxModelCalls !== this.loadedAgentLimitMaxModelCalls ||
+      duration !== this.loadedAgentLimitMaxDuration.trim();
+    if (!changed) return;
+    const block: Record<string, unknown> = {};
+    if (this.agentLimitMaxTurns > 0) block.max_turns = this.agentLimitMaxTurns;
+    if (this.agentLimitMaxModelCalls > 0) block.max_model_calls = this.agentLimitMaxModelCalls;
+    if (duration) block.max_duration = duration;
+    // Send explicit null for a full clear so it is never dropped as an empty
+    // object, and carry expected_revisions.agent_limits for optimistic CAS.
+    payload.agent_limits = Object.keys(block).length > 0 ? block : null;
+    const expectedRevisions =
+      (payload.expected_revisions as Record<string, number> | undefined) ?? {};
+    expectedRevisions.agent_limits = this.loadedRevisions['agent_limits'] ?? 0;
+    payload.expected_revisions = expectedRevisions;
   }
 
   /**
@@ -2748,7 +3224,28 @@ export class ScionPageAdminServerConfig extends LitElement {
    */
   private buildSavePayload(): Record<string, unknown> {
     if (this.settingsTier !== 'db') return this.buildFilePayload();
-    const payload = this.buildLayer1Payload();
+    let payload = this.buildLayer1Payload();
+    // Only the sections changed since load, each whole, with the revision
+    // read at load (0 for a section with no stored row): a section another
+    // admin changed meanwhile answers 409 instead of being overwritten
+    // (ptone/scion#3922). Without the schema mapping the full payload is
+    // sent, as before.
+    if (this.layer1Baseline && this.sectionKoanfPaths) {
+      const dirty = dirtySectionsPayload(
+        payload,
+        this.layer1Baseline,
+        this.sectionKoanfPaths,
+        this.loadedRevisions
+      );
+      payload = dirty.payload;
+      if (Object.keys(dirty.expectedRevisions).length > 0) {
+        payload.expected_revisions = dirty.expectedRevisions;
+      }
+    }
+    // agent_limits is DB-only with no KoanfPaths, so it is attached after
+    // dirtySectionsPayload (which would otherwise drop an empty clear and omit
+    // its expected_revisions entry).
+    this.addAgentLimitsToPayload(payload);
     if (this.layer0Editable) mergePayload(payload, this.buildLayer0Payload());
     return payload;
   }
@@ -2803,6 +3300,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     if (ok('server.broker.broker_name')) broker.broker_name = this.brokerName || '';
     if (ok('server.broker.broker_nickname')) broker.broker_nickname = this.brokerNickname || '';
     if (ok('server.broker.auto_provide')) broker.auto_provide = this.brokerAutoProvide;
+    const layer0BrokerInstances = this.brokerInstancesForPayload(ok);
+    if (layer0BrokerInstances !== undefined) broker.instances = layer0BrokerInstances;
     if (Object.keys(broker).length > 0) server.broker = broker;
 
     const database: Record<string, unknown> = {};
@@ -2962,6 +3461,16 @@ export class ScionPageAdminServerConfig extends LitElement {
     if (ok('server.hub.auto_suspend_stalled'))
       hub.auto_suspend_stalled = this.hubAutoSuspendStalled;
     if (ok('server.hub.stalled_threshold')) hub.stalled_threshold = this.hubStalledThreshold;
+    if (ok('server.hub.auto_suspend_idle')) hub.auto_suspend_idle = this.hubAutoSuspendIdle;
+    if (ok('server.hub.idle_suspend_after')) hub.idle_suspend_after = this.hubIdleSuspendAfter;
+    // Only a start timing the user changed is sent: a settings.yaml save
+    // that sends any start key is range-checked on the merged values, so
+    // sending them all would let a stored out-of-range value block an
+    // unrelated save (ptone/scion#3925).
+    for (const t of START_TIMINGS) {
+      const v = this.hubStartTimings[t.key];
+      if (ok(`server.hub.${t.key}`) && v !== this.loadedStartTimings[t.key]) hub[t.key] = v;
+    }
     if (ok('server.hub.gcp_iam_check_mode')) hub.gcp_iam_check_mode = this.hubGcpIamCheckMode;
     if (ok('server.hub.gcp_iam_deny_unknown_policy'))
       hub.gcp_iam_deny_unknown_policy = this.hubGcpIamDenyUnknownPolicy;
@@ -2979,6 +3488,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     if (ok('server.broker.broker_name')) broker.broker_name = this.brokerName || '';
     if (ok('server.broker.broker_nickname')) broker.broker_nickname = this.brokerNickname || '';
     if (ok('server.broker.auto_provide')) broker.auto_provide = this.brokerAutoProvide;
+    const fileBrokerInstances = this.brokerInstancesForPayload(ok);
+    if (fileBrokerInstances !== undefined) broker.instances = fileBrokerInstances;
     server.broker = broker;
 
     // Database
@@ -3043,7 +3554,9 @@ export class ScionPageAdminServerConfig extends LitElement {
       server.native_chat = { enabled: this.nativeChatEnabled };
     }
 
-    // Preserve notification channels, OAuth, and GitHub App from raw config.
+    // Preserve notification channels and OAuth from raw config
+    // (server.github_app is managed under Integrations → GitHub and omitted
+    // here so the server keeps what it has stored).
     // A block still holding a masked secret is the unedited GET value: omit
     // it so the server keeps what it has stored (file mode merges the server
     // section key by key).
@@ -3054,10 +3567,6 @@ export class ScionPageAdminServerConfig extends LitElement {
     const oauthFile = this.rawConfig?.server?.oauth;
     if (oauthFile && !containsMaskedValue(oauthFile)) {
       server.oauth = oauthFile;
-    }
-    const ghFile = this.githubAppLoaded ? this.rawConfig?.server?.github_app : undefined;
-    if (ghFile && !containsMaskedValue(ghFile)) {
-      server.github_app = ghFile;
     }
 
     payload.server = server;
@@ -3117,7 +3626,7 @@ export class ScionPageAdminServerConfig extends LitElement {
 
     // Runtimes, profiles, harness_configs — always send edited state (including
     // empty objects) so the backend can distinguish "no change" from "cleared".
-    if (ok('runtimes')) payload.runtimes = this.runtimes;
+    if (ok('runtimes')) payload.runtimes = this.runtimesPayload();
     if (ok('harness_configs')) payload.harness_configs = this.harnessConfigsMap;
     if (ok('profiles')) payload.profiles = this.profiles;
 
@@ -3129,6 +3638,7 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.successMessage = null;
     this.reloadResult = null;
     this.ignoredKeysNotice = null;
+    this.saveWarningsNotice = null;
     this.validationErrors = null;
     this.conflictInfo = null;
     this.safetyNetKeys = null;
@@ -3142,6 +3652,10 @@ export class ScionPageAdminServerConfig extends LitElement {
       // A workstation hub splits the full payload itself: Layer-1 keys go to
       // the DB, the rest to settings.yaml.
       const payload = this.buildSavePayload();
+      if (Object.keys(payload).filter((k) => k !== 'expected_revisions').length === 0) {
+        this.successMessage = 'No changes to save';
+        return;
+      }
       const res = await apiFetch('/api/v1/admin/server-config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -3156,10 +3670,12 @@ export class ScionPageAdminServerConfig extends LitElement {
       // toggle, telemetry and auto-expose defaults, hub agent defaults,
       // agent_secrets.user_scope_only); drop this tab's cached copy.
       invalidatePublicSettings();
+      void getPublicSettings();
 
       const result = (await res.json()) as {
         reload?: ReloadResult;
         ignored_keys?: string[];
+        warnings?: string[];
       };
       this.reloadResult = result.reload ?? null;
       const ignoredKeys =
@@ -3170,6 +3686,8 @@ export class ScionPageAdminServerConfig extends LitElement {
       this.successMessage = 'Settings saved successfully';
       // Restore ignored_keys notice after loadConfig clears it
       this.ignoredKeysNotice = ignoredKeys;
+      this.saveWarningsNotice =
+        result.warnings && result.warnings.length > 0 ? result.warnings : null;
     } catch {
       this.error = 'Failed to save settings';
     } finally {
@@ -3222,14 +3740,8 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   /** Inline validation and deployment-managed messages for one field. */
   private renderFieldErrors(koanfKey: string): typeof nothing | ReturnType<typeof html> {
-    const messages = [
-      ...fieldErrorMessages(this.validationErrors, koanfKey),
-      ...fieldErrorMessages(this.githubAppFieldErrors, koanfKey),
-    ];
-    const layer0Keys = [
-      ...(this.safetyNetKeys ?? []),
-      ...(this.githubAppSaveError?.kind === 'layer0' ? this.githubAppSaveError.keys : []),
-    ];
+    const messages = fieldErrorMessages(this.validationErrors, koanfKey);
+    const layer0Keys = this.safetyNetKeys ?? [];
     const layer0 = layer0Keys.some((k) => k === koanfKey || k.startsWith(`${koanfKey}.`));
     if (messages.length === 0 && !layer0) return nothing;
     // No role="alert" here: the section summary and the page banner already
@@ -3240,41 +3752,6 @@ export class ScionPageAdminServerConfig extends LitElement {
           here.</span
         >`
       : nothing}`;
-  }
-
-  /**
-   * Validation entries from a failed GitHub App card save. The card's body
-   * uses the section's leaf names (app_id, private_key, ...), so a path
-   * that maps to no registered koanf path is placed under server.github_app.
-   *
-   * PUT /api/v1/github-app emits no validation, conflict or layer0 body
-   * today (only invalid_request and internal errors). This handling is kept
-   * so the card shows such errors at the field once the handler sends them,
-   * in the same shape as the server-config PUT (ptone/scion#3923).
-   */
-  private get githubAppFieldErrors(): SettingsFieldError[] {
-    const err = this.githubAppSaveError;
-    if (err?.kind !== 'validation') return [];
-    return err.fieldErrors.map((e) =>
-      e.key === null ? { ...e, key: fallbackFieldKey('server.github_app', e.path) } : e
-    );
-  }
-
-  private renderGitHubAppSaveError(): typeof nothing | ReturnType<typeof html> {
-    const err = this.githubAppSaveError;
-    if (!err) return nothing;
-    if (err.kind === 'conflict') {
-      return renderConflictNotice(err, () => {
-        this.githubAppSaveError = null;
-        this.githubAppError = null;
-        this.githubAppSuccess = null;
-        this.githubAppPrivateKey = '';
-        this.githubAppWebhookSecret = '';
-        void this.loadGitHubAppConfig();
-      });
-    }
-    if (err.kind === 'layer0') return renderLayer0Notice(err);
-    return renderSectionErrorSummary(this.githubAppFieldErrors, 'github_app_card');
   }
 
   /**
@@ -3316,7 +3793,8 @@ export class ScionPageAdminServerConfig extends LitElement {
       ${this.loading ? nothing : this.renderEnvOverrideBanner()} ${this.renderDeprecatedEnvNotice()}
       ${this.renderSupersededPanel()} ${this.renderConflictBanner()}
       ${this.renderValidationErrors()} ${this.renderSafetyNetNotice()}
-      ${this.renderIgnoredKeysNotice()} ${this.renderResetConfirmDialog()}
+      ${this.renderIgnoredKeysNotice()} ${this.renderSaveWarningsNotice()}
+      ${this.renderResetConfirmDialog()}
       ${this.error ? html`<div class="status-message error">${this.error}</div>` : nothing}
       ${this.successMessage
         ? html`<div class="status-message success">
@@ -3356,14 +3834,7 @@ export class ScionPageAdminServerConfig extends LitElement {
    * env_overrides. Pass one or more koanf keys; badge renders if any match.
    */
   private renderEnvBadge(...koanfKeys: string[]): typeof nothing | ReturnType<typeof html> {
-    const overridden = koanfKeys.some((k) => this.envOverrides.includes(k));
-    if (!overridden) return nothing;
-    // With several keys, only the first one env_values reports is shown
-    // (envValueFor).
-    const env = envValueFor(this.envValues, koanfKeys);
-    // No entry, or a masked one (no in-effect state reported): the plain badge.
-    if (!env || !hasInEffect(env.ev)) return this.envBadgeTemplate();
-    return html`${this.envBadgeTemplate(env.ev.in_effect)}${this.renderEnvValueLine(env.ev)}`;
+    return renderKeysEnvBadge(this.envOverrides, this.envValues, koanfKeys);
   }
 
   /**
@@ -3373,26 +3844,7 @@ export class ScionPageAdminServerConfig extends LitElement {
    * saved value winning.
    */
   private renderEnvValueLine(ev: EnvKeyValue, reason?: ReadOnlyReason): ReturnType<typeof html> {
-    const text = formatEnvValue(ev) || '—';
-    if (ev.in_effect) {
-      // The control below holds the stored value; label it only when a
-      // stored value exists and differs (saved_differs), never a default or
-      // the environment value itself.
-      return html`<span class="env-value-in-effect"
-          >In effect on this node: <code>${text}</code> (environment variable)</span
-        >${ev.saved_differs
-          ? html`<span class="hint env-value-saved-label"
-              >Saved value below, not in effect on this node:</span
-            >`
-          : nothing}`;
-    }
-    const cause =
-      reason === 'flag' || reason === 'bootstrap'
-        ? 'a start-up default or flag wins'
-        : 'the saved value wins';
-    return html`<span class="hint env-value-not-in-effect"
-      >Environment value on this node, not in effect: <code>${text}</code> (${cause})</span
-    >`;
+    return envValueLineView(ev, envCause(reason));
   }
 
   /**
@@ -3409,6 +3861,24 @@ export class ScionPageAdminServerConfig extends LitElement {
     return html`<span class="hint env-value-saved"
       >${where}, not in effect on this node: <code>${displayValue || '—'}</code></span
     >`;
+  }
+
+  /**
+   * The stored content URL, read-only, with the status the hub reports for
+   * it (content_url_status): a badge and a one-line reason. Not shown when
+   * the hub reports no status.
+   */
+  private renderContentUrlStatus(): typeof nothing | ReturnType<typeof html> {
+    const st = this.contentUrlStatus;
+    if (!st) return nothing;
+    const t = contentUrlStatusText(st);
+    return html`<div class="form-field full-width content-url-status">
+      <label>Content URL</label>
+      <span class="hint">Read-only here; set through the server-config API</span>
+      <span class="read-only-value">${this.hubContentUrl || '—'}</span>
+      <sl-badge variant=${t.variant}>${t.badge}</sl-badge>
+      <span class="hint content-url-status-reason">${t.reason}</span>
+    </div>`;
   }
 
   /**
@@ -3480,16 +3950,7 @@ export class ScionPageAdminServerConfig extends LitElement {
    * environment value) says so instead of claiming an override.
    */
   private envBadgeTemplate(inEffect = true, reason?: ReadOnlyReason): ReturnType<typeof html> {
-    const notInEffect =
-      reason === 'flag' || reason === 'bootstrap'
-        ? 'Environment value not in effect on this node'
-        : 'Environment value superseded by the saved setting';
-    return html`
-      <span class="env-badge">
-        <sl-icon name="exclamation-triangle"></sl-icon>
-        ${inEffect ? 'Overridden by environment on this node' : notInEffect}
-      </span>
-    `;
+    return envBadgeView(inEffect, envCause(reason));
   }
 
   /**
@@ -3498,34 +3959,14 @@ export class ScionPageAdminServerConfig extends LitElement {
    * (e.g. profiles.local.runtime from SCION_SERVER_PROFILES_LOCAL_RUNTIME).
    */
   private renderEnvBadgeUnder(prefix: string): typeof nothing | ReturnType<typeof html> {
-    const overridden = this.envOverrides.some((k) => k === prefix || k.startsWith(`${prefix}.`));
-    if (!overridden) return nothing;
-    const entries = envValuesUnder(this.envValues, prefix);
-    if (entries.length === 0) return this.envBadgeTemplate();
-    return this.renderEnvValuesList(entries);
+    return envBadgeUnderView(this.envOverrides, this.envValues, prefix);
   }
 
   /** The section badge and the list of env_values entries of a map section. */
   private renderEnvValuesList(
     entries: Array<{ key: string; ev: EnvKeyValue }>
   ): ReturnType<typeof html> {
-    // Entries without an in-effect state (masked) make no claim; the badge
-    // says "not in effect" only when every reported state is false.
-    const known = entries.filter((e) => hasInEffect(e.ev));
-    return html`${this.envBadgeTemplate(known.length === 0 || known.some((e) => e.ev.in_effect))}
-      <ul class="env-values-under">
-        ${entries.map(
-          (e) =>
-            html`<li>
-              <code>${e.key}</code> = <code>${formatEnvValue(e.ev) || '—'}</code>
-              (${!hasInEffect(e.ev)
-                ? 'masked: whether it is in effect is not reported'
-                : e.ev.in_effect
-                  ? 'in effect on this node'
-                  : 'not in effect: the saved value wins'})
-            </li>`
-        )}
-      </ul>`;
+    return envValuesListView(entries);
   }
 
   /**
@@ -3677,6 +4118,7 @@ export class ScionPageAdminServerConfig extends LitElement {
       }
       // Like a save, a reset can change GET /api/v1/settings/public.
       invalidatePublicSettings();
+      void getPublicSettings();
       this.resetConfirmSection = null;
       await this.loadConfig();
       this.successMessage = `Section "${sectionName}" has been reset to deployment configuration.`;
@@ -3769,6 +4211,19 @@ export class ScionPageAdminServerConfig extends LitElement {
       <div class="ignored-keys-notice">
         <strong>Note:</strong> Some submitted fields were not persisted:
         ${this.ignoredKeysNotice.map((k) => html` <code>${k}</code>`)}
+      </div>
+    `;
+  }
+
+  /** Renders the warnings the last save returned; the save went through. */
+  private renderSaveWarningsNotice(): typeof nothing | ReturnType<typeof html> {
+    if (!this.saveWarningsNotice || this.saveWarningsNotice.length === 0) return nothing;
+    return html`
+      <div class="ignored-keys-notice save-warnings-notice">
+        <strong>Saved with warnings:</strong>
+        <ul>
+          ${this.saveWarningsNotice.map((w) => html`<li>${w}</li>`)}
+        </ul>
       </div>
     `;
   }
@@ -3937,6 +4392,10 @@ export class ScionPageAdminServerConfig extends LitElement {
     return html`
       <sl-tab-group
         @sl-tab-show=${(e: CustomEvent) => {
+          // The nested Agent Defaults tab group's sl-tab-show bubbles here;
+          // only this group's own events select a top-level tab
+          // (ptone/scion#4109).
+          if (e.target !== e.currentTarget) return;
           this.activeTab = (e.detail as { name: string }).name;
         }}
       >
@@ -3958,9 +4417,6 @@ export class ScionPageAdminServerConfig extends LitElement {
         <sl-tab slot="nav" panel="telemetry" ?active=${this.activeTab === 'telemetry'}
           >Telemetry</sl-tab
         >
-        <sl-tab slot="nav" panel="github-app" ?active=${this.activeTab === 'github-app'}
-          >GitHub App</sl-tab
-        >
         <sl-tab slot="nav" panel="gcp-identity" ?active=${this.activeTab === 'gcp-identity'}
           >GCP Identity</sl-tab
         >
@@ -3975,7 +4431,6 @@ export class ScionPageAdminServerConfig extends LitElement {
         <sl-tab-panel name="runtimes-profiles">${this.renderRuntimesProfilesTab()}</sl-tab-panel>
         <sl-tab-panel name="auth">${this.renderAuthTab()}</sl-tab-panel>
         <sl-tab-panel name="telemetry">${this.renderTelemetryTab()}</sl-tab-panel>
-        <sl-tab-panel name="github-app">${this.renderGitHubAppTab()}</sl-tab-panel>
         <sl-tab-panel name="gcp-identity">${this.renderGCPIdentityTab()}</sl-tab-panel>
         <sl-tab-panel name="experiments">
           <scion-admin-experiments
@@ -3983,6 +4438,14 @@ export class ScionPageAdminServerConfig extends LitElement {
           ></scion-admin-experiments>
         </sl-tab-panel>
       </sl-tab-group>
+
+      <div class="moved-notice" data-github-app-moved-notice>
+        <sl-icon name="info-circle"></sl-icon>
+        <span>GitHub App settings moved to <strong>Integrations → GitHub</strong>.</span>
+        <sl-button size="small" variant="default" href="/admin/integrations/github">
+          Open
+        </sl-button>
+      </div>
 
       ${this.activeTab !== 'experiments'
         ? html`
@@ -3992,11 +4455,32 @@ export class ScionPageAdminServerConfig extends LitElement {
                   errors on the Runtimes &amp; Profiles tab before saving.
                 </div>`
               : nothing}
+            ${this.hasPlacementErrors
+              ? html`<div class="error placement-blocked" style="margin-bottom:0.75rem;">
+                  Cannot save: fix the Kubernetes placement values marked as invalid
+                  (${this.placementIssues.errors.map((e) => e.path).join(', ')}).
+                </div>`
+              : nothing}
+            ${this.hasBrokerInstanceErrors
+              ? html`<div class="error broker-instances-blocked" style="margin-bottom:0.75rem;">
+                  Cannot save: fix the Runtime Broker instance values marked as invalid
+                  (${this.brokerInstanceIssues.errors.map((e) => e.path).join(', ')}).
+                </div>`
+              : nothing}
+            ${this.hasResourceQuantityErrors
+              ? html`<div class="error resource-quantity-blocked" style="margin-bottom:0.75rem;">
+                  Cannot save: fix the resource values marked as invalid
+                  (${this.resourceQuantityIssues.errors.map((e) => e.path).join(', ')}).
+                </div>`
+              : nothing}
             <div class="actions">
               <sl-button
                 variant="primary"
                 ?loading=${this.saving}
-                ?disabled=${this.hasHarnessConfigErrors}
+                ?disabled=${this.hasHarnessConfigErrors ||
+                this.hasResourceQuantityErrors ||
+                this.hasPlacementErrors ||
+                this.hasBrokerInstanceErrors}
                 @click=${() => {
                   void this.handleSave();
                 }}
@@ -4019,131 +4503,52 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   // ── Tab renderers ──
 
+  /**
+   * The read-only "Scion version: X (channel)" line. The version and channel
+   * come from update-status; before it loads, or when it cannot be read, the
+   * version falls back to the server-config build info and no channel is shown.
+   */
+  private renderVersionSummary() {
+    const version = this.updateStatus?.current.version || this.scionVersion;
+    const channel = this.updateStatus?.channel.effective ?? '';
+    return html`
+      <div class="version-summary">
+        ${version
+          ? html`<span class="version-line"
+              >Scion version: <strong>${version}</strong>${channel
+                ? html` (${channel})`
+                : nothing}</span
+            >`
+          : nothing}
+        <a class="manage-updates-link" href="/admin/maintenance">Manage updates &rarr;</a>
+      </div>
+    `;
+  }
+
   private renderVersionInfo() {
-    if (!this.scionVersion && !this.scionCommit) return nothing;
-    const r = this.updateCheckResult;
     return html`
       <div class="section">
         <h3 class="section-title">Scion Server Version</h3>
-        <div class="version-info">
-          ${this.scionVersion
-            ? html`<div class="version-item">
-                <span class="version-label">Version</span>
-                <span class="version-value">${this.scionVersion}</span>
-              </div>`
-            : nothing}
-          ${this.scionCommit
-            ? html`<div class="version-item">
-                <span class="version-label">Git Commit</span>
-                <span class="version-value"><code>${this.scionCommit}</code></span>
-              </div>`
-            : nothing}
-          ${this.scionBuildTime
-            ? html`<div class="version-item">
-                <span class="version-label">Build Time</span>
-                <span class="version-value" title=${this.scionBuildTime}
-                  >${formatInstantWithZone(this.scionBuildTime) || this.scionBuildTime}</span
-                >
-              </div>`
-            : nothing}
-          <div class="version-actions">
-            <sl-button
-              size="small"
-              variant="default"
-              ?loading=${this.updateCheckLoading}
-              @click=${() => this.checkForUpdates()}
-            >
-              <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>
-              Check for Updates
-            </sl-button>
-          </div>
-        </div>
-        ${this.updateCheckError
-          ? html`<div class="update-error">${this.updateCheckError}</div>`
-          : nothing}
-        ${r && r.update_available
-          ? html`
-              <div class="update-banner">
-                <div class="update-banner-header">
-                  <sl-icon name="info-circle"></sl-icon>
-                  ${r.tier === 'binary'
-                    ? html`Update available`
-                    : html`Update
-                      available${r.current_branch && r.current_branch !== 'main'
-                        ? html` on <code>${r.current_branch}</code>`
-                        : nothing}${r.commits_behind != null
-                        ? html` &mdash; ${r.commits_behind} new
-                          commit${r.commits_behind === 1 ? '' : 's'}`
-                        : nothing}`}
-                </div>
-                ${r.tier === 'binary'
-                  ? html`
-                      <div class="release-info">
-                        <div class="release-field">
-                          <span class="release-label">Current version:</span>
-                          <span>${r.current_version}</span>
-                        </div>
-                        <div class="release-field">
-                          <span class="release-label">Latest version:</span>
-                          <span>${r.latest_version}</span>
-                        </div>
-                        ${r.channel
-                          ? html`<div class="release-field">
-                              <span class="release-label">Channel:</span>
-                              <span>${r.channel}</span>
-                            </div>`
-                          : nothing}
-                        ${r.release_url
-                          ? html`<div class="release-field">
-                              <span class="release-label">Release notes:</span>
-                              <a href="${r.release_url}" target="_blank" rel="noopener noreferrer">
-                                View Release Notes
-                                <sl-icon
-                                  name="box-arrow-up-right"
-                                  style="font-size: 0.75rem;"
-                                ></sl-icon>
-                              </a>
-                            </div>`
-                          : nothing}
-                      </div>
-                    `
-                  : r.new_commits && r.new_commits.length > 0
-                    ? html`
-                        <div class="update-commits">
-                          ${r.new_commits.map(
-                            (c) => html`
-                              <div><span class="commit-hash">${c.hash}</span>${c.subject}</div>
-                            `
-                          )}
-                        </div>
-                      `
-                    : nothing}
-                <div class="update-banner-actions">
-                  <sl-button
-                    size="small"
-                    variant="primary"
-                    ?loading=${this.updateRunning}
-                    @click=${() => (this.showUpdateConfirm = true)}
-                  >
-                    <sl-icon slot="prefix" name="download"></sl-icon>
-                    Update Now
-                  </sl-button>
-                </div>
-              </div>
-            `
-          : nothing}
-        ${r && !r.update_available
-          ? html`<div class="update-current">
-              ${r.tier === 'binary'
-                ? html`Server is up to date (${r.current_version}).`
-                : html`Server is up to
-                  date${r.current_branch && r.current_branch !== 'main'
-                    ? html` on <code>${r.current_branch}</code>`
-                    : nothing}.`}
+        ${this.renderVersionSummary()}
+        ${this.scionCommit || this.scionBuildTime
+          ? html`<div class="version-info">
+              ${this.scionCommit
+                ? html`<div class="version-item">
+                    <span class="version-label">Git Commit</span>
+                    <span class="version-value"><code>${this.scionCommit}</code></span>
+                  </div>`
+                : nothing}
+              ${this.scionBuildTime
+                ? html`<div class="version-item">
+                    <span class="version-label">Build Time</span>
+                    <span class="version-value" title=${this.scionBuildTime}
+                      >${formatInstantWithZone(this.scionBuildTime) || this.scionBuildTime}</span
+                    >
+                  </div>`
+                : nothing}
             </div>`
           : nothing}
       </div>
-      ${this.showUpdateConfirm ? this.renderUpdateConfirmDialog() : nothing}
     `;
   }
 
@@ -4231,21 +4636,28 @@ export class ScionPageAdminServerConfig extends LitElement {
         ${this.renderSectionMeta('agent_defaults')}
         <div class="agent-defaults-tabs">
           <sl-tab-group
+            class="agent-defaults-tab-group"
             @sl-tab-show=${(e: CustomEvent) => {
-              this.agentDefaultsTab = (e.detail as { name: string }).name;
+              if (e.target !== e.currentTarget) return;
+              this.agentDefaultsTab = agentDefaultsTabFromPanel(
+                (e.detail as { name: string }).name
+              );
             }}
           >
-            <sl-tab slot="nav" panel="general" ?active=${this.agentDefaultsTab === 'general'}
-              >General</sl-tab
-            >
-            <sl-tab slot="nav" panel="limits" ?active=${this.agentDefaultsTab === 'limits'}
-              >Limits</sl-tab
-            >
-            <sl-tab slot="nav" panel="resources" ?active=${this.agentDefaultsTab === 'resources'}
-              >Resources</sl-tab
-            >
+            ${AGENT_DEFAULTS_TABS.map(
+              ([tab, label]) =>
+                html`<sl-tab
+                  slot="nav"
+                  panel=${agentDefaultsPanelName(tab)}
+                  ?active=${this.agentDefaultsTab === tab}
+                  >${label}</sl-tab
+                >`
+            )}
 
-            <sl-tab-panel name="general">
+            <sl-tab-panel
+              name=${agentDefaultsPanelName('general')}
+              ?active=${this.agentDefaultsTab === 'general'}
+            >
               <div class="form-grid">
                 <div class="form-field">
                   <label>Default Template</label>
@@ -4573,7 +4985,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                       </sl-select>`
                   )}
                 </div>
-                ${this.defaultGCPIdentityMode === 'assign'
+                ${this.effectiveGCPIdentityMode === 'assign'
                   ? html`
                       <div class="form-field">
                         <label>Default GCP Identity Service Account</label>
@@ -4617,7 +5029,10 @@ export class ScionPageAdminServerConfig extends LitElement {
               </div>
             </sl-tab-panel>
 
-            <sl-tab-panel name="limits">
+            <sl-tab-panel
+              name=${agentDefaultsPanelName('limits')}
+              ?active=${this.agentDefaultsTab === 'limits'}
+            >
               <div class="form-grid">
                 <div class="form-field">
                   <label>Default Max Turns</label>
@@ -4671,7 +5086,10 @@ export class ScionPageAdminServerConfig extends LitElement {
               </div>
             </sl-tab-panel>
 
-            <sl-tab-panel name="resources">
+            <sl-tab-panel
+              name=${agentDefaultsPanelName('resources')}
+              ?active=${this.agentDefaultsTab === 'resources'}
+            >
               ${this.renderFieldValue(
                 'default_resources',
                 [
@@ -4694,6 +5112,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                           this.defaultResCpuReq = (e.target as HTMLInputElement).value;
                         }}
                       ></sl-input>
+                      ${this.renderQuantityIssues('default_resources.requests.cpu')}
                     </div>
                     <div class="form-field">
                       <label>Memory Request</label>
@@ -4704,6 +5123,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                           this.defaultResMemReq = (e.target as HTMLInputElement).value;
                         }}
                       ></sl-input>
+                      ${this.renderQuantityIssues('default_resources.requests.memory')}
                     </div>
                     <div class="form-field">
                       <label>CPU Limit</label>
@@ -4714,6 +5134,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                           this.defaultResCpuLim = (e.target as HTMLInputElement).value;
                         }}
                       ></sl-input>
+                      ${this.renderQuantityIssues('default_resources.limits.cpu')}
                     </div>
                     <div class="form-field">
                       <label>Memory Limit</label>
@@ -4724,6 +5145,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                           this.defaultResMemLim = (e.target as HTMLInputElement).value;
                         }}
                       ></sl-input>
+                      ${this.renderQuantityIssues('default_resources.limits.memory')}
                     </div>
                     <div class="form-field full-width">
                       <label>Disk</label>
@@ -4734,6 +5156,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                           this.defaultResDisk = (e.target as HTMLInputElement).value;
                         }}
                       ></sl-input>
+                      ${this.renderQuantityIssues('default_resources.disk')}
                     </div>
                   </div>`
               )}
@@ -4742,6 +5165,8 @@ export class ScionPageAdminServerConfig extends LitElement {
         </div>
       </div>
 
+      ${this.renderAgentLimitsSection()}
+
       <!-- Card 3: Project Default Settings -->
       ${this.scratchpadApiAvailable
         ? html`
@@ -4749,6 +5174,13 @@ export class ScionPageAdminServerConfig extends LitElement {
               <h3 class="section-title">Project Default Settings</h3>
               <div class="form-grid">
                 <div class="form-field full-width">
+                  ${
+                    // The toggle's value comes from /admin/project-defaults,
+                    // not this page's server-config GET, so this badge does
+                    // not go through renderEnvBadge (whose keys the
+                    // env-keys test checks against the GET's values).
+                    renderKeysEnvBadge(this.envOverrides, this.envValues, [SCRATCHPAD_KEY])
+                  }
                   <sl-switch
                     ?checked=${this.scratchpadEnabled}
                     ?disabled=${this.scratchpadLoading}
@@ -4809,6 +5241,138 @@ export class ScionPageAdminServerConfig extends LitElement {
               >When on, agents (including Capture Auth) can only store secrets in the user's
               profile. Project-scope writes from agents are rejected. Existing project secrets are
               not removed. Users can still manage project secrets.</span
+            >
+          </div>
+        </div>
+      </div>
+
+      ${this.renderBrokerPolicySection()}
+    `;
+  }
+
+  private renderAgentLimitsSection() {
+    if (this.settingsTier !== 'db') {
+      return nothing;
+    }
+    const expEnabled = agentLimitCeilingsEnabled();
+    const hasStoredCeilings =
+      this.loadedAgentLimitMaxTurns > 0 ||
+      this.loadedAgentLimitMaxModelCalls > 0 ||
+      this.loadedAgentLimitMaxDuration.trim() !== '';
+    if (!expEnabled) {
+      if (!hasStoredCeilings) {
+        return nothing;
+      }
+      return html`
+        <div class="section" data-section="agent-limits-mismatch">
+          <h3 class="section-title">Agent Limit Ceilings</h3>
+          <sl-alert variant="warning" open data-agent-limits-mismatch>
+            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+            <code>agent_limits</code> ceilings are stored, but experiment
+            <code>${AGENT_LIMIT_CEILINGS_FLAG}</code> is off. Run-limit ceilings are not currently
+            enforced. Enable the experiment on
+            <a href="/admin/experiments">Admin &gt; Experiments</a> to activate enforcement.
+          </sl-alert>
+        </div>
+      `;
+    }
+    return html`
+      <!-- Card: Agent Limit Ceilings -->
+      <div class="section" data-section="agent-limits">
+        ${this.renderSectionHeader('Agent Limit Ceilings', 'agent_limits')}
+        ${this.renderSectionMeta('agent_limits')}
+        <p class="hint" style="margin: 0 0 1rem 0;">
+          Upper bounds enforced across all projects and agents. Setting a ceiling disables
+          &ldquo;Unlimited&rdquo; for that limit. Turn and model-call limits are cooperative budget
+          guardrails (tracked by in-container harness hooks), not a security boundary.
+        </p>
+        <div class="form-grid">
+          <div class="form-field">
+            <sl-input
+              label="Max Turns Ceiling"
+              help-text="Maximum conversation turns allowed per run (empty = no ceiling)"
+              type="number"
+              min="0"
+              data-field="agent_limits.max_turns"
+              value=${this.agentLimitMaxTurns ? String(this.agentLimitMaxTurns) : ''}
+              placeholder="No ceiling"
+              @sl-input=${(e: Event) => {
+                const raw = parseInt((e.target as HTMLInputElement).value, 10);
+                this.agentLimitMaxTurns = Number.isFinite(raw) && raw > 0 ? raw : 0;
+              }}
+            ></sl-input>
+          </div>
+          <div class="form-field">
+            <sl-input
+              label="Max Model Calls Ceiling"
+              help-text="Maximum LLM API calls allowed per run (empty = no ceiling)"
+              type="number"
+              min="0"
+              data-field="agent_limits.max_model_calls"
+              value=${this.agentLimitMaxModelCalls ? String(this.agentLimitMaxModelCalls) : ''}
+              placeholder="No ceiling"
+              @sl-input=${(e: Event) => {
+                const raw = parseInt((e.target as HTMLInputElement).value, 10);
+                this.agentLimitMaxModelCalls = Number.isFinite(raw) && raw > 0 ? raw : 0;
+              }}
+            ></sl-input>
+          </div>
+          <div class="form-field full-width">
+            <sl-input
+              label="Max Duration Ceiling"
+              help-text="Maximum run duration allowed (Go duration, e.g. 4h, 30m; empty = no ceiling)"
+              data-field="agent_limits.max_duration"
+              value=${this.agentLimitMaxDuration}
+              placeholder="No ceiling (e.g. 4h, 30m)"
+              @sl-input=${(e: Event) => {
+                this.agentLimitMaxDuration = (e.target as HTMLInputElement).value;
+              }}
+            ></sl-input>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderBrokerPolicySection() {
+    const expEnabled = isFeatureEnabled(ADMIN_MANAGED_BROKERS_FLAG);
+    if (!expEnabled) {
+      if (this.brokerPolicyAdminManagedOnly !== true) {
+        return nothing;
+      }
+      return html`
+        <div class="section" data-section="broker-policy-mismatch">
+          <h3 class="section-title">Runtime Broker Policy</h3>
+          <sl-alert variant="warning" open data-broker-policy-mismatch>
+            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+            <code>broker_policy.admin_managed_only</code> is stored as <strong>true</strong>, but
+            experiment <code>${ADMIN_MANAGED_BROKERS_FLAG}</code> is off. The admin-managed-only
+            Runtime Broker policy is not currently enforced. Enable the experiment on
+            <a href="/admin/experiments">Admin &gt; Experiments</a> to activate enforcement.
+          </sl-alert>
+        </div>
+      `;
+    }
+    return html`
+      <!-- Card: Runtime Broker Policy -->
+      <div class="section" data-section="broker-policy">
+        <h3 class="section-title">Runtime Broker Policy</h3>
+        <div class="form-grid">
+          <div class="form-field full-width">
+            ${this.renderTriStateSwitch({
+              key: 'broker_policy.admin_managed_only',
+              label: 'Require admin-managed Runtime Brokers only',
+              value: this.brokerPolicyAdminManagedOnly,
+              loaded: this.loadedBrokerPolicyAdminManagedOnly,
+              unsetChecked: false,
+              unsetLabel: 'Not set (default: off)',
+              set: (v) => (this.brokerPolicyAdminManagedOnly = v),
+            })}
+            <span class="hint"
+              >When on, only hub administrators may register new Runtime Brokers (using
+              <code>--admin-managed</code>), non-approved brokers cannot be registered or used for
+              new workloads, and existing agents on non-approved brokers cannot be started, resumed,
+              restarted, or woken. Embedded and auto-provide brokers remain eligible.</span
             >
           </div>
         </div>
@@ -4957,6 +5521,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                     >`}`
             )}
           </div>
+          ${this.renderContentUrlStatus()}
           <div class="form-field">
             <label>Read Timeout</label>
             ${this.renderFieldValue(
@@ -5074,12 +5639,93 @@ export class ScionPageAdminServerConfig extends LitElement {
                 ></sl-input>`
             )}
           </div>
+          <div class="form-field">
+            ${this.renderFieldValue(
+              'server.hub.auto_suspend_idle',
+              this.hubAutoSuspendIdle ? 'Enabled' : 'Disabled',
+              html`${this.renderEnvBadge('server.hub.auto_suspend_idle')}<sl-switch
+                  ?checked=${this.hubAutoSuspendIdle}
+                  @sl-change=${(e: Event) => {
+                    this.hubAutoSuspendIdle = (e.target as HTMLInputElement).checked;
+                  }}
+                  >Auto-suspend idle agents</sl-switch
+                >`
+            )}
+            <span class="hint" data-testid="auto-suspend-idle-hint"
+              >When enabled, agents that report idle or completed (or a harness error) for longer
+              than Idle Suspend After are suspended (container stopped, session preserved). A
+              message, mention, notification or scheduled message for an agent the hub suspended
+              resumes it. Takes effect only while the lifecycle.idle_suspend experiment is on. An
+              idle suspend that does not finish is completed or abandoned by the hub
+              automatically.</span
+            >
+          </div>
+          <div class="form-field">
+            <label>Idle Suspend After</label>
+            <span class="hint" data-testid="idle-suspend-after-hint"
+              >How long an agent stays idle or completed before it is suspended (e.g. 15m, 1h).
+              Minimum 5m; a shorter value is ignored and the 15m default applies.</span
+            >
+            ${this.renderFieldValue(
+              'server.hub.idle_suspend_after',
+              this.hubIdleSuspendAfter || '15m (default)',
+              html`${this.renderEnvBadge('server.hub.idle_suspend_after')}<sl-input
+                  value=${this.hubIdleSuspendAfter}
+                  placeholder="15m"
+                  @sl-input=${(e: Event) => {
+                    this.hubIdleSuspendAfter = (e.target as HTMLInputElement).value;
+                  }}
+                ></sl-input>`
+            )}
+          </div>
         </div>
+        ${this.renderStartTimings()}
       </div>
 
       ${this.renderHubObservabilitySection()} ${this.renderNativeChatSection()}
       ${this.renderMessageBrokerSection()} ${this.renderCrossProjectMessagingSection()}
+      <scion-admin-chat-retention></scion-admin-chat-retention>
+      <scion-admin-decision-retention></scion-admin-decision-retention>
     `;
+  }
+
+  /**
+   * Agent start timing (server.hub.start_*, ptone/scion#3925): the start
+   * claim lease, the start deadline and the holds for a start whose outcome
+   * is unknown. Empty means the hub's coded default; the hub validates the
+   * ranges on save.
+   */
+  private renderStartTimings(): ReturnType<typeof html> {
+    return html`<div class="start-timings">
+      <label class="subsection-label">Agent Start</label>
+      <span class="hint"
+        >Timing of agent starts across hub nodes. Leave a field empty to use the default.</span
+      >
+      <div class="form-grid">
+        ${START_TIMINGS.map((t) => {
+          const key = `server.hub.${t.key}`;
+          const value = this.hubStartTimings[t.key];
+          return html`<div class="form-field" data-start-timing=${t.key}>
+            <label>${KOANF_KEY_LABELS[key]}</label>
+            <span class="hint">${t.hint}</span>
+            ${this.renderFieldValue(
+              key,
+              value || `${t.defaultValue} (default)`,
+              html`${this.renderEnvBadge(key)}<sl-input
+                  value=${value}
+                  placeholder=${t.defaultValue}
+                  @sl-input=${(e: Event): void => {
+                    this.hubStartTimings = {
+                      ...this.hubStartTimings,
+                      [t.key]: (e.target as HTMLInputElement).value,
+                    };
+                  }}
+                ></sl-input>`
+            )}
+          </div>`;
+        })}
+      </div>
+    </div>`;
   }
 
   /**
@@ -5284,6 +5930,9 @@ export class ScionPageAdminServerConfig extends LitElement {
     const rt = this.runtimes[name];
     if (!rt) return nothing;
     const isCloudRun = rt.type === 'cloudrun' || rt.type === 'cloudrun-instances';
+    // Docker and podman cards leave out the Kubernetes-only fields, the ones a
+    // switch to that type clears (ptone/scion#2649).
+    const hideK8sFields = isNonKubernetesContainerType(rt.type || '');
     return html`
       <sl-card class="runtime-card">
         <div slot="header" style="display:flex;align-items:center;justify-content:space-between;">
@@ -5306,7 +5955,7 @@ export class ScionPageAdminServerConfig extends LitElement {
               value=${rt.type || ''}
               ?disabled=${readOnly}
               @sl-change=${(e: Event) => {
-                this.updateRuntimeField(name, 'type', (e.target as HTMLSelectElement).value);
+                void this.changeRuntimeType(name, e.target as HTMLSelectElement);
               }}
             >
               <sl-option value="docker">docker</sl-option>
@@ -5353,57 +6002,72 @@ export class ScionPageAdminServerConfig extends LitElement {
                     }}
                   ></sl-input>
                 </div>
-                <div class="form-field">
-                  <label>Namespace</label>
-                  <sl-input
-                    value=${rt.namespace || ''}
-                    ?disabled=${readOnly}
-                    @sl-input=${(e: Event) => {
-                      this.updateRuntimeField(
-                        name,
-                        'namespace',
-                        (e.target as HTMLInputElement).value
-                      );
-                    }}
-                  ></sl-input>
-                </div>
-                <div class="form-field">
-                  <sl-switch
-                    ?checked=${rt.gke || false}
-                    ?disabled=${readOnly}
-                    @sl-change=${(e: Event) => {
-                      this.updateRuntimeBool(name, 'gke', (e.target as HTMLInputElement).checked);
-                    }}
-                    >GKE cluster</sl-switch
-                  >
-                  <span class="hint">Enable GKE-specific features</span>
-                </div>
-                <div class="form-field">
-                  <sl-switch
-                    ?checked=${rt.list_all_namespaces || false}
-                    ?disabled=${readOnly}
-                    @sl-change=${(e: Event) => {
-                      this.updateRuntimeBool(
-                        name,
-                        'list_all_namespaces',
-                        (e.target as HTMLInputElement).checked
-                      );
-                    }}
-                    >List all namespaces</sl-switch
-                  >
-                  <span class="hint">List agents across all namespaces</span>
-                </div>
-                <div class="form-field">
-                  <label>Safe to Evict</label>
-                  <span class="hint"
-                    >Kubernetes only. false adds the cluster-autoscaler safe-to-evict: "false"
-                    annotation to agent pods; true adds nothing. A profile's value wins.</span
-                  >
-                  ${this.renderSafeToEvictSelect(rt.safe_to_evict, readOnly, (v) =>
-                    this.updateRuntimeSafeToEvict(name, v)
-                  )}
-                  ${this.renderSafeToEvictIgnored(this.isKubernetesRuntime(name))}
-                </div>
+                ${hideK8sFields
+                  ? nothing
+                  : html`
+                      <div class="form-field">
+                        <label>Namespace</label>
+                        <sl-input
+                          value=${rt.namespace || ''}
+                          ?disabled=${readOnly}
+                          @sl-input=${(e: Event) => {
+                            this.updateRuntimeField(
+                              name,
+                              'namespace',
+                              (e.target as HTMLInputElement).value
+                            );
+                          }}
+                        ></sl-input>
+                      </div>
+                      ${this.renderSharedDirFields(
+                        `runtimes.${name}`,
+                        rt.shared_dir_storage_class,
+                        rt.shared_dir_size,
+                        readOnly,
+                        (field, value) => this.updateRuntimeField(name, field, value)
+                      )}
+                      <div class="form-field">
+                        <sl-switch
+                          ?checked=${rt.gke || false}
+                          ?disabled=${readOnly}
+                          @sl-change=${(e: Event) => {
+                            this.updateRuntimeBool(
+                              name,
+                              'gke',
+                              (e.target as HTMLInputElement).checked
+                            );
+                          }}
+                          >GKE cluster</sl-switch
+                        >
+                        <span class="hint">Enable GKE-specific features</span>
+                      </div>
+                      <div class="form-field">
+                        <sl-switch
+                          ?checked=${rt.list_all_namespaces || false}
+                          ?disabled=${readOnly}
+                          @sl-change=${(e: Event) => {
+                            this.updateRuntimeBool(
+                              name,
+                              'list_all_namespaces',
+                              (e.target as HTMLInputElement).checked
+                            );
+                          }}
+                          >List all namespaces</sl-switch
+                        >
+                        <span class="hint">List agents across all namespaces</span>
+                      </div>
+                      <div class="form-field">
+                        <label>Safe to Evict</label>
+                        <span class="hint"
+                          >Kubernetes only. false adds the cluster-autoscaler safe-to-evict: "false"
+                          annotation to agent pods; true adds nothing. A profile's value wins.</span
+                        >
+                        ${this.renderSafeToEvictSelect(rt.safe_to_evict, readOnly, (v) =>
+                          this.updateRuntimeSafeToEvict(name, v)
+                        )}
+                        ${this.renderSafeToEvictIgnored(this.isKubernetesRuntime(name))}
+                      </div>
+                    `}
               `
             : html`
                 <div class="form-field">
@@ -5437,8 +6101,367 @@ export class ScionPageAdminServerConfig extends LitElement {
                 </div>
               `}
         </div>
+        ${this.isKubernetesRuntime(name) ? this.renderK8sPlacement(name, rt, readOnly) : nothing}
       </sl-card>
     `;
+  }
+
+  // Key/value rows being edited, per runtime and map field, so a row with
+  // an empty or duplicate key can exist while it is typed. The runtime's
+  // map is rebuilt from the rows on every edit (rows with an empty key are
+  // left out). Cleared on load.
+  private k8sRows = new Map<string, Array<[string, string]>>();
+
+  private mapRows(
+    name: string,
+    field: 'node_selector' | 'kubernetes_service_account_mappings'
+  ): Array<[string, string]> {
+    const id = `${name}\u0000${field}`;
+    let rows = this.k8sRows.get(id);
+    if (!rows) {
+      rows = Object.entries(this.runtimes[name]?.[field] ?? {});
+      this.k8sRows.set(id, rows);
+    }
+    return rows;
+  }
+
+  private setMapRows(
+    name: string,
+    field: 'node_selector' | 'kubernetes_service_account_mappings',
+    rows: Array<[string, string]>
+  ): void {
+    this.k8sRows.set(`${name}\u0000${field}`, rows);
+    const map: Record<string, string> = {};
+    for (const [k, v] of rows) if (k !== '') map[k] = v;
+    this.setRuntimeValue(name, field, Object.keys(map).length > 0 ? map : undefined);
+  }
+
+  /** Sets or removes one key of a runtime entry. */
+  private setRuntimeValue(name: string, field: keyof V1RuntimeConfig, value: unknown): void {
+    const updated = { ...this.runtimes };
+    const rt = { ...updated[name] } as Record<string, unknown>;
+    if (value === undefined || value === '') {
+      delete rt[field];
+    } else {
+      rt[field] = value;
+    }
+    updated[name] = rt;
+    this.runtimes = updated;
+  }
+
+  /**
+   * Placement and identity problems of every Kubernetes runtime entry, as
+   * the hub's save check sees them: a problem in a field the form changed
+   * (or on a new entry) is an error and blocks Save; one in a field still
+   * as loaded is a warning, as the hub accepts it with a save warning.
+   */
+  private get placementIssues(): { errors: PlacementIssue[]; warnings: PlacementIssue[] } {
+    const errors: PlacementIssue[] = [];
+    const warnings: PlacementIssue[] = [];
+    for (const [name, rt] of Object.entries(this.runtimes)) {
+      if (!this.isKubernetesRuntime(name)) continue;
+      const loaded = hasOwn(this.loadedRuntimes, name) ? this.loadedRuntimes[name] : undefined;
+      for (const issue of validateK8sRuntimeFields(name, rt)) {
+        const field = issue.path.slice(`runtimes.${name}.`.length) as keyof V1RuntimeConfig;
+        const same =
+          loaded !== undefined && JSON.stringify(loaded[field]) === JSON.stringify(rt[field]);
+        (same ? warnings : errors).push(issue);
+      }
+    }
+    for (const [name, rows] of this.k8sRows) {
+      const [rtName, field] = name.split('\u0000');
+      if (!hasOwn(this.runtimes, rtName) || !this.isKubernetesRuntime(rtName)) continue;
+      const keys = rows.map(([k]) => k);
+      if (keys.some((k, i) => k === '' && rows[i][1] !== '')) {
+        errors.push({
+          path: `runtimes.${rtName}.${field}`,
+          message: 'a row has a value but no key',
+        });
+      }
+      if (new Set(keys.filter((k) => k !== '')).size !== keys.filter((k) => k !== '').length) {
+        errors.push({ path: `runtimes.${rtName}.${field}`, message: 'the same key appears twice' });
+      }
+    }
+    return { errors, warnings };
+  }
+
+  private get hasPlacementErrors(): boolean {
+    return this.placementIssues.errors.length > 0;
+  }
+
+  /** Inline placement errors and warnings for one runtime field. */
+  private renderPlacementIssues(path: string): typeof nothing | TemplateResult {
+    const { errors, warnings } = this.placementIssues;
+    const e = errors.filter((i) => i.path === path);
+    const w = warnings.filter((i) => i.path === path);
+    if (e.length === 0 && w.length === 0) return nothing;
+    return html`${e.map(
+      (i) => html`<span class="field-error" data-placement-error=${path}>${i.message}</span>`
+    )}${w.map(
+      (i) =>
+        html`<span class="hint field-warning" data-placement-warning=${path}
+          >${i.message} (stored value; the hub saves it with a warning)</span
+        >`
+    )}`;
+  }
+
+  /** The Kubernetes placement and identity fields of a kubernetes runtime entry. */
+  private renderK8sPlacement(name: string, rt: V1RuntimeConfig, readOnly: boolean): TemplateResult {
+    const p = `runtimes.${name}`;
+    const tolerations = rt.tolerations ?? [];
+    // Event handlers read the list as it is when they run, not as rendered,
+    // so two edits between renders both apply.
+    const currentTolerations = (): Toleration[] =>
+      (this.runtimes[name]?.tolerations ?? []).map((x) => ({ ...x }));
+    const setTolerations = (next: Toleration[]) =>
+      this.setRuntimeValue(name, 'tolerations', next.length > 0 ? next : undefined);
+    const mapEditor = (
+      field: 'node_selector' | 'kubernetes_service_account_mappings',
+      keyPlaceholder: string,
+      valuePlaceholder: string
+    ) => {
+      const rows = this.mapRows(name, field);
+      return html`<div class="k8s-rows" data-k8s-field=${field}>
+        ${rows.map(
+          ([k, v], i) =>
+            html`<div class="k8s-row">
+              <sl-input
+                class="k8s-key"
+                size="small"
+                value=${k}
+                placeholder=${keyPlaceholder}
+                ?disabled=${readOnly}
+                @sl-input=${(e: Event) => {
+                  const next = this.mapRows(name, field).map((r) => [...r] as [string, string]);
+                  next[i][0] = (e.target as HTMLInputElement).value;
+                  this.setMapRows(name, field, next);
+                }}
+              ></sl-input>
+              <sl-input
+                class="k8s-value"
+                size="small"
+                value=${v}
+                placeholder=${valuePlaceholder}
+                ?disabled=${readOnly}
+                @sl-input=${(e: Event) => {
+                  const next = this.mapRows(name, field).map((r) => [...r] as [string, string]);
+                  next[i][1] = (e.target as HTMLInputElement).value;
+                  this.setMapRows(name, field, next);
+                }}
+              ></sl-input>
+              ${!readOnly
+                ? html`<sl-icon-button
+                    class="k8s-remove"
+                    name="x-lg"
+                    label="Remove"
+                    @click=${() =>
+                      this.setMapRows(
+                        name,
+                        field,
+                        this.mapRows(name, field).filter((_, j) => j !== i)
+                      )}
+                  ></sl-icon-button>`
+                : nothing}
+            </div>`
+        )}
+        ${!readOnly
+          ? html`<sl-button
+              class="k8s-add"
+              size="small"
+              @click=${() => this.setMapRows(name, field, [...this.mapRows(name, field), ['', '']])}
+              >Add</sl-button
+            >`
+          : nothing}
+      </div>`;
+    };
+    const textField = (
+      field: 'runtime_class_name' | 'kubernetes_block_service_account' | 'priority_class_name',
+      label: string,
+      placeholder: string,
+      hint: string
+    ) =>
+      html`<div class="form-field">
+        <label>${label}</label>
+        <sl-input
+          class="k8s-${field}"
+          value=${rt[field] ?? ''}
+          placeholder=${placeholder}
+          ?disabled=${readOnly}
+          @sl-input=${(e: Event) =>
+            this.setRuntimeValue(name, field, (e.target as HTMLInputElement).value)}
+        ></sl-input>
+        <span class="hint">${hint}</span>
+        ${this.renderPlacementIssues(`${p}.${field}`)}
+      </div>`;
+    return html`<details class="k8s-placement" ?open=${this.k8sSectionHasValues(rt)}>
+      <summary>Kubernetes placement and identity</summary>
+      <div class="form-grid">
+        <div class="form-field full-width">
+          <label>Node selector</label>
+          <span class="hint">Node labels agent pods must match (label key to value).</span>
+          ${mapEditor('node_selector', 'e.g. scion.dev/pool', 'e.g. agents')}
+          ${this.renderPlacementIssues(`${p}.node_selector`)}
+        </div>
+        <div class="form-field full-width">
+          <label>Tolerations</label>
+          <span class="hint">Taints agent pods tolerate. Exists matches any value.</span>
+          <div class="k8s-rows" data-k8s-field="tolerations">
+            ${tolerations.map(
+              (t, i) =>
+                html`<div class="k8s-row">
+                  <sl-input
+                    class="tol-key"
+                    size="small"
+                    value=${t.key ?? ''}
+                    placeholder="key"
+                    ?disabled=${readOnly}
+                    @sl-input=${(e: Event) => {
+                      const next = currentTolerations();
+                      const v = (e.target as HTMLInputElement).value;
+                      if (v) next[i].key = v;
+                      else delete next[i].key;
+                      setTolerations(next);
+                    }}
+                  ></sl-input>
+                  <sl-select
+                    class="tol-operator"
+                    size="small"
+                    value=${t.operator || 'Equal'}
+                    ?disabled=${readOnly}
+                    @sl-change=${(e: Event) => {
+                      const next = currentTolerations();
+                      next[i].operator = (e.target as HTMLSelectElement).value;
+                      if (next[i].operator === 'Exists') delete next[i].value;
+                      setTolerations(next);
+                    }}
+                  >
+                    <sl-option value="Equal">Equal</sl-option>
+                    <sl-option value="Exists">Exists</sl-option>
+                  </sl-select>
+                  <sl-input
+                    class="tol-value"
+                    size="small"
+                    value=${t.value ?? ''}
+                    placeholder="value"
+                    ?disabled=${readOnly || t.operator === 'Exists'}
+                    @sl-input=${(e: Event) => {
+                      const next = currentTolerations();
+                      const v = (e.target as HTMLInputElement).value;
+                      if (v) next[i].value = v;
+                      else delete next[i].value;
+                      setTolerations(next);
+                    }}
+                  ></sl-input>
+                  <sl-select
+                    class="tol-effect"
+                    size="small"
+                    value=${t.effect || 'any'}
+                    ?disabled=${readOnly}
+                    @sl-change=${(e: Event) => {
+                      const next = currentTolerations();
+                      const v = (e.target as HTMLSelectElement).value;
+                      if (v && v !== 'any') next[i].effect = v;
+                      else delete next[i].effect;
+                      setTolerations(next);
+                    }}
+                  >
+                    <sl-option value="any">any effect</sl-option>
+                    <sl-option value="NoSchedule">NoSchedule</sl-option>
+                    <sl-option value="PreferNoSchedule">PreferNoSchedule</sl-option>
+                    <sl-option value="NoExecute">NoExecute</sl-option>
+                  </sl-select>
+                  ${!readOnly
+                    ? html`<sl-icon-button
+                        class="k8s-remove"
+                        name="x-lg"
+                        label="Remove"
+                        @click=${() =>
+                          setTolerations(currentTolerations().filter((_, j) => j !== i))}
+                      ></sl-icon-button>`
+                    : nothing}
+                </div>`
+            )}
+            ${!readOnly
+              ? html`<sl-button
+                  class="k8s-add"
+                  size="small"
+                  @click=${() => setTolerations([...currentTolerations(), { operator: 'Equal' }])}
+                  >Add</sl-button
+                >`
+              : nothing}
+          </div>
+          ${this.renderPlacementIssues(`${p}.tolerations`)}
+        </div>
+        ${textField(
+          'runtime_class_name',
+          'Runtime class',
+          'e.g. gvisor',
+          'RuntimeClass for agent pods. A profile that sets one wins.'
+        )}
+        ${textField(
+          'priority_class_name',
+          'Priority class',
+          'e.g. agents-default',
+          'PriorityClass for agent pods; it must exist on the cluster.'
+        )}
+        <div class="form-field full-width">
+          <label>Service account mappings</label>
+          <span class="hint"
+            >GCP service account to Kubernetes ServiceAccount (Workload Identity), for GCP identity
+            mode Assign.</span
+          >
+          ${mapEditor(
+            'kubernetes_service_account_mappings',
+            'name@project.iam.gserviceaccount.com',
+            'Kubernetes ServiceAccount'
+          )}
+          ${this.renderPlacementIssues(`${p}.kubernetes_service_account_mappings`)}
+        </div>
+        ${textField(
+          'kubernetes_block_service_account',
+          'Block service account',
+          'e.g. agent-block',
+          'Kubernetes ServiceAccount a pod runs as in GCP identity mode Block.'
+        )}
+      </div>
+    </details>`;
+  }
+
+  /** Whether any Kubernetes placement or identity field holds a value (the section starts open then). */
+  private k8sSectionHasValues(rt: V1RuntimeConfig): boolean {
+    return (
+      Object.keys(rt.node_selector ?? {}).length > 0 ||
+      (rt.tolerations ?? []).length > 0 ||
+      !!rt.runtime_class_name ||
+      !!rt.priority_class_name ||
+      Object.keys(rt.kubernetes_service_account_mappings ?? {}).length > 0 ||
+      !!rt.kubernetes_block_service_account
+    );
+  }
+
+  /**
+   * Changes a runtime's type. When the switch would clear fields that hold
+   * a value (switching to or from Cloud Run clears the other group's
+   * fields), the fields are named and the change is confirmed first;
+   * Cancel puts the select back.
+   */
+  private async changeRuntimeType(name: string, select: HTMLSelectElement): Promise<void> {
+    const value = select.value;
+    const rt = this.runtimes[name];
+    if (!rt || (rt.type || '') === value) return;
+    const cleared = runtimeTypeSwitchClears(rt, value);
+    if (cleared.length > 0) {
+      const ok = await showConfirm(
+        `Changing runtime "${name}" to ${value} clears these fields:\n${cleared.join(', ')}\n\nThey are removed when you save.`,
+        { title: 'Change runtime type?', confirmText: 'Change type' }
+      );
+      if (!ok) {
+        select.value = rt.type || '';
+        this.requestUpdate();
+        return;
+      }
+    }
+    this.updateRuntimeField(name, 'type', value);
   }
 
   private updateRuntimeField(name: string, field: keyof V1RuntimeConfig, value: string): void {
@@ -5452,25 +6475,11 @@ export class ScionPageAdminServerConfig extends LitElement {
     // When switching type, clear fields that belong to the other type group
     // so stale values don't persist in the payload.
     if (field === 'type') {
-      const isCloudRun = value === 'cloudrun' || value === 'cloudrun-instances';
-      if (isCloudRun) {
-        // Switching to Cloud Run — clear container/k8s fields
-        delete rt.host;
-        delete rt.context;
-        delete rt.namespace;
-        delete rt.gke;
-        delete rt.list_all_namespaces;
-        delete rt.safe_to_evict;
-        // Each Cloud Run type reads its own block; drop the other one.
-        if (value === 'cloudrun-instances') {
-          delete rt.cloudrun;
-        } else {
-          delete rt.cloudrun_instances;
-        }
-      } else {
-        // Switching away from Cloud Run — clear both Cloud Run blocks
-        delete rt.cloudrun;
-        delete rt.cloudrun_instances;
+      for (const key of runtimeTypeSwitchKeys(value)) {
+        delete (rt as Record<string, unknown>)[key];
+        // Drop the rows being edited for a cleared map field, so a switch
+        // back starts from the entry's (now empty) map.
+        this.k8sRows.delete(`${name}\u0000${key}`);
       }
     }
     updated[name] = rt;
@@ -5510,8 +6519,7 @@ export class ScionPageAdminServerConfig extends LitElement {
    */
   private isKubernetesRuntime(name: string): boolean {
     const rt = this.runtimes[name];
-    const t = rt?.type || name;
-    return t === 'kubernetes' || t === 'k8s' || t === 'remote';
+    return isKubernetesRuntimeType(rt?.type || name);
   }
 
   /** Label shown under the safe_to_evict select when it would be ignored. */
@@ -5520,6 +6528,49 @@ export class ScionPageAdminServerConfig extends LitElement {
     return html`<span class="hint safe-to-evict-ignored"
       >Ignored: this runtime is not Kubernetes.</span
     >`;
+  }
+
+  /**
+   * The shared-dir PVC inputs of a runtime or profile entry (ptone/scion#2649).
+   * path is the entry's koanf path (runtimes.NAME or profiles.NAME); an empty
+   * input removes the key through update.
+   */
+  private renderSharedDirFields(
+    path: string,
+    storageClass: string | undefined,
+    size: string | undefined,
+    readOnly: boolean,
+    update: (field: 'shared_dir_storage_class' | 'shared_dir_size', value: string) => void
+  ): TemplateResult {
+    return html`
+      <div class="form-field">
+        <label>Shared dir storage class</label>
+        <sl-input
+          class="shared-dir-storage-class"
+          value=${storageClass || ''}
+          placeholder="e.g. standard-rwx"
+          ?disabled=${readOnly}
+          @sl-input=${(e: Event) => {
+            update('shared_dir_storage_class', (e.target as HTMLInputElement).value);
+          }}
+        ></sl-input>
+        <span class="hint">Kubernetes only. Empty uses the cluster default.</span>
+      </div>
+      <div class="form-field">
+        <label>Shared dir size</label>
+        <sl-input
+          class="shared-dir-size"
+          value=${size || ''}
+          placeholder="e.g. 10Gi"
+          ?disabled=${readOnly}
+          @sl-input=${(e: Event) => {
+            update('shared_dir_size', (e.target as HTMLInputElement).value);
+          }}
+        ></sl-input>
+        <span class="hint">Kubernetes only. A Kubernetes quantity, such as 10Gi or 1Ti.</span>
+        ${this.renderQuantityIssues(`${path}.shared_dir_size`)}
+      </div>
+    `;
   }
 
   private updateRuntimeSafeToEvict(name: string, value: boolean | undefined): void {
@@ -5738,6 +6789,15 @@ export class ScionPageAdminServerConfig extends LitElement {
                 this.isKubernetesRuntime(profile.runtime)
             )}
           </div>
+          ${hidesSharedDirFields(this.profileRuntimeType(profile))
+            ? nothing
+            : this.renderSharedDirFields(
+                `profiles.${name}`,
+                profile.shared_dir_storage_class,
+                profile.shared_dir_size,
+                readOnly,
+                (field, value) => this.updateProfileField(name, field, value)
+              )}
           <div class="form-field">
             <label>CPU Request</label>
             <sl-input
@@ -5753,6 +6813,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                 );
               }}
             ></sl-input>
+            ${this.renderQuantityIssues(`profiles.${name}.resources.requests.cpu`)}
           </div>
           <div class="form-field">
             <label>Memory Request</label>
@@ -5769,6 +6830,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                 );
               }}
             ></sl-input>
+            ${this.renderQuantityIssues(`profiles.${name}.resources.requests.memory`)}
           </div>
           <div class="form-field">
             <label>CPU Limit</label>
@@ -5785,6 +6847,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                 );
               }}
             ></sl-input>
+            ${this.renderQuantityIssues(`profiles.${name}.resources.limits.cpu`)}
           </div>
           <div class="form-field">
             <label>Memory Limit</label>
@@ -5801,6 +6864,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                 );
               }}
             ></sl-input>
+            ${this.renderQuantityIssues(`profiles.${name}.resources.limits.memory`)}
           </div>
           <div class="form-field">
             <label>Disk</label>
@@ -5812,6 +6876,7 @@ export class ScionPageAdminServerConfig extends LitElement {
                 this.updateProfileDisk(name, (e.target as HTMLInputElement).value);
               }}
             ></sl-input>
+            ${this.renderQuantityIssues(`profiles.${name}.resources.disk`)}
           </div>
         </div>
       </sl-card>
@@ -5912,6 +6977,7 @@ export class ScionPageAdminServerConfig extends LitElement {
         ${this.renderSectionHeader('Harness Configs', 'harness_configs')}
         ${this.renderSectionMeta('harness_configs')}
         ${hcReadOnly ? html`${this.renderReadOnlyBadge(hcReadOnly)}` : nothing}
+        ${this.renderEnvBadgeUnder('harness_configs')}
         ${configNames.length === 0
           ? html`<p class="hint">No harness configs configured.</p>`
           : configNames.map((name) => this.renderHarnessConfigEntry(name, !!hcReadOnly))}
@@ -6155,7 +7221,742 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
+      ${this.renderBrokerInstancesSection()}
     `;
+  }
+
+  private brokerInstancesForPayload(
+    ok: (key: string) => boolean
+  ): V1RuntimeBrokerInstanceConfig[] | null | undefined {
+    if (!ok('server.broker.instances') || !this.brokerInstancesTouched) {
+      return undefined;
+    }
+    if (this.brokerInstances.length === 0) {
+      return this.loadedBrokerInstances.length > 0 ? null : undefined;
+    }
+    if (JSON.stringify(this.brokerInstances) === JSON.stringify(this.loadedBrokerInstances)) {
+      return undefined;
+    }
+    return this.brokerInstances;
+  }
+
+  private brokerInstanceMapRows(rowId: number, rt: V1RuntimeTargetConfig): Array<[string, string]> {
+    let rows = this.brokerInstanceNodeSelectorRows.get(rowId);
+    if (!rows) {
+      rows = Object.entries(rt.node_selector ?? {});
+      this.brokerInstanceNodeSelectorRows.set(rowId, rows);
+    }
+    return rows;
+  }
+
+  private setBrokerInstanceMapRows(
+    idx: number,
+    rowId: number,
+    rows: Array<[string, string]>
+  ): void {
+    this.brokerInstanceNodeSelectorRows.set(rowId, rows);
+    const map: Record<string, string> = {};
+    for (const [k, v] of rows) if (k !== '') map[k] = v;
+    this.updateBrokerInstanceTargetValue(
+      idx,
+      'node_selector',
+      Object.keys(map).length > 0 ? map : undefined
+    );
+  }
+
+  private isLoadedBrokerInstanceRow(idx: number): boolean {
+    const rowId = this.brokerInstanceRowIds[idx];
+    return rowId !== undefined && this.loadedBrokerInstanceRowIds.has(rowId);
+  }
+
+  private updateBrokerInstanceTopField(idx: number, field: 'key' | 'name', value: string): void {
+    if (field === 'key' && this.isLoadedBrokerInstanceRow(idx)) {
+      return;
+    }
+    const next = this.brokerInstances.map((inst, i) =>
+      i === idx ? { ...inst, [field]: value } : inst
+    );
+    this.brokerInstances = next;
+    this.brokerInstancesTouched = true;
+  }
+
+  private updateBrokerInstanceTargetValue(idx: number, field: string, value: unknown): void {
+    if (field === 'namespace' && this.isLoadedBrokerInstanceRow(idx)) {
+      return;
+    }
+    const next = this.brokerInstances.map((inst, i) => {
+      if (i !== idx) return inst;
+      const rt: V1RuntimeTargetConfig = { ...(inst.runtime_target ?? { type: 'docker' }) };
+      if (value === undefined || value === '') {
+        delete rt[field];
+      } else {
+        rt[field] = value;
+      }
+      return { ...inst, runtime_target: rt };
+    });
+    this.brokerInstances = next;
+    this.brokerInstancesTouched = true;
+  }
+
+  private async changeBrokerInstanceType(
+    idx: number,
+    rowId: number,
+    select: HTMLSelectElement
+  ): Promise<void> {
+    const nextType = select.value;
+    const inst = this.brokerInstances[idx];
+    if (!inst) return;
+    const prevType = inst.runtime_target?.type || '';
+    if (this.loadedBrokerInstanceRowIds.has(rowId)) {
+      select.value = prevType;
+      return;
+    }
+    if (prevType === nextType) return;
+
+    const rt = inst.runtime_target ?? {};
+    const keysToDrop: string[] = [];
+    if (nextType === 'docker') {
+      keysToDrop.push(
+        ...INSTANCE_KUBERNETES_ONLY_TARGET_KEYS,
+        ...INSTANCE_CLOUDRUN_ONLY_TARGET_KEYS
+      );
+    } else if (isKubernetesRuntimeType(nextType)) {
+      keysToDrop.push(...INSTANCE_CLOUDRUN_ONLY_TARGET_KEYS);
+    } else if (nextType === 'cloudrun') {
+      keysToDrop.push(...INSTANCE_KUBERNETES_ONLY_TARGET_KEYS);
+    }
+
+    const cleared = keysToDrop.filter((k) => {
+      const v = rt[k];
+      if (v === undefined || v === null || v === '') return false;
+      if (v === false && k !== 'safe_to_evict') return false;
+      if (typeof v === 'object' && Object.keys(v).length === 0) return false;
+      return true;
+    });
+
+    if (cleared.length > 0) {
+      const label = inst.key || inst.name || `#${idx + 1}`;
+      const confirmed = await showConfirm(
+        `Changing instance "${label}" to ${nextType} clears these runtime_target fields:\n${cleared.join(', ')}\n\nThey are removed when you save.`,
+        { title: 'Change runtime target type?', confirmText: 'Change type' }
+      );
+      if (!confirmed) {
+        select.value = prevType;
+        return;
+      }
+    }
+
+    const updatedRt: V1RuntimeTargetConfig = { ...(inst.runtime_target ?? {}), type: nextType };
+    for (const k of keysToDrop) {
+      delete updatedRt[k];
+    }
+    if (nextType !== 'kubernetes') {
+      this.brokerInstanceNodeSelectorRows.delete(rowId);
+    }
+
+    const next = this.brokerInstances.map((item, i) =>
+      i === idx ? { ...item, runtime_target: updatedRt } : item
+    );
+    this.brokerInstances = next;
+    this.brokerInstancesTouched = true;
+  }
+
+  private addBrokerInstance(): void {
+    const newInst: V1RuntimeBrokerInstanceConfig = {
+      key: '',
+      name: '',
+      runtime_target: { type: 'docker' },
+    };
+    this.brokerInstances = [...this.brokerInstances, newInst];
+    this.brokerInstanceRowIds = [...this.brokerInstanceRowIds, this.nextBrokerInstanceRowId++];
+    this.brokerInstancesTouched = true;
+  }
+
+  private removeBrokerInstance(idx: number): void {
+    const rowId = this.brokerInstanceRowIds[idx];
+    if (rowId !== undefined) {
+      this.brokerInstanceNodeSelectorRows.delete(rowId);
+      this.loadedBrokerInstanceRowIds.delete(rowId);
+    }
+    this.brokerInstances = this.brokerInstances.filter((_, i) => i !== idx);
+    this.brokerInstanceRowIds = this.brokerInstanceRowIds.filter((_, i) => i !== idx);
+    this.brokerInstancesTouched = true;
+  }
+
+  private get brokerInstanceIssues(): { errors: PlacementIssue[]; warnings: PlacementIssue[] } {
+    const errors: PlacementIssue[] = [];
+    const warnings: PlacementIssue[] = [];
+    if (this.readOnlyReason('server.broker.instances') !== null || !this.brokerInstancesTouched) {
+      return { errors, warnings };
+    }
+    const seenKeys = new Set<string>();
+    this.brokerInstances.forEach((inst, i) => {
+      const p = `server.broker.instances[${i}]`;
+      const key = inst.key ?? '';
+      if (!key || !RUNTIME_BROKER_INSTANCE_KEY_RE.test(key)) {
+        errors.push({
+          path: `${p}.key`,
+          message:
+            'instance key is required (lowercase letters, digits, hyphens; must start and end with alphanumeric, max 63 chars)',
+        });
+      } else if (seenKeys.has(key)) {
+        errors.push({
+          path: `${p}.key`,
+          message: `duplicate instance key "${key}"`,
+        });
+      } else {
+        seenKeys.add(key);
+      }
+
+      if (!inst.name || !inst.name.trim()) {
+        errors.push({
+          path: `${p}.name`,
+          message: 'name is required',
+        });
+      }
+
+      const rt = inst.runtime_target;
+      const rtType = rt?.type ?? '';
+      if (!rtType) {
+        errors.push({
+          path: `${p}.runtime_target.type`,
+          message: 'runtime_target.type is required',
+        });
+        return;
+      }
+
+      if (isKubernetesRuntimeType(rtType) && rt) {
+        const loadedRt = this.loadedBrokerInstances.find((x) => x.key === key)?.runtime_target;
+        const rtPrefix = `${p}.runtime_target`;
+        for (const issue of validateK8sRuntimeFieldsAt(rtPrefix, rt)) {
+          const field = issue.path.slice(`${rtPrefix}.`.length) as keyof K8sRuntimeFields;
+          const same =
+            loadedRt !== undefined && JSON.stringify(loadedRt[field]) === JSON.stringify(rt[field]);
+          (same ? warnings : errors).push(issue);
+        }
+
+        const rowId = this.brokerInstanceRowIds[i];
+        const rows =
+          rowId !== undefined ? this.brokerInstanceNodeSelectorRows.get(rowId) : undefined;
+        if (rows) {
+          const keys = rows.map(([k]) => k);
+          if (keys.some((k, rIdx) => k === '' && rows[rIdx][1] !== '')) {
+            errors.push({
+              path: `${rtPrefix}.node_selector`,
+              message: 'a row has a value but no key',
+            });
+          }
+          if (new Set(keys.filter((k) => k !== '')).size !== keys.filter((k) => k !== '').length) {
+            errors.push({
+              path: `${rtPrefix}.node_selector`,
+              message: 'the same key appears twice',
+            });
+          }
+        }
+      }
+    });
+    return { errors, warnings };
+  }
+
+  private get hasBrokerInstanceErrors(): boolean {
+    return this.brokerInstanceIssues.errors.length > 0;
+  }
+
+  private renderBrokerInstanceIssues(path: string): typeof nothing | TemplateResult {
+    const { errors, warnings } = this.brokerInstanceIssues;
+    const e = errors.filter((i) => i.path === path);
+    const w = warnings.filter((i) => i.path === path);
+    if (e.length === 0 && w.length === 0) return nothing;
+    return html`${e.map(
+      (i) => html`<span class="field-error" data-broker-instance-error=${path}>${i.message}</span>`
+    )}${w.map(
+      (i) =>
+        html`<span class="hint field-warning" data-broker-instance-warning=${path}
+          >${i.message} (stored value; the hub saves it with a warning)</span
+        >`
+    )}`;
+  }
+
+  private instanceK8sPlacementHasValues(rt: V1RuntimeTargetConfig): boolean {
+    return (
+      Object.keys(rt.node_selector ?? {}).length > 0 ||
+      (rt.tolerations ?? []).length > 0 ||
+      !!rt.runtime_class_name
+    );
+  }
+
+  private renderDefaultUserRoleControl() {
+    const customDefaultRoleEnabled = isFeatureEnabled(CUSTOM_DEFAULT_USER_ROLE_FLAG);
+    const eligibleRoles = customDefaultRoleEnabled ? this.eligibleDefaultRoles : [];
+    const isBuiltinRole =
+      !this.authDefaultUserRole ||
+      this.authDefaultUserRole === 'member' ||
+      this.authDefaultUserRole === 'viewer';
+    const hasUnavailableConfiguredRole =
+      !isBuiltinRole && !eligibleRoles.some((r) => r.name === this.authDefaultUserRole);
+
+    return html`
+      ${this.renderFieldValue(
+        'server.auth.default_user_role',
+        this.authDefaultUserRole,
+        html`${this.renderEnvBadge('server.auth.default_user_role')}<sl-select
+            class="default-user-role-select"
+            value=${this.authDefaultUserRole}
+            @sl-change=${(e: Event) => {
+              this.authDefaultUserRole = (e.target as HTMLSelectElement).value;
+            }}
+          >
+            <sl-option value="member">Member</sl-option>
+            <sl-option value="viewer">Viewer</sl-option>
+            ${eligibleRoles.length > 0 || hasUnavailableConfiguredRole
+              ? html`<sl-divider></sl-divider>`
+              : nothing}
+            ${eligibleRoles.map(
+              (role) => html`
+                <sl-option value=${role.name}>
+                  ${role.name}${role.description ? ` — ${role.description}` : ''}
+                </sl-option>
+              `
+            )}
+            ${hasUnavailableConfiguredRole
+              ? html`
+                  <sl-option value=${this.authDefaultUserRole} disabled>
+                    ${this.authDefaultUserRole} (unavailable)
+                  </sl-option>
+                `
+              : nothing}
+          </sl-select>`
+      )}
+      ${this.defaultUserRoleWarning
+        ? html`<sl-alert
+            class="default-user-role-warning"
+            variant="warning"
+            open
+            style="margin-top: 0.75rem"
+          >
+            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+            <strong>Fallback active:</strong> ${this.defaultUserRoleWarning.message}
+          </sl-alert>`
+        : nothing}
+    `;
+  }
+
+  private renderBrokerInstancesSection() {
+    if (
+      !isFeatureEnabled(FLAT_BROKERS_FLAG) &&
+      this.brokerInstances.length === 0 &&
+      this.loadedBrokerInstances.length === 0
+    ) {
+      return nothing;
+    }
+    const readOnlyReason = this.readOnlyReason('server.broker.instances');
+    const readOnly = readOnlyReason !== null;
+    return html`
+      <div class="section" data-broker-instances-section>
+        <h3 class="section-title">Runtime Broker Instances</h3>
+        <p class="hint" style="margin-top:-0.5rem;margin-bottom:0.75rem;">
+          Flat Runtime Broker instances configured under <code>server.broker.instances</code>. Each
+          instance registers one Runtime Broker for a single runtime target. Requires restart.
+        </p>
+        ${readOnlyReason ? html`${this.renderReadOnlyBadge(readOnlyReason)}` : nothing}
+        ${this.renderEnvBadgeUnder('server.broker.instances')}
+        ${this.renderFieldErrors('server.broker.instances')}
+        ${this.brokerInstances.length === 0
+          ? html`<p class="hint">No flat Runtime Broker instances configured.</p>`
+          : this.brokerInstances.map((inst, idx) =>
+              this.renderBrokerInstanceCard(inst, idx, readOnly)
+            )}
+        ${!readOnly
+          ? html`
+              <div class="add-entry-row">
+                <sl-button
+                  size="small"
+                  variant="default"
+                  data-add-broker-instance
+                  @click=${() => this.addBrokerInstance()}
+                >
+                  <sl-icon slot="prefix" name="plus-circle"></sl-icon>
+                  Add Instance
+                </sl-button>
+              </div>
+            `
+          : nothing}
+      </div>
+    `;
+  }
+
+  private renderBrokerInstanceCard(
+    inst: V1RuntimeBrokerInstanceConfig,
+    idx: number,
+    readOnly: boolean
+  ) {
+    const rowId = this.brokerInstanceRowIds[idx] ?? idx;
+    const isSavedInstance = this.loadedBrokerInstanceRowIds.has(rowId);
+    const identityLocked = readOnly || isSavedInstance;
+    const loadedRt = isSavedInstance
+      ? this.loadedBrokerInstances.find((x) => x.key === inst.key)?.runtime_target
+      : undefined;
+    const rt = inst.runtime_target ?? { type: 'docker' };
+    const rtType = rt.type || 'docker';
+    const isK8s = isKubernetesRuntimeType(rtType);
+    const p = `server.broker.instances[${idx}]`;
+    const title = inst.name || inst.key || `Instance #${idx + 1}`;
+    return html`
+      <sl-card class="runtime-card" data-broker-instance-card=${inst.key || String(idx)}>
+        <div slot="header" style="display:flex;align-items:center;justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:0.5rem;">
+            <strong>${title}</strong>
+            ${inst.key && inst.name ? html`<code>${inst.key}</code>` : nothing}
+          </div>
+          ${!readOnly
+            ? html`<sl-button
+                size="small"
+                variant="danger"
+                data-remove-broker-instance
+                @click=${() => this.removeBrokerInstance(idx)}
+              >
+                <sl-icon slot="prefix" name="trash"></sl-icon>
+                Remove
+              </sl-button>`
+            : nothing}
+        </div>
+        <div class="form-grid">
+          <div class="form-field">
+            <label>Instance Key</label>
+            <sl-input
+              data-instance-field="key"
+              value=${inst.key || ''}
+              placeholder="e.g. local-docker, cluster-a-agents"
+              ?disabled=${identityLocked}
+              @sl-input=${(e: Event) => {
+                this.updateBrokerInstanceTopField(idx, 'key', (e.target as HTMLInputElement).value);
+              }}
+            ></sl-input>
+            <span class="hint">
+              ${isSavedInstance
+                ? 'Fixed once saved (remove and add a new instance to replace).'
+                : 'Immutable local instance key (lowercase letters, digits, hyphens).'}
+            </span>
+            ${this.renderBrokerInstanceIssues(`${p}.key`)} ${this.renderFieldErrors(`${p}.key`)}
+          </div>
+          <div class="form-field">
+            <label>Broker Name</label>
+            <sl-input
+              data-instance-field="name"
+              value=${inst.name || ''}
+              placeholder="e.g. Workstation Docker"
+              ?disabled=${readOnly}
+              @sl-input=${(e: Event) => {
+                this.updateBrokerInstanceTopField(
+                  idx,
+                  'name',
+                  (e.target as HTMLInputElement).value
+                );
+              }}
+            ></sl-input>
+            <span class="hint">Runtime Broker name registered with the Hub.</span>
+            ${this.renderBrokerInstanceIssues(`${p}.name`)} ${this.renderFieldErrors(`${p}.name`)}
+          </div>
+          <div class="form-field">
+            <label>Runtime Target Type</label>
+            <sl-select
+              data-instance-field="type"
+              value=${rtType}
+              ?disabled=${identityLocked}
+              @sl-change=${(e: Event) => {
+                void this.changeBrokerInstanceType(idx, rowId, e.target as HTMLSelectElement);
+              }}
+            >
+              <sl-option value="docker">docker</sl-option>
+              <sl-option value="kubernetes">kubernetes</sl-option>
+              ${rtType !== 'docker' && rtType !== 'kubernetes'
+                ? html`<sl-option value=${rtType}>${rtType}</sl-option>`
+                : nothing}
+            </sl-select>
+            <span class="hint">
+              ${isSavedInstance
+                ? 'Fixed once saved (changing target type requires a new instance key).'
+                : 'Runtime target substrate for this instance.'}
+            </span>
+            ${this.renderBrokerInstanceIssues(`${p}.runtime_target.type`)}
+            ${this.renderFieldErrors(`${p}.runtime_target.type`)}
+          </div>
+          <div class="form-field">
+            <label>Display Name</label>
+            <sl-input
+              data-instance-field="display_name"
+              value=${rt.display_name || ''}
+              placeholder="e.g. Cluster A"
+              ?disabled=${readOnly}
+              @sl-input=${(e: Event) => {
+                this.updateBrokerInstanceTargetValue(
+                  idx,
+                  'display_name',
+                  (e.target as HTMLInputElement).value
+                );
+              }}
+            ></sl-input>
+            <span class="hint">Optional target label shown in picker and broker views.</span>
+          </div>
+          ${isK8s
+            ? html`
+                <div class="form-field">
+                  <label>Context</label>
+                  <sl-input
+                    data-instance-field="context"
+                    value=${rt.context || ''}
+                    placeholder="e.g. gke_project_region_cluster"
+                    ?disabled=${readOnly}
+                    @sl-input=${(e: Event) => {
+                      this.updateBrokerInstanceTargetValue(
+                        idx,
+                        'context',
+                        (e.target as HTMLInputElement).value
+                      );
+                    }}
+                  ></sl-input>
+                  <span class="hint">
+                    ${isSavedInstance
+                      ? 'Kubernetes context from kubeconfig (must resolve to the same cluster UID; add a new instance key to target another cluster).'
+                      : 'Kubernetes context from kubeconfig (leave empty for current/in-cluster).'}
+                  </span>
+                  ${isSavedInstance && (rt.context || '') !== (loadedRt?.context || '')
+                    ? html`<span
+                        class="hint field-warning"
+                        data-broker-instance-identity-warning="context"
+                        >Pointing context at a different cluster changes target identity and causes
+                        startup refusal; add a new instance key unless this context resolves to the
+                        same cluster UID.</span
+                      >`
+                    : nothing}
+                </div>
+                <div class="form-field">
+                  <label>Namespace</label>
+                  <sl-input
+                    data-instance-field="namespace"
+                    value=${rt.namespace || ''}
+                    placeholder="e.g. agents"
+                    ?disabled=${identityLocked}
+                    @sl-input=${(e: Event) => {
+                      this.updateBrokerInstanceTargetValue(
+                        idx,
+                        'namespace',
+                        (e.target as HTMLInputElement).value
+                      );
+                    }}
+                  ></sl-input>
+                  <span class="hint">
+                    ${isSavedInstance
+                      ? 'Fixed once saved (namespace is part of target identity; add a new instance key to target another namespace).'
+                      : 'Kubernetes namespace for agent pods.'}
+                  </span>
+                </div>
+              `
+            : nothing}
+        </div>
+        ${isK8s ? this.renderBrokerInstanceK8sPlacement(idx, rowId, rt, readOnly) : nothing}
+      </sl-card>
+    `;
+  }
+
+  private renderBrokerInstanceK8sPlacement(
+    idx: number,
+    rowId: number,
+    rt: V1RuntimeTargetConfig,
+    readOnly: boolean
+  ): TemplateResult {
+    const p = `server.broker.instances[${idx}].runtime_target`;
+    const tolerations = rt.tolerations ?? [];
+    const currentTolerations = (): Toleration[] =>
+      (this.brokerInstances[idx]?.runtime_target?.tolerations ?? []).map((x) => ({ ...x }));
+    const setTolerations = (next: Toleration[]) =>
+      this.updateBrokerInstanceTargetValue(idx, 'tolerations', next.length > 0 ? next : undefined);
+    const rows = this.brokerInstanceMapRows(rowId, rt);
+
+    return html`<details class="k8s-placement" ?open=${this.instanceK8sPlacementHasValues(rt)}>
+      <summary>Kubernetes placement</summary>
+      <p class="hint" style="margin:0 0 0.75rem 0;">
+        Kubernetes only. Applies to every agent started on this Runtime Broker instance on its next
+        start.
+      </p>
+      <div class="form-grid">
+        <div class="form-field full-width">
+          <label>Node selector</label>
+          <span class="hint">Node labels agent pods must match (label key to value).</span>
+          <div class="k8s-rows" data-k8s-field="node_selector">
+            ${rows.map(
+              ([k, v], i) =>
+                html`<div class="k8s-row">
+                  <sl-input
+                    class="k8s-key"
+                    size="small"
+                    value=${k}
+                    placeholder="e.g. scion.dev/pool"
+                    ?disabled=${readOnly}
+                    @sl-input=${(e: Event) => {
+                      const next = this.brokerInstanceMapRows(rowId, rt).map(
+                        (r) => [...r] as [string, string]
+                      );
+                      next[i][0] = (e.target as HTMLInputElement).value;
+                      this.setBrokerInstanceMapRows(idx, rowId, next);
+                    }}
+                  ></sl-input>
+                  <sl-input
+                    class="k8s-value"
+                    size="small"
+                    value=${v}
+                    placeholder="e.g. agents"
+                    ?disabled=${readOnly}
+                    @sl-input=${(e: Event) => {
+                      const next = this.brokerInstanceMapRows(rowId, rt).map(
+                        (r) => [...r] as [string, string]
+                      );
+                      next[i][1] = (e.target as HTMLInputElement).value;
+                      this.setBrokerInstanceMapRows(idx, rowId, next);
+                    }}
+                  ></sl-input>
+                  ${!readOnly
+                    ? html`<sl-icon-button
+                        class="k8s-remove"
+                        name="x-lg"
+                        label="Remove"
+                        @click=${() =>
+                          this.setBrokerInstanceMapRows(
+                            idx,
+                            rowId,
+                            this.brokerInstanceMapRows(rowId, rt).filter((_, j) => j !== i)
+                          )}
+                      ></sl-icon-button>`
+                    : nothing}
+                </div>`
+            )}
+            ${!readOnly
+              ? html`<sl-button
+                  class="k8s-add"
+                  size="small"
+                  @click=${() =>
+                    this.setBrokerInstanceMapRows(idx, rowId, [
+                      ...this.brokerInstanceMapRows(rowId, rt),
+                      ['', ''],
+                    ])}
+                  >Add</sl-button
+                >`
+              : nothing}
+          </div>
+          ${this.renderBrokerInstanceIssues(`${p}.node_selector`)}
+          ${this.renderFieldErrors(`${p}.node_selector`)}
+        </div>
+        <div class="form-field full-width">
+          <label>Tolerations</label>
+          <span class="hint">Taints agent pods tolerate. Exists matches any value.</span>
+          <div class="k8s-rows" data-k8s-field="tolerations">
+            ${tolerations.map(
+              (t, i) =>
+                html`<div class="k8s-row">
+                  <sl-input
+                    class="tol-key"
+                    size="small"
+                    value=${t.key ?? ''}
+                    placeholder="key"
+                    ?disabled=${readOnly}
+                    @sl-input=${(e: Event) => {
+                      const next = currentTolerations();
+                      const v = (e.target as HTMLInputElement).value;
+                      if (v) next[i].key = v;
+                      else delete next[i].key;
+                      setTolerations(next);
+                    }}
+                  ></sl-input>
+                  <sl-select
+                    class="tol-operator"
+                    size="small"
+                    value=${t.operator || 'Equal'}
+                    ?disabled=${readOnly}
+                    @sl-change=${(e: Event) => {
+                      const next = currentTolerations();
+                      next[i].operator = (e.target as HTMLSelectElement).value;
+                      if (next[i].operator === 'Exists') delete next[i].value;
+                      setTolerations(next);
+                    }}
+                  >
+                    <sl-option value="Equal">Equal</sl-option>
+                    <sl-option value="Exists">Exists</sl-option>
+                  </sl-select>
+                  <sl-input
+                    class="tol-value"
+                    size="small"
+                    value=${t.value ?? ''}
+                    placeholder="value"
+                    ?disabled=${readOnly || t.operator === 'Exists'}
+                    @sl-input=${(e: Event) => {
+                      const next = currentTolerations();
+                      const v = (e.target as HTMLInputElement).value;
+                      if (v) next[i].value = v;
+                      else delete next[i].value;
+                      setTolerations(next);
+                    }}
+                  ></sl-input>
+                  <sl-select
+                    class="tol-effect"
+                    size="small"
+                    value=${t.effect || 'any'}
+                    ?disabled=${readOnly}
+                    @sl-change=${(e: Event) => {
+                      const next = currentTolerations();
+                      const v = (e.target as HTMLSelectElement).value;
+                      if (v && v !== 'any') next[i].effect = v;
+                      else delete next[i].effect;
+                      setTolerations(next);
+                    }}
+                  >
+                    <sl-option value="any">any effect</sl-option>
+                    <sl-option value="NoSchedule">NoSchedule</sl-option>
+                    <sl-option value="PreferNoSchedule">PreferNoSchedule</sl-option>
+                    <sl-option value="NoExecute">NoExecute</sl-option>
+                  </sl-select>
+                  ${!readOnly
+                    ? html`<sl-icon-button
+                        class="k8s-remove"
+                        name="x-lg"
+                        label="Remove"
+                        @click=${() =>
+                          setTolerations(currentTolerations().filter((_, j) => j !== i))}
+                      ></sl-icon-button>`
+                    : nothing}
+                </div>`
+            )}
+            ${!readOnly
+              ? html`<sl-button
+                  class="k8s-add"
+                  size="small"
+                  @click=${() => setTolerations([...currentTolerations(), { operator: 'Equal' }])}
+                  >Add</sl-button
+                >`
+              : nothing}
+          </div>
+          ${this.renderBrokerInstanceIssues(`${p}.tolerations`)}
+          ${this.renderFieldErrors(`${p}.tolerations`)}
+        </div>
+        <div class="form-field">
+          <label>Runtime class</label>
+          <sl-input
+            class="k8s-runtime_class_name"
+            value=${rt.runtime_class_name ?? ''}
+            placeholder="e.g. gvisor"
+            ?disabled=${readOnly}
+            @sl-input=${(e: Event) =>
+              this.updateBrokerInstanceTargetValue(
+                idx,
+                'runtime_class_name',
+                (e.target as HTMLInputElement).value
+              )}
+          ></sl-input>
+          <span class="hint">Set sandbox RuntimeClasses such as gVisor here, not on agents.</span>
+          ${this.renderBrokerInstanceIssues(`${p}.runtime_class_name`)}
+          ${this.renderFieldErrors(`${p}.runtime_class_name`)}
+        </div>
+      </div>
+    </details>`;
   }
 
   private renderDataTab() {
@@ -6367,25 +8168,24 @@ export class ScionPageAdminServerConfig extends LitElement {
                   <strong>cannot create projects</strong> (including cloning). Viewers can still be
                   added to projects and work there according to their project role.
                 </li>
+                ${isFeatureEnabled(CUSTOM_DEFAULT_USER_ROLE_FLAG)
+                  ? html`
+                      <li>
+                        <strong>Custom system roles:</strong> eligible custom system-scope roles can
+                        be selected instead of Member or Viewer. A custom default role replaces the
+                        built-in <code>hub-member</code> grant rather than adding to it. If a
+                        configured custom role is removed or becomes ineligible, new users fall back
+                        to Member.
+                      </li>
+                    `
+                  : nothing}
               </ul>
               <p>
                 This is also the role given to an admin who is removed from Admin Emails. Change an
                 individual user's role on <a href="/admin/users">Admin &gt; Users</a>.
               </p>
             </div>
-            ${this.renderFieldValue(
-              'server.auth.default_user_role',
-              this.authDefaultUserRole,
-              html`${this.renderEnvBadge('server.auth.default_user_role')}<sl-select
-                  value=${this.authDefaultUserRole}
-                  @sl-change=${(e: Event) => {
-                    this.authDefaultUserRole = (e.target as HTMLSelectElement).value;
-                  }}
-                >
-                  <sl-option value="member">Member</sl-option>
-                  <sl-option value="viewer">Viewer</sl-option>
-                </sl-select>`
-            )}
+            ${this.renderDefaultUserRoleControl()}
           </div>
         </div>
       </div>
@@ -6775,316 +8575,6 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   // ── GitHub App Tab ──
 
-  private renderGitHubAppTab() {
-    return html`
-      ${this.githubAppError
-        ? html`<div class="status-message error">${this.githubAppError}</div>`
-        : ''}
-      ${this.githubAppSuccess
-        ? html`<div class="status-message success">${this.githubAppSuccess}</div>`
-        : ''}
-
-      <div class="section">
-        ${this.renderSectionHeader('GitHub App Configuration', 'github_app')}
-        ${this.renderGitHubAppSaveError()} ${this.renderSectionMeta('github_app')}
-        <div class="form-grid">
-          <div class="form-field">
-            <label>App ID</label>
-            <span class="hint">The numeric ID of your registered GitHub App</span>
-            ${this.renderFieldValue(
-              'server.github_app.app_id',
-              this.githubAppId ? String(this.githubAppId) : '—',
-              html`${this.renderEnvBadge('server.github_app.app_id', 'server.github_app')}<sl-input
-                  .value=${this.githubAppId ? String(this.githubAppId) : ''}
-                  placeholder="e.g. 123456"
-                  inputmode="numeric"
-                  @sl-input=${(e: Event) => {
-                    this.githubAppId = parseInt((e.target as HTMLInputElement).value) || 0;
-                  }}
-                ></sl-input>`
-            )}
-          </div>
-          <div class="form-field">
-            <label>API Base URL</label>
-            <span class="hint"
-              >Override for GitHub Enterprise Server (leave empty for github.com)</span
-            >
-            ${this.renderFieldValue(
-              'server.github_app.api_base_url',
-              this.githubAppApiBaseUrl || '—',
-              html`${this.renderEnvBadge(
-                  'server.github_app.api_base_url',
-                  'server.github_app'
-                )}<sl-input
-                  .value=${this.githubAppApiBaseUrl}
-                  placeholder="https://api.github.com"
-                  @sl-input=${(e: Event) => {
-                    this.githubAppApiBaseUrl = (e.target as HTMLInputElement).value;
-                  }}
-                ></sl-input>`
-            )}
-          </div>
-          <div class="form-field full-width">
-            <label>Private Key (PEM)</label>
-            <span class="hint">
-              ${this.githubAppHasPrivateKey
-                ? 'A private key is configured. Paste a new key to replace it, or leave empty to keep the current key.'
-                : 'Paste the PEM-encoded private key from your GitHub App settings.'}
-            </span>
-            <sl-textarea
-              rows=${4}
-              .value=${this.githubAppPrivateKey}
-              placeholder=${this.githubAppHasPrivateKey
-                ? '(configured — leave empty to keep current)'
-                : '-----BEGIN RSA PRIVATE KEY-----\n...'}
-              @sl-input=${(e: Event) => {
-                this.githubAppPrivateKey = (e.target as HTMLTextAreaElement).value;
-              }}
-            ></sl-textarea>
-            ${this.renderFieldErrors('server.github_app.private_key')}
-            ${this.githubAppHasPrivateKey
-              ? html`<span style="font-size: 0.75rem; color: var(--scion-success-text, #166534);"
-                  >Stored as hub secret: GITHUB_APP_PRIVATE_KEY</span
-                >`
-              : ''}
-          </div>
-          <div class="form-field">
-            <label>Webhook Secret</label>
-            <span class="hint">
-              ${this.githubAppHasWebhookSecret
-                ? 'A webhook secret is configured. Enter a new value to replace it.'
-                : 'Secret for validating incoming GitHub webhook payloads.'}
-            </span>
-            <sl-input
-              type="password"
-              password-toggle
-              .value=${this.githubAppWebhookSecret}
-              placeholder=${this.githubAppHasWebhookSecret
-                ? '(configured — leave empty to keep current)'
-                : 'whsec_...'}
-              @sl-input=${(e: Event) => {
-                this.githubAppWebhookSecret = (e.target as HTMLInputElement).value;
-              }}
-            ></sl-input>
-            ${this.renderFieldErrors('server.github_app.webhook_secret')}
-            ${this.githubAppHasWebhookSecret
-              ? html`<span style="font-size: 0.75rem; color: var(--scion-success-text, #166534);"
-                  >Stored as hub secret: GITHUB_APP_WEBHOOK_SECRET</span
-                >`
-              : ''}
-          </div>
-          <div class="form-field">
-            <label>Webhooks</label>
-            <span class="hint">Enable to receive installation lifecycle events from GitHub</span>
-            ${this.renderFieldValue(
-              'server.github_app.webhooks_enabled',
-              this.githubAppWebhooksEnabled ? 'Enabled' : 'Disabled',
-              html`${this.renderEnvBadge(
-                  'server.github_app.webhooks_enabled',
-                  'server.github_app'
-                )}<sl-switch
-                  .checked=${this.githubAppWebhooksEnabled}
-                  @sl-change=${(e: Event) => {
-                    this.githubAppWebhooksEnabled = (e.target as HTMLInputElement).checked;
-                  }}
-                >
-                  ${this.githubAppWebhooksEnabled ? 'Enabled' : 'Disabled'}
-                </sl-switch>`
-            )}
-          </div>
-          <div class="form-field full-width">
-            <label>Public Installation URL</label>
-            <span class="hint"
-              >The public link where users can install this GitHub App on their org or account</span
-            >
-            ${this.renderFieldValue(
-              'server.github_app.installation_url',
-              this.githubAppInstallationUrl || '—',
-              html`${this.renderEnvBadge(
-                  'server.github_app.installation_url',
-                  'server.github_app'
-                )}<sl-input
-                  .value=${this.githubAppInstallationUrl}
-                  placeholder="https://github.com/apps/your-app-name/installations/new"
-                  @sl-input=${(e: Event) => {
-                    this.githubAppInstallationUrl = (e.target as HTMLInputElement).value;
-                  }}
-                ></sl-input>`
-            )}
-          </div>
-        </div>
-
-        ${this.githubAppRateLimit
-          ? html`
-              <div style="margin-top: 1rem;">
-                <span class="hint">Rate Limit</span>
-                <div style="font-size: 0.875rem; margin-top: 0.25rem;">
-                  ${this.githubAppRateLimit.remaining}/${this.githubAppRateLimit.limit} remaining
-                  ${this.githubAppRateLimit.remaining < this.githubAppRateLimit.limit / 5
-                    ? html`<span style="color: var(--sl-color-danger-600);"> (low)</span>`
-                    : ''}
-                </div>
-              </div>
-            `
-          : ''}
-
-        <div class="actions">
-          <sl-button
-            variant="primary"
-            ?loading=${this.githubAppSaving}
-            ?disabled=${!this.githubAppLoaded}
-            data-action="save-github-app"
-            @click=${() => this.handleSaveGitHubApp()}
-          >
-            <sl-icon slot="prefix" name="check-lg"></sl-icon>
-            Save GitHub App Configuration
-          </sl-button>
-          ${!this.githubAppLoaded
-            ? html`<span
-                class="hint"
-                data-github-app-not-loaded
-                style="font-size: 0.75rem; color: var(--scion-text-muted, #64748b);"
-                >Cannot save: the GitHub App configuration did not load. Reload the page.</span
-              >`
-            : this.githubAppConfigured
-              ? html`<span style="font-size: 0.75rem; color: var(--scion-success-text, #166534);"
-                  >Configured</span
-                >`
-              : html`<span style="font-size: 0.75rem; color: var(--scion-text-muted, #64748b);"
-                  >Not configured</span
-                >`}
-        </div>
-      </div>
-
-      ${this.githubAppConfigured
-        ? html`
-            <div class="section">
-              <h3 class="section-title">Installations</h3>
-              <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem;">
-                <sl-button
-                  size="small"
-                  variant="default"
-                  ?loading=${this.githubAppDiscoverLoading}
-                  @click=${() => this.handleGitHubAppDiscover()}
-                >
-                  <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>
-                  Discover from GitHub
-                </sl-button>
-                <sl-button
-                  size="small"
-                  variant="default"
-                  ?loading=${this.githubAppSyncLoading}
-                  @click=${() => this.handleGitHubAppSyncPermissions()}
-                >
-                  <sl-icon slot="prefix" name="shield-check"></sl-icon>
-                  Sync Permissions
-                </sl-button>
-              </div>
-
-              ${this.githubAppSyncResult
-                ? html` <div class="status-message success">${this.githubAppSyncResult}</div> `
-                : ''}
-              ${this.githubAppInstallationsLoading
-                ? html`<div style="text-align: center; padding: 1rem;">
-                    <sl-spinner></sl-spinner>
-                  </div>`
-                : this.githubAppInstallations.length === 0
-                  ? html`<p style="color: var(--scion-text-muted);">
-                      No installations found. Click "Discover from GitHub" to sync.
-                    </p>`
-                  : html`
-                      <div style="display: flex; flex-direction: column; gap: 0.5rem;">
-                        ${this.githubAppInstallations.map(
-                          (inst) => html`
-                            <div
-                              style="display: flex; align-items: center; gap: 0.75rem; padding: 0.75rem; background: var(--scion-bg-subtle, #f8fafc); border: 1px solid var(--scion-border, #e2e8f0); border-radius: var(--scion-radius, 0.5rem);"
-                            >
-                              <sl-icon
-                                name=${inst.account_type === 'Organization' ? 'building' : 'person'}
-                              ></sl-icon>
-                              <div style="flex: 1;">
-                                <strong>${inst.account_login}</strong>
-                                <div style="font-size: 0.75rem; color: var(--scion-text-muted);">
-                                  ${inst.account_type} · ${inst.repositories?.length || 0} repos ·
-                                  ID: ${inst.installation_id}
-                                </div>
-                              </div>
-                              <span
-                                style="font-size: 0.6875rem; padding: 0.125rem 0.5rem; border-radius: 9999px; background: ${inst.status ===
-                                'active'
-                                  ? '#dcfce7'
-                                  : '#fef2f2'}; color: ${inst.status === 'active'
-                                  ? '#166534'
-                                  : '#991b1b'};"
-                              >
-                                ${inst.status}
-                              </span>
-                            </div>
-                          `
-                        )}
-                      </div>
-                    `}
-            </div>
-          `
-        : ''}
-    `;
-  }
-
-  private async loadGitHubAppConfig(): Promise<void> {
-    try {
-      const res = await apiFetch('/api/v1/github-app');
-      if (res.ok) {
-        this.githubAppError = null;
-        const data = (await res.json()) as GitHubAppConfigData;
-        this.githubAppConfigured = data.configured;
-        this.githubAppId = data.app_id;
-        this.githubAppApiBaseUrl = data.api_base_url || '';
-        this.githubAppWebhooksEnabled = data.webhooks_enabled;
-        this.githubAppHasPrivateKey = data.has_private_key;
-        this.githubAppHasWebhookSecret = data.has_webhook_secret;
-        this.githubAppInstallationUrl = data.installation_url || '';
-        this.githubAppRateLimit = data.rate_limit || null;
-        // Keep rawConfig in sync so Save & Reload preserves these values
-        if (this.rawConfig) {
-          if (!this.rawConfig.server) {
-            this.rawConfig.server = {};
-          }
-          this.rawConfig.server.github_app = githubAppEcho(
-            data.app_id,
-            data.api_base_url,
-            data.installation_url,
-            data.webhooks_enabled
-          );
-        }
-        // Clear write-only fields after load
-        this.githubAppPrivateKey = '';
-        this.githubAppWebhookSecret = '';
-        this.githubAppLoaded = true;
-      } else {
-        this.githubAppLoaded = false;
-        this.githubAppError = await extractApiError(res, 'Failed to load GitHub App configuration');
-      }
-    } catch {
-      this.githubAppLoaded = false;
-      this.githubAppError = 'Failed to load GitHub App configuration';
-    }
-  }
-
-  private async loadGitHubAppInstallations(): Promise<void> {
-    this.githubAppInstallationsLoading = true;
-    try {
-      const res = await apiFetch('/api/v1/github-app/installations');
-      if (res.ok) {
-        const data = (await res.json()) as { installations: GitHubInstallationInfo[] };
-        this.githubAppInstallations = data.installations || [];
-      }
-    } catch (e) {
-      // Non-critical
-    } finally {
-      this.githubAppInstallationsLoading = false;
-    }
-  }
-
   // ── Cross-project messaging (admin/messaging API) ──
 
   private async loadMessagingSettings(): Promise<void> {
@@ -7154,250 +8644,23 @@ export class ScionPageAdminServerConfig extends LitElement {
     }
   }
 
-  private async handleGitHubAppDiscover(): Promise<void> {
-    this.githubAppDiscoverLoading = true;
-    this.githubAppSyncResult = null;
-    try {
-      const res = await apiFetch('/api/v1/github-app/installations/discover', { method: 'POST' });
-      if (res.ok) {
-        const data = (await res.json()) as { total: number };
-        this.githubAppSyncResult = `Discovered ${data.total} installation(s) from GitHub.`;
-        await this.loadGitHubAppInstallations();
-      } else {
-        const err = (await res.json().catch(() => ({}))) as { message?: string };
-        this.githubAppSyncResult = `Discovery failed: ${err.message || res.statusText}`;
-      }
-    } catch (e) {
-      this.githubAppSyncResult = 'Discovery failed: network error';
-    } finally {
-      this.githubAppDiscoverLoading = false;
-    }
-  }
-
-  private async handleGitHubAppSyncPermissions(): Promise<void> {
-    this.githubAppSyncLoading = true;
-    this.githubAppSyncResult = null;
-    try {
-      const res = await apiFetch('/api/v1/github-app/sync-permissions', { method: 'POST' });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          affected_projects?: number;
-          app_permissions?: Record<string, string>;
-        };
-        const perms = data.app_permissions
-          ? Object.entries(data.app_permissions)
-              .map(([k, v]) => `${k}:${v}`)
-              .join(', ')
-          : 'none';
-        this.githubAppSyncResult = `Permissions synced. App permissions: ${perms}. ${data.affected_projects || 0} project(s) affected.`;
-      } else {
-        const err = (await res.json().catch(() => ({}))) as { message?: string };
-        this.githubAppSyncResult = `Sync failed: ${err.message || res.statusText}`;
-      }
-    } catch (e) {
-      this.githubAppSyncResult = 'Sync failed: network error';
-    } finally {
-      this.githubAppSyncLoading = false;
-    }
-  }
-
-  private async handleSaveGitHubApp(): Promise<void> {
-    // The fields hold defaults, not the stored config, until the load
-    // succeeds; saving them would clear the stored App (see githubAppLoaded).
-    if (!this.githubAppLoaded) return;
-    this.githubAppSaving = true;
-    this.githubAppError = null;
-    this.githubAppSaveError = null;
-    this.githubAppSuccess = null;
-
-    try {
-      // Every non-secret field is sent, so a cleared one goes as an
-      // explicit clear (0 or ""). The endpoint reads null as "keep the
-      // stored value", so null cannot be used here.
-      const payload: Record<string, unknown> = {
-        app_id: this.githubAppId || 0,
-        api_base_url: this.githubAppApiBaseUrl,
-        webhooks_enabled: this.githubAppWebhooksEnabled,
-        installation_url: this.githubAppInstallationUrl,
-      };
-
-      // Only send secrets if the user provided new values
-      if (this.githubAppPrivateKey.trim()) {
-        payload.private_key = this.githubAppPrivateKey.trim();
-      }
-      if (this.githubAppWebhookSecret.trim()) {
-        payload.webhook_secret = this.githubAppWebhookSecret.trim();
-      }
-
-      const res = await apiFetch('/api/v1/github-app', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        const err = await readSettingsSaveError(res, {
-          sectionKoanfPaths: this.sectionKoanfPaths,
-          defaultSection: 'github_app',
-        });
-        if (err.kind === 'generic') {
-          this.githubAppError = genericSaveErrorText(
-            err,
-            'Failed to save GitHub App configuration'
-          );
-        } else {
-          this.githubAppSaveError = err;
-        }
-        return;
-      }
-
-      this.githubAppSuccess = 'GitHub App configuration saved successfully.';
-      // Update rawConfig so the main Save & Reload preserves current values
-      if (this.rawConfig) {
-        if (!this.rawConfig.server) {
-          this.rawConfig.server = {};
-        }
-        this.rawConfig.server.github_app = githubAppEcho(
-          this.githubAppId,
-          this.githubAppApiBaseUrl,
-          this.githubAppInstallationUrl,
-          this.githubAppWebhooksEnabled
-        );
-      }
-      // Reload to get fresh state (has_private_key, has_webhook_secret, configured)
-      await this.loadGitHubAppConfig();
-      // Reload installations if now configured
-      if (this.githubAppConfigured) {
-        await this.loadGitHubAppInstallations();
-      }
-    } catch {
-      this.githubAppError = 'Failed to save GitHub App configuration';
-    } finally {
-      this.githubAppSaving = false;
-    }
-  }
-
-  // ── Update check ──
-
-  private async checkForUpdates(): Promise<void> {
-    this.updateCheckLoading = true;
-    this.updateCheckError = null;
-    this.updateCheckResult = null;
-    try {
-      const res = await apiFetch('/api/v1/admin/maintenance/check-updates', {
-        method: 'POST',
-      });
-      if (!res.ok) {
-        this.updateCheckError = await extractApiError(res, 'Failed to check for updates');
-        return;
-      }
-      const result = (await res.json()) as UpdateCheckResult;
-      this.updateCheckResult = result;
-      if (result.tier === 'binary' || result.tier === 'source') {
-        this.deploymentTier = result.tier;
-      }
-    } catch {
-      this.updateCheckError = 'Failed to connect to server';
-    } finally {
-      this.updateCheckLoading = false;
-    }
-  }
-
-  private renderUpdateConfirmDialog() {
-    return html`
-      <sl-dialog
-        label="Update Server"
-        open
-        @sl-request-close=${() => (this.showUpdateConfirm = false)}
-      >
-        <div>
-          ${this.deploymentTier === 'binary'
-            ? html`<p>
-                This will download the latest release binary and
-                <strong>restart the server</strong>.
-              </p>`
-            : html`<p>
-                This will pull the latest code, rebuild the server, and
-                <strong>restart the service</strong>. You will temporarily lose connectivity.
-              </p>`}
-          <p>
-            Running agent containers are not affected and will continue working through the restart.
-          </p>
-          ${this.updateCheckResult &&
-          this.deploymentTier !== 'binary' &&
-          this.updateCheckResult.commits_behind != null
-            ? html`<p>
-                <strong>${this.updateCheckResult.commits_behind}</strong> new
-                commit${this.updateCheckResult.commits_behind === 1 ? '' : 's'} will be applied.
-              </p>`
-            : nothing}
-          ${this.updateCheckResult &&
-          this.deploymentTier === 'binary' &&
-          this.updateCheckResult.latest_version
-            ? html`<p>
-                Version <strong>${this.updateCheckResult.latest_version}</strong> will be installed.
-              </p>`
-            : nothing}
-        </div>
-        <sl-button
-          slot="footer"
-          variant="default"
-          @click=${() => (this.showUpdateConfirm = false)}
-          ?disabled=${this.updateRunning}
-          >Cancel</sl-button
-        >
-        <sl-button
-          slot="footer"
-          variant="warning"
-          ?loading=${this.updateRunning}
-          @click=${() => this.triggerUpdate()}
-        >
-          <sl-icon slot="prefix" name="download"></sl-icon>
-          Update &amp; Restart
-        </sl-button>
-      </sl-dialog>
-    `;
-  }
+  // ── Update status (read-only) ──
 
   /**
-   * update-binary params: the checked release tag when the check returned
-   * one, otherwise the latest release in the checked channel, which the hub
-   * resolves. The hub rejects any other param. Null when neither is known.
+   * Loads the running version and effective channel for the read-only
+   * version line. A failure leaves updateStatus null: the line then shows the
+   * server-config version without a channel, and never guesses one.
    */
-  private updateBinaryParams(): Record<string, string> | null {
-    const r = this.updateCheckResult;
-    const target = r?.latest_version || (r?.channel ? `latest:${r.channel}` : '');
-    return target ? { target_version: target, pin: 'latest' } : null;
-  }
-
-  private async triggerUpdate(): Promise<void> {
-    const opKey = this.deploymentTier === 'binary' ? 'update-binary' : 'rebuild-server';
-    const params = opKey === 'update-binary' ? this.updateBinaryParams() : {};
-    if (!params) {
-      this.updateCheckError =
-        'No update target is known. Run Check for Updates first, then update.';
-      return;
-    }
-    this.updateRunning = true;
+  private async loadUpdateStatus(): Promise<void> {
     try {
-      const res = await apiFetch(`/api/v1/admin/maintenance/operations/${opKey}/run`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ params }),
-      });
-      if (!res.ok) {
-        const errMsg = await extractApiError(res, `HTTP ${res.status}`);
-        this.updateCheckError = errMsg;
-        return;
+      const res = await apiFetch('/api/v1/admin/maintenance/update-status');
+      if (!res.ok) return;
+      const data = (await res.json()) as Partial<UpdateStatus> | null;
+      if (data?.current && typeof data.current.version === 'string' && data.channel) {
+        this.updateStatus = data as UpdateStatus;
       }
-      // Server will restart — the page will lose connectivity.
-      this.showUpdateConfirm = false;
-      this.updateCheckResult = null;
-      this.successMessage = 'Update started. The server will restart shortly.';
     } catch {
-      this.updateCheckError = 'Failed to trigger update';
-    } finally {
-      this.updateRunning = false;
+      // Keep the server-config fallback.
     }
   }
 }

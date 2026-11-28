@@ -437,17 +437,13 @@ func TestPortTunnel_OnlyTheAgentItself(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code, "admin session: %s", rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "Only the agent can open its port tunnel")
 
-	tokenSvc := srv.GetAgentTokenService()
-	require.NotNil(t, tokenSvc)
 	other := &store.Agent{ID: tid("pf-other-agent"), Slug: "pf-other-agent", Name: "PF Other", ProjectID: agent.ProjectID, Phase: string(state.PhaseRunning)}
 	require.NoError(t, s.CreateAgent(context.Background(), other))
-	otherToken, err := tokenSvc.GenerateAgentToken(other.ID, agent.ProjectID, []AgentTokenScope{ScopeAgentPortForward}, nil)
-	require.NoError(t, err)
+	otherToken := srv.generateRecordedAgentToken(t, other.ID, agent.ProjectID, []AgentTokenScope{ScopeAgentPortForward}, nil)
 	rec = upgrade("X-Scion-Agent-Token", otherToken)
 	assert.Equal(t, http.StatusForbidden, rec.Code, "another agent: %s", rec.Body.String())
 
-	noScope, err := tokenSvc.GenerateAgentToken(agent.ID, agent.ProjectID, []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
-	require.NoError(t, err)
+	noScope := srv.generateRecordedAgentToken(t, agent.ID, agent.ProjectID, []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
 	rec = upgrade("X-Scion-Agent-Token", noScope)
 	assert.Equal(t, http.StatusForbidden, rec.Code, "own agent without the port-forward scope: %s", rec.Body.String())
 
@@ -468,11 +464,11 @@ func TestSetMessageModeToken_ProjectAdminDenialStillApplies(t *testing.T) {
 	path := f.agentPath(f.agent, "/set_message_mode")
 
 	// The owner: refused without the selector, admitted with it.
-	rec := doRequestWithUAT(t, f.srv, f.mint(t, f.ownerID, projectBoundary(f.project), "agent:read"), http.MethodPost, path, map[string]any{"mode": "lineage"})
+	rec := doRequestWithUAT(t, f.srv, f.mint(t, f.ownerID, projectBoundary(f.project), "agent:read"), http.MethodPost, path, map[string]any{"mode": "owner"})
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-	rec = doRequestWithUAT(t, f.srv, f.mint(t, f.ownerID, projectBoundary(f.other), "agent:set_message_mode"), http.MethodPost, path, map[string]any{"mode": "lineage"})
+	rec = doRequestWithUAT(t, f.srv, f.mint(t, f.ownerID, projectBoundary(f.other), "agent:set_message_mode"), http.MethodPost, path, map[string]any{"mode": "owner"})
 	assert.Equal(t, http.StatusForbidden, rec.Code, "token for another project: %s", rec.Body.String())
-	rec = doRequestWithUAT(t, f.srv, f.mint(t, f.ownerID, projectBoundary(f.project), "agent:set_message_mode"), http.MethodPost, path, map[string]any{"mode": "lineage"})
+	rec = doRequestWithUAT(t, f.srv, f.mint(t, f.ownerID, projectBoundary(f.project), "agent:set_message_mode"), http.MethodPost, path, map[string]any{"mode": "owner"})
 	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	// A project admin of the agent's project who owns another project can
@@ -488,7 +484,7 @@ func TestSetMessageModeToken_ProjectAdminDenialStillApplies(t *testing.T) {
 
 	got, err := f.store.GetAgent(ctx, f.agent.ID)
 	require.NoError(t, err)
-	assert.Equal(t, store.MessageModeLineage, got.MessageMode, "the refused request leaves the mode")
+	assert.Equal(t, store.MessageModeOwner, got.MessageMode, "the refused request leaves the mode")
 }
 
 // TestSetMessageModeToken_ProjectBoundaryTokensCannotGrantHubMode pins that

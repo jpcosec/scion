@@ -84,6 +84,68 @@ func TestSanitizeFilename_TruncateLong(t *testing.T) {
 	assert.True(t, strings.HasSuffix(name, ".txt"))
 }
 
+func TestSanitizeFilename_LongNamesPreserveExtensionAndCheckFinalName(t *testing.T) {
+	t.Run("long safe name preserves extension when reduced", func(t *testing.T) {
+		input := strings.Repeat("x", 117) + ".sh_notes.txt"
+		safe, err := SanitizeFilename(input)
+		require.NoError(t, err)
+		reduced := reduceAttachmentName(safe)
+		assert.Equal(t, strings.Repeat("x", 116)+".txt", reduced)
+	})
+
+	t.Run("over-255 safe name preserves extension through sanitize and reduce", func(t *testing.T) {
+		input := strings.Repeat("x", 252) + ".sh_notes.txt"
+		safe, err := SanitizeFilename(input)
+		require.NoError(t, err)
+		assert.LessOrEqual(t, len(safe), MaxFilenameLength)
+		assert.True(t, strings.HasSuffix(safe, ".txt"))
+		assert.True(t, strings.HasSuffix(reduceAttachmentName(safe), ".txt"))
+	})
+
+	t.Run("overlong extension is capped at MaxFilenameLength", func(t *testing.T) {
+		input := "report." + strings.Repeat("b", MaxFilenameLength+50)
+		safe, err := SanitizeFilename(input)
+		require.NoError(t, err)
+		assert.Equal(t, MaxFilenameLength, len(safe))
+	})
+
+	t.Run("truncation or reduction exposing refused extension is rejected", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			input   string
+			wantExt string
+		}{
+			{
+				name:    "stored-name truncation exposes .sh before trailing dot",
+				input:   strings.Repeat("y", 251) + ".sh" + "zzzz" + ".",
+				wantExt: ".sh",
+			},
+			{
+				name:    "overlong extension falls back onto .sh",
+				input:   strings.Repeat("x", 117) + ".sh." + strings.Repeat("b", 125),
+				wantExt: ".sh",
+			},
+			{
+				name:    "overlong extension falls back onto .html",
+				input:   strings.Repeat("x", 115) + ".html." + strings.Repeat("b", 125),
+				wantExt: ".html",
+			},
+			{
+				name:    "leading dot prefix shifts fallback onto .sh",
+				input:   "." + strings.Repeat("x", 105) + ".sh." + strings.Repeat("b", 125),
+				wantExt: ".sh",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := SanitizeFilename(tc.input)
+				require.Error(t, err, "SanitizeFilename(%q) was accepted", tc.input)
+				assert.Equal(t, "files with a "+tc.wantExt+" extension are not accepted", err.Error())
+			})
+		}
+	})
+}
+
 // ---------------------------------------------------------------------------
 // attachmentExt / blocklist normalisation tests
 // ---------------------------------------------------------------------------
@@ -137,6 +199,104 @@ func TestSanitizeFilename_TrailingCharactersDoNotDefeatTheBlocklist(t *testing.T
 	}
 }
 
+func TestAttachmentExt_StripsStreamSuffixes(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"a.lnk::$DATA", ".lnk"},
+		{"a.lnk:stream", ".lnk"},
+		{"a.lnk:Zone.Identifier", ".lnk"},
+		{"a.lnk:stream.txt", ".lnk"},
+		{"a.LNK::$DATA", ".lnk"},
+		{"a.lnk. :$DATA", ".lnk"},
+		{"a.lnk..:stream", ".lnk"},
+		{"a.sh\u200b:$DATA", ".sh"},
+		{"a.s\u200bh::$DATA", ".sh"},
+		{"a.exe:stream::$DATA", ".exe"},
+		{"notes.txt:stream", ".txt"},
+		{"notes.txt", ".txt"},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, attachmentExt(tt.input), "attachmentExt(%q)", tt.input)
+	}
+}
+
+func TestSanitizeFilename_StreamSuffixesDoNotDefeatTheBlocklist(t *testing.T) {
+	blocked := []struct {
+		input   string
+		wantExt string
+	}{
+		// NTFS alternate data stream spellings across blocked extensions.
+		{"shortcut.lnk::$DATA", ".lnk"},
+		{"shortcut.lnk:stream", ".lnk"},
+		{"shortcut.lnk:Zone.Identifier", ".lnk"},
+		{"shortcut.lnk:benign.txt", ".lnk"},
+		{"SHORTCUT.LNK::$DATA", ".lnk"},
+		{"shortcut.lnk. :$DATA", ".lnk"},
+		{"shortcut.lnk..:stream", ".lnk"},
+		{"payload.exe::$DATA", ".exe"},
+		{"PAYLOAD.EXE:stream", ".exe"},
+		{"payload.exe. :stream.txt", ".exe"},
+		{"run.bat::$DATA", ".bat"},
+		{"run.b\u200bat::$DATA", ".bat"},
+		{"deploy.sh:stream", ".sh"},
+		{"deploy.sh .:$DATA", ".sh"},
+		{"script.ps1::$DATA", ".ps1"},
+		{"app.js:stream.txt", ".js"},
+		{"page.html::$DATA", ".html"},
+		{"diagram.svg:stream", ".svg"},
+		// Colon in the stem before a blocked extension (POSIX filename).
+		{"log:12.sh", ".sh"},
+		{":evil.exe", ".exe"},
+		{"2026-11-21T14:58:10.html", ".html"},
+	}
+	for _, tc := range blocked {
+		wantErr := "files with a " + tc.wantExt + " extension are not accepted"
+
+		_, err := SanitizeFilename(tc.input)
+		require.Error(t, err, "SanitizeFilename(%q) was accepted", tc.input)
+		assert.Equal(t, wantErr, err.Error(), "SanitizeFilename(%q)", tc.input)
+
+		_, err = ClassifyAttachment(tc.input, []byte("plain text content\n"))
+		require.Error(t, err, "ClassifyAttachment(%q) was accepted", tc.input)
+		assert.Equal(t, wantErr, err.Error(), "ClassifyAttachment(%q)", tc.input)
+	}
+
+	// Normal filenames and harmless colon-bearing names remain accepted.
+	allowed := []string{
+		"notes.txt",
+		"archive.tar.gz",
+		"notes.lnk.txt",
+		"2026-11-21T14:58:10.txt",
+		"report:2026.log",
+		"notes.txt:stream",
+	}
+	for _, name := range allowed {
+		got, err := SanitizeFilename(name)
+		require.NoError(t, err, "SanitizeFilename(%q)", name)
+		assert.Equal(t, name, got)
+
+		_, err = ClassifyAttachment(name, []byte("plain text content\n"))
+		require.NoError(t, err, "ClassifyAttachment(%q)", name)
+	}
+
+	// POSIX filenames with a colon in the stem retain their text-like
+	// classification rather than losing their extension to stream stripping.
+	gotMime, err := ClassifyAttachment("notes:v2.md", []byte("# Heading\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "text/markdown", gotMime)
+
+	gotMime, err = ClassifyAttachment("data:1.json", []byte(`{"ok":true}`))
+	require.NoError(t, err)
+	assert.Equal(t, "text/plain", gotMime)
+
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
+	_, err = ClassifyAttachment("data:1.json", png)
+	require.Error(t, err, "binary payload under data:1.json should still be refused as non-text")
+	assert.Contains(t, err.Error(), ".json content does not look like text")
+}
+
 // The blocklist should have no hole immediately beside an entry it already
 // carries: the same code, the same interpreter, a different suffix.
 func TestSanitizeFilename_RejectsPeersOfBlockedExtensions(t *testing.T) {
@@ -151,6 +311,87 @@ func TestSanitizeFilename_RejectsPeersOfBlockedExtensions(t *testing.T) {
 	for _, f := range peers {
 		_, err := SanitizeFilename(f)
 		require.Error(t, err, "SanitizeFilename(%q) was accepted", f)
+	}
+}
+
+// Windows shell-integration files trigger system actions (shortcut resolution,
+// registry merge, setup/console execution, Explorer search/library handlers) on
+// open rather than acting as passive documents. Pin the full class across
+// case variants, double extensions, and trailing-character normalisation.
+func TestSanitizeFilename_RejectsWindowsShellIntegrationExtensions(t *testing.T) {
+	cases := []struct {
+		name    string
+		wantExt string
+	}{
+		// Base extensions (existing and newly added).
+		{"shortcut.lnk", ".lnk"},
+		{"bookmark.url", ".url"},
+		{"pinned.website", ".website"},
+		{"desktop.scf", ".scf"},
+		{"merge.reg", ".reg"},
+		{"setup.inf", ".inf"},
+		{"applet.cpl", ".cpl"},
+		{"console.msc", ".msc"},
+		{"prefs.settingcontent-ms", ".settingcontent-ms"},
+		{"docs.library-ms", ".library-ms"},
+		{"connector.searchconnector-ms", ".searchconnector-ms"},
+		{"saved.search-ms", ".search-ms"},
+		{"clickonce.application", ".application"},
+		{"clickonce.appref-ms", ".appref-ms"},
+		{"desktop.theme", ".theme"},
+		{"winter.themepack", ".themepack"},
+		{"corporate.desktopthemepackfile", ".desktopthemepackfile"},
+		{"network.diagcab", ".diagcab"},
+		// Case-insensitivity.
+		{"SHORTCUT.LNK", ".lnk"},
+		{"Setup.INF", ".inf"},
+		{"Console.MSC", ".msc"},
+		{"Docs.Library-MS", ".library-ms"},
+		{"Query.searchConnector-ms", ".searchconnector-ms"},
+		{"Saved.SEARCH-MS", ".search-ms"},
+		{"Pinned.Website", ".website"},
+		{"Desktop.THEME", ".theme"},
+		{"Winter.ThemePack", ".themepack"},
+		{"Corp.DesktopThemePackFile", ".desktopthemepackfile"},
+		{"Network.DIAGCAB", ".diagcab"},
+		// Double extensions.
+		{"report.pdf.lnk", ".lnk"},
+		{"invoice.docx.url", ".url"},
+		{"setup.txt.inf", ".inf"},
+		{"admin.log.msc", ".msc"},
+		{"archive.zip.library-ms", ".library-ms"},
+		{"results.pdf.searchConnector-ms", ".searchconnector-ms"},
+		{"notes.md.scf", ".scf"},
+		{"export.csv.reg", ".reg"},
+		{"photo.jpg.theme", ".theme"},
+		{"logs.txt.diagcab", ".diagcab"},
+		// Trailing/invisible normalisation.
+		{"setup.inf ", ".inf"},
+		{"console.msc.", ".msc"},
+		{"docs.library-ms\u200b", ".library-ms"},
+		{"desktop.theme ", ".theme"},
+		{"network.diagcab.", ".diagcab"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := SanitizeFilename(tc.name)
+			require.Error(t, err, "SanitizeFilename(%q) was accepted", tc.name)
+			assert.Equal(t, "files with a "+tc.wantExt+" extension are not accepted", err.Error(), "for %q", tc.name)
+
+			_, err = ClassifyAttachment(tc.name, []byte("plain text content\n"))
+			require.Error(t, err, "ClassifyAttachment(%q) was accepted", tc.name)
+			assert.Equal(t, "files with a "+tc.wantExt+" extension are not accepted", err.Error(), "for %q", tc.name)
+		})
+	}
+
+	// Only the effective final extension is blocked; benign files that happen
+	// to contain a blocked token earlier in the name remain accepted.
+	for _, allowed := range []string{"notes.lnk.txt", "readme.inf.md", "audit.msc.log", "colors.theme.json"} {
+		t.Run(allowed, func(t *testing.T) {
+			name, err := SanitizeFilename(allowed)
+			require.NoError(t, err, "SanitizeFilename(%q) should be accepted", allowed)
+			assert.Equal(t, allowed, name)
+		})
 	}
 }
 
@@ -248,6 +489,116 @@ func TestLocalDiskAttachmentStore_Delete(t *testing.T) {
 	// Verify the file is gone.
 	_, _, err = store.Get(ctx, "proj-1", meta.ID)
 	require.Error(t, err)
+}
+
+// newDeleteFixture returns a store under <tmp>/store, a saved witness
+// attachment in project proj-1, and a directory OUTSIDE the store
+// (<tmp>/outside) holding keep.txt, for the Delete confinement tests.
+func newDeleteFixture(t *testing.T) (store *LocalDiskAttachmentStore, base, outside string, witness AttachmentMeta) {
+	t.Helper()
+	tmp := t.TempDir()
+	base = filepath.Join(tmp, "store")
+	store, err := NewLocalDiskAttachmentStore(base)
+	require.NoError(t, err)
+	content := []byte("witness")
+	witness, err = store.Save(context.Background(), "proj-1", "w.txt", bytes.NewReader(content), int64(len(content)), "text/plain")
+	require.NoError(t, err)
+	outside = filepath.Join(tmp, "outside")
+	require.NoError(t, os.MkdirAll(outside, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "keep.txt"), []byte("keep"), 0o644))
+	return store, base, outside, witness
+}
+
+// requireSurvives asserts that the outside file and the witness attachment
+// are still there.
+func requireSurvives(t *testing.T, store *LocalDiskAttachmentStore, outside string, witness AttachmentMeta) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(outside, "keep.txt"))
+	require.NoError(t, err, "the file outside the store must survive")
+	assert.Equal(t, "keep", string(got))
+	r, _, err := store.Get(context.Background(), "proj-1", witness.ID)
+	require.NoError(t, err, "the witness attachment must survive")
+	_ = r.Close()
+}
+
+// Delete validates projectID and id exactly as Get does, so nothing outside
+// one attachment's directory can be removed: an empty, ".", ".." or
+// separator-bearing component is refused with an error that names only the
+// ID, and neither the store, the project directory nor anything outside the
+// store is touched.
+func TestLocalDiskAttachmentStore_DeleteRefusesInvalidIDs(t *testing.T) {
+	store, _, outside, witness := newDeleteFixture(t)
+	ctx := context.Background()
+	cases := []struct{ name, projectID, id string }{
+		{"empty id", "proj-1", ""},
+		{"dot id", "proj-1", "."},
+		{"dotdot id", "proj-1", ".."},
+		{"separator id", "proj-1", "a/b"},
+		{"relative escape id", "proj-1", "../x"},
+		{"escape to outside", "proj-1", "../../outside"},
+		{"absolute id", "proj-1", outside},
+		{"dotdot project", "..", "outside"},
+		{"separator project", "proj-1/..", "x"},
+		{"dm dotdot id", "", ".."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := store.Delete(ctx, tc.projectID, tc.id)
+			require.Error(t, err)
+			assert.Equal(t, "attachment delete refused: "+tc.id, err.Error(), "the error names only the ID")
+			requireSurvives(t, store, outside, witness)
+		})
+	}
+}
+
+// A valid ID is removed.
+func TestLocalDiskAttachmentStore_DeleteValidRemoves(t *testing.T) {
+	store, base, outside, witness := newDeleteFixture(t)
+	ctx := context.Background()
+	content := []byte("gone")
+	meta, err := store.Save(ctx, "proj-1", "g.txt", bytes.NewReader(content), int64(len(content)), "text/plain")
+	require.NoError(t, err)
+
+	require.NoError(t, store.Delete(ctx, "proj-1", meta.ID))
+	_, err = os.Lstat(filepath.Join(base, "proj-1", meta.ID))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, _, err = store.Get(ctx, "proj-1", meta.ID)
+	require.Error(t, err)
+	requireSurvives(t, store, outside, witness)
+}
+
+// A missing attachment, or a store whose base does not exist, is a no-op.
+func TestLocalDiskAttachmentStore_DeleteMissingIsNoOp(t *testing.T) {
+	store, base, _, _ := newDeleteFixture(t)
+	ctx := context.Background()
+	require.NoError(t, store.Delete(ctx, "proj-1", "no-such-id"))
+	require.NoError(t, store.Delete(ctx, "", "no-such-id"))
+
+	require.NoError(t, os.RemoveAll(base))
+	require.NoError(t, store.Delete(ctx, "proj-1", "no-such-id"), "a missing store is not an error")
+}
+
+// A symlink in the attachment path is not followed out of the store: a
+// symlinked attachment directory is removed as a link (its target survives),
+// and a symlinked project directory pointing outside cannot be traversed.
+func TestLocalDiskAttachmentStore_DeleteSymlinkNotFollowed(t *testing.T) {
+	t.Run("leaf", func(t *testing.T) {
+		store, base, outside, witness := newDeleteFixture(t)
+		require.NoError(t, os.Symlink(outside, filepath.Join(base, "proj-1", "leaf-link")))
+		_ = store.Delete(context.Background(), "proj-1", "leaf-link")
+		requireSurvives(t, store, outside, witness)
+	})
+	t.Run("project dir", func(t *testing.T) {
+		store, base, outside, witness := newDeleteFixture(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(outside, "victim"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(outside, "victim", "v.txt"), []byte("v"), 0o644))
+		require.NoError(t, os.Symlink(outside, filepath.Join(base, "proj-link")))
+		err := store.Delete(context.Background(), "proj-link", "victim")
+		require.Error(t, err, "a project directory that escapes the store is refused")
+		_, err = os.Stat(filepath.Join(outside, "victim", "v.txt"))
+		require.NoError(t, err, "the target outside the store must survive")
+		requireSurvives(t, store, outside, witness)
+	})
 }
 
 func TestLocalDiskAttachmentStore_OversizedFile(t *testing.T) {
