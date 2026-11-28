@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/hub"
+	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,17 +43,27 @@ func newAgentAPITestHub(t *testing.T) (srv *hub.Server, agentToken string) {
 	cfg.DevAuthToken = agentAPITestDevToken
 	cfg.DisableCloudLogQuery = true
 	cfg.DevUserConfig = hub.DevUserConfig{Username: "dev", DisplayName: "Development User", Email: "dev@localhost"}
-	srv, err := hub.New(cfg, newTestStore(t))
+	st := newTestStore(t)
+	srv, err := hub.New(cfg, st)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 	svc := srv.GetAgentTokenService()
 	require.NotNil(t, svc)
-	agentToken, _, err = svc.SignAgentToken(hub.AgentTokenGrant{
-		AgentID:   uuid.NewString(),
-		ProjectID: uuid.NewString(),
+	// The hub only accepts the token of an agent it knows (v0.4.0-preview.4).
+	projectID, agentID := uuid.NewString(), uuid.NewString()
+	require.NoError(t, st.CreateProject(context.Background(), &store.Project{ID: projectID, Name: "agent-api", Slug: "agent-api"}))
+	require.NoError(t, st.CreateAgent(context.Background(), &store.Agent{
+		ID: agentID, Name: "agent-api", Slug: "agent-api", ProjectID: projectID, Phase: "running",
+	}))
+	var cred *store.AgentCredential
+	agentToken, cred, err = svc.SignAgentToken(hub.AgentTokenGrant{
+		AgentID:   agentID,
+		ProjectID: projectID,
 		Scopes:    []hub.AgentTokenScope{hub.ScopeProjectRead},
 	}, "")
 	require.NoError(t, err)
+	// and only a token whose credential it recorded.
+	require.NoError(t, st.CreateAgentCredential(context.Background(), cred))
 	return srv, agentToken
 }
 
