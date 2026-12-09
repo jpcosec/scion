@@ -27,7 +27,7 @@ from deskops.testing.foreign_suites import run_foreign_suite
 
 SCION = Path(__file__).resolve().parents[1]
 WORKSPACE = Path(os.environ.get("SCION_TEST_WORKSPACE") or SCION.parent)
-IR = WORKSPACE / "IR"
+IR = WORKSPACE / "specir"
 HOOK = SCION / "hooks" / "pre-start-deskops.sh"
 IMAGE = "ghcr.io/jpruizantonia/scion-claude:f6e623c69"
 
