@@ -1,7 +1,7 @@
 ---
 sldb:
   by: agent
-  at: '2026-11-26T02:36:54Z'
+  at: '2026-12-10T03:17:59Z'
   authority: generated
   via: save_document_payload
 # board-xxx
@@ -16,6 +16,8 @@ tasks:
 - desk/tasks/task-decision-de-jp-fusionar-el-fork-de-scion-entero-con-el-original-o-traer-solo-extras-herdr-scion-prim.md
 - desk/tasks/task-decision-de-jp-que-canales-de-discord-se-enlazan-y-si-extras-scion-discord-va-al-hub-de-produccion-d.md
 - desk/tasks/task-decision-de-jp-tope-de-agentes-del-concilio-y-de-las-pruebas-sin-contexto-en-paralelo-en-robocop2.md
+- desk/tasks/task-iniciar-el-broker-de-telegram-del-hub-en-robocop2.md
+- desk/tasks/task-iniciar-el-broker-de-discord-del-hub-en-robocop2.md
 # List of pill-xxx paths
 pills:
 - desk/contexts/pills.md
@@ -25,6 +27,8 @@ rituals:
 - desk/rituals/execution.md
 - desk/rituals/testing.md
 - desk/rituals/closeout.md
+# DAG phases: id, tasks, integration
+phases: []
 # e.g., system:sldb
 tags: []
 ---
@@ -53,3 +57,5 @@ _Generated from the task references above._
 - Decisión de JP: fusionar el fork de scion entero con el original o traer solo extras/herdr-scion primero [draft] - JP elige: (A) fusionar el original entero en una rama aparte, con binario e imágenes del mismo commit y otro tag, ensayado contra el piloto de IR; o (B) copiar solo extras/herdr-scion como paso 0 y reconciliar después. También decide herdr 0.9.1 (lo que pide el tablero) frente a 0.9.0 (laptop de JP).
 - Decisión de JP: qué canales de Discord se enlazan y si extras/scion-discord va al hub de producción de robocop2 [draft] - JP decide si el plugin se instala, en qué hub (lab o producción de robocop2) y qué canales del equipo se enlazan.
 - Decisión de JP: tope de agentes del concilio y de las pruebas sin contexto en paralelo en robocop2 [draft] - JP fija el número máximo de agentes del concilio simultáneos (propuesta: cada revisor un agente, máximo 3, más 1 lector sin memoria) y cómo cuenta contra el tope general de agentes activos.
+- Iniciar el broker de Telegram del hub en robocop2 [draft] - Hablar con los agentes de scion desde un grupo de Telegram y recibir sus avisos (COMPLETED, WAITING_FOR_INPUT, ERROR).
+- Iniciar el broker de Discord del hub en robocop2 [draft] - Tener los agentes de scion en un servidor de Discord, un hilo por conversación, junto a Telegram en el FanOutBroker.

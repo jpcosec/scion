@@ -78,6 +78,8 @@ models:
   origin: deskops
 - name: RuleDoc
   model_ref: sldb.models.rule_doc:RuleDoc
+- name: AtomAdrDoc
+  model_ref: deskops.models:AtomAdrDoc
 predicates:
   applies_to_source:
     axis: WHAT
@@ -259,6 +261,8 @@ include:
   paths:
   - desk/tasks/task-ejecutores-pi-en-red-bridge-contra-el-listener-de-agentes-del-hub.md
   - desk/tasks/task-los-agentes-scion-toman-el-lock-de-tests-compartido-con-el-uid-del-host-protected-regular-2.md
+  - desk/tasks/task-iniciar-el-broker-de-telegram-del-hub-en-robocop2.md
+  - desk/tasks/task-iniciar-el-broker-de-discord-del-hub-en-robocop2.md
 - model: ReviewDoc
   paths:
   - path: desk/reviews/task-add-pi-harness-config-bundle-harnesses-pi/preflight-1.md
@@ -484,6 +488,441 @@ include:
     name: run-deskops-t-746aca240a1f-a2
 graph_backend: networkx
 policy: {}
+project_graph:
+  document_extractor: desk_doc_nodes_v1
+  file_extractor: desk_source_file_nodes_v1
+  edge_extractor: desk_declared_edges_v1
+  surfaces:
+  - kind: atom
+    directory: desk/atoms
+    pattern: '**/*.md'
+    identity: document_id
+  - kind: materialization
+    directory: desk/materializations
+    pattern: '**/*.md'
+    identity: document_id
+  - kind: role
+    directory: desk/roles
+    pattern: '**/*.md'
+    identity: document_id
+  - kind: runtime_profile
+    directory: desk/runtimes
+    pattern: '**/*.md'
+    identity: document_id
+  - kind: run
+    directory: desk/runs
+    pattern: '**/*.md'
+    identity: document_id
+  - kind: pill
+    directory: desk/contexts
+    pattern: '*.md'
+    identity: document_id
+  - kind: task
+    directory: desk/tasks
+    pattern: '*.md'
+    excluded_names:
+    - Board.md
+    identity: document_id
+  - kind: issue
+    directory: desk/drawer/issues
+    pattern: '*.md'
+    identity: document_id_or_slug
+    closed: status ~ "(?i)^\s*[\"']*closed:*(\s|[\"']*\s*$)" or Status ~ "(?i)^\s*[\"']*closed:*(\s|[\"']*\s*$)"
+  - kind: question
+    directory: desk/drawer/questions
+    pattern: '*.md'
+  - kind: task
+    directory: desk/drawer/tasks
+    pattern: '*.md'
+    excluded_names:
+    - Board.md
+    identity: document_id
+  - kind: feature
+    directory: desk/drawer/features
+    pattern: '*.md'
+  - kind: use_case
+    directory: desk/drawer/use-cases
+    pattern: '*.md'
+  - kind: stress_test
+    directory: desk/drawer/stress-tests
+    pattern: '**/*.md'
+  - kind: diagram
+    directory: docs/diagrams
+    pattern: '**/*'
+    suffixes:
+    - .md
+    - .mmd
+  - kind: doc
+    directory: docs
+    pattern: '**/*.md'
+    excluded_parts:
+    - diagrams
+  - kind: doc
+    directory: ''
+    pattern: README.md
+  - kind: doc
+    directory: deskops/data
+    pattern: '**/*.md'
+  - kind: spec
+    directory: spec
+    pattern: '**/*'
+    suffixes:
+    - .md
+    - .yaml
+    - .yml
+  - kind: board
+    directory: desk/tasks
+    pattern: Board.md
+    identity: document_id
+  - kind: drawer_board
+    directory: desk/drawer/tasks
+    pattern: Board.md
+  - kind: ritual
+    directory: desk/rituals
+    pattern: '*.md'
+    identity: document_id
+  - kind: step
+    directory: desk/steps
+    pattern: '*.md'
+    identity: document_id
+  file_rules:
+  - kind: spec
+    file_kind: spec
+    path_prefixes:
+    - spec
+    - docs/architecture
+    suffixes:
+    - .md
+    - .yaml
+    - .yml
+  - kind: test_file
+    file_kind: test
+    path_prefixes:
+    - tests
+    suffixes:
+    - .py
+  - kind: config_file
+    file_kind: config
+    suffixes:
+    - .cfg
+    - .ini
+    - .toml
+  - kind: config_file
+    file_kind: config
+    suffixes:
+    - .json
+    - .yaml
+    - .yml
+    hidden_name: true
+  - kind: config_file
+    file_kind: config
+    suffixes:
+    - .json
+    - .yaml
+    - .yml
+    stem_keywords:
+    - config
+    - namespace
+    - registry
+  - kind: source_file
+    file_kind: source
+    path_prefixes:
+    - desk
+    - deskops
+    suffixes:
+    - .py
+  exclusions:
+    directories:
+    - .git
+    - .mypy_cache
+    - .pytest_cache
+    - .ruff_cache
+    - .tmp
+    - .venv
+    - __pycache__
+    - build
+    - dist
+    - node_modules
+    - tools
+    - venv
+    path_prefixes:
+    - .sldb/runtime
+    - .sldb/core/documents
+    - .sldb_cache
+    - tests/fixtures
+    unwalked_prefixes:
+    - runs
+    suffixes:
+    - .pyc
+    - .pyo
+    path_endings:
+    - .graph.json
+    - .kgdb.json
+    - .snapshot.json
+  declared_file_targets:
+  - directory: desk/materializations
+    field: target_identity
+    kind: source_file
+    file_kind: source
+    source_kind: declared_materialization_target
+  reference_fields:
+  - path:
+    - atoms
+    target_prefix: 'atom:'
+    default_role: references
+    allowed_roles:
+    - references
+    - documents
+    - specifies
+    - constrains
+    - validates
+    index_owned: true
+  - path:
+    - source_atoms
+    target_prefix: 'atom:'
+    default_role: references
+    allowed_roles:
+    - references
+    - documents
+    - specifies
+    - constrains
+    - validates
+    index_owned: true
+  - path:
+    - materialization
+    - source_atoms
+    target_prefix: 'atom:'
+    default_role: references
+    allowed_roles:
+    - references
+    - documents
+    - specifies
+    - constrains
+    - validates
+  - path:
+    - materialization
+    - target_identity
+    default_role: references
+    scalar_only: true
+  - path:
+    - target_identity
+    default_role: references
+    scalar_only: true
+  fields_by_kind:
+    drawer_board:
+    - tasks
+    - pills
+    - rituals
+    step: []
+    atom:
+    - supersedes
+    - partial_supersedes
+    pill: []
+    task:
+    - references
+    - depends_on
+    - inherits_from
+    - current_node
+    - pills
+    - atoms
+    role: []
+    runtime_profile: []
+    ritual: []
+    board:
+    - tasks
+    - pills
+    - rituals
+    run:
+    - task_id
+    - role_id
+  fields_by_model:
+    AtomAdrDoc:
+    - supersedes
+    - partial_supersedes
+    AtomDoc: []
+    OperationalArtifactDoc: []
+    PrimitiveDoc: []
+    BoardDoc:
+    - tasks
+    - pills
+    - rituals
+    CrossroadDoc: []
+    DeskFAQDoc: []
+    InboxNoteDoc: []
+    MaterializationContractDoc: []
+    PillDoc: []
+    ProtoAtomDoc: []
+    RepositoryDoc: []
+    ReviewDoc: []
+    RitualDoc: []
+    RoleDoc: []
+    RunDoc:
+    - task_id
+    - role_id
+    RuntimeProfileDoc: []
+    StepDoc: []
+    TaskDoc:
+    - references
+    - depends_on
+    - inherits_from
+    - current_node
+    - pills
+    - atoms
+    TaskAggregateDoc:
+    - references
+    - depends_on
+    - inherits_from
+    - current_node
+    - pills
+    - atoms
+    TaskCodeDoc:
+    - references
+    - depends_on
+    - inherits_from
+    - current_node
+    - pills
+    - atoms
+    TaskDebugDoc:
+    - references
+    - depends_on
+    - inherits_from
+    - current_node
+    - pills
+    - atoms
+    TaskDecisionDoc:
+    - references
+    - depends_on
+    - inherits_from
+    - current_node
+    - pills
+    - atoms
+    TaskDocsDoc:
+    - references
+    - depends_on
+    - inherits_from
+    - current_node
+    - pills
+    - atoms
+    TaskExternalDoc:
+    - references
+    - depends_on
+    - inherits_from
+    - current_node
+    - pills
+    - atoms
+    TaskRefactorDoc:
+    - references
+    - depends_on
+    - inherits_from
+    - current_node
+    - pills
+    - atoms
+  kind_by_model:
+    AtomAdrDoc: atom
+    AtomDoc: atom
+    BoardDoc: board
+    CrossroadDoc: crossroad
+    DeskFAQDoc: faq
+    InboxNoteDoc: inbox-note
+    MaterializationContractDoc: materialization
+    PillDoc: pill
+    ProtoAtomDoc: protoatom
+    RepositoryDoc: repository
+    ReviewDoc: review
+    RitualDoc: ritual
+    RoleDoc: role
+    RunDoc: run
+    RuntimeProfileDoc: runtime_profile
+    StepDoc: step
+    TaskDoc: task
+    TaskAggregateDoc: task
+    TaskCodeDoc: task
+    TaskDebugDoc: task
+    TaskDecisionDoc: task
+    TaskDocsDoc: task
+    TaskExternalDoc: task
+    TaskRefactorDoc: task
+  provenance_fields:
+  - from_drawer
+  section_mentions:
+  - headings:
+    - related atoms
+    - source atoms
+    - related tasks
+    - related issues
+    - related task
+    - related issue
+    patterns:
+    - regex: (?<![\w:./-])atom:atom-[a-z0-9][a-z0-9-]*(?![\w:/-]|\.\w)
+      target: '{0}'
+    - regex: \batom-[a-z0-9][a-z0-9-]*\b
+      target: atom:{0}
+    - regex: (?<![\w-])(?P<kind>task|issue)-[a-z0-9][a-z0-9-]*\b
+      target: '{kind}:{0}'
+    role: references
+  - headings:
+    - source
+    - sources
+    - diagram source
+    - diagram sources
+    patterns:
+    - regex: (?<![\w/.-])(?P<path>(?:deskops|desk|tests|spec|docs)/[A-Za-z0-9_./-]+\.(?:py|yaml|yml|md|toml|json|mmd))(?![\w/.-])
+      target: '{path}'
+    role: references
+    kinds:
+    - diagram
+  line_mentions:
+  - kinds:
+    - task
+    - issue
+    excluded_path_prefixes:
+    - desk/drawer/tasks
+    skipped_frontmatter_fields:
+    - from_drawer
+    patterns:
+    - regex: (?<![\w/.-])(?P<path>(?:deskops|desk|tests|spec|docs)/[A-Za-z0-9_./-]+\.(?:py|yaml|yml|md|toml|json|mmd))(?![\w/.-])
+      target: '{path}'
+    role: references
+    locator: source-file-reference
+  - kinds:
+    - task
+    - issue
+    excluded_path_prefixes:
+    - desk/drawer/tasks
+    skipped_frontmatter_fields:
+    - from_drawer
+    patterns:
+    - regex: (?<![\w:./-])atom:atom-[a-z0-9][a-z0-9-]*(?![\w:/-]|\.\w)
+      target: '{0}'
+    role: references
+    locator: atom-mention
+  - kinds:
+    - drawer_board
+    patterns:
+    - regex: (?<=^- `)(?:tasks/|issues/)?(?P<id>(?P<kind>task|issue)-[^`\s/]+?)(?:\.md)?(?=`)
+      target: '{kind}:{id}'
+    role: references
+    locator: drawer-bullet
+  missing_target_kinds:
+  - parts:
+    - docs
+    - diagrams
+    kind: diagram
+  - parts:
+    - docs
+    kind: doc
+  - parts:
+    - tests
+    kind: test_file
+  - parts:
+    - spec
+    kind: spec
+  - parts: []
+    one_of_first:
+    - desk
+    - deskops
+    ending: .py
+    kind: source_file
 tag_models:
 - AtomDoc
 - ProtoAtomDoc
