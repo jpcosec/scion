@@ -61,7 +61,7 @@ var triggerPresetCmd = &cobra.Command{
 var triggerPresetListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List available trigger rule presets",
-	Long:  `List trigger rule presets registered on the Hub, optionally filtered by event source (for example --source github).`,
+	Long:  `List trigger rule presets registered on the Hub, optionally filtered by event source (for example --source github or --source jira).`,
 	RunE:  runTriggerPresetList,
 }
 
@@ -506,7 +506,7 @@ func runTriggerPresetApply(cmd *cobra.Command, args []string) error {
 		return newUsageError("preset ID is required")
 	}
 
-	action, derivedUntrusted, err := validateTriggerPresetApplyAction(cmd, triggerPresetApplyDryRun)
+	action, _, err := validateTriggerPresetApplyAction(cmd, triggerPresetApplyDryRun)
 	if err != nil {
 		return err
 	}
@@ -521,6 +521,11 @@ func runTriggerPresetApply(cmd *cobra.Command, args []string) error {
 		hubCtx, ctx, cancel, err = triggerPresetHubContextFn()
 		if err != nil {
 			return err
+		}
+		// Best-effort: a linked project lets project-scoped presets resolve
+		// server-side fields. Outside a linked project compile statelessly.
+		if id, idErr := GetProjectID(hubCtx); idErr == nil {
+			projectID = id
 		}
 	} else {
 		hubCtx, projectID, ctx, cancel, err = triggerHubContextFn()
@@ -550,8 +555,9 @@ func runTriggerPresetApply(cmd *cobra.Command, args []string) error {
 	}
 
 	compiled, err := hubCtx.Client.TriggerPresets().Compile(ctx, &hubclient.CompileTriggerPresetRequest{
-		Preset: presetID,
-		Fields: fields,
+		Preset:    presetID,
+		Fields:    fields,
+		ProjectID: projectID,
 	})
 	if err != nil {
 		return wrapHubError(fmt.Errorf("failed to compile trigger preset: %w", formatTriggerPresetCompileError(err)))
@@ -600,10 +606,11 @@ func runTriggerPresetApply(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	printDerivedUntrustedVars(derivedUntrusted)
-
 	created, err := hubCtx.Client.Triggers(projectID).Create(ctx, createReq)
 	if err != nil {
+		if handled, hErr := handleTriggerProposalSubmitted(err); handled {
+			return hErr
+		}
 		return wrapTriggerHubError(hubCtx, fmt.Errorf("failed to create trigger from preset: %w", formatTriggerAPIError(err)))
 	}
 
@@ -676,7 +683,7 @@ func printCreatedPresetTrigger(created *hubclient.Trigger) {
 	if created.Subject.CoalesceWindow != "" {
 		fmt.Printf("  Coalesce: %s\n", triggerTerminalText(created.Subject.CoalesceWindow, false))
 	}
-	printTriggerActionSummary(created.Action)
+	printTriggerActionsSummary(effectiveTriggerActions(created))
 	fmt.Printf("  Status:  %s\n", triggerTerminalText(triggerStatusLabel(created.Status, created.StatusReason), false))
 }
 
@@ -770,7 +777,7 @@ func init() {
 	triggerPresetCmd.AddCommand(triggerPresetShowCmd)
 	triggerPresetCmd.AddCommand(triggerPresetApplyCmd)
 
-	triggerPresetListCmd.Flags().StringVar(&triggerPresetListSource, "source", "", "Filter presets by source kind (for example github)")
+	triggerPresetListCmd.Flags().StringVar(&triggerPresetListSource, "source", "", "Filter presets by source kind (for example github, jira)")
 
 	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyName, "name", "", "Trigger name (required unless --dry-run)")
 	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyDescription, "description", "", "Optional trigger description")

@@ -100,6 +100,9 @@ type Client interface {
 	// TriggerEvents returns the trigger event inspection interface scoped to a project.
 	TriggerEvents(projectID string) TriggerEventService
 
+	// RuleProposals returns the rule proposal operations interface scoped to a project.
+	RuleProposals(projectID string) RuleProposalService
+
 	// GCPServiceAccounts returns the GCP service account operations interface.
 	// Scope is chosen per call, not pinned here -- hub-scoped accounts have no
 	// project to pin to.
@@ -128,12 +131,23 @@ type Client interface {
 	// interface (server configuration, project defaults, experiments).
 	AdminSettings() AdminSettingsService
 
+	// Pricing returns the administrative pricing configuration export/import
+	// operations interface (/api/v1/admin/pricing/{export,import}).
+	Pricing() PricingService
+
 	// SystemOne returns the administrative System One provider instance
 	// operations interface (/api/v1/admin/system-one/instances).
 	SystemOne() SystemOneService
 
 	// GitHubApp returns the administrative GitHub App operations interface.
 	GitHubApp() GitHubAppService
+
+	// Jira returns the administrative Jira Cloud integration operations interface.
+	Jira() JiraService
+
+	// SCIM returns the administrative SCIM 2.0 provisioning configuration and
+	// bearer token management operations interface (/api/v1/admin/scim/*).
+	SCIM() SCIMService
 
 	// TriggerPresets returns the trigger rule preset schema and compilation service.
 	TriggerPresets() TriggerPresetService
@@ -189,6 +203,15 @@ type Client interface {
 	// CommandRequests returns the human-approved command request operations interface.
 	CommandRequests() CommandRequestService
 
+	// Usage returns the Track 1 token usage read operations interface.
+	Usage() UsageService
+
+	// Trajectories returns the Track 2 trajectory read operations interface.
+	Trajectories() TrajectoryService
+
+	// Experiments returns the resolved experiment flag read operations interface.
+	Experiments() ExperimentService
+
 	// Health checks API availability.
 	Health(ctx context.Context) (*HealthResponse, error)
 
@@ -226,8 +249,11 @@ type client struct {
 	invites               *inviteService
 	messaging             *messagingService
 	adminSettings         *adminSettingsService
+	pricing               *pricingService
 	systemOne             *systemOneService
 	githubApp             *githubAppService
+	jira                  *jiraService
+	scim                  *scimService
 	triggerPresets        *triggerPresetService
 	artifacts             *artifactService
 	testIdentities        *testIdentityService
@@ -236,6 +262,9 @@ type client struct {
 	decisions             *decisionService
 	myDecisions           *myDecisionService
 	commandRequests       *commandRequestService
+	usage                 *usageService
+	trajectories          *trajectoryService
+	experiments           *experimentService
 
 	// pluginName, when set (WithPluginName), is sent as
 	// X-Scion-Plugin-Name on the broker attachment requests.
@@ -296,8 +325,11 @@ func New(baseURL string, opts ...Option) (Client, error) {
 	c.invites = &inviteService{c: c}
 	c.messaging = &messagingService{c: c}
 	c.adminSettings = &adminSettingsService{c: c}
+	c.pricing = &pricingService{c: c}
 	c.systemOne = &systemOneService{c: c}
 	c.githubApp = &githubAppService{c: c}
+	c.jira = &jiraService{c: c}
+	c.scim = &scimService{c: c}
 	c.triggerPresets = &triggerPresetService{c: c}
 	c.artifacts = &artifactService{c: c}
 	c.testIdentities = &testIdentityService{c: c}
@@ -306,8 +338,16 @@ func New(baseURL string, opts ...Option) (Client, error) {
 	c.decisions = &decisionService{c: c}
 	c.myDecisions = &myDecisionService{c: c}
 	c.commandRequests = &commandRequestService{c: c}
+	c.usage = &usageService{c: c}
+	c.trajectories = &trajectoryService{c: c}
+	c.experiments = &experimentService{c: c}
 
 	return c, nil
+}
+
+// Experiments returns the resolved experiment flag read operations interface.
+func (c *client) Experiments() ExperimentService {
+	return c.experiments
 }
 
 // Agents returns the agent operations interface.
@@ -420,6 +460,11 @@ func (c *client) TriggerEvents(projectID string) TriggerEventService {
 	return &triggerEventService{c: c, projectID: projectID}
 }
 
+// RuleProposals returns the rule proposal operations interface scoped to a project.
+func (c *client) RuleProposals(projectID string) RuleProposalService {
+	return &ruleProposalService{c: c, projectID: projectID}
+}
+
 // GCPServiceAccounts returns the GCP service account operations interface.
 //
 // No-arg, matching Templates() and HarnessConfigs(). It used to take a project
@@ -460,6 +505,12 @@ func (c *client) AdminSettings() AdminSettingsService {
 	return c.adminSettings
 }
 
+// Pricing returns the administrative pricing configuration export/import
+// operations interface.
+func (c *client) Pricing() PricingService {
+	return c.pricing
+}
+
 // SystemOne returns the administrative System One provider instance operations interface.
 func (c *client) SystemOne() SystemOneService {
 	return c.systemOne
@@ -468,6 +519,16 @@ func (c *client) SystemOne() SystemOneService {
 // GitHubApp returns the administrative GitHub App operations interface.
 func (c *client) GitHubApp() GitHubAppService {
 	return c.githubApp
+}
+
+// Jira returns the administrative Jira Cloud integration operations interface.
+func (c *client) Jira() JiraService {
+	return c.jira
+}
+
+// SCIM returns the administrative SCIM 2.0 provisioning operations interface.
+func (c *client) SCIM() SCIMService {
+	return c.scim
 }
 
 // TriggerPresets returns the trigger rule preset schema and compilation service.
@@ -512,6 +573,15 @@ func (c *client) MyDecisions() MyDecisionService {
 // CommandRequests returns the command request operations interface.
 func (c *client) CommandRequests() CommandRequestService {
 	return c.commandRequests
+}
+
+func (c *client) Usage() UsageService {
+	return c.usage
+}
+
+// Trajectories returns the Track 2 trajectory read operations interface.
+func (c *client) Trajectories() TrajectoryService {
+	return c.trajectories
 }
 
 // get performs an HTTP GET request.
@@ -669,12 +739,10 @@ func WithTimeout(d time.Duration) Option {
 }
 
 // WithRetry configures retry behavior: up to maxRetries further attempts
-// after a transport error or a 5xx response (see apiclient.Transport.Do).
-// Retries are off by default. A retry replays the whole request, body
-// included, and only the methods that use the no-retry send are exempt, so
-// enabling this on a client that issues non-idempotent writes can duplicate
-// them. Pinning those writes to the no-retry send is tracked in
-// ptone/scion#2955.
+// after a transport error or a 5xx response for idempotent HTTP methods
+// (GET, HEAD, PUT, DELETE, OPTIONS; see apiclient.Transport.Do). Retries
+// are off by default. Non-idempotent methods (such as POST and PATCH) and
+// calls using the no-retry send are never retried.
 func WithRetry(maxRetries int, wait time.Duration) Option {
 	return func(c *client) {
 		c.transport.MaxRetries = maxRetries

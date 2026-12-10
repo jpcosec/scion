@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -50,6 +51,10 @@ type TriggerStore struct {
 	// ClaimTriggerFireCoalescing right before the coalescing->firing CAS to
 	// deterministically exercise concurrent reaper transitions.
 	beforeCoalescePromoteHook func(ctx context.Context, client *ent.Client, fireID uuid.UUID)
+	// beforeReapUpdateHook is an optional test-only hook invoked inside
+	// ReapExpiredTriggerFires right before the per-fire CAS UPDATE to
+	// deterministically exercise concurrent lease-renewal (ABA) transitions.
+	beforeReapUpdateHook func(ctx context.Context, fireID uuid.UUID)
 }
 
 var _ store.TriggerStore = (*TriggerStore)(nil)
@@ -628,6 +633,7 @@ func (s *TriggerStore) DeleteWebhookEndpoint(ctx context.Context, projectID, id 
 				Where(trigger.IDIn(depIDs...)).
 				SetStatus(store.TriggerStatusPaused).
 				SetStatusReason(store.TriggerStatusReasonSourceDeleted).
+				AddRevision(1).
 				SetUpdated(now).
 				Save(ctx); uErr != nil {
 				return mapError(uErr)
@@ -750,6 +756,7 @@ func (s *TriggerStore) DeleteWebhookEndpointForBoundAgent(ctx context.Context, p
 				Where(trigger.IDIn(pauseIDs...)).
 				SetStatus(store.TriggerStatusPaused).
 				SetStatusReason(store.TriggerStatusReasonSourceDeleted).
+				AddRevision(1).
 				SetUpdated(now).
 				Save(ctx); uErr != nil {
 				return mapError(uErr)
@@ -1043,8 +1050,128 @@ func unmarshalMatchRules(raw string) ([]store.TriggerMatchRule, bool) {
 	return out, false
 }
 
+type storedTriggerAction struct {
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+func marshalTriggerActions(actions []store.TriggerAction) (string, error) {
+	if len(actions) == 0 {
+		return "[]", nil
+	}
+	if len(actions) > store.MaxTriggerActions {
+		return "", fmt.Errorf("%w: actions exceeds maximum of %d elements", store.ErrInvalidInput, store.MaxTriggerActions)
+	}
+	elems := make([]storedTriggerAction, len(actions))
+	for i, a := range actions {
+		t := strings.TrimSpace(a.Type)
+		if t == "" {
+			return "", fmt.Errorf("%w: action[%d].type is required", store.ErrInvalidInput, i)
+		}
+		trimmed := bytes.TrimSpace([]byte(a.Payload))
+		if len(trimmed) == 0 {
+			trimmed = []byte("{}")
+		}
+		if trimmed[0] != '{' || !json.Valid(trimmed) {
+			return "", fmt.Errorf("%w: action[%d].payload must be a valid JSON object", store.ErrInvalidInput, i)
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, trimmed); err != nil {
+			return "", fmt.Errorf("%w: action[%d].payload is invalid JSON: %v", store.ErrInvalidInput, i, err)
+		}
+		elems[i] = storedTriggerAction{
+			Type:    t,
+			Payload: json.RawMessage(compact.Bytes()),
+		}
+	}
+	b, err := json.Marshal(elems)
+	if err != nil {
+		return "", fmt.Errorf("marshaling trigger actions: %w", err)
+	}
+	if len(b) > store.MaxTriggerActionsBytes {
+		return "", fmt.Errorf("%w: encoded actions exceeds %d byte limit", store.ErrInvalidInput, store.MaxTriggerActionsBytes)
+	}
+	return string(b), nil
+}
+
+func unmarshalTriggerActions(raw string) ([]store.TriggerAction, bool) {
+	trimmed := bytes.TrimSpace([]byte(raw))
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[]")) {
+		return nil, false
+	}
+	if trimmed[0] != '[' {
+		return nil, true
+	}
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawElems); err != nil {
+		return nil, true
+	}
+	if len(rawElems) == 0 {
+		return nil, false
+	}
+	out := make([]store.TriggerAction, len(rawElems))
+	for i, elemRaw := range rawElems {
+		et := bytes.TrimSpace(elemRaw)
+		if len(et) == 0 || et[0] != '{' {
+			return nil, true
+		}
+		var parsed storedTriggerAction
+		dec := json.NewDecoder(bytes.NewReader(et))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&parsed); err != nil {
+			return nil, true
+		}
+		if dec.More() || dec.Decode(&struct{}{}) != io.EOF {
+			return nil, true
+		}
+		t := strings.TrimSpace(parsed.Type)
+		if t == "" {
+			return nil, true
+		}
+		pt := bytes.TrimSpace(parsed.Payload)
+		if len(pt) == 0 {
+			pt = []byte("{}")
+		}
+		if pt[0] != '{' || !json.Valid(pt) {
+			return nil, true
+		}
+		out[i] = store.TriggerAction{
+			Type:    t,
+			Payload: string(pt),
+		}
+	}
+	return out, false
+}
+
+func marshalTriggerNotify(p *store.TriggerNotifyPolicy) (string, error) {
+	if p == nil || p.IsEmpty() {
+		return "", nil
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return "", fmt.Errorf("%w: marshal notify: %v", store.ErrInvalidInput, err)
+	}
+	return string(raw), nil
+}
+
+func unmarshalTriggerNotify(raw string) *store.TriggerNotifyPolicy {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return nil
+	}
+	var p store.TriggerNotifyPolicy
+	if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
+		return nil
+	}
+	if p.IsEmpty() {
+		return nil
+	}
+	return &p
+}
+
 func entTriggerToStore(e *ent.Trigger) *store.Trigger {
 	matchRules, matchRulesCorrupt := unmarshalMatchRules(e.MatchRules)
+	actions, actionsCorrupt := unmarshalTriggerActions(e.Actions)
 	tr := &store.Trigger{
 		ID:                      e.ID.String(),
 		ProjectID:               e.ProjectID.String(),
@@ -1060,14 +1187,19 @@ func entTriggerToStore(e *ent.Trigger) *store.Trigger {
 		MatchRulesCorrupt:       matchRulesCorrupt,
 		ActionType:              e.ActionType,
 		ActionPayload:           e.ActionPayload,
+		Actions:                 actions,
+		ActionsCorrupt:          actionsCorrupt,
 		SubjectDialect:          e.SubjectDialect,
 		SubjectRule:             e.SubjectRule,
 		SubjectMode:             e.SubjectMode,
 		CoalesceWindowSeconds:   e.CoalesceWindowSeconds,
 		MaxFiresPerMinute:       e.MaxFiresPerMinute,
 		MaxConcurrentDispatches: e.MaxConcurrentDispatches,
+		IncludeAgentMessages:    e.IncludeAgentMessages,
+		Notify:                  unmarshalTriggerNotify(e.Notify),
 		Status:                  e.Status,
 		StatusReason:            e.StatusReason,
+		Revision:                e.Revision,
 		LastFireAt:              e.LastFireAt,
 		LastFireStatus:          e.LastFireStatus,
 		LastFireError:           e.LastFireError,
@@ -1213,12 +1345,21 @@ func applyTriggerFilter(query *ent.TriggerQuery, filter store.TriggerFilter) err
 		query.Where(trigger.NameEQ(filter.Name))
 	}
 	if len(filter.ActionTypes) > 0 {
-		query.Where(trigger.ActionTypeIn(filter.ActionTypes...))
+		preds := make([]predicate.Trigger, 0, len(filter.ActionTypes)+1)
+		preds = append(preds, trigger.ActionTypeIn(filter.ActionTypes...))
+		for _, at := range filter.ActionTypes {
+			preds = append(preds, trigger.ActionsContains(`"type":"`+at+`"`))
+		}
+		query.Where(trigger.Or(preds...))
 	}
 	if filter.TargetAgentID != "" {
-		// Pre-filter in SQL on action_payload containing the target agent ID;
-		// callers still decode action_payload to confirm the exact agentId field.
-		query.Where(trigger.ActionPayloadContains(filter.TargetAgentID))
+		// Pre-filter in SQL on action_payload or actions containing the target
+		// agent ID; callers still decode action payloads to confirm the exact
+		// agentId field.
+		query.Where(trigger.Or(
+			trigger.ActionPayloadContains(filter.TargetAgentID),
+			trigger.ActionsContains(filter.TargetAgentID),
+		))
 	}
 	if filter.InitiatorAgentID != "" {
 		query.Where(triggerRecordedAuthorityIs(store.DelegationPrincipalAgent, filter.InitiatorAgentID))
@@ -1237,7 +1378,7 @@ func applyTriggerFilter(query *ent.TriggerQuery, filter store.TriggerFilter) err
 }
 
 func (s *TriggerStore) CreateTrigger(ctx context.Context, tr *store.Trigger) error {
-	if tr == nil || tr.ID == "" || tr.ProjectID == "" || tr.Name == "" || tr.SourceKind == "" || tr.ActionType == "" {
+	if tr == nil || tr.ID == "" || tr.ProjectID == "" || tr.Name == "" || tr.SourceKind == "" || (tr.ActionType == "" && len(tr.Actions) == 0) {
 		return store.ErrInvalidInput
 	}
 	uid, err := parseUUID(tr.ID)
@@ -1253,6 +1394,14 @@ func (s *TriggerStore) CreateTrigger(ctx context.Context, tr *store.Trigger) err
 		return err
 	}
 	matchRulesJSON, err := marshalMatchRules(tr.MatchRules)
+	if err != nil {
+		return err
+	}
+	actionsJSON, err := marshalTriggerActions(tr.Actions)
+	if err != nil {
+		return err
+	}
+	notifyJSON, err := marshalTriggerNotify(tr.Notify)
 	if err != nil {
 		return err
 	}
@@ -1277,7 +1426,7 @@ func (s *TriggerStore) CreateTrigger(ctx context.Context, tr *store.Trigger) err
 		status = store.TriggerStatusActive
 	}
 	payload := tr.ActionPayload
-	if payload == "" {
+	if tr.ActionType != "" && payload == "" {
 		payload = "{}"
 	}
 	now := time.Now().UTC()
@@ -1304,12 +1453,14 @@ func (s *TriggerStore) CreateTrigger(ctx context.Context, tr *store.Trigger) err
 		SetMatchRules(matchRulesJSON).
 		SetActionType(tr.ActionType).
 		SetActionPayload(payload).
+		SetActions(actionsJSON).
 		SetSubjectDialect(subjectDialect).
 		SetSubjectRule(tr.SubjectRule).
 		SetSubjectMode(subjectMode).
 		SetCoalesceWindowSeconds(tr.CoalesceWindowSeconds).
 		SetMaxFiresPerMinute(tr.MaxFiresPerMinute).
 		SetMaxConcurrentDispatches(tr.MaxConcurrentDispatches).
+		SetIncludeAgentMessages(tr.IncludeAgentMessages).
 		SetStatus(status).
 		SetFireCount(tr.FireCount).
 		SetErrorCount(tr.ErrorCount).
@@ -1321,6 +1472,9 @@ func (s *TriggerStore) CreateTrigger(ctx context.Context, tr *store.Trigger) err
 	}
 	if tr.MatchForm != "" {
 		create.SetMatchForm(tr.MatchForm)
+	}
+	if notifyJSON != "" {
+		create.SetNotify(notifyJSON)
 	}
 	if tr.StatusReason != "" {
 		create.SetStatusReason(tr.StatusReason)
@@ -1353,6 +1507,7 @@ func (s *TriggerStore) CreateTrigger(ctx context.Context, tr *store.Trigger) err
 	tr.CreatedAt = created.Created
 	tr.UpdatedAt = created.Updated
 	tr.Status = created.Status
+	tr.Revision = created.Revision
 	tr.MatchDialect = created.MatchDialect
 	tr.SubjectDialect = created.SubjectDialect
 	tr.SubjectMode = created.SubjectMode
@@ -1510,11 +1665,17 @@ func (s *TriggerStore) ProjectsWithTriggersBySourceKind(ctx context.Context, pro
 
 func (s *TriggerStore) UpdateTrigger(
 	ctx context.Context, tr *store.Trigger, fields store.TriggerFieldMask,
-	prevRevision int, prevRevisionKnown bool, attribution *store.InitiatorAttribution,
+	expectedRevision int64, attribution *store.InitiatorAttribution,
 ) error {
 	uid, err := parseUUID(tr.ID)
 	if err != nil {
 		return err
+	}
+	if expectedRevision < 0 {
+		return fmt.Errorf("%w: expected revision must be non-negative", store.ErrInvalidInput)
+	}
+	if fields == (store.TriggerFieldMask{}) && attribution == nil {
+		return fmt.Errorf("%w: update trigger requires at least one field or attribution", store.ErrInvalidInput)
 	}
 	if attribution != nil {
 		if err := validateEdgeCeiling(tr.AuthorityCeiling); err != nil {
@@ -1523,11 +1684,9 @@ func (s *TriggerStore) UpdateTrigger(
 	}
 
 	now := time.Now().UTC()
-	update := s.client.Trigger.Update().Where(trigger.IDEQ(uid)).SetUpdated(now)
-	if prevRevisionKnown {
-		update = update.Where(trigger.AuthorizationRevisionEQ(prevRevision))
-	} else {
-		update = update.Where(trigger.AuthorizationRevisionIsNil())
+	update := s.client.Trigger.Update().Where(trigger.IDEQ(uid)).AddRevision(1).SetUpdated(now)
+	if expectedRevision > 0 {
+		update = update.Where(trigger.RevisionEQ(expectedRevision))
 	}
 
 	if fields.Name {
@@ -1579,6 +1738,13 @@ func (s *TriggerStore) UpdateTrigger(
 	if fields.ActionPayload {
 		update = update.SetActionPayload(tr.ActionPayload)
 	}
+	if fields.Actions {
+		actionsJSON, mErr := marshalTriggerActions(tr.Actions)
+		if mErr != nil {
+			return mErr
+		}
+		update = update.SetActions(actionsJSON)
+	}
 	if fields.SubjectDialect {
 		update = update.SetSubjectDialect(tr.SubjectDialect)
 	}
@@ -1596,6 +1762,20 @@ func (s *TriggerStore) UpdateTrigger(
 	}
 	if fields.MaxConcurrentDispatches {
 		update = update.SetMaxConcurrentDispatches(tr.MaxConcurrentDispatches)
+	}
+	if fields.IncludeAgentMessages {
+		update = update.SetIncludeAgentMessages(tr.IncludeAgentMessages)
+	}
+	if fields.Notify {
+		notifyJSON, mErr := marshalTriggerNotify(tr.Notify)
+		if mErr != nil {
+			return mErr
+		}
+		if notifyJSON != "" {
+			update = update.SetNotify(notifyJSON)
+		} else {
+			update = update.ClearNotify()
+		}
 	}
 	if fields.Status {
 		update = update.SetStatus(tr.Status)
@@ -1617,6 +1797,8 @@ func (s *TriggerStore) UpdateTrigger(
 	if affected == 0 {
 		if _, getErr := s.client.Trigger.Get(ctx, uid); ent.IsNotFound(getErr) {
 			return store.ErrNotFound
+		} else if getErr != nil {
+			return mapError(getErr)
 		}
 		return store.ErrRevisionConflict
 	}
@@ -1631,27 +1813,56 @@ func (s *TriggerStore) UpdateTrigger(
 	tr.UpdatedAt = updated.Updated
 	tr.Status = updated.Status
 	tr.StatusReason = updated.StatusReason
+	tr.Revision = updated.Revision
 	if fields.MatchRules {
 		tr.MatchRules, tr.MatchRulesCorrupt = unmarshalMatchRules(updated.MatchRules)
 	}
 	if fields.MatchForm {
 		tr.MatchForm = updated.MatchForm
 	}
+	if fields.Actions {
+		tr.Actions, tr.ActionsCorrupt = unmarshalTriggerActions(updated.Actions)
+	}
+	if fields.Notify {
+		tr.Notify = unmarshalTriggerNotify(updated.Notify)
+	}
 	return nil
 }
 
-func (s *TriggerStore) UpdateTriggerStatus(ctx context.Context, id, status, reason string) error {
+func (s *TriggerStore) UpdateTriggerStatus(ctx context.Context, id, status, reason string, expectedRevision int64) (int64, error) {
 	uid, err := parseUUID(id)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	update := s.client.Trigger.UpdateOneID(uid).SetStatus(status).SetUpdated(time.Now().UTC())
+	if expectedRevision < 0 {
+		return 0, fmt.Errorf("%w: expected revision must be non-negative", store.ErrInvalidInput)
+	}
+	update := s.client.Trigger.Update().Where(trigger.IDEQ(uid)).SetStatus(status).AddRevision(1).SetUpdated(time.Now().UTC())
+	if expectedRevision > 0 {
+		update = update.Where(trigger.RevisionEQ(expectedRevision))
+	}
 	if reason != "" {
 		update = update.SetStatusReason(reason)
 	} else {
 		update = update.ClearStatusReason()
 	}
-	return mapError(update.Exec(ctx))
+	affected, err := update.Save(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	if affected == 0 {
+		if _, getErr := s.client.Trigger.Get(ctx, uid); ent.IsNotFound(getErr) {
+			return 0, store.ErrNotFound
+		} else if getErr != nil {
+			return 0, mapError(getErr)
+		}
+		return 0, store.ErrRevisionConflict
+	}
+	updated, err := s.client.Trigger.Get(ctx, uid)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	return updated.Revision, nil
 }
 
 func (s *TriggerStore) RecordTriggerFire(ctx context.Context, id string, firedAt time.Time, status, errMsg string) error {
@@ -1682,12 +1893,194 @@ func (s *TriggerStore) RecordTriggerFire(ctx context.Context, id string, firedAt
 	return mapError(err)
 }
 
-func (s *TriggerStore) DeleteTrigger(ctx context.Context, id string) error {
+func isTriggerFireErrorStatus(status string) bool {
+	return status == store.TriggerFireStatusFailed ||
+		status == store.TriggerFireStatusRefused ||
+		status == store.TriggerFireStatusExpired
+}
+
+func isTriggerFireTerminalStatus(status string) bool {
+	switch status {
+	case store.TriggerFireStatusFired,
+		store.TriggerFireStatusFailed,
+		store.TriggerFireStatusRefused,
+		store.TriggerFireStatusSkipped,
+		store.TriggerFireStatusExpired:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *TriggerStore) FlushTriggerEventCounters(ctx context.Context, triggerID, eventID string, firedAt time.Time, status, errMsg string) error {
+	tid, err := parseUUID(triggerID)
+	if err != nil {
+		return err
+	}
+	eid, err := parseUUID(eventID)
+	if err != nil {
+		return err
+	}
+	return s.withClientTx(ctx, func(c *ent.Client) error {
+		// Lock order (R4-1 / I-1): always lock the triggers row before updating
+		// trigger_fires, matching FinishScheduledExecRun and DeleteTriggersByProject
+		// so concurrent flushes serialize under READ COMMITTED without PG 40P01 deadlocks.
+		if lErr := c.Trigger.UpdateOneID(tid).SetUpdated(time.Now().UTC()).Exec(ctx); lErr != nil {
+			return mapError(lErr)
+		}
+		rows, qErr := c.TriggerFire.Query().
+			Where(
+				triggerfire.TriggerIDEQ(tid),
+				triggerfire.EventIDEQ(eid),
+				triggerfire.ActionTypeNEQ(store.TriggerActionNotify),
+			).
+			Order(ent.Asc(triggerfire.FieldActionIndex)).
+			All(ctx)
+		if qErr != nil {
+			return mapError(qErr)
+		}
+
+		var (
+			alreadyCounted       bool
+			priorFlushedError    bool
+			unflushedErrStatus   string
+			unflushedErrMsg      string
+			unflushedErrAt       time.Time
+			firstUnflushedStatus string
+			firstUnflushedErr    string
+			firstUnflushedAt     time.Time
+			terminalUnflushedIDs []uuid.UUID
+		)
+		for _, row := range rows {
+			if row.CounterFlushed {
+				alreadyCounted = true
+				if isTriggerFireErrorStatus(row.Status) {
+					priorFlushedError = true
+				}
+				continue
+			}
+			if !isTriggerFireTerminalStatus(row.Status) {
+				continue
+			}
+			terminalUnflushedIDs = append(terminalUnflushedIDs, row.ID)
+			var rowAt time.Time
+			if row.FinishedAt != nil {
+				rowAt = row.FinishedAt.UTC()
+			}
+			if firstUnflushedStatus == "" {
+				firstUnflushedStatus = row.Status
+				firstUnflushedErr = row.Error
+				firstUnflushedAt = rowAt
+			}
+			if isTriggerFireErrorStatus(row.Status) && unflushedErrStatus == "" {
+				unflushedErrStatus = row.Status
+				unflushedErrMsg = row.Error
+				unflushedErrAt = rowAt
+			}
+		}
+		if len(terminalUnflushedIDs) == 0 && status == "" {
+			return nil
+		}
+
+		effStatus := status
+		effErr := errMsg
+		effAt := firedAt.UTC()
+		if !isTriggerFireErrorStatus(effStatus) && unflushedErrStatus != "" {
+			effStatus = unflushedErrStatus
+			effErr = unflushedErrMsg
+			if effAt.IsZero() {
+				effAt = unflushedErrAt
+			}
+		}
+		if effStatus == "" {
+			effStatus = firstUnflushedStatus
+			effErr = firstUnflushedErr
+			if effAt.IsZero() {
+				effAt = firstUnflushedAt
+			}
+		}
+		now := time.Now().UTC()
+		if effAt.IsZero() {
+			effAt = now
+		}
+
+		if !alreadyCounted {
+			counters := c.Trigger.UpdateOneID(tid).AddFireCount(1).SetUpdated(now)
+			if isTriggerFireErrorStatus(effStatus) {
+				counters.AddErrorCount(1)
+			}
+			if uErr := counters.Exec(ctx); uErr != nil {
+				return mapError(uErr)
+			}
+			last := c.Trigger.Update().
+				Where(trigger.ID(tid), trigger.Or(trigger.LastFireAtIsNil(), trigger.LastFireAtLT(effAt))).
+				SetLastFireAt(effAt).
+				SetLastFireStatus(effStatus).
+				SetUpdated(now)
+			if effErr != "" {
+				last.SetLastFireError(effErr)
+			} else {
+				last.ClearLastFireError()
+			}
+			if _, uErr := last.Save(ctx); uErr != nil {
+				return mapError(uErr)
+			}
+		} else if isTriggerFireErrorStatus(effStatus) && !priorFlushedError {
+			if uErr := c.Trigger.UpdateOneID(tid).AddErrorCount(1).SetUpdated(now).Exec(ctx); uErr != nil {
+				return mapError(uErr)
+			}
+			last := c.Trigger.Update().
+				Where(trigger.ID(tid), trigger.Or(trigger.LastFireAtIsNil(), trigger.LastFireAtLTE(effAt))).
+				SetLastFireAt(effAt).
+				SetLastFireStatus(effStatus).
+				SetUpdated(now)
+			if effErr != "" {
+				last.SetLastFireError(effErr)
+			} else {
+				last.ClearLastFireError()
+			}
+			if _, uErr := last.Save(ctx); uErr != nil {
+				return mapError(uErr)
+			}
+		}
+
+		if len(terminalUnflushedIDs) > 0 {
+			if _, uErr := c.TriggerFire.Update().
+				Where(triggerfire.IDIn(terminalUnflushedIDs...)).
+				SetCounterFlushed(true).
+				Save(ctx); uErr != nil {
+				return mapError(uErr)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *TriggerStore) DeleteTrigger(ctx context.Context, id string, expectedRevision int64) error {
 	uid, err := parseUUID(id)
 	if err != nil {
 		return err
 	}
-	return mapError(s.client.Trigger.DeleteOneID(uid).Exec(ctx))
+	if expectedRevision < 0 {
+		return fmt.Errorf("%w: expected revision must be non-negative", store.ErrInvalidInput)
+	}
+	del := s.client.Trigger.Delete().Where(trigger.IDEQ(uid))
+	if expectedRevision > 0 {
+		del = del.Where(trigger.RevisionEQ(expectedRevision))
+	}
+	affected, err := del.Exec(ctx)
+	if err != nil {
+		return mapError(err)
+	}
+	if affected == 0 {
+		if _, getErr := s.client.Trigger.Get(ctx, uid); ent.IsNotFound(getErr) {
+			return store.ErrNotFound
+		} else if getErr != nil {
+			return mapError(getErr)
+		}
+		return store.ErrRevisionConflict
+	}
+	return nil
 }
 
 func (s *TriggerStore) DeleteTriggersByProject(ctx context.Context, projectID string) (int, error) {
@@ -1726,14 +2119,16 @@ func (s *TriggerStore) DeleteTriggersByProject(ctx context.Context, projectID st
 		if _, dErr := client.ScheduledExecRun.Delete().Where(scheduledexecrun.ProjectIDEQ(pid), scheduledexecrun.FireIDNotNil()).Exec(ctx); dErr != nil {
 			return mapError(dErr)
 		}
+		// Lock order (I-1): delete triggers before trigger_fires to match
+		// FlushTriggerEventCounters and FinishScheduledExecRun.
+		n, dErr := client.Trigger.Delete().Where(trigger.ProjectIDEQ(pid)).Exec(ctx)
+		if dErr != nil {
+			return mapError(dErr)
+		}
 		if _, dErr := client.TriggerFire.Delete().Where(triggerfire.ProjectIDEQ(pid)).Exec(ctx); dErr != nil {
 			return mapError(dErr)
 		}
 		if _, dErr := client.TriggerEvent.Delete().Where(triggerevent.ProjectIDEQ(pid)).Exec(ctx); dErr != nil {
-			return mapError(dErr)
-		}
-		n, dErr := client.Trigger.Delete().Where(trigger.ProjectIDEQ(pid)).Exec(ctx)
-		if dErr != nil {
 			return mapError(dErr)
 		}
 		triggersDeleted = n
@@ -1840,6 +2235,8 @@ func entTriggerEventToStore(e *ent.TriggerEvent) *store.TriggerEvent {
 		Payload:      e.Payload,
 		PayloadRef:   e.PayloadRef,
 		PayloadBytes: e.PayloadBytes,
+		Facts:        e.Facts,
+		Origin:       e.Origin,
 		Status:       e.Status,
 		MatchCount:   e.MatchCount,
 		FireCount:    e.FireCount,
@@ -1861,6 +2258,9 @@ func (s *TriggerStore) CreateTriggerEvent(ctx context.Context, evt *store.Trigge
 	pid, err := parseUUID(evt.ProjectID)
 	if err != nil {
 		return err
+	}
+	if len(evt.Facts) > store.MaxTriggerEventFactsBytes {
+		return store.ErrInvalidInput
 	}
 	attrsJSON, err := marshalStringMap(evt.Attributes)
 	if err != nil {
@@ -1913,6 +2313,8 @@ func (s *TriggerStore) CreateTriggerEvent(ctx context.Context, evt *store.Trigge
 		SetPayload(evt.Payload).
 		SetPayloadRef(evt.PayloadRef).
 		SetPayloadBytes(payloadBytes).
+		SetFacts(evt.Facts).
+		SetOrigin(evt.Origin).
 		SetStatus(status).
 		SetMatchCount(evt.MatchCount).
 		SetFireCount(evt.FireCount).
@@ -2433,28 +2835,36 @@ func (s *TriggerStore) ReconcileOrphanedPendingTriggerEvents(ctx context.Context
 
 func entTriggerFireToStore(e *ent.TriggerFire) *store.TriggerFire {
 	tf := &store.TriggerFire{
-		ID:             e.ID.String(),
-		ProjectID:      e.ProjectID.String(),
-		TriggerID:      e.TriggerID.String(),
-		EventID:        e.EventID.String(),
-		Subject:        e.Subject,
-		ActionType:     e.ActionType,
-		Status:         e.Status,
-		Error:          e.Error,
-		ResultRef:      e.ResultRef,
-		WaitUntil:      e.WaitUntil,
-		Attempts:       e.Attempts,
-		MatchedThrough: e.MatchedThrough,
-		DecidedDialect: e.DecidedDialect,
-		RuleTrace:      e.RuleTrace,
-		ExecutorKind:   e.ExecutorKind,
-		ExecutorID:     e.ExecutorID,
-		LeaseUntil:     e.LeaseUntil,
-		NotBefore:      e.NotBefore,
-		DeferredAt:     e.DeferredAt,
-		StartedAt:      e.StartedAt,
-		FinishedAt:     e.FinishedAt,
-		CreatedAt:      e.Created,
+		ID:                e.ID.String(),
+		ProjectID:         e.ProjectID.String(),
+		TriggerID:         e.TriggerID.String(),
+		EventID:           e.EventID.String(),
+		Subject:           e.Subject,
+		ActionType:        e.ActionType,
+		ActionIndex:       e.ActionIndex,
+		Status:            e.Status,
+		RateDecision:      e.RateDecision,
+		CounterFlushed:    e.CounterFlushed,
+		Error:             e.Error,
+		ResultRef:         e.ResultRef,
+		DeliveredVia:      e.DeliveredVia,
+		WaitUntil:         e.WaitUntil,
+		Attempts:          e.Attempts,
+		MatchedThrough:    e.MatchedThrough,
+		DecidedDialect:    e.DecidedDialect,
+		RuleTrace:         e.RuleTrace,
+		ExecutorKind:      e.ExecutorKind,
+		ExecutorID:        e.ExecutorID,
+		LeaseUntil:        e.LeaseUntil,
+		NotBefore:         e.NotBefore,
+		DeferredAt:        e.DeferredAt,
+		StartedAt:         e.StartedAt,
+		DeliveryStartedAt: e.DeliveryStartedAt,
+		FinishedAt:        e.FinishedAt,
+		HistoryIncluded:   e.HistoryIncluded,
+		HistoryBytes:      e.HistoryBytes,
+		HistoryTruncated:  e.HistoryTruncated,
+		CreatedAt:         e.Created,
 	}
 	if e.TargetAgentID != nil {
 		tf.TargetAgentID = e.TargetAgentID.String()
@@ -2536,6 +2946,7 @@ func buildTriggerFireCreate(client *ent.Client, uid, pid, tid, eid uuid.UUID, fi
 		SetEventID(eid).
 		SetSubject(fire.Subject).
 		SetActionType(fire.ActionType).
+		SetActionIndex(fire.ActionIndex).
 		SetStatus(status).
 		SetExecutorKind(fire.ExecutorKind).
 		SetExecutorID(fire.ExecutorID).
@@ -2576,6 +2987,9 @@ func buildTriggerFireCreate(client *ent.Client, uid, pid, tid, eid uuid.UUID, fi
 	if fire.Attempts > 0 {
 		create.SetAttempts(fire.Attempts)
 	}
+	if fire.DeliveryStartedAt != nil {
+		create.SetDeliveryStartedAt(fire.DeliveryStartedAt.UTC().Truncate(time.Microsecond))
+	}
 	if fire.FinishedAt != nil {
 		create.SetFinishedAt(fire.FinishedAt.UTC())
 	}
@@ -2598,7 +3012,11 @@ func (s *TriggerStore) ClaimTriggerFire(ctx context.Context, fire *store.Trigger
 		mapped := mapError(err)
 		if errors.Is(mapped, store.ErrAlreadyExists) {
 			existing, qErr := s.client.TriggerFire.Query().
-				Where(triggerfire.EventIDEQ(eid), triggerfire.TriggerIDEQ(tid)).
+				Where(
+					triggerfire.EventIDEQ(eid),
+					triggerfire.TriggerIDEQ(tid),
+					triggerfire.ActionIndexEQ(fire.ActionIndex),
+				).
 				Only(ctx)
 			if qErr != nil {
 				return false, nil, mapError(qErr)
@@ -2630,7 +3048,7 @@ func (s *TriggerStore) ClaimTriggerFireSubjectSkip(ctx context.Context, fire *st
 	txErr := s.withClientTx(ctx, func(client *ent.Client) error {
 		if isPostgres(client) {
 			var res sql.Result
-			lockKey := fire.TriggerID + "\x00" + fire.Subject
+			lockKey := fmt.Sprintf("%s\x00%d\x00%s", fire.TriggerID, fire.ActionIndex, fire.Subject)
 			if lErr := client.Driver().Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)",
 				[]any{int32(store.LockTriggerSubjectOverlap), store.StableProjectHash(lockKey)}, &res); lErr != nil {
 				return fmt.Errorf("lock trigger subject overlap: %w", lErr)
@@ -2638,7 +3056,11 @@ func (s *TriggerStore) ClaimTriggerFireSubjectSkip(ctx context.Context, fire *st
 		}
 
 		ex, qErr := client.TriggerFire.Query().
-			Where(triggerfire.EventIDEQ(eid), triggerfire.TriggerIDEQ(tid)).
+			Where(
+				triggerfire.EventIDEQ(eid),
+				triggerfire.TriggerIDEQ(tid),
+				triggerfire.ActionIndexEQ(fire.ActionIndex),
+			).
 			Only(ctx)
 		if qErr == nil {
 			claimed = false
@@ -2650,7 +3072,7 @@ func (s *TriggerStore) ClaimTriggerFireSubjectSkip(ctx context.Context, fire *st
 			return mapError(qErr)
 		}
 
-		busy, bErr := hasLiveTriggerFireForSubjectClient(ctx, client, tid, fire.Subject, uuid.Nil, true, now)
+		busy, bErr := hasLiveTriggerFireForSubjectClient(ctx, client, tid, fire.ActionIndex, fire.Subject, uuid.Nil, true, now)
 		if bErr != nil {
 			return mapError(bErr)
 		}
@@ -2684,7 +3106,11 @@ func (s *TriggerStore) ClaimTriggerFireSubjectSkip(ctx context.Context, fire *st
 	if txErr != nil {
 		if !s.inTx && errors.Is(txErr, store.ErrAlreadyExists) {
 			ex, qErr := s.client.TriggerFire.Query().
-				Where(triggerfire.EventIDEQ(eid), triggerfire.TriggerIDEQ(tid)).
+				Where(
+					triggerfire.EventIDEQ(eid),
+					triggerfire.TriggerIDEQ(tid),
+					triggerfire.ActionIndexEQ(fire.ActionIndex),
+				).
 				Only(ctx)
 			if qErr != nil {
 				return false, false, nil, mapError(qErr)
@@ -2746,7 +3172,7 @@ func (s *TriggerStore) ClaimTriggerFireCoalescing(
 	txErr := s.withClientTx(ctx, func(client *ent.Client) error {
 		if isPostgres(client) {
 			var res sql.Result
-			lockKey := fire.TriggerID + "\x00" + fire.Subject
+			lockKey := fmt.Sprintf("%s\x00%d\x00%s", fire.TriggerID, fire.ActionIndex, fire.Subject)
 			if lErr := client.Driver().Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)",
 				[]any{int32(store.LockTriggerSubjectOverlap), store.StableProjectHash(lockKey)}, &res); lErr != nil {
 				return fmt.Errorf("lock trigger subject overlap: %w", lErr)
@@ -2754,7 +3180,11 @@ func (s *TriggerStore) ClaimTriggerFireCoalescing(
 		}
 
 		ex, qErr := client.TriggerFire.Query().
-			Where(triggerfire.EventIDEQ(eid), triggerfire.TriggerIDEQ(tid)).
+			Where(
+				triggerfire.EventIDEQ(eid),
+				triggerfire.TriggerIDEQ(tid),
+				triggerfire.ActionIndexEQ(fire.ActionIndex),
+			).
 			Only(ctx)
 		if qErr == nil {
 			// Existing row for (event_id, trigger_id).
@@ -2772,6 +3202,7 @@ func (s *TriggerStore) ClaimTriggerFireCoalescing(
 				affected, uErr := client.TriggerFire.Update().
 					Where(triggerfire.IDEQ(ex.ID), triggerfire.StatusEQ(ex.Status)).
 					SetStatus(store.TriggerFireStatusFiring).
+					ClearError().
 					SetLeaseUntil(now.Add(leaseHorizon)).
 					Save(ctx)
 				if uErr != nil {
@@ -2840,12 +3271,13 @@ func (s *TriggerStore) ClaimTriggerFireCoalescing(
 		}
 
 		// Supersede any unreleased coalescing, deferred, or reaped-pending rows for
-		// (trigger_id, subject) via CAS so an older event's retry cannot revive
-		// and double-dispatch alongside the newer event.
+		// (trigger_id, action_index, subject) via CAS so an older event's retry cannot
+		// revive and double-dispatch alongside the newer event.
 		coalesceOrReaped := pendingOrReapedFirePredicate()
 		prevRows, pErr := client.TriggerFire.Query().
 			Where(
 				triggerfire.TriggerIDEQ(tid),
+				triggerfire.ActionIndexEQ(fire.ActionIndex),
 				triggerfire.SubjectEQ(fire.Subject),
 				coalesceOrReaped,
 			).
@@ -2894,7 +3326,11 @@ func (s *TriggerStore) ClaimTriggerFireCoalescing(
 	if txErr != nil {
 		if !s.inTx && errors.Is(txErr, store.ErrAlreadyExists) {
 			ex, qErr := s.client.TriggerFire.Query().
-				Where(triggerfire.EventIDEQ(eid), triggerfire.TriggerIDEQ(tid)).
+				Where(
+					triggerfire.EventIDEQ(eid),
+					triggerfire.TriggerIDEQ(tid),
+					triggerfire.ActionIndexEQ(fire.ActionIndex),
+				).
 				Only(ctx)
 			if qErr != nil {
 				return false, false, nil, nil, mapError(qErr)
@@ -2906,7 +3342,7 @@ func (s *TriggerStore) ClaimTriggerFireCoalescing(
 	return claimed, promoted, superseded, existing, nil
 }
 
-func (s *TriggerStore) DeferTriggerFire(ctx context.Context, id string, deferredAt, notBefore, leaseUntil time.Time) (bool, error) {
+func (s *TriggerStore) DeferTriggerFire(ctx context.Context, id string, deferredAt, notBefore, leaseUntil time.Time, errMsg string) (bool, error) {
 	uid, err := parseUUID(id)
 	if err != nil {
 		return false, err
@@ -2926,8 +3362,14 @@ func (s *TriggerStore) DeferTriggerFire(ctx context.Context, id string, deferred
 		u := client.TriggerFire.Update().
 			Where(triggerfire.IDEQ(uid), triggerfire.StatusEQ(store.TriggerFireStatusFiring)).
 			SetStatus(store.TriggerFireStatusDeferred).
+			ClearDeliveryStartedAt().
 			SetNotBefore(notBefore.UTC()).
 			SetLeaseUntil(leaseUntil.UTC())
+		if errMsg != "" {
+			u.SetError(errMsg)
+		} else {
+			u.ClearError()
+		}
 		// Preserve the first deferral timestamp across subsequent deferrals
 		// and hub restarts (Stage 3 §6.2 rev 1.16).
 		if ex.DeferredAt == nil && !deferredAt.IsZero() {
@@ -2977,18 +3419,48 @@ func (s *TriggerStore) FinishPendingTriggerFire(ctx context.Context, id, status,
 }
 
 func (s *TriggerStore) FinishTriggerFire(ctx context.Context, id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time) (bool, error) {
+	return s.finishTriggerFire(ctx, id, status, resultRef, targetAgentID, errMsg, finishedAt, nil, "")
+}
+
+func (s *TriggerStore) FinishClaimedTriggerFire(ctx context.Context, id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time, expectedAttempts int, deliveredVia ...string) (bool, error) {
+	if expectedAttempts < 0 {
+		return false, store.ErrInvalidInput
+	}
+	dv := ""
+	if len(deliveredVia) > 0 {
+		dv = deliveredVia[0]
+	}
+	return s.finishTriggerFire(ctx, id, status, resultRef, targetAgentID, errMsg, finishedAt, &expectedAttempts, dv)
+}
+
+func (s *TriggerStore) finishTriggerFire(ctx context.Context, id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time, expectedAttempts *int, deliveredVia string) (bool, error) {
+	if !store.IsValidTriggerFireDeliveredVia(deliveredVia) {
+		return false, store.ErrInvalidInput
+	}
 	uid, err := parseUUID(id)
 	if err != nil {
 		return false, err
 	}
+	preds := []predicate.TriggerFire{
+		triggerfire.IDEQ(uid),
+		triggerfire.StatusEQ(store.TriggerFireStatusFiring),
+	}
+	if expectedAttempts != nil {
+		preds = append(preds, triggerfire.AttemptsEQ(*expectedAttempts))
+	}
 	u := s.client.TriggerFire.Update().
-		Where(triggerfire.IDEQ(uid), triggerfire.StatusEQ(store.TriggerFireStatusFiring)).
+		Where(preds...).
 		SetStatus(status).
 		SetFinishedAt(finishedAt.UTC())
 	if resultRef != "" {
 		u.SetResultRef(resultRef)
 	} else {
 		u.ClearResultRef()
+	}
+	if deliveredVia != "" {
+		u.SetDeliveredVia(deliveredVia)
+	} else {
+		u.ClearDeliveredVia()
 	}
 	if targetAgentID != "" {
 		taid, err := parseUUID(targetAgentID)
@@ -3007,6 +3479,25 @@ func (s *TriggerStore) FinishTriggerFire(ctx context.Context, id, status, result
 		return false, mapError(err)
 	}
 	return affected > 0, nil
+}
+
+// RecordTriggerFireHistory records content-free chat history window metrics on
+// a trigger_fires row (ptone/scion#10794, H1).
+func (s *TriggerStore) RecordTriggerFireHistory(ctx context.Context, id string, included, bytes int, truncated bool) error {
+	uid, err := parseUUID(id)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.TriggerFire.Update().
+		Where(triggerfire.IDEQ(uid)).
+		SetHistoryIncluded(included).
+		SetHistoryBytes(bytes).
+		SetHistoryTruncated(truncated).
+		Save(ctx)
+	if err != nil {
+		return mapError(err)
+	}
+	return nil
 }
 
 func (s *TriggerStore) ParkTriggerFireWaiting(
@@ -3079,6 +3570,7 @@ func (s *TriggerStore) ParkTriggerFireWaiting(
 		u := client.TriggerFire.Update().
 			Where(triggerfire.IDEQ(uid), triggerfire.StatusEQ(store.TriggerFireStatusFiring)).
 			SetStatus(store.TriggerFireStatusWaiting).
+			ClearDeliveryStartedAt().
 			SetTargetAgentID(taid).
 			SetWaitUntil(waitUntil).
 			SetAttempts(1).
@@ -3106,7 +3598,15 @@ func (s *TriggerStore) FinishWaitingTriggerFire(
 	id, status, resultRef, targetAgentID, errMsg string,
 	finishedAt time.Time,
 	attempts int,
+	deliveredVia ...string,
 ) (bool, error) {
+	dv := ""
+	if len(deliveredVia) > 0 {
+		dv = deliveredVia[0]
+	}
+	if !store.IsValidTriggerFireDeliveredVia(dv) {
+		return false, store.ErrInvalidInput
+	}
 	uid, err := parseUUID(id)
 	if err != nil {
 		return false, err
@@ -3122,6 +3622,11 @@ func (s *TriggerStore) FinishWaitingTriggerFire(
 		u.SetResultRef(resultRef)
 	} else {
 		u.ClearResultRef()
+	}
+	if dv != "" {
+		u.SetDeliveredVia(dv)
+	} else {
+		u.ClearDeliveredVia()
 	}
 	if targetAgentID != "" {
 		taid, err := parseUUID(targetAgentID)
@@ -3147,17 +3652,21 @@ func (s *TriggerStore) ClaimWaitingTriggerFire(ctx context.Context, id string, a
 	if err != nil {
 		return false, err
 	}
-	if leaseUntil.IsZero() {
+	if leaseUntil.IsZero() || attempts <= 0 {
 		return false, store.ErrInvalidInput
 	}
 	u := s.client.TriggerFire.Update().
-		Where(triggerfire.IDEQ(uid), triggerfire.StatusEQ(store.TriggerFireStatusWaiting)).
+		Where(
+			triggerfire.IDEQ(uid),
+			triggerfire.StatusEQ(store.TriggerFireStatusWaiting),
+			triggerfire.AttemptsEQ(attempts-1),
+			triggerfire.DeliveryStartedAtIsNil(),
+		).
 		SetStatus(store.TriggerFireStatusFiring).
+		SetExecutorKind(store.TriggerFireExecutorKindTriggerRetryDrainer).
 		SetLeaseUntil(leaseUntil.UTC()).
+		SetAttempts(attempts).
 		ClearFinishedAt()
-	if attempts > 0 {
-		u.SetAttempts(attempts)
-	}
 	affected, err := u.Save(ctx)
 	if err != nil {
 		return false, mapError(err)
@@ -3165,14 +3674,47 @@ func (s *TriggerStore) ClaimWaitingTriggerFire(ctx context.Context, id string, a
 	return affected > 0, nil
 }
 
-func (s *TriggerStore) ReturnFiringTriggerFireToWaiting(ctx context.Context, id string, errMsg string) (bool, error) {
+func (s *TriggerStore) StartTriggerFireDelivery(ctx context.Context, id string, expectedAttempts int, now time.Time) (bool, error) {
 	uid, err := parseUUID(id)
 	if err != nil {
 		return false, err
 	}
+	if now.IsZero() || expectedAttempts < 0 {
+		return false, store.ErrInvalidInput
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	affected, err := s.client.TriggerFire.Update().
+		Where(
+			triggerfire.IDEQ(uid),
+			triggerfire.StatusEQ(store.TriggerFireStatusFiring),
+			triggerfire.LeaseUntilGT(now),
+			triggerfire.AttemptsEQ(expectedAttempts),
+			triggerfire.DeliveryStartedAtIsNil(),
+		).
+		SetDeliveryStartedAt(now).
+		Save(ctx)
+	if err != nil {
+		return false, mapError(err)
+	}
+	return affected > 0, nil
+}
+
+func (s *TriggerStore) ReturnFiringTriggerFireToWaiting(ctx context.Context, id string, expectedAttempts int, errMsg string) (bool, error) {
+	uid, err := parseUUID(id)
+	if err != nil {
+		return false, err
+	}
+	if expectedAttempts < 0 {
+		return false, store.ErrInvalidInput
+	}
 	u := s.client.TriggerFire.Update().
-		Where(triggerfire.IDEQ(uid), triggerfire.StatusEQ(store.TriggerFireStatusFiring)).
+		Where(
+			triggerfire.IDEQ(uid),
+			triggerfire.StatusEQ(store.TriggerFireStatusFiring),
+			triggerfire.AttemptsEQ(expectedAttempts),
+		).
 		SetStatus(store.TriggerFireStatusWaiting).
+		ClearDeliveryStartedAt().
 		ClearFinishedAt()
 	if errMsg != "" {
 		u.SetError(errMsg)
@@ -3230,7 +3772,11 @@ func (s *TriggerStore) GetTriggerFire(ctx context.Context, id string) (*store.Tr
 }
 
 func (s *TriggerStore) ListTriggerFires(ctx context.Context, filter store.TriggerFireFilter, opts store.ListOptions) (*store.ListResult[store.TriggerFire], error) {
-	query := s.client.TriggerFire.Query()
+	// Exclude internal user-notice durable cooldown claim rows (action_index=-2)
+	// from user-facing fire history; user notices live in the notifications table,
+	// while agent-message notify rows (action_index=-1) remain visible in history.
+	query := s.client.TriggerFire.Query().
+		Where(triggerfire.ActionIndexNEQ(store.TriggerFireActionIndexNotifyUser))
 	var (
 		pid    uuid.UUID
 		hasPID bool
@@ -3339,7 +3885,7 @@ func (s *TriggerStore) ListTriggerFires(ctx context.Context, filter store.Trigge
 	return result, nil
 }
 
-func hasLiveTriggerFireForSubjectClient(ctx context.Context, client *ent.Client, tid uuid.UUID, subject string, excludeFireID uuid.UUID, includeFiring bool, now time.Time) (bool, error) {
+func hasLiveTriggerFireForSubjectClient(ctx context.Context, client *ent.Client, tid uuid.UUID, actionIndex int, subject string, excludeFireID uuid.UUID, includeFiring bool, now time.Time) (bool, error) {
 	statuses := []string{store.TriggerFireStatusCoalescing, store.TriggerFireStatusDeferred}
 	if includeFiring {
 		statuses = append(statuses, store.TriggerFireStatusFiring)
@@ -3347,6 +3893,7 @@ func hasLiveTriggerFireForSubjectClient(ctx context.Context, client *ent.Client,
 	q := client.TriggerFire.Query().
 		Where(
 			triggerfire.TriggerIDEQ(tid),
+			triggerfire.ActionIndexEQ(actionIndex),
 			triggerfire.SubjectEQ(subject),
 			triggerfire.StatusIn(statuses...),
 			triggerfire.LeaseUntilGT(now.UTC()),
@@ -3358,6 +3905,10 @@ func hasLiveTriggerFireForSubjectClient(ctx context.Context, client *ent.Client,
 }
 
 func (s *TriggerStore) CountTriggerFiresSince(ctx context.Context, triggerID string, since time.Time, excludeStatuses ...string) (int, error) {
+	return s.CountTriggerActionFiresSince(ctx, triggerID, "", "", since, excludeStatuses...)
+}
+
+func (s *TriggerStore) CountTriggerActionFiresSince(ctx context.Context, triggerID, actionType, excludeEventID string, since time.Time, excludeStatuses ...string) (int, error) {
 	tid, err := parseUUID(triggerID)
 	if err != nil {
 		return 0, err
@@ -3365,6 +3916,16 @@ func (s *TriggerStore) CountTriggerFiresSince(ctx context.Context, triggerID str
 	preds := []predicate.TriggerFire{
 		triggerfire.TriggerIDEQ(tid),
 		triggerfire.CreatedGTE(since.UTC()),
+	}
+	if actionType != "" {
+		preds = append(preds, triggerfire.ActionTypeEQ(actionType))
+	}
+	if excludeEventID != "" {
+		eid, parseErr := parseUUID(excludeEventID)
+		if parseErr != nil {
+			return 0, parseErr
+		}
+		preds = append(preds, triggerfire.EventIDNEQ(eid))
 	}
 	if len(excludeStatuses) > 0 {
 		preds = append(preds, triggerfire.StatusNotIn(excludeStatuses...))
@@ -3376,12 +3937,15 @@ func (s *TriggerStore) CountTriggerFiresSince(ctx context.Context, triggerID str
 	return n, nil
 }
 
-// CountRecentTriggerFires counts non-skipped fires for triggerID created after
-// since. When excludeFireID names the caller's in-flight fire row, it excludes
-// that row AND any other in-flight ("firing") row ordered strictly after the
-// caller's (created, id) pair so concurrent claimants never mutually skip each
-// other (Stage 2 §7.4, P4a O1). Non-firing (completed/refused/failed) rows in
-// the window always count.
+// CountRecentTriggerFires counts distinct matched events in trigger_fires for
+// triggerID with created > since and status <> 'skipped' (Stage 2 §7.4,
+// action-arrays §3.5: the per-trigger rate limit counts matched events, not
+// actions). When excludeFireID names the caller's in-flight fire row, it
+// excludes the caller's own event_id (so sibling actions of the same matched
+// event never count against each other) AND any other in-flight ("firing") row
+// ordered strictly after the caller's (created, id) pair so concurrent
+// claimants never mutually skip each other (P4a O1). Non-firing
+// (completed/refused/failed) rows of other events in the window always count.
 func (s *TriggerStore) CountRecentTriggerFires(ctx context.Context, triggerID string, since time.Time, excludeFireID string) (int, error) {
 	tid, err := parseUUID(triggerID)
 	if err != nil {
@@ -3392,6 +3956,7 @@ func (s *TriggerStore) CountRecentTriggerFires(ctx context.Context, triggerID st
 			triggerfire.TriggerIDEQ(tid),
 			triggerfire.CreatedGT(since.UTC()),
 			triggerfire.StatusNEQ(store.TriggerFireStatusSkipped),
+			triggerfire.ActionTypeNEQ(store.TriggerActionNotify),
 		)
 	if excludeFireID != "" {
 		exID, parseErr := parseUUID(excludeFireID)
@@ -3401,31 +3966,87 @@ func (s *TriggerStore) CountRecentTriggerFires(ctx context.Context, triggerID st
 		q = q.Where(triggerfire.IDNEQ(exID))
 		callerRow, getErr := s.client.TriggerFire.Get(ctx, exID)
 		if getErr == nil {
+			// R3-1: derive the per-(trigger, event) rate-limit decision ONLY from
+			// the explicit durable rate_decision marker written inside LockTriggerQuota.
+			// Never infer admission or rate-limiting from outcome status or error text.
+			siblings, sibErr := s.client.TriggerFire.Query().
+				Where(
+					triggerfire.TriggerIDEQ(tid),
+					triggerfire.EventIDEQ(callerRow.EventID),
+				).
+				Order(
+					ent.Asc(triggerfire.FieldCreated),
+					ent.Asc(triggerfire.FieldID),
+				).
+				All(ctx)
+			if sibErr != nil {
+				return 0, mapError(sibErr)
+			}
 			callerCreated := callerRow.Created.UTC()
-			q = q.Where(triggerfire.Or(
-				triggerfire.StatusNEQ(store.TriggerFireStatusFiring),
-				triggerfire.CreatedLT(callerCreated),
-				triggerfire.And(
-					triggerfire.CreatedEQ(callerCreated),
-					triggerfire.IDLT(exID),
+			callerOrderID := exID
+			anchorSet := false
+			for _, sib := range siblings {
+				if sib.Status != store.TriggerFireStatusSkipped && !anchorSet {
+					callerCreated = sib.Created.UTC()
+					callerOrderID = sib.ID
+					anchorSet = true
+				}
+				switch sib.RateDecision {
+				case store.TriggerFireRateDecisionLimited:
+					return store.MaxTriggerFiresPerMinute, nil
+				case store.TriggerFireRateDecisionAdmitted:
+					return 0, nil
+				}
+			}
+			q = q.Where(
+				triggerfire.EventIDNEQ(callerRow.EventID),
+				triggerfire.Or(
+					triggerfire.StatusNEQ(store.TriggerFireStatusFiring),
+					triggerfire.CreatedLT(callerCreated),
+					triggerfire.And(
+						triggerfire.CreatedEQ(callerCreated),
+						triggerfire.IDLT(callerOrderID),
+					),
 				),
-			))
+			)
 		} else if !ent.IsNotFound(getErr) {
 			return 0, getErr
 		}
 	}
-	return q.Count(ctx)
+	eventIDs, err := q.Unique(true).Select(triggerfire.FieldEventID).Strings(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	return len(eventIDs), nil
 }
 
-func (s *TriggerStore) HasLiveTriggerFireForSubject(ctx context.Context, triggerID, subject string, now time.Time) (bool, error) {
+func (s *TriggerStore) RecordTriggerFireRateDecision(ctx context.Context, fireID, decision string) error {
+	if decision != store.TriggerFireRateDecisionAdmitted && decision != store.TriggerFireRateDecisionLimited {
+		return fmt.Errorf("%w: invalid trigger fire rate decision %q", store.ErrInvalidInput, decision)
+	}
+	id, err := parseUUID(fireID)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.TriggerFire.Update().
+		Where(
+			triggerfire.IDEQ(id),
+			triggerfire.RateDecisionEQ(store.TriggerFireRateDecisionNone),
+		).
+		SetRateDecision(decision).
+		Save(ctx)
+	return mapError(err)
+}
+
+func (s *TriggerStore) HasLiveTriggerFireForSubject(ctx context.Context, triggerID string, actionIndex int, subject string, now time.Time) (bool, error) {
 	tid, err := parseUUID(triggerID)
 	if err != nil {
 		return false, err
 	}
-	return hasLiveTriggerFireForSubjectClient(ctx, s.client, tid, subject, uuid.Nil, true, now)
+	return hasLiveTriggerFireForSubjectClient(ctx, s.client, tid, actionIndex, subject, uuid.Nil, true, now)
 }
 
-func (s *TriggerStore) HasLiveTriggerFireForSubjectExcluding(ctx context.Context, triggerID, subject, excludeFireID string, includeFiring bool, now time.Time) (bool, error) {
+func (s *TriggerStore) HasLiveTriggerFireForSubjectExcluding(ctx context.Context, triggerID string, actionIndex int, subject, excludeFireID string, includeFiring bool, now time.Time) (bool, error) {
 	tid, err := parseUUID(triggerID)
 	if err != nil {
 		return false, err
@@ -3437,7 +4058,7 @@ func (s *TriggerStore) HasLiveTriggerFireForSubjectExcluding(ctx context.Context
 			return false, err
 		}
 	}
-	return hasLiveTriggerFireForSubjectClient(ctx, s.client, tid, subject, exID, includeFiring, now)
+	return hasLiveTriggerFireForSubjectClient(ctx, s.client, tid, actionIndex, subject, exID, includeFiring, now)
 }
 
 func (s *TriggerStore) HasPendingTriggerFiresForEvent(ctx context.Context, eventID string) (bool, error) {
@@ -3495,6 +4116,10 @@ func (s *TriggerStore) EventHasTriggerFireForResultRef(ctx context.Context, even
 }
 
 func (s *TriggerStore) ReapExpiredTriggerFires(ctx context.Context, now time.Time, limit int) (int, error) {
+	return s.ReapExpiredTriggerFiresWithOptions(ctx, now, limit, store.ReapTriggerFiresOptions{})
+}
+
+func (s *TriggerStore) ReapExpiredTriggerFiresWithOptions(ctx context.Context, now time.Time, limit int, opts store.ReapTriggerFiresOptions) (int, error) {
 	now = now.UTC()
 	q := s.client.TriggerFire.Query().
 		Where(
@@ -3506,11 +4131,34 @@ func (s *TriggerStore) ReapExpiredTriggerFires(ctx context.Context, now time.Tim
 	if limit > 0 {
 		q = q.Limit(limit)
 	}
-	expired, err := q.Select(triggerfire.FieldID, triggerfire.FieldTriggerID, triggerfire.FieldStatus).All(ctx)
+	expired, err := q.Select(
+		triggerfire.FieldID,
+		triggerfire.FieldTriggerID,
+		triggerfire.FieldEventID,
+		triggerfire.FieldStatus,
+		triggerfire.FieldActionType,
+		triggerfire.FieldExecutorKind,
+		triggerfire.FieldDeliveryStartedAt,
+		triggerfire.FieldWaitUntil,
+	).All(ctx)
 	if err != nil {
 		return 0, err
 	}
 	reaped := 0
+	reconciled := 0
+	reclaimed := 0
+	expiredCount := 0
+	failed := 0
+	defer func() {
+		if reaped > 0 {
+			slog.Info("trigger: reaped expired trigger fires",
+				"fires_reaped", reaped,
+				"reconciled", reconciled,
+				"reclaimed", reclaimed,
+				"expired", expiredCount,
+				"failed", failed)
+		}
+	}()
 	for _, f := range expired {
 		errMsg := "hub restarted during fire"
 		switch f.Status {
@@ -3519,10 +4167,128 @@ func (s *TriggerStore) ReapExpiredTriggerFires(ctx context.Context, now time.Tim
 		case store.TriggerFireStatusDeferred:
 			errMsg = errReapedDuringDefer
 		}
+		if s.beforeReapUpdateHook != nil {
+			s.beforeReapUpdateHook(ctx, f.ID)
+		}
+		var boundAgentID *uuid.UUID
+		if f.Status == store.TriggerFireStatusFiring {
+			boundClaim, bcErr := s.client.TriggerSubjectClaim.Query().
+				Where(
+					triggersubjectclaim.FireIDEQ(f.ID),
+					triggersubjectclaim.AgentIDNotNil(),
+				).
+				Select(triggersubjectclaim.FieldAgentID).
+				First(ctx)
+			if bcErr == nil && boundClaim != nil && boundClaim.AgentID != nil {
+				boundAgentID = boundClaim.AgentID
+			} else if bcErr != nil && !ent.IsNotFound(bcErr) {
+				return reaped, mapError(bcErr)
+			}
+		}
+		// Pre-delivery marker reclaim (ptone/scion#10607, gated by
+		// hub.trigger_fire_reclaim): an expired-lease retry-drainer row whose
+		// delivery marker is unset and has no bound subject claim provably never
+		// reached delivery. Only message fires reach the retry drainer (never
+		// binding a subject claim), so the boundAgentID pre-read mirrors RP1/RP2.
+		// Reclaim to waiting while its offline-queue TTL is live, or transition
+		// to expired once wait_until has elapsed.
+		if opts.ReclaimUndelivered &&
+			boundAgentID == nil &&
+			f.Status == store.TriggerFireStatusFiring &&
+			f.ExecutorKind == store.TriggerFireExecutorKindTriggerRetryDrainer &&
+			f.DeliveryStartedAt == nil {
+			if f.WaitUntil != nil && !f.WaitUntil.UTC().After(now) {
+				affected, uErr := s.client.TriggerFire.Update().
+					Where(
+						triggerfire.IDEQ(f.ID),
+						triggerfire.StatusEQ(store.TriggerFireStatusFiring),
+						triggerfire.LeaseUntilLTE(now),
+						triggerfire.ExecutorKindEQ(store.TriggerFireExecutorKindTriggerRetryDrainer),
+						triggerfire.DeliveryStartedAtIsNil(),
+						triggerfire.Not(triggerfire.HasExecRun()),
+						triggerfire.WaitUntilLTE(now),
+					).
+					SetStatus(store.TriggerFireStatusExpired).
+					SetError("offline queue expired").
+					SetFinishedAt(now).
+					Save(ctx)
+				if uErr != nil {
+					return reaped, mapError(uErr)
+				}
+				if affected > 0 {
+					reaped++
+					expiredCount++
+					_, _ = s.client.TriggerSubjectClaim.Update().
+						Where(
+							triggersubjectclaim.FireIDEQ(f.ID),
+							triggersubjectclaim.StateEQ(store.TriggerSubjectClaimStateActive),
+							triggersubjectclaim.AgentIDIsNil(),
+						).
+						SetState(store.TriggerSubjectClaimStateReleased).
+						SetReleasedAt(now.Truncate(time.Microsecond)).
+						Save(ctx)
+					if f.ActionType != store.TriggerActionNotify {
+						_ = s.FlushTriggerEventCounters(ctx, f.TriggerID.String(), f.EventID.String(), now, store.TriggerFireStatusExpired, "offline queue expired")
+					}
+				}
+				continue
+			}
+			affected, uErr := s.client.TriggerFire.Update().
+				Where(
+					triggerfire.IDEQ(f.ID),
+					triggerfire.StatusEQ(store.TriggerFireStatusFiring),
+					triggerfire.LeaseUntilLTE(now),
+					triggerfire.ExecutorKindEQ(store.TriggerFireExecutorKindTriggerRetryDrainer),
+					triggerfire.DeliveryStartedAtIsNil(),
+					triggerfire.Not(triggerfire.HasExecRun()),
+					triggerfire.Or(
+						triggerfire.WaitUntilIsNil(),
+						triggerfire.WaitUntilGT(now),
+					),
+				).
+				SetStatus(store.TriggerFireStatusWaiting).
+				SetError("reclaimed: delivery never started").
+				ClearFinishedAt().
+				Save(ctx)
+			if uErr != nil {
+				return reaped, mapError(uErr)
+			}
+			if affected > 0 {
+				reaped++
+				reclaimed++
+			}
+			continue
+		}
+		if boundAgentID != nil {
+			affected, uErr := s.client.TriggerFire.Update().
+				Where(
+					triggerfire.IDEQ(f.ID),
+					triggerfire.StatusEQ(f.Status),
+					triggerfire.LeaseUntilLTE(now),
+					triggerfire.Not(triggerfire.HasExecRun()),
+				).
+				SetStatus(store.TriggerFireStatusFired).
+				SetTargetAgentID(*boundAgentID).
+				ClearError().
+				SetFinishedAt(now).
+				Save(ctx)
+			if uErr != nil {
+				return reaped, mapError(uErr)
+			}
+			if affected > 0 {
+				reaped++
+				reconciled++
+				if f.ActionType != store.TriggerActionNotify {
+					_ = s.FlushTriggerEventCounters(ctx, f.TriggerID.String(), f.EventID.String(), now, store.TriggerFireStatusFired, "")
+				}
+			}
+			continue
+		}
 		affected, uErr := s.client.TriggerFire.Update().
 			Where(
 				triggerfire.IDEQ(f.ID),
 				triggerfire.StatusEQ(f.Status),
+				triggerfire.LeaseUntilLTE(now),
 				triggerfire.Not(triggerfire.HasExecRun()),
 			).
 			SetStatus(store.TriggerFireStatusFailed).
@@ -3534,15 +4300,19 @@ func (s *TriggerStore) ReapExpiredTriggerFires(ctx context.Context, now time.Tim
 		}
 		if affected > 0 {
 			reaped++
+			failed++
 			_, _ = s.client.TriggerSubjectClaim.Update().
 				Where(
 					triggersubjectclaim.FireIDEQ(f.ID),
 					triggersubjectclaim.StateEQ(store.TriggerSubjectClaimStateActive),
+					triggersubjectclaim.AgentIDIsNil(),
 				).
 				SetState(store.TriggerSubjectClaimStateReleased).
 				SetReleasedAt(now.Truncate(time.Microsecond)).
 				Save(ctx)
-			_ = s.RecordTriggerFire(ctx, f.TriggerID.String(), now, store.TriggerFireStatusFailed, errMsg)
+			if f.ActionType != store.TriggerActionNotify {
+				_ = s.FlushTriggerEventCounters(ctx, f.TriggerID.String(), f.EventID.String(), now, store.TriggerFireStatusFailed, errMsg)
+			}
 		}
 	}
 	return reaped, nil

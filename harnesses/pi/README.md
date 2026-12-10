@@ -1,7 +1,7 @@
 # pi Harness Bundle
 
 Scion harness configuration for [pi](https://pi.dev), a multi-provider terminal
-coding agent (npm package `@earendil-works/pi-coding-agent`, pinned to 1.3.0).
+coding agent (npm package `@earendil-works/pi-coding-agent`, pinned to 1.6.1).
 
 > Status: the bundle is covered by unit tests for the provisioner and the
 > bridge extension. It has not been exercised against a live pi under Scion;
@@ -41,8 +41,8 @@ from `SCION_PI_PROJECT_TRUST`), `defaultProvider` and `defaultModel` (when
 | Setting | Env var | Default | Notes |
 |---------|---------|---------|-------|
 | Project trust | `SCION_PI_PROJECT_TRUST` = `never` \| `ask` \| `always` | `never` | Wins over `SCION_PI_SETTINGS` and over a value left in `settings.json`; recomputed on every start (unset means `never`). Invalid values fail provisioning |
-| Provider | `SCION_PI_PROVIDER` | unset | Sets `defaultProvider` in `settings.json`, over a provider taken from `SCION_MODEL`. A `--model provider/id` names its own provider and overrides it; with no `--model`, `defaultProvider` applies. How pi treats a provider-less `--model` value (a fuzzy ID match) is pi's own resolution; this bundle does not pin it |
-| Model | `SCION_MODEL` | unset | A `provider/id[:thinking]` value sets `defaultModel` to `id` (a trailing pi thinking-level suffix, `:off` to `:max`, is not written; it takes effect through `--model`. Any other colon is part of the ID and is kept, e.g. `ollama/qwen3:8b`) and `defaultProvider` to `provider` unless `SCION_PI_PROVIDER` is set. Scion resolves size tiers (`small`/`medium`/`large`/`extra-large`) through `model_aliases` in `config.yaml` before the agent starts, so the resolved pattern (e.g. `anthropic/sonnet`) is written the same way. Scion also starts pi with `--model <resolved>` whenever the agent has an effective model: the Hub-resolved model, a `SCION_MODEL` in the start request or in the settings harness-config env, or the configuration's model (`resolveEffectiveModel` in pkg/agent/run.go). pi uses that instead of `defaultModel`. When pi starts without `--model` (no effective model, for example a `SCION_MODEL` set only in a harness-config directory's `config.yaml` `env:`, which the effective model does not read), `defaultProvider`/`defaultModel` decide the model. A template cannot set `SCION_MODEL`: `SCION_*` keys in a template's `env:` are ignored with a warning |
+| Provider | `SCION_PI_PROVIDER` | unset | Sets `defaultProvider` in `settings.json`, over a provider taken from `SCION_MODEL`. When pi starts with `--model`, `defaultProvider` is not consulted: `--model provider/id` selects its own provider, and a provider-less `--model` matches across all providers (exact ID, then fuzzy ID/name), breaking ties by which matching provider has configured auth (erroring as ambiguous if zero or more than one is authenticated; pass `provider/id` or `--provider` to disambiguate). With no `--model`, pi uses `defaultProvider` together with `defaultModel` when both are set and that provider has configured auth (`defaultProvider` alone does not pick a model) |
+| Model | `SCION_MODEL` | unset | A `provider/id[:thinking]` value sets `defaultModel` to `id` (a trailing pi thinking-level suffix — `:off`, `:minimal`, `:low`, `:medium`, `:high`, `:xhigh`, or `:max` — is not written; it takes effect through `--model`. Any other colon is part of the ID and is kept, e.g. `ollama/qwen3:8b`) and `defaultProvider` to `provider` unless `SCION_PI_PROVIDER` is set. Scion resolves size tiers (`small`/`medium`/`large`/`extra-large`) through `model_aliases` in `config.yaml` before the agent starts, so the resolved pattern (e.g. `anthropic/sonnet`) is written the same way. Scion also starts pi with `--model <resolved>` whenever the agent has an effective model: the Hub-resolved model, a `SCION_MODEL` in the start request or in the settings harness-config env, or the configuration's model (`resolveEffectiveModel` in pkg/agent/run.go). pi uses that instead of `defaultModel`. When pi starts without `--model` (no effective model, for example a `SCION_MODEL` set only in a harness-config directory's `config.yaml` `env:`, which the effective model does not read), `defaultProvider`/`defaultModel` decide the model. A template cannot set `SCION_MODEL`: `SCION_*` keys in a template's `env:` are ignored with a warning |
 | Other pi settings | `SCION_PI_SETTINGS` (JSON object) | unset | Deep-merged into `settings.json`. Keys that look like credentials are rejected; it cannot change auth handling |
 | Auto task completion | `SCION_PI_NO_AUTO_COMPLETE=1` | off | Bridge stops signalling `task_completed` on settle |
 | Bridge debug | `SCION_HOOK_DEBUG=1` | off | Logs bridge failures to stderr |
@@ -67,8 +67,8 @@ system-prompt files from a repository's `.pi/` directory. Those run with the
 agent's privileges, so the default is `never`. Set
 `SCION_PI_PROJECT_TRUST=always` only for repositories you control.
 
-What the policy does and does not cover (pi v1.3.0,
-[security.md](https://github.com/earendil-works/pi/blob/v1.3.0/packages/coding-agent/docs/security.md)):
+What the policy does and does not cover (pi v1.6.1,
+[security.md](https://github.com/earendil-works/pi/blob/v1.6.1/packages/coding-agent/docs/security.md)):
 
 - pi decides in this order: command-line `--approve`/`--no-approve`; the
   `project_trust` event of a user-level extension; a saved decision in
@@ -167,7 +167,7 @@ docker build --build-arg BASE_IMAGE=scion-base:latest -t scion-pi:latest -f Dock
 gcloud builds submit --config cloudbuild.yaml .
 ```
 
-The pi version is the `PI_VERSION` build arg (default `1.3.0`); never use a
+The pi version is the `PI_VERSION` build arg (default `1.6.1`); never use a
 floating tag. The install uses `--ignore-scripts` and installs from the
 committed `package.json` and `package-lock.json` via `npm ci` when `PI_VERSION`
 matches the lockfile, pinning every transitive dependency and its integrity

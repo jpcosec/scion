@@ -15,8 +15,6 @@
 package config
 
 import (
-	"strings"
-
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 )
 
@@ -98,15 +96,12 @@ func ClampLimits(cfg *api.ScionConfig, ceilings *api.LimitCeilings) (clamped []s
 		}
 	}
 
-	if ceilingStr := strings.TrimSpace(ceilings.MaxDuration); ceilingStr != "" {
-		if ceilingDur := api.ParseDuration(ceilingStr); ceilingDur > 0 {
-			curStr := strings.TrimSpace(cfg.MaxDuration)
-			if curStr == "" {
-				cfg.MaxDuration = ceilingStr
-			} else if curDur := api.ParseDuration(curStr); curDur <= 0 || curDur > ceilingDur {
-				cfg.MaxDuration = ceilingStr
-				clamped = append(clamped, "max_duration")
-			}
+	if ceilingDur, err := api.ParseDuration(ceilings.MaxDuration); err == nil && ceilingDur > 0 {
+		if cfg.MaxDuration == "" {
+			cfg.MaxDuration = ceilings.MaxDuration
+		} else if curDur, err := api.ParseDuration(cfg.MaxDuration); err != nil || curDur <= 0 || curDur > ceilingDur {
+			cfg.MaxDuration = ceilings.MaxDuration
+			clamped = append(clamped, "max_duration")
 		}
 	}
 

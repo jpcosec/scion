@@ -153,6 +153,20 @@ func (_c *TriggerFireCreate) SetActionType(v string) *TriggerFireCreate {
 	return _c
 }
 
+// SetActionIndex sets the "action_index" field.
+func (_c *TriggerFireCreate) SetActionIndex(v int) *TriggerFireCreate {
+	_c.mutation.SetActionIndex(v)
+	return _c
+}
+
+// SetNillableActionIndex sets the "action_index" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableActionIndex(v *int) *TriggerFireCreate {
+	if v != nil {
+		_c.SetActionIndex(*v)
+	}
+	return _c
+}
+
 // SetStatus sets the "status" field.
 func (_c *TriggerFireCreate) SetStatus(v string) *TriggerFireCreate {
 	_c.mutation.SetStatus(v)
@@ -163,6 +177,34 @@ func (_c *TriggerFireCreate) SetStatus(v string) *TriggerFireCreate {
 func (_c *TriggerFireCreate) SetNillableStatus(v *string) *TriggerFireCreate {
 	if v != nil {
 		_c.SetStatus(*v)
+	}
+	return _c
+}
+
+// SetRateDecision sets the "rate_decision" field.
+func (_c *TriggerFireCreate) SetRateDecision(v string) *TriggerFireCreate {
+	_c.mutation.SetRateDecision(v)
+	return _c
+}
+
+// SetNillableRateDecision sets the "rate_decision" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableRateDecision(v *string) *TriggerFireCreate {
+	if v != nil {
+		_c.SetRateDecision(*v)
+	}
+	return _c
+}
+
+// SetCounterFlushed sets the "counter_flushed" field.
+func (_c *TriggerFireCreate) SetCounterFlushed(v bool) *TriggerFireCreate {
+	_c.mutation.SetCounterFlushed(v)
+	return _c
+}
+
+// SetNillableCounterFlushed sets the "counter_flushed" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableCounterFlushed(v *bool) *TriggerFireCreate {
+	if v != nil {
+		_c.SetCounterFlushed(*v)
 	}
 	return _c
 }
@@ -191,6 +233,20 @@ func (_c *TriggerFireCreate) SetResultRef(v string) *TriggerFireCreate {
 func (_c *TriggerFireCreate) SetNillableResultRef(v *string) *TriggerFireCreate {
 	if v != nil {
 		_c.SetResultRef(*v)
+	}
+	return _c
+}
+
+// SetDeliveredVia sets the "delivered_via" field.
+func (_c *TriggerFireCreate) SetDeliveredVia(v string) *TriggerFireCreate {
+	_c.mutation.SetDeliveredVia(v)
+	return _c
+}
+
+// SetNillableDeliveredVia sets the "delivered_via" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableDeliveredVia(v *string) *TriggerFireCreate {
+	if v != nil {
+		_c.SetDeliveredVia(*v)
 	}
 	return _c
 }
@@ -347,6 +403,20 @@ func (_c *TriggerFireCreate) SetStartedAt(v time.Time) *TriggerFireCreate {
 	return _c
 }
 
+// SetDeliveryStartedAt sets the "delivery_started_at" field.
+func (_c *TriggerFireCreate) SetDeliveryStartedAt(v time.Time) *TriggerFireCreate {
+	_c.mutation.SetDeliveryStartedAt(v)
+	return _c
+}
+
+// SetNillableDeliveryStartedAt sets the "delivery_started_at" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableDeliveryStartedAt(v *time.Time) *TriggerFireCreate {
+	if v != nil {
+		_c.SetDeliveryStartedAt(*v)
+	}
+	return _c
+}
+
 // SetFinishedAt sets the "finished_at" field.
 func (_c *TriggerFireCreate) SetFinishedAt(v time.Time) *TriggerFireCreate {
 	_c.mutation.SetFinishedAt(v)
@@ -357,6 +427,48 @@ func (_c *TriggerFireCreate) SetFinishedAt(v time.Time) *TriggerFireCreate {
 func (_c *TriggerFireCreate) SetNillableFinishedAt(v *time.Time) *TriggerFireCreate {
 	if v != nil {
 		_c.SetFinishedAt(*v)
+	}
+	return _c
+}
+
+// SetHistoryIncluded sets the "history_included" field.
+func (_c *TriggerFireCreate) SetHistoryIncluded(v int) *TriggerFireCreate {
+	_c.mutation.SetHistoryIncluded(v)
+	return _c
+}
+
+// SetNillableHistoryIncluded sets the "history_included" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableHistoryIncluded(v *int) *TriggerFireCreate {
+	if v != nil {
+		_c.SetHistoryIncluded(*v)
+	}
+	return _c
+}
+
+// SetHistoryBytes sets the "history_bytes" field.
+func (_c *TriggerFireCreate) SetHistoryBytes(v int) *TriggerFireCreate {
+	_c.mutation.SetHistoryBytes(v)
+	return _c
+}
+
+// SetNillableHistoryBytes sets the "history_bytes" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableHistoryBytes(v *int) *TriggerFireCreate {
+	if v != nil {
+		_c.SetHistoryBytes(*v)
+	}
+	return _c
+}
+
+// SetHistoryTruncated sets the "history_truncated" field.
+func (_c *TriggerFireCreate) SetHistoryTruncated(v bool) *TriggerFireCreate {
+	_c.mutation.SetHistoryTruncated(v)
+	return _c
+}
+
+// SetNillableHistoryTruncated sets the "history_truncated" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableHistoryTruncated(v *bool) *TriggerFireCreate {
+	if v != nil {
+		_c.SetHistoryTruncated(*v)
 	}
 	return _c
 }
@@ -443,9 +555,21 @@ func (_c *TriggerFireCreate) ExecX(ctx context.Context) {
 
 // defaults sets the default values of the builder before save.
 func (_c *TriggerFireCreate) defaults() {
+	if _, ok := _c.mutation.ActionIndex(); !ok {
+		v := triggerfire.DefaultActionIndex
+		_c.mutation.SetActionIndex(v)
+	}
 	if _, ok := _c.mutation.Status(); !ok {
 		v := triggerfire.DefaultStatus
 		_c.mutation.SetStatus(v)
+	}
+	if _, ok := _c.mutation.RateDecision(); !ok {
+		v := triggerfire.DefaultRateDecision
+		_c.mutation.SetRateDecision(v)
+	}
+	if _, ok := _c.mutation.CounterFlushed(); !ok {
+		v := triggerfire.DefaultCounterFlushed
+		_c.mutation.SetCounterFlushed(v)
 	}
 	if _, ok := _c.mutation.Attempts(); !ok {
 		v := triggerfire.DefaultAttempts
@@ -458,6 +582,18 @@ func (_c *TriggerFireCreate) defaults() {
 	if _, ok := _c.mutation.ExecutorID(); !ok {
 		v := triggerfire.DefaultExecutorID
 		_c.mutation.SetExecutorID(v)
+	}
+	if _, ok := _c.mutation.HistoryIncluded(); !ok {
+		v := triggerfire.DefaultHistoryIncluded
+		_c.mutation.SetHistoryIncluded(v)
+	}
+	if _, ok := _c.mutation.HistoryBytes(); !ok {
+		v := triggerfire.DefaultHistoryBytes
+		_c.mutation.SetHistoryBytes(v)
+	}
+	if _, ok := _c.mutation.HistoryTruncated(); !ok {
+		v := triggerfire.DefaultHistoryTruncated
+		_c.mutation.SetHistoryTruncated(v)
 	}
 	if _, ok := _c.mutation.Created(); !ok {
 		v := triggerfire.DefaultCreated()
@@ -496,8 +632,27 @@ func (_c *TriggerFireCreate) check() error {
 			return &ValidationError{Name: "action_type", err: fmt.Errorf(`ent: validator failed for field "TriggerFire.action_type": %w`, err)}
 		}
 	}
+	if _, ok := _c.mutation.ActionIndex(); !ok {
+		return &ValidationError{Name: "action_index", err: errors.New(`ent: missing required field "TriggerFire.action_index"`)}
+	}
 	if _, ok := _c.mutation.Status(); !ok {
 		return &ValidationError{Name: "status", err: errors.New(`ent: missing required field "TriggerFire.status"`)}
+	}
+	if _, ok := _c.mutation.RateDecision(); !ok {
+		return &ValidationError{Name: "rate_decision", err: errors.New(`ent: missing required field "TriggerFire.rate_decision"`)}
+	}
+	if v, ok := _c.mutation.RateDecision(); ok {
+		if err := triggerfire.RateDecisionValidator(v); err != nil {
+			return &ValidationError{Name: "rate_decision", err: fmt.Errorf(`ent: validator failed for field "TriggerFire.rate_decision": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.CounterFlushed(); !ok {
+		return &ValidationError{Name: "counter_flushed", err: errors.New(`ent: missing required field "TriggerFire.counter_flushed"`)}
+	}
+	if v, ok := _c.mutation.DeliveredVia(); ok {
+		if err := triggerfire.DeliveredViaValidator(v); err != nil {
+			return &ValidationError{Name: "delivered_via", err: fmt.Errorf(`ent: validator failed for field "TriggerFire.delivered_via": %w`, err)}
+		}
 	}
 	if v, ok := _c.mutation.MatchedThrough(); ok {
 		if err := triggerfire.MatchedThroughValidator(v); err != nil {
@@ -616,9 +771,21 @@ func (_c *TriggerFireCreate) createSpec() (*TriggerFire, *sqlgraph.CreateSpec) {
 		_spec.SetField(triggerfire.FieldActionType, field.TypeString, value)
 		_node.ActionType = value
 	}
+	if value, ok := _c.mutation.ActionIndex(); ok {
+		_spec.SetField(triggerfire.FieldActionIndex, field.TypeInt, value)
+		_node.ActionIndex = value
+	}
 	if value, ok := _c.mutation.Status(); ok {
 		_spec.SetField(triggerfire.FieldStatus, field.TypeString, value)
 		_node.Status = value
+	}
+	if value, ok := _c.mutation.RateDecision(); ok {
+		_spec.SetField(triggerfire.FieldRateDecision, field.TypeString, value)
+		_node.RateDecision = value
+	}
+	if value, ok := _c.mutation.CounterFlushed(); ok {
+		_spec.SetField(triggerfire.FieldCounterFlushed, field.TypeBool, value)
+		_node.CounterFlushed = value
 	}
 	if value, ok := _c.mutation.Error(); ok {
 		_spec.SetField(triggerfire.FieldError, field.TypeString, value)
@@ -627,6 +794,10 @@ func (_c *TriggerFireCreate) createSpec() (*TriggerFire, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ResultRef(); ok {
 		_spec.SetField(triggerfire.FieldResultRef, field.TypeString, value)
 		_node.ResultRef = value
+	}
+	if value, ok := _c.mutation.DeliveredVia(); ok {
+		_spec.SetField(triggerfire.FieldDeliveredVia, field.TypeString, value)
+		_node.DeliveredVia = value
 	}
 	if value, ok := _c.mutation.MatchedThrough(); ok {
 		_spec.SetField(triggerfire.FieldMatchedThrough, field.TypeString, value)
@@ -676,9 +847,25 @@ func (_c *TriggerFireCreate) createSpec() (*TriggerFire, *sqlgraph.CreateSpec) {
 		_spec.SetField(triggerfire.FieldStartedAt, field.TypeTime, value)
 		_node.StartedAt = value
 	}
+	if value, ok := _c.mutation.DeliveryStartedAt(); ok {
+		_spec.SetField(triggerfire.FieldDeliveryStartedAt, field.TypeTime, value)
+		_node.DeliveryStartedAt = &value
+	}
 	if value, ok := _c.mutation.FinishedAt(); ok {
 		_spec.SetField(triggerfire.FieldFinishedAt, field.TypeTime, value)
 		_node.FinishedAt = &value
+	}
+	if value, ok := _c.mutation.HistoryIncluded(); ok {
+		_spec.SetField(triggerfire.FieldHistoryIncluded, field.TypeInt, value)
+		_node.HistoryIncluded = value
+	}
+	if value, ok := _c.mutation.HistoryBytes(); ok {
+		_spec.SetField(triggerfire.FieldHistoryBytes, field.TypeInt, value)
+		_node.HistoryBytes = value
+	}
+	if value, ok := _c.mutation.HistoryTruncated(); ok {
+		_spec.SetField(triggerfire.FieldHistoryTruncated, field.TypeBool, value)
+		_node.HistoryTruncated = value
 	}
 	if value, ok := _c.mutation.Created(); ok {
 		_spec.SetField(triggerfire.FieldCreated, field.TypeTime, value)
@@ -902,6 +1089,30 @@ func (u *TriggerFireUpsert) UpdateStatus() *TriggerFireUpsert {
 	return u
 }
 
+// SetRateDecision sets the "rate_decision" field.
+func (u *TriggerFireUpsert) SetRateDecision(v string) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldRateDecision, v)
+	return u
+}
+
+// UpdateRateDecision sets the "rate_decision" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateRateDecision() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldRateDecision)
+	return u
+}
+
+// SetCounterFlushed sets the "counter_flushed" field.
+func (u *TriggerFireUpsert) SetCounterFlushed(v bool) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldCounterFlushed, v)
+	return u
+}
+
+// UpdateCounterFlushed sets the "counter_flushed" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateCounterFlushed() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldCounterFlushed)
+	return u
+}
+
 // SetError sets the "error" field.
 func (u *TriggerFireUpsert) SetError(v string) *TriggerFireUpsert {
 	u.Set(triggerfire.FieldError, v)
@@ -935,6 +1146,24 @@ func (u *TriggerFireUpsert) UpdateResultRef() *TriggerFireUpsert {
 // ClearResultRef clears the value of the "result_ref" field.
 func (u *TriggerFireUpsert) ClearResultRef() *TriggerFireUpsert {
 	u.SetNull(triggerfire.FieldResultRef)
+	return u
+}
+
+// SetDeliveredVia sets the "delivered_via" field.
+func (u *TriggerFireUpsert) SetDeliveredVia(v string) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldDeliveredVia, v)
+	return u
+}
+
+// UpdateDeliveredVia sets the "delivered_via" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateDeliveredVia() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldDeliveredVia)
+	return u
+}
+
+// ClearDeliveredVia clears the value of the "delivered_via" field.
+func (u *TriggerFireUpsert) ClearDeliveredVia() *TriggerFireUpsert {
+	u.SetNull(triggerfire.FieldDeliveredVia)
 	return u
 }
 
@@ -1118,6 +1347,24 @@ func (u *TriggerFireUpsert) ClearDeferredAt() *TriggerFireUpsert {
 	return u
 }
 
+// SetDeliveryStartedAt sets the "delivery_started_at" field.
+func (u *TriggerFireUpsert) SetDeliveryStartedAt(v time.Time) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldDeliveryStartedAt, v)
+	return u
+}
+
+// UpdateDeliveryStartedAt sets the "delivery_started_at" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateDeliveryStartedAt() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldDeliveryStartedAt)
+	return u
+}
+
+// ClearDeliveryStartedAt clears the value of the "delivery_started_at" field.
+func (u *TriggerFireUpsert) ClearDeliveryStartedAt() *TriggerFireUpsert {
+	u.SetNull(triggerfire.FieldDeliveryStartedAt)
+	return u
+}
+
 // SetFinishedAt sets the "finished_at" field.
 func (u *TriggerFireUpsert) SetFinishedAt(v time.Time) *TriggerFireUpsert {
 	u.Set(triggerfire.FieldFinishedAt, v)
@@ -1133,6 +1380,72 @@ func (u *TriggerFireUpsert) UpdateFinishedAt() *TriggerFireUpsert {
 // ClearFinishedAt clears the value of the "finished_at" field.
 func (u *TriggerFireUpsert) ClearFinishedAt() *TriggerFireUpsert {
 	u.SetNull(triggerfire.FieldFinishedAt)
+	return u
+}
+
+// SetHistoryIncluded sets the "history_included" field.
+func (u *TriggerFireUpsert) SetHistoryIncluded(v int) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldHistoryIncluded, v)
+	return u
+}
+
+// UpdateHistoryIncluded sets the "history_included" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateHistoryIncluded() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldHistoryIncluded)
+	return u
+}
+
+// AddHistoryIncluded adds v to the "history_included" field.
+func (u *TriggerFireUpsert) AddHistoryIncluded(v int) *TriggerFireUpsert {
+	u.Add(triggerfire.FieldHistoryIncluded, v)
+	return u
+}
+
+// ClearHistoryIncluded clears the value of the "history_included" field.
+func (u *TriggerFireUpsert) ClearHistoryIncluded() *TriggerFireUpsert {
+	u.SetNull(triggerfire.FieldHistoryIncluded)
+	return u
+}
+
+// SetHistoryBytes sets the "history_bytes" field.
+func (u *TriggerFireUpsert) SetHistoryBytes(v int) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldHistoryBytes, v)
+	return u
+}
+
+// UpdateHistoryBytes sets the "history_bytes" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateHistoryBytes() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldHistoryBytes)
+	return u
+}
+
+// AddHistoryBytes adds v to the "history_bytes" field.
+func (u *TriggerFireUpsert) AddHistoryBytes(v int) *TriggerFireUpsert {
+	u.Add(triggerfire.FieldHistoryBytes, v)
+	return u
+}
+
+// ClearHistoryBytes clears the value of the "history_bytes" field.
+func (u *TriggerFireUpsert) ClearHistoryBytes() *TriggerFireUpsert {
+	u.SetNull(triggerfire.FieldHistoryBytes)
+	return u
+}
+
+// SetHistoryTruncated sets the "history_truncated" field.
+func (u *TriggerFireUpsert) SetHistoryTruncated(v bool) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldHistoryTruncated, v)
+	return u
+}
+
+// UpdateHistoryTruncated sets the "history_truncated" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateHistoryTruncated() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldHistoryTruncated)
+	return u
+}
+
+// ClearHistoryTruncated clears the value of the "history_truncated" field.
+func (u *TriggerFireUpsert) ClearHistoryTruncated() *TriggerFireUpsert {
+	u.SetNull(triggerfire.FieldHistoryTruncated)
 	return u
 }
 
@@ -1167,6 +1480,9 @@ func (u *TriggerFireUpsertOne) UpdateNewValues() *TriggerFireUpsertOne {
 		}
 		if _, exists := u.create.mutation.ActionType(); exists {
 			s.SetIgnore(triggerfire.FieldActionType)
+		}
+		if _, exists := u.create.mutation.ActionIndex(); exists {
+			s.SetIgnore(triggerfire.FieldActionIndex)
 		}
 		if _, exists := u.create.mutation.StartedAt(); exists {
 			s.SetIgnore(triggerfire.FieldStartedAt)
@@ -1380,6 +1696,34 @@ func (u *TriggerFireUpsertOne) UpdateStatus() *TriggerFireUpsertOne {
 	})
 }
 
+// SetRateDecision sets the "rate_decision" field.
+func (u *TriggerFireUpsertOne) SetRateDecision(v string) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetRateDecision(v)
+	})
+}
+
+// UpdateRateDecision sets the "rate_decision" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateRateDecision() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateRateDecision()
+	})
+}
+
+// SetCounterFlushed sets the "counter_flushed" field.
+func (u *TriggerFireUpsertOne) SetCounterFlushed(v bool) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetCounterFlushed(v)
+	})
+}
+
+// UpdateCounterFlushed sets the "counter_flushed" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateCounterFlushed() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateCounterFlushed()
+	})
+}
+
 // SetError sets the "error" field.
 func (u *TriggerFireUpsertOne) SetError(v string) *TriggerFireUpsertOne {
 	return u.Update(func(s *TriggerFireUpsert) {
@@ -1419,6 +1763,27 @@ func (u *TriggerFireUpsertOne) UpdateResultRef() *TriggerFireUpsertOne {
 func (u *TriggerFireUpsertOne) ClearResultRef() *TriggerFireUpsertOne {
 	return u.Update(func(s *TriggerFireUpsert) {
 		s.ClearResultRef()
+	})
+}
+
+// SetDeliveredVia sets the "delivered_via" field.
+func (u *TriggerFireUpsertOne) SetDeliveredVia(v string) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetDeliveredVia(v)
+	})
+}
+
+// UpdateDeliveredVia sets the "delivered_via" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateDeliveredVia() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateDeliveredVia()
+	})
+}
+
+// ClearDeliveredVia clears the value of the "delivered_via" field.
+func (u *TriggerFireUpsertOne) ClearDeliveredVia() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearDeliveredVia()
 	})
 }
 
@@ -1632,6 +1997,27 @@ func (u *TriggerFireUpsertOne) ClearDeferredAt() *TriggerFireUpsertOne {
 	})
 }
 
+// SetDeliveryStartedAt sets the "delivery_started_at" field.
+func (u *TriggerFireUpsertOne) SetDeliveryStartedAt(v time.Time) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetDeliveryStartedAt(v)
+	})
+}
+
+// UpdateDeliveryStartedAt sets the "delivery_started_at" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateDeliveryStartedAt() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateDeliveryStartedAt()
+	})
+}
+
+// ClearDeliveryStartedAt clears the value of the "delivery_started_at" field.
+func (u *TriggerFireUpsertOne) ClearDeliveryStartedAt() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearDeliveryStartedAt()
+	})
+}
+
 // SetFinishedAt sets the "finished_at" field.
 func (u *TriggerFireUpsertOne) SetFinishedAt(v time.Time) *TriggerFireUpsertOne {
 	return u.Update(func(s *TriggerFireUpsert) {
@@ -1650,6 +2036,83 @@ func (u *TriggerFireUpsertOne) UpdateFinishedAt() *TriggerFireUpsertOne {
 func (u *TriggerFireUpsertOne) ClearFinishedAt() *TriggerFireUpsertOne {
 	return u.Update(func(s *TriggerFireUpsert) {
 		s.ClearFinishedAt()
+	})
+}
+
+// SetHistoryIncluded sets the "history_included" field.
+func (u *TriggerFireUpsertOne) SetHistoryIncluded(v int) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetHistoryIncluded(v)
+	})
+}
+
+// AddHistoryIncluded adds v to the "history_included" field.
+func (u *TriggerFireUpsertOne) AddHistoryIncluded(v int) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.AddHistoryIncluded(v)
+	})
+}
+
+// UpdateHistoryIncluded sets the "history_included" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateHistoryIncluded() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateHistoryIncluded()
+	})
+}
+
+// ClearHistoryIncluded clears the value of the "history_included" field.
+func (u *TriggerFireUpsertOne) ClearHistoryIncluded() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearHistoryIncluded()
+	})
+}
+
+// SetHistoryBytes sets the "history_bytes" field.
+func (u *TriggerFireUpsertOne) SetHistoryBytes(v int) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetHistoryBytes(v)
+	})
+}
+
+// AddHistoryBytes adds v to the "history_bytes" field.
+func (u *TriggerFireUpsertOne) AddHistoryBytes(v int) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.AddHistoryBytes(v)
+	})
+}
+
+// UpdateHistoryBytes sets the "history_bytes" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateHistoryBytes() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateHistoryBytes()
+	})
+}
+
+// ClearHistoryBytes clears the value of the "history_bytes" field.
+func (u *TriggerFireUpsertOne) ClearHistoryBytes() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearHistoryBytes()
+	})
+}
+
+// SetHistoryTruncated sets the "history_truncated" field.
+func (u *TriggerFireUpsertOne) SetHistoryTruncated(v bool) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetHistoryTruncated(v)
+	})
+}
+
+// UpdateHistoryTruncated sets the "history_truncated" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateHistoryTruncated() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateHistoryTruncated()
+	})
+}
+
+// ClearHistoryTruncated clears the value of the "history_truncated" field.
+func (u *TriggerFireUpsertOne) ClearHistoryTruncated() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearHistoryTruncated()
 	})
 }
 
@@ -1850,6 +2313,9 @@ func (u *TriggerFireUpsertBulk) UpdateNewValues() *TriggerFireUpsertBulk {
 			}
 			if _, exists := b.mutation.ActionType(); exists {
 				s.SetIgnore(triggerfire.FieldActionType)
+			}
+			if _, exists := b.mutation.ActionIndex(); exists {
+				s.SetIgnore(triggerfire.FieldActionIndex)
 			}
 			if _, exists := b.mutation.StartedAt(); exists {
 				s.SetIgnore(triggerfire.FieldStartedAt)
@@ -2064,6 +2530,34 @@ func (u *TriggerFireUpsertBulk) UpdateStatus() *TriggerFireUpsertBulk {
 	})
 }
 
+// SetRateDecision sets the "rate_decision" field.
+func (u *TriggerFireUpsertBulk) SetRateDecision(v string) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetRateDecision(v)
+	})
+}
+
+// UpdateRateDecision sets the "rate_decision" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateRateDecision() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateRateDecision()
+	})
+}
+
+// SetCounterFlushed sets the "counter_flushed" field.
+func (u *TriggerFireUpsertBulk) SetCounterFlushed(v bool) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetCounterFlushed(v)
+	})
+}
+
+// UpdateCounterFlushed sets the "counter_flushed" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateCounterFlushed() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateCounterFlushed()
+	})
+}
+
 // SetError sets the "error" field.
 func (u *TriggerFireUpsertBulk) SetError(v string) *TriggerFireUpsertBulk {
 	return u.Update(func(s *TriggerFireUpsert) {
@@ -2103,6 +2597,27 @@ func (u *TriggerFireUpsertBulk) UpdateResultRef() *TriggerFireUpsertBulk {
 func (u *TriggerFireUpsertBulk) ClearResultRef() *TriggerFireUpsertBulk {
 	return u.Update(func(s *TriggerFireUpsert) {
 		s.ClearResultRef()
+	})
+}
+
+// SetDeliveredVia sets the "delivered_via" field.
+func (u *TriggerFireUpsertBulk) SetDeliveredVia(v string) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetDeliveredVia(v)
+	})
+}
+
+// UpdateDeliveredVia sets the "delivered_via" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateDeliveredVia() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateDeliveredVia()
+	})
+}
+
+// ClearDeliveredVia clears the value of the "delivered_via" field.
+func (u *TriggerFireUpsertBulk) ClearDeliveredVia() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearDeliveredVia()
 	})
 }
 
@@ -2316,6 +2831,27 @@ func (u *TriggerFireUpsertBulk) ClearDeferredAt() *TriggerFireUpsertBulk {
 	})
 }
 
+// SetDeliveryStartedAt sets the "delivery_started_at" field.
+func (u *TriggerFireUpsertBulk) SetDeliveryStartedAt(v time.Time) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetDeliveryStartedAt(v)
+	})
+}
+
+// UpdateDeliveryStartedAt sets the "delivery_started_at" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateDeliveryStartedAt() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateDeliveryStartedAt()
+	})
+}
+
+// ClearDeliveryStartedAt clears the value of the "delivery_started_at" field.
+func (u *TriggerFireUpsertBulk) ClearDeliveryStartedAt() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearDeliveryStartedAt()
+	})
+}
+
 // SetFinishedAt sets the "finished_at" field.
 func (u *TriggerFireUpsertBulk) SetFinishedAt(v time.Time) *TriggerFireUpsertBulk {
 	return u.Update(func(s *TriggerFireUpsert) {
@@ -2334,6 +2870,83 @@ func (u *TriggerFireUpsertBulk) UpdateFinishedAt() *TriggerFireUpsertBulk {
 func (u *TriggerFireUpsertBulk) ClearFinishedAt() *TriggerFireUpsertBulk {
 	return u.Update(func(s *TriggerFireUpsert) {
 		s.ClearFinishedAt()
+	})
+}
+
+// SetHistoryIncluded sets the "history_included" field.
+func (u *TriggerFireUpsertBulk) SetHistoryIncluded(v int) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetHistoryIncluded(v)
+	})
+}
+
+// AddHistoryIncluded adds v to the "history_included" field.
+func (u *TriggerFireUpsertBulk) AddHistoryIncluded(v int) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.AddHistoryIncluded(v)
+	})
+}
+
+// UpdateHistoryIncluded sets the "history_included" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateHistoryIncluded() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateHistoryIncluded()
+	})
+}
+
+// ClearHistoryIncluded clears the value of the "history_included" field.
+func (u *TriggerFireUpsertBulk) ClearHistoryIncluded() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearHistoryIncluded()
+	})
+}
+
+// SetHistoryBytes sets the "history_bytes" field.
+func (u *TriggerFireUpsertBulk) SetHistoryBytes(v int) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetHistoryBytes(v)
+	})
+}
+
+// AddHistoryBytes adds v to the "history_bytes" field.
+func (u *TriggerFireUpsertBulk) AddHistoryBytes(v int) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.AddHistoryBytes(v)
+	})
+}
+
+// UpdateHistoryBytes sets the "history_bytes" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateHistoryBytes() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateHistoryBytes()
+	})
+}
+
+// ClearHistoryBytes clears the value of the "history_bytes" field.
+func (u *TriggerFireUpsertBulk) ClearHistoryBytes() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearHistoryBytes()
+	})
+}
+
+// SetHistoryTruncated sets the "history_truncated" field.
+func (u *TriggerFireUpsertBulk) SetHistoryTruncated(v bool) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetHistoryTruncated(v)
+	})
+}
+
+// UpdateHistoryTruncated sets the "history_truncated" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateHistoryTruncated() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateHistoryTruncated()
+	})
+}
+
+// ClearHistoryTruncated clears the value of the "history_truncated" field.
+func (u *TriggerFireUpsertBulk) ClearHistoryTruncated() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearHistoryTruncated()
 	})
 }
 

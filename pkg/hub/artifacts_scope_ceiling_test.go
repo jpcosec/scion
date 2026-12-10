@@ -30,6 +30,8 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/agentrole"
+	authz2 "github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
@@ -106,18 +108,18 @@ func TestCeilingOptionalScopesDoNotDecideDelegation(t *testing.T) {
 	authz, _ := authzTestSetup(t)
 	required := []AgentTokenScope{}
 	for _, sc := range ScopesForRole(AgentRoleBaseline) {
-		if !ceilingOptionalRoleScopes[sc] {
+		if !authz2.CeilingOptionalRoleScopes[sc] {
 			required = append(required, sc)
 		}
 	}
 	actor := artifactTestAgent(tid("optional-delegator"), tid("optional-project"), required...)
 
-	byRole := authz.canAgentDelegateToAgent(actor, GrantDescriptor{
+	byRole := authz.CanAgentDelegateToAgent(actor, GrantDescriptor{
 		Type: GrantTypeAgentDelegation, AgentRole: string(AgentRoleBaseline), ProjectID: tid("optional-project"),
 	})
 	assert.True(t, byRole.Allowed, "delegating baseline must not require the optional scopes: %q", byRole.Reason)
 
-	explicit := authz.canAgentDelegateToAgent(actor, GrantDescriptor{
+	explicit := authz.CanAgentDelegateToAgent(actor, GrantDescriptor{
 		Type: GrantTypeAgentDelegation, AgentRole: string(AgentRoleBaseline), ProjectID: tid("optional-project"),
 		AgentScopes: []AgentTokenScope{ScopeProjectArtifactRead},
 	})
@@ -164,20 +166,24 @@ func checkCeilingOptionalRoleScopesReviewed(optional, reviewed map[AgentTokenSco
 // (ptone/scion#8324).
 func TestCeilingOptionalRoleScopesAreReviewed(t *testing.T) {
 	reviewed := map[AgentTokenScope]bool{
-		ScopeProjectArtifactRead:  true,
-		ScopeProjectArtifactWrite: true,
-		ScopeProjectSkillWrite:    true,
+		ScopeProjectArtifactRead:          true,
+		ScopeProjectArtifactWrite:         true,
+		ScopeProjectArtifactRequestReview: true,
+		ScopeProjectSkillWrite:            true,
+		ScopeSystemOneEvaluate:            true,
 	}
-	require.NoError(t, checkCeilingOptionalRoleScopesReviewed(ceilingOptionalRoleScopes, reviewed, ScopesForRole))
+	require.NoError(t, checkCeilingOptionalRoleScopesReviewed(authz2.CeilingOptionalRoleScopes, reviewed, agentrole.ScopesForRole))
 
 	t.Run("unreviewed addition prompts review checklist", func(t *testing.T) {
 		candidate := map[AgentTokenScope]bool{
-			ScopeProjectArtifactRead:  true,
-			ScopeProjectArtifactWrite: true,
-			ScopeProjectSkillWrite:    true,
-			ScopeProjectTemplateWrite: true,
+			ScopeProjectArtifactRead:          true,
+			ScopeProjectArtifactWrite:         true,
+			ScopeProjectArtifactRequestReview: true,
+			ScopeProjectSkillWrite:            true,
+			ScopeSystemOneEvaluate:            true,
+			ScopeProjectTemplateWrite:         true,
 		}
-		err := checkCeilingOptionalRoleScopesReviewed(candidate, reviewed, ScopesForRole)
+		err := checkCeilingOptionalRoleScopesReviewed(candidate, reviewed, agentrole.ScopesForRole)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), string(ScopeProjectTemplateWrite))
 		assert.Contains(t, err.Error(), "TestCeilingOptionalRoleScopesAreReviewed")
@@ -185,11 +191,13 @@ func TestCeilingOptionalRoleScopesAreReviewed(t *testing.T) {
 
 	t.Run("false entry rejected", func(t *testing.T) {
 		bad := map[AgentTokenScope]bool{
-			ScopeProjectArtifactRead:  true,
-			ScopeProjectArtifactWrite: false,
-			ScopeProjectSkillWrite:    true,
+			ScopeProjectArtifactRead:          true,
+			ScopeProjectArtifactWrite:         false,
+			ScopeProjectArtifactRequestReview: true,
+			ScopeProjectSkillWrite:            true,
+			ScopeSystemOneEvaluate:            true,
 		}
-		err := checkCeilingOptionalRoleScopesReviewed(bad, reviewed, ScopesForRole)
+		err := checkCeilingOptionalRoleScopesReviewed(bad, reviewed, agentrole.ScopesForRole)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "false")
 	})
@@ -226,8 +234,8 @@ func TestLegacyUATChildHasNoArtifactAccess(t *testing.T) {
 
 	ctx := context.Background()
 	authz := f.srv.authzService
-	candidates := append(authz.mintCandidateScopes(child), ScopeProjectArtifactWrite)
-	issued, err := authz.ceilingFilteredAgentScopes(ctx, child, candidates)
+	candidates := append(authz.MintCandidateScopes(child), ScopeProjectArtifactWrite)
+	issued, err := authz.CeilingFilteredAgentScopes(ctx, child, candidates)
 	require.NoError(t, err)
 	assert.Contains(t, issued, ScopeProjectRead, "the child keeps project reads")
 	assertNoArtifactAccess(t, newArtifactHost(f.srv), child.ID, child.ProjectID, issued)
@@ -253,7 +261,7 @@ func TestPreArtifactCeilingChildHasNoArtifactAccess(t *testing.T) {
 func TestReadonlyAgentNeverHoldsArtifactWrite(t *testing.T) {
 	assert.NotContains(t, ScopesForRole(AgentRoleReadOnly), ScopeProjectArtifactWrite)
 	a := &store.Agent{AppliedConfig: &store.AgentAppliedConfig{AgentRole: string(AgentRoleReadOnly)}}
-	candidates := (&AuthzService{}).mintCandidateScopes(a)
+	candidates := (&AuthzService{}).MintCandidateScopes(a)
 	assert.NotContains(t, candidates, ScopeProjectArtifactWrite)
 	principal := store.EffectCeiling{Kind: store.EffectCeilingPrincipal}
 	assert.NotContains(t, filterScopes(candidates, principal, ScopeCeilings{}), ScopeProjectArtifactWrite,
@@ -269,7 +277,7 @@ func TestPreArtifactAgentParentChildHasNoArtifactAccess(t *testing.T) {
 	f := newChainFixture(t, "artifact-agent-parent")
 	var required []AgentTokenScope
 	for _, sc := range ScopesForRole(AgentRoleFull) {
-		if !ceilingOptionalRoleScopes[sc] {
+		if !authz2.CeilingOptionalRoleScopes[sc] {
 			required = append(required, sc)
 		}
 	}
@@ -289,14 +297,14 @@ func TestPreArtifactAgentParentChildHasNoArtifactAccess(t *testing.T) {
 	parentRec := f.create(t, uat, CreateAgentRequest{Name: "artifact-parent", AgentRole: string(AgentRoleFull)})
 	parent, parentEdge := f.createdAgent(t, parentRec, "artifact-parent")
 	require.Equal(t, store.EffectCeilingBounded, parentEdge.Kind)
-	parentScopes, err := f.srv.authzService.ceilingFilteredAgentScopes(context.Background(), parent, f.srv.authzService.mintCandidateScopes(parent))
+	parentScopes, err := f.srv.authzService.CeilingFilteredAgentScopes(context.Background(), parent, f.srv.authzService.MintCandidateScopes(parent))
 	require.NoError(t, err)
 	require.Contains(t, parentScopes, ScopeAgentCreate)
 	require.NotContains(t, parentScopes, ScopeProjectArtifactRead, "the parent's own token lacks the read scope")
 
 	// Both create responses warn that the non-demoted ceiling-optional scopes
-	// were left out (ptone/scion#4569); project:skill:write is demoted to Hub
-	// debug logging (ptone/scion#9452).
+	// were left out (ptone/scion#4569); project:skill:write and
+	// project:artifact:request_review are demoted to Hub debug logging (ptone/scion#9452).
 	assertDroppedScopesWarning(t, parentRec, "artifact-parent", ScopeProjectArtifactRead, ScopeProjectArtifactWrite)
 	childRec := f.createAsParent(t, f.agentToken(t, parent.ID), CreateAgentRequest{Name: "artifact-child"})
 	child, childEdge := f.createdAgent(t, childRec, "artifact-child")
@@ -306,7 +314,7 @@ func TestPreArtifactAgentParentChildHasNoArtifactAccess(t *testing.T) {
 	assert.NotContains(t, childEdge.PermissionIDs, "artifact.update")
 
 	authz := f.srv.authzService
-	issued, err := authz.ceilingFilteredAgentScopes(context.Background(), child, append(authz.mintCandidateScopes(child), ScopeProjectArtifactWrite))
+	issued, err := authz.CeilingFilteredAgentScopes(context.Background(), child, append(authz.MintCandidateScopes(child), ScopeProjectArtifactWrite))
 	require.NoError(t, err)
 	assertNoArtifactAccess(t, newArtifactHost(f.srv), child.ID, child.ProjectID, issued)
 }
@@ -362,13 +370,19 @@ func TestDroppedScopesWarningText(t *testing.T) {
 	assert.Equal(t, []AgentTokenScope{ScopeProjectSkillWrite},
 		debugOnlyDroppedScopesFromGrant(&AgentTokenGrant{DroppedScopes: []AgentTokenScope{ScopeProjectSkillWrite}}))
 
+	reqReviewOnly := droppedScopesWarning(&store.Agent{Slug: "worker-reqrev"}, &AgentTokenGrant{DroppedScopes: []AgentTokenScope{ScopeProjectArtifactRequestReview}})
+	assert.Empty(t, reqReviewOnly, "project:artifact:request_review alone is demoted to Hub debug logging")
+	assert.Equal(t, []AgentTokenScope{ScopeProjectArtifactRequestReview},
+		debugOnlyDroppedScopesFromGrant(&AgentTokenGrant{DroppedScopes: []AgentTokenScope{ScopeProjectArtifactRequestReview}}))
+
 	combined := droppedScopesWarning(&store.Agent{Slug: "worker-all"},
-		&AgentTokenGrant{DroppedScopes: []AgentTokenScope{ScopeProjectSkillWrite, ScopeProjectArtifactRead, ScopeProjectArtifactWrite}})
+		&AgentTokenGrant{DroppedScopes: []AgentTokenScope{ScopeProjectSkillWrite, ScopeProjectArtifactRequestReview, ScopeProjectArtifactRead, ScopeProjectArtifactWrite}})
 	assert.Contains(t, combined, "without the project:artifact:read and project:artifact:write scopes:")
 	assert.NotContains(t, combined, string(ScopeProjectSkillWrite))
+	assert.NotContains(t, combined, string(ScopeProjectArtifactRequestReview))
 	assert.Contains(t, combined, "so operations requiring them will fail with missing_scope")
-	assert.Equal(t, []AgentTokenScope{ScopeProjectSkillWrite},
-		debugOnlyDroppedScopesFromGrant(&AgentTokenGrant{DroppedScopes: []AgentTokenScope{ScopeProjectSkillWrite, ScopeProjectArtifactRead, ScopeProjectArtifactWrite}}))
+	assert.Equal(t, []AgentTokenScope{ScopeProjectSkillWrite, ScopeProjectArtifactRequestReview},
+		debugOnlyDroppedScopesFromGrant(&AgentTokenGrant{DroppedScopes: []AgentTokenScope{ScopeProjectSkillWrite, ScopeProjectArtifactRequestReview, ScopeProjectArtifactRead, ScopeProjectArtifactWrite}}))
 
 	slugged := droppedScopesWarning(&store.Agent{Slug: "worker-3", Name: "Worker 3 (docs site)"}, &AgentTokenGrant{DroppedScopes: []AgentTokenScope{ScopeProjectArtifactWrite}})
 	assert.Contains(t, slugged, "'scion reset-auth worker-3 --reissue-scopes'")
@@ -524,16 +538,16 @@ func TestMintDemotesDroppedSkillWriteScopeToDebug(t *testing.T) {
 // did not yet include scopes. Calling deploy restores the post-deploy bundle.
 func withholdRoleScopesForTest(t *testing.T, scopes ...AgentTokenScope) (deploy func()) {
 	t.Helper()
-	prev := roleScopesWithheldForTest
+	prev := agentrole.RoleScopesWithheldForTest
 	m := make(map[AgentTokenScope]bool, len(scopes))
 	for _, s := range scopes {
 		m[s] = true
 	}
-	roleScopesWithheldForTest = m
+	agentrole.RoleScopesWithheldForTest = m
 	restored := false
 	restore := func() {
 		if !restored {
-			roleScopesWithheldForTest = prev
+			agentrole.RoleScopesWithheldForTest = prev
 			restored = true
 		}
 	}
@@ -557,7 +571,7 @@ func TestAdditiveCeilingOptionalRoleScope_NoDelegation403OrWidening(t *testing.T
 	deploy := withholdRoleScopesForTest(t, addedScope)
 
 	f := newChainFixture(t, "additive-optional")
-	f.srv.authzService.mintDevAuthOverride = false
+	f.srv.setTestMintDevAuthOverride(false)
 	ctx := context.Background()
 
 	// Pre-deploy binary: session user creates coord (principal ceiling), and
@@ -593,8 +607,8 @@ func TestAdditiveCeilingOptionalRoleScope_NoDelegation403OrWidening(t *testing.T
 	require.Equal(t, http.StatusForbidden, recDeniedLead.Code)
 
 	// Enforced rule: addedScope is classed ceiling-optional.
-	ceilingOptionalRoleScopes[addedScope] = true
-	t.Cleanup(func() { delete(ceilingOptionalRoleScopes, addedScope) })
+	authz2.CeilingOptionalRoleScopes[addedScope] = true
+	t.Cleanup(func() { delete(authz2.CeilingOptionalRoleScopes, addedScope) })
 
 	// 1. Principal-rooted parent with stale pre-deploy JWT creates full child (201, no 403).
 	c1Rec := f.createAsParent(t, coordTokOld, CreateAgentRequest{Name: "coord-child"})
@@ -630,7 +644,7 @@ func TestAdditiveCeilingOptionalRoleScope_NoDelegation403OrWidening(t *testing.T
 	require.NoError(t, err)
 	assert.NotContains(t, l1Grant.Scopes, addedScope)
 	assert.Equal(t, []AgentTokenScope{addedScope}, l1Grant.DroppedScopes)
-	l1Ceiling, err := f.srv.authzService.agentRowEffectCeiling(ctx, l1)
+	l1Ceiling, err := f.srv.authzService.AgentRowEffectCeiling(ctx, l1)
 	require.NoError(t, err)
 	assert.False(t, EffectCeilingAllows(l1Ceiling, "template.create", false))
 	assert.False(t, EffectCeilingAllows(l1Ceiling, "template.update", false))
@@ -654,4 +668,39 @@ func TestAdditiveCeilingOptionalRoleScope_NoDelegation403OrWidening(t *testing.T
 	l1GrantAfter, err := f.srv.AuthorizeAgentToken(ctx, l1After)
 	require.NoError(t, err)
 	assert.Contains(t, l1GrantAfter.Scopes, addedScope)
+}
+
+// TestLegacyChainAndPreRequestReviewCeilingOptionalScope verifies design §4.8
+// and §10 Q2: project:artifact:request_review is optional under ceilings. A
+// legacy unrecorded delegation chain or a pre-Phase-4 bounded ceiling lacking
+// artifact.request_review still fits baseline/full without a ceiling violation;
+// the scope is treated as absent (dropped at mint and denied at use).
+func TestLegacyChainAndPreRequestReviewCeilingOptionalScope(t *testing.T) {
+	// 1. Legacy unrecorded delegation chain (EffectCeilingUnrecorded).
+	legacy := store.EffectCeiling{Kind: store.EffectCeilingUnrecorded}
+	assert.True(t, roleFitsCeiling(legacy, AgentRoleBaseline), "legacy unrecorded chain must still fit baseline")
+	assert.True(t, roleFitsCeiling(legacy, AgentRoleFull), "legacy unrecorded chain must still fit full")
+	assert.False(t, ceilingAllowsScope(legacy, ScopeProjectArtifactRequestReview), "legacy chain must not be issued project:artifact:request_review")
+	assert.False(t, EffectCeilingAllows(legacy, "artifact.request_review", false), "legacy chain must be denied artifact.request_review at use")
+	legacyIssued := filterScopes(ScopesForRole(AgentRoleBaseline), legacy, ScopeCeilings{})
+	assert.NotContains(t, legacyIssued, ScopeProjectArtifactRequestReview)
+	assert.Contains(t, legacyIssued, ScopeProjectRead)
+
+	// 2. Bounded ceiling that predates artifact.request_review (carries
+	//    artifact.read + artifact.create, lacks artifact.request_review).
+	preReqReview := boundedCeiling(
+		"harness_config.list", "harness_config.read", "project.read",
+		"skill.list", "skill.read", "template.list", "template.read",
+		"agent.create", "artifact.read", "artifact.create",
+	)
+	assert.True(t, roleFitsCeiling(preReqReview, AgentRoleBaseline), "pre-request_review ceiling must still fit baseline")
+	role, cause, ok := childRoleWithinCeiling(preReqReview, AgentRoleBaseline, true)
+	require.True(t, ok, "explicit baseline must not fail ceiling check: %q", cause)
+	assert.Equal(t, AgentRoleBaseline, role)
+
+	issued := filterScopes(ScopesForRole(AgentRoleBaseline), preReqReview, ScopeCeilings{})
+	assert.Contains(t, issued, ScopeProjectArtifactRead)
+	assert.Contains(t, issued, ScopeProjectArtifactWrite)
+	assert.NotContains(t, issued, ScopeProjectArtifactRequestReview, "mint filter must drop optional scope absent from ceiling")
+	assert.False(t, EffectCeilingAllows(preReqReview, "artifact.request_review", false))
 }

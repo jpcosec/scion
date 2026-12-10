@@ -163,9 +163,18 @@ const (
 	// were not created by the move (409). The message names no host path.
 	BrokerErrCodeMoveMarkerMismatch = "move_marker_mismatch"
 
+	// BrokerErrCodeCapturePending marks a CaptureHoldQueryParam delete that
+	// kept the agent's files intact because the pre_delete harvest left
+	// harvestable trajectory bytes or deliverable usage events after a
+	// transient failure (409, Tokenomics P6.2, ptone/scion#9254). The Hub
+	// holds the delete and retries with backoff until the harvest succeeds
+	// or a privileged force delete overrides it.
+	BrokerErrCodeCapturePending = "capture_pending"
+
 	// BrokerErrCodeMoveBundleJobConflict marks a move-bundle export or import
 	// POST refused (409) because a job for a different reincarnation ID is
-	// currently running for the same agent.
+	// currently running for the same agent, or a start/restart refused (409,
+	// with Retry-After) while a move-bundle job is running for that agent.
 	BrokerErrCodeMoveBundleJobConflict = "move_bundle_job_conflict"
 
 	// BrokerErrCodeMoveBundleAlreadyImported marks a move-bundle import POST
@@ -237,13 +246,24 @@ const (
 	// BrokerRuntimeCauseUnauthorized: the runtime's own credentials were
 	// refused (expired or invalid).
 	BrokerRuntimeCauseUnauthorized = "runtime_unauthorized"
+	// BrokerRuntimeCauseGCPPermissionDenied: a broker-side GCP/GCS API call
+	// failed with HTTP 403 Permission Denied (ptone/scion#3935). Fixed code
+	// only — never includes bucket, object, project, or service account details.
+	BrokerRuntimeCauseGCPPermissionDenied = "gcp_permission_denied"
+
+	// BrokerRuntimeCauseFileOwnershipMismatch: agent or project file deletion
+	// failed with EACCES because files inside the agent directory are owned by
+	// a different host UID than the runtime broker process (ptone/scion#10032).
+	// Matched directly by pkg/hub/agent_delete_engine.go (not in
+	// IsBrokerRuntimeCause, which is the launch-report cause allowlist).
+	BrokerRuntimeCauseFileOwnershipMismatch = "file_ownership_mismatch"
 )
 
 // IsBrokerRuntimeCause reports whether code is one of the
 // BrokerRuntimeCause values.
 func IsBrokerRuntimeCause(code string) bool {
 	switch code {
-	case BrokerRuntimeCauseForbidden, BrokerRuntimeCauseUnauthorized:
+	case BrokerRuntimeCauseForbidden, BrokerRuntimeCauseUnauthorized, BrokerRuntimeCauseGCPPermissionDenied:
 		return true
 	}
 	return false

@@ -65,6 +65,7 @@ const maxProjectListLimit = 1000
 // from broker/contributor state.
 type ProjectStore struct {
 	client *ent.Client
+	inTx   bool
 }
 
 // NewProjectStore creates a new Ent-backed ProjectStore.
@@ -143,6 +144,11 @@ func entProjectToStore(p *ent.Project) *store.Project {
 		sp.GitHubAppStatus = &store.GitHubAppProjectStatus{}
 		unmarshalRawJSON(p.GithubAppStatus, sp.GitHubAppStatus)
 	}
+	if p.GithubExtraRepos != "" {
+		var extraRepos []store.GitHubExtraRepo
+		unmarshalRawJSON(p.GithubExtraRepos, &extraRepos)
+		sp.GitHubExtraRepos = extraRepos
+	}
 	if p.GitIdentity != "" {
 		sp.GitIdentity = &store.GitIdentityConfig{}
 		unmarshalRawJSON(p.GitIdentity, sp.GitIdentity)
@@ -150,6 +156,7 @@ func entProjectToStore(p *ent.Project) *store.Project {
 	// Cross-project inbound policy
 	sp.CrossProjectInbound = string(p.CrossProjectInbound)
 	sp.CrossProjectInboundRevision = p.CrossProjectInboundRevision
+	sp.SettingsRevision = p.SettingsRevision
 	return sp
 }
 
@@ -197,6 +204,9 @@ func (s *ProjectStore) CreateProject(ctx context.Context, p *store.Project) erro
 	}
 	if p.GitHubAppStatus != nil {
 		create.SetGithubAppStatus(marshalRawJSON(p.GitHubAppStatus))
+	}
+	if len(p.GitHubExtraRepos) > 0 {
+		create.SetGithubExtraRepos(marshalRawJSON(p.GitHubExtraRepos))
 	}
 	if p.GitIdentity != nil {
 		create.SetGitIdentity(marshalRawJSON(p.GitIdentity))
@@ -275,6 +285,20 @@ func (s *ProjectStore) LockProjectAgents(ctx context.Context, projectID string) 
 	}
 	_, err = lockProjectAgentIDs(ctx, s.client, uid)
 	return err
+}
+
+// GetProjectForUpdate reads a project row under a FOR UPDATE row lock (on
+// PostgreSQL; single-writer pool on SQLite).
+func (s *ProjectStore) GetProjectForUpdate(ctx context.Context, id string) (*store.Project, error) {
+	uid, err := parseUUID(id)
+	if err != nil {
+		return nil, err
+	}
+	row, err := lockProjectRow(ctx, s.client, uid)
+	if err != nil {
+		return nil, err
+	}
+	return entProjectToStore(row), nil
 }
 
 // lockProjectAgentIDs returns the IDs of the project's agents (soft-deleted
@@ -376,64 +400,106 @@ func (s *ProjectStore) UpdateProject(ctx context.Context, p *store.Project) erro
 		return err
 	}
 
-	update := s.client.Project.UpdateOneID(uid).
-		SetName(p.Name).
-		SetSlug(p.Slug)
+	run := func(client *ent.Client) (*ent.Project, error) {
+		if _, err := lockProjectRow(ctx, client, uid); err != nil {
+			return nil, err
+		}
+		if err := checkNoActiveWorkspaceMigration(ctx, client, uid); err != nil {
+			return nil, err
+		}
+		// Reject a stale full-row project snapshot loaded before a workspace
+		// migration committed, so it cannot overwrite git_remote,
+		// workspace-mode labels, or shared_dirs.
+		if err := checkProjectNotStaleAcrossWorkspaceMigration(ctx, client, uid, p.Updated); err != nil {
+			return nil, err
+		}
 
-	if p.GitRemote != "" {
-		update.SetGitRemote(p.GitRemote)
-	} else {
-		update.ClearGitRemote()
-	}
-	if p.DefaultRuntimeBrokerID != "" {
-		update.SetDefaultRuntimeBrokerID(p.DefaultRuntimeBrokerID)
-	} else {
-		update.ClearDefaultRuntimeBrokerID()
-	}
-	if p.Labels != nil {
-		update.SetLabels(p.Labels)
-	} else {
-		update.ClearLabels()
-	}
-	if p.Annotations != nil {
-		update.SetAnnotations(p.Annotations)
-	} else {
-		update.ClearAnnotations()
-	}
-	if len(p.SharedDirs) > 0 {
-		update.SetSharedDirs(marshalRawJSON(p.SharedDirs))
-	} else {
-		update.ClearSharedDirs()
-	}
-	if p.GitHubInstallationID != nil {
-		update.SetGithubInstallationID(*p.GitHubInstallationID)
-	} else {
-		update.ClearGithubInstallationID()
-	}
-	if p.GitHubPermissions != nil {
-		update.SetGithubPermissions(marshalRawJSON(p.GitHubPermissions))
-	} else {
-		update.ClearGithubPermissions()
-	}
-	if p.GitHubAppStatus != nil {
-		update.SetGithubAppStatus(marshalRawJSON(p.GitHubAppStatus))
-	} else {
-		update.ClearGithubAppStatus()
-	}
-	if p.GitIdentity != nil {
-		update.SetGitIdentity(marshalRawJSON(p.GitIdentity))
-	} else {
-		update.ClearGitIdentity()
+		update := client.Project.UpdateOneID(uid).
+			SetName(p.Name).
+			SetSlug(p.Slug)
+
+		if p.GitRemote != "" {
+			update.SetGitRemote(p.GitRemote)
+		} else {
+			update.ClearGitRemote()
+		}
+		if p.DefaultRuntimeBrokerID != "" {
+			update.SetDefaultRuntimeBrokerID(p.DefaultRuntimeBrokerID)
+		} else {
+			update.ClearDefaultRuntimeBrokerID()
+		}
+		if p.Labels != nil {
+			update.SetLabels(p.Labels)
+		} else {
+			update.ClearLabels()
+		}
+		if p.Annotations != nil {
+			update.SetAnnotations(p.Annotations)
+		} else {
+			update.ClearAnnotations()
+		}
+		if len(p.SharedDirs) > 0 {
+			update.SetSharedDirs(marshalRawJSON(p.SharedDirs))
+		} else {
+			update.ClearSharedDirs()
+		}
+		if p.GitHubInstallationID != nil {
+			update.SetGithubInstallationID(*p.GitHubInstallationID)
+		} else {
+			update.ClearGithubInstallationID()
+		}
+		if p.GitHubPermissions != nil {
+			update.SetGithubPermissions(marshalRawJSON(p.GitHubPermissions))
+		} else {
+			update.ClearGithubPermissions()
+		}
+		if p.GitHubAppStatus != nil {
+			update.SetGithubAppStatus(marshalRawJSON(p.GitHubAppStatus))
+		} else {
+			update.ClearGithubAppStatus()
+		}
+		if p.GitIdentity != nil {
+			update.SetGitIdentity(marshalRawJSON(p.GitIdentity))
+		} else {
+			update.ClearGitIdentity()
+		}
+
+		updated, err := update.Save(ctx)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		return updated, nil
 	}
 
-	updated, err := update.Save(ctx)
+	var updated *ent.Project
+	if s.inTx {
+		updated, err = run(s.client)
+	} else {
+		tx, txErr := s.client.Tx(ctx)
+		if txErr != nil {
+			return mapError(txErr)
+		}
+		defer func() { _ = tx.Rollback() }()
+		updated, err = run(tx.Client())
+		if err == nil {
+			if commitErr := tx.Commit(); commitErr != nil {
+				return mapError(commitErr)
+			}
+		}
+	}
 	if err != nil {
-		return mapError(err)
+		return err
 	}
 	p.Updated = updated.Updated
-	// owner_id is not written here, so report the stored value rather than
-	// leaving the caller holding a possibly stale owner.
+	// owner_id and github_extra_repos are not written here, so report the
+	// stored values rather than leaving the caller holding stale snapshots.
 	p.OwnerID = updated.OwnerID
+	p.GitHubExtraRepos = nil
+	if updated.GithubExtraRepos != "" {
+		var extraRepos []store.GitHubExtraRepo
+		unmarshalRawJSON(updated.GithubExtraRepos, &extraRepos)
+		p.GitHubExtraRepos = extraRepos
+	}
 	return nil
 }
 
@@ -467,6 +533,188 @@ func (s *ProjectStore) UpdateProjectGitHubAppStatus(ctx context.Context, project
 		return mapError(err)
 	}
 	return nil
+}
+
+// UpdateProjectGitHubExtraRepos is the sole full-list writer for
+// github_extra_repos, using a compare-and-set on the SHA-256 hash of the
+// previously stored list.
+func (s *ProjectStore) UpdateProjectGitHubExtraRepos(ctx context.Context, projectID string, expectedVersion string, repos []store.GitHubExtraRepo) (string, error) {
+	uid, err := parseUUID(projectID)
+	if err != nil {
+		return "", err
+	}
+
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		return "", mapError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	q := tx.Project.Query().Where(project.IDEQ(uid))
+	if s.client.Driver().Dialect() == dialect.Postgres {
+		q = q.ForUpdate()
+	}
+	row, err := q.Only(ctx)
+	if err != nil {
+		return "", mapError(err)
+	}
+	if err := checkNoActiveWorkspaceMigration(ctx, tx.Client(), uid); err != nil {
+		return "", err
+	}
+
+	var current []store.GitHubExtraRepo
+	if row.GithubExtraRepos != "" {
+		unmarshalRawJSON(row.GithubExtraRepos, &current)
+	}
+	if store.HashGitHubExtraRepos(current) != expectedVersion {
+		return "", store.ErrVersionConflict
+	}
+
+	update := tx.Project.UpdateOneID(uid)
+	if len(repos) > 0 {
+		update.SetGithubExtraRepos(marshalRawJSON(repos))
+	} else {
+		update.ClearGithubExtraRepos()
+	}
+	if err := update.Exec(ctx); err != nil {
+		return "", mapError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", mapError(err)
+	}
+	return store.HashGitHubExtraRepos(repos), nil
+}
+
+// MarkProjectGitHubExtraReposRemoved sets RemovedFromInstallationAt on any
+// stored extra-repo entry matching repos (case-insensitive) that is not
+// already flagged, in a single-column read-modify-write transaction.
+func (s *ProjectStore) MarkProjectGitHubExtraReposRemoved(ctx context.Context, projectID string, repos []string, removedAt time.Time) (int, error) {
+	if len(repos) == 0 {
+		return 0, nil
+	}
+	uid, err := parseUUID(projectID)
+	if err != nil {
+		return 0, err
+	}
+
+	removedSet := make(map[string]bool, len(repos))
+	for _, r := range repos {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			removedSet[strings.ToLower(trimmed)] = true
+		}
+	}
+	if len(removedSet) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	q := tx.Project.Query().Where(project.IDEQ(uid))
+	if s.client.Driver().Dialect() == dialect.Postgres {
+		q = q.ForUpdate()
+	}
+	row, err := q.Only(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+
+	var current []store.GitHubExtraRepo
+	if row.GithubExtraRepos != "" {
+		unmarshalRawJSON(row.GithubExtraRepos, &current)
+	}
+	if len(current) == 0 {
+		return 0, nil
+	}
+
+	ts := removedAt.UTC().Truncate(time.Microsecond)
+	flagged := 0
+	for i := range current {
+		if removedSet[strings.ToLower(current[i].Repo)] && current[i].RemovedFromInstallationAt == nil {
+			t := ts
+			current[i].RemovedFromInstallationAt = &t
+			flagged++
+		}
+	}
+	if flagged == 0 {
+		return 0, nil
+	}
+
+	if err := tx.Project.UpdateOneID(uid).SetGithubExtraRepos(marshalRawJSON(current)).Exec(ctx); err != nil {
+		return 0, mapError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, mapError(err)
+	}
+	return flagged, nil
+}
+
+// ClearProjectGitHubExtraReposRemoved clears RemovedFromInstallationAt on any
+// stored extra-repo entry matching repos (case-insensitive) that is currently
+// flagged, in a single-column read-modify-write transaction.
+func (s *ProjectStore) ClearProjectGitHubExtraReposRemoved(ctx context.Context, projectID string, repos []string) (int, error) {
+	if len(repos) == 0 {
+		return 0, nil
+	}
+	uid, err := parseUUID(projectID)
+	if err != nil {
+		return 0, err
+	}
+
+	addedSet := make(map[string]bool, len(repos))
+	for _, r := range repos {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			addedSet[strings.ToLower(trimmed)] = true
+		}
+	}
+	if len(addedSet) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	q := tx.Project.Query().Where(project.IDEQ(uid))
+	if s.client.Driver().Dialect() == dialect.Postgres {
+		q = q.ForUpdate()
+	}
+	row, err := q.Only(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+
+	var current []store.GitHubExtraRepo
+	if row.GithubExtraRepos != "" {
+		unmarshalRawJSON(row.GithubExtraRepos, &current)
+	}
+	if len(current) == 0 {
+		return 0, nil
+	}
+
+	cleared := 0
+	for i := range current {
+		if addedSet[strings.ToLower(current[i].Repo)] && current[i].RemovedFromInstallationAt != nil {
+			current[i].RemovedFromInstallationAt = nil
+			cleared++
+		}
+	}
+	if cleared == 0 {
+		return 0, nil
+	}
+
+	if err := tx.Project.UpdateOneID(uid).SetGithubExtraRepos(marshalRawJSON(current)).Exec(ctx); err != nil {
+		return 0, mapError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, mapError(err)
+	}
+	return cleared, nil
 }
 
 // UpdateProjectMessagingPolicy atomically updates the cross-project inbound
@@ -510,6 +758,58 @@ func (s *ProjectStore) UpdateProjectMessagingPolicy(ctx context.Context, project
 	}
 
 	// Read back the updated project.
+	p, err := s.client.Project.Get(ctx, uid)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	sp := entProjectToStore(p)
+	if err := s.populateProjectComputed(ctx, sp, uid); err != nil {
+		return nil, err
+	}
+	return sp, nil
+}
+
+// UpdateProjectSettings atomically updates a project's annotations and
+// increments its settings_revision counter. When expectedRevision is non-nil,
+// the update succeeds only if the stored settings_revision matches
+// *expectedRevision; otherwise store.ErrRevisionConflict is returned.
+func (s *ProjectStore) UpdateProjectSettings(ctx context.Context, projectID string, annotations map[string]string, expectedRevision *int64) (*store.Project, error) {
+	uid, err := parseUUID(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	upd := s.client.Project.Update()
+	if expectedRevision != nil {
+		upd = upd.Where(
+			project.IDEQ(uid),
+			project.SettingsRevisionEQ(*expectedRevision),
+		).SetSettingsRevision(*expectedRevision + 1)
+	} else {
+		upd = upd.Where(project.IDEQ(uid)).
+			AddSettingsRevision(1)
+	}
+	if annotations != nil {
+		upd = upd.SetAnnotations(annotations)
+	} else {
+		upd = upd.ClearAnnotations()
+	}
+
+	n, err := upd.Save(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	if n == 0 {
+		exists, existErr := s.client.Project.Query().Where(project.IDEQ(uid)).Exist(ctx)
+		if existErr != nil {
+			return nil, mapError(existErr)
+		}
+		if !exists {
+			return nil, store.ErrNotFound
+		}
+		return nil, store.ErrRevisionConflict
+	}
+
 	p, err := s.client.Project.Get(ctx, uid)
 	if err != nil {
 		return nil, mapError(err)
@@ -739,7 +1039,30 @@ func (s *ProjectStore) DeleteProject(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.client.Project.DeleteOneID(uid).Exec(ctx); err != nil {
+	run := func(client *ent.Client) error {
+		if _, err := lockProjectRow(ctx, client, uid); err != nil {
+			return err
+		}
+		if err := checkNoActiveWorkspaceMigration(ctx, client, uid); err != nil {
+			return err
+		}
+		if err := client.Project.DeleteOneID(uid).Exec(ctx); err != nil {
+			return mapError(err)
+		}
+		return nil
+	}
+	if s.inTx {
+		return run(s.client)
+	}
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		return mapError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := run(tx.Client()); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return mapError(err)
 	}
 	return nil
@@ -1021,6 +1344,7 @@ func entBrokerToStore(b *ent.RuntimeBroker) *store.RuntimeBroker {
 		Name:            b.Name,
 		Slug:            b.Slug,
 		Version:         b.Version,
+		HostOS:          b.HostOs,
 		Status:          b.Status,
 		ConnectionState: b.ConnectionState,
 		Endpoint:        b.Endpoint,
@@ -1171,6 +1495,9 @@ func createRuntimeBroker(ctx context.Context, client *ent.Client, uid uuid.UUID,
 	if b.Version != "" {
 		create.SetVersion(b.Version)
 	}
+	if b.HostOS != "" {
+		create.SetHostOs(b.HostOS)
+	}
 	if b.Status != "" {
 		create.SetStatus(b.Status)
 	}
@@ -1283,6 +1610,7 @@ func (s *ProjectStore) UpdateRuntimeBroker(ctx context.Context, b *store.Runtime
 			SetName(b.Name).
 			SetSlug(b.Slug).
 			SetVersion(b.Version).
+			SetHostOs(b.HostOS).
 			SetStatus(b.Status).
 			SetConnectionState(b.ConnectionState).
 			SetLastHeartbeat(b.LastHeartbeat).
@@ -1364,6 +1692,7 @@ func (s *ProjectStore) RefreshRuntimeBrokerState(ctx context.Context, id string,
 			SetWorkloadIdentityTargets(marshalRawJSON(b.WorkloadIdentityTargets)).
 			SetRuntimes(marshalRawJSON(profiles)).
 			SetVersion(b.Version).
+			SetHostOs(b.HostOS).
 			SetUpdated(time.Now()).
 			AddLockVersion(1).
 			Save(ctx)

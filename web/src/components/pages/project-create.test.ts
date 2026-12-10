@@ -34,6 +34,12 @@ import {
   MEMBERSHIP_CHANGED_EVENT,
   type MembershipChangedDetail,
 } from '../../utils/membership-events.js';
+import {
+  PROJECT_SSH_KEY_FLAG,
+  SCM_MULTI_PROVIDER_FLAG,
+  resetServerFlagStateForTests,
+  setFeatureFlag,
+} from '../../utils/feature-flags.js';
 
 const removeListeners: Array<() => void> = [];
 
@@ -268,6 +274,8 @@ const SLUG_FORMAT_ERROR = {
 interface FormOpts {
   templates?: unknown[];
   systemStatus?: Record<string, unknown>;
+  /** Deferred system status response for testing user interaction before status loads. */
+  systemStatusPromise?: Promise<Record<string, unknown>>;
   cloneStatus?: number;
   cloneBody?: unknown;
   /** Paged template list: page 0 has no cursor; page i is fetched with cursor=p<i>. */
@@ -317,6 +325,9 @@ async function createForm(opts: FormOpts = {}): Promise<{
       return Promise.resolve(jsonResponse({}, opts.providersStatus ?? 201));
     }
     if (path.includes('/api/v1/system/status')) {
+      if (opts.systemStatusPromise) {
+        return opts.systemStatusPromise.then((body) => jsonResponse(body));
+      }
       return Promise.resolve(jsonResponse(opts.systemStatus ?? {}));
     }
     if (path.includes('/api/v1/github-app')) {
@@ -463,22 +474,54 @@ describe('scion-page-project-create — Start from (Blank / template)', () => {
     element = el;
 
     expect(optionValues(el, '#mode')).toEqual(['git', 'shared', 'empty-per-agent']);
+    expect((q(el, '#mode') as HTMLElement & { value: string }).value).toBe('shared');
     const modeText = text(q(el, '#mode'));
     expect(modeText).toContain('Shared workspace directory');
     expect(modeText).not.toContain('Hub-managed');
     expect(modeText).not.toContain('From Template');
   });
 
-  it('offers Local Directory (linked) only on a workstation hub with an embedded broker', async () => {
+  it('offers Local Directory (linked) first and selects it by default only on a workstation hub with an embedded broker', async () => {
     let { el } = await createForm({ systemStatus: { workstation: true, embeddedBrokerID: 'b1' } });
     element = el;
-    expect(optionValues(el, '#mode')).toEqual(['git', 'shared', 'empty-per-agent', 'linked']);
+    expect(optionValues(el, '#mode')).toEqual(['linked', 'git', 'shared', 'empty-per-agent']);
+    expect((q(el, '#mode') as HTMLElement & { value: string }).value).toBe('linked');
+    expect(q(el, '#localPath')).not.toBeNull();
     el.remove();
     resetHubProjectCapabilitiesCache();
 
     ({ el } = await createForm({ systemStatus: { workstation: true } }));
     element = el;
     expect(optionValues(el, '#mode')).toEqual(['git', 'shared', 'empty-per-agent']);
+    expect((q(el, '#mode') as HTMLElement & { value: string }).value).toBe('shared');
+    expect(q(el, '#localPath')).toBeNull();
+  });
+
+  it('preserves an explicit user mode selection when workstation status resolves later', async () => {
+    let resolveStatus!: (status: Record<string, unknown>) => void;
+    const systemStatusPromise = new Promise<Record<string, unknown>>((resolve) => {
+      resolveStatus = resolve;
+    });
+
+    const { el } = await createForm({ systemStatusPromise });
+    element = el;
+
+    // Before status resolves, linked is not yet available and default is shared.
+    expect((q(el, '#mode') as HTMLElement & { value: string }).value).toBe('shared');
+
+    // User picks another mode before system status arrives.
+    await setValue(el, '#mode', 'git', 'sl-change');
+    expect((q(el, '#mode') as HTMLElement & { value: string }).value).toBe('git');
+
+    // Workstation status with embedded broker arrives; linked is listed first,
+    // but the user's explicit selection must not be overwritten.
+    resolveStatus({ workstation: true, embeddedBrokerID: 'b1' });
+    await settle(el);
+
+    expect(optionValues(el, '#mode')).toEqual(['linked', 'git', 'shared', 'empty-per-agent']);
+    expect((q(el, '#mode') as HTMLElement & { value: string }).value).toBe('git');
+    expect(q(el, '#gitRemote')).not.toBeNull();
+    expect(q(el, '#localPath')).toBeNull();
   });
 
   it('labels Empty directory per agent with a New badge, a hint and a deletion note', async () => {
@@ -1349,5 +1392,216 @@ describe('deriveCloneUrl', () => {
     const got = derive(input);
     expect(got).toBe(want);
     expect(got).not.toContain('@');
+  });
+});
+
+describe('SSH remote hint (git.project_ssh_key)', () => {
+  let element: HTMLElement | null = null;
+
+  beforeAll(async () => {
+    await import('./project-create.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    delete window.__SCION_FEATURES__;
+    resetServerFlagStateForTests();
+    vi.restoreAllMocks();
+  });
+
+  it('shows SSH hint for SSH remotes only when git.project_ssh_key is enabled', async () => {
+    setFeatureFlag(PROJECT_SSH_KEY_FLAG, true);
+    const { el } = await createForm({});
+    element = el;
+
+    await setValue(el, '#mode', 'git', 'sl-change');
+
+    // HTTPS remote: no hint
+    await setValue(el, '#gitRemote', 'https://github.com/org/repo.git', 'sl-input');
+    expect(q(el, '[data-testid="ssh-remote-hint"]')).toBeNull();
+
+    // SCP-style SSH remote: hint shown
+    await setValue(el, '#gitRemote', 'git@github.com:org/repo.git', 'sl-input');
+    expect(text(q(el, '[data-testid="ssh-remote-hint"]'))).toContain('Git access');
+
+    // ssh:// URL: hint shown
+    await setValue(el, '#gitRemote', 'ssh://git@gitlab.com/group/repo.git', 'sl-input');
+    expect(text(q(el, '[data-testid="ssh-remote-hint"]'))).toContain('Git access');
+
+    // Turning flag off hides the hint immediately via FEATURE_FLAGS_CHANGED_EVENT
+    setFeatureFlag(PROJECT_SSH_KEY_FLAG, false);
+    await el.updateComplete;
+    expect(q(el, '[data-testid="ssh-remote-hint"]')).toBeNull();
+  });
+
+  it('shows a shared-workspace warning when gitWorkspaceMode is shared on the blank form', async () => {
+    setFeatureFlag(PROJECT_SSH_KEY_FLAG, true);
+    const { el } = await createForm({});
+    element = el;
+
+    await setValue(el, '#mode', 'git', 'sl-change');
+    await setValue(el, '#gitRemote', 'git@github.com:org/repo.git', 'sl-input');
+
+    // Default mode (per-agent) points to Project Settings -> Git access after creation.
+    const perAgentHint = text(q(el, '[data-testid="ssh-remote-hint"]'));
+    expect(perAgentHint).toContain('After creating the project');
+    expect(perAgentHint).toContain('Project Settings → Git access');
+
+    // Switching to shared mode shows the shared-workspace warning instead.
+    await setValue(el, 'sl-radio-group', 'shared', 'sl-change');
+    const sharedHint = text(q(el, '[data-testid="ssh-remote-hint"]'));
+    expect(sharedHint).toContain('Shared workspaces clone during project creation');
+    expect(sharedHint).toContain('Clone per agent');
+    expect(sharedHint).toContain('HTTPS remote URL');
+    expect(sharedHint).not.toContain('After creating the project');
+    expect(q(el, '[data-testid="ssh-remote-hint"]')?.classList.contains('ssh-remote-warning')).toBe(
+      true
+    );
+
+    // Switching to worktree-per-agent restores the post-create hint.
+    await setValue(el, 'sl-radio-group', 'worktree-per-agent', 'sl-change');
+    expect(text(q(el, '[data-testid="ssh-remote-hint"]'))).toContain('After creating the project');
+  });
+
+  it('shows the shared-workspace warning on a shared-mode git template override', async () => {
+    setFeatureFlag(PROJECT_SSH_KEY_FLAG, true);
+    const sharedTemplate = {
+      ...GIT_TEMPLATE,
+      id: 'tpl-git-shared',
+      name: 'Shared Git Service',
+      slug: 'shared-git-service',
+      labels: {
+        ...GIT_TEMPLATE.labels,
+        'scion.dev/workspace-mode': 'shared',
+      },
+    };
+    const { el } = await createForm({ templates: [GIT_TEMPLATE, sharedTemplate] });
+    element = el;
+
+    // Worktree-per-agent template: post-create hint
+    await setValue(el, '#startFrom', 'tpl-git', 'sl-change');
+    await setValue(el, '#templateGitRemote', 'git@github.com:org/other.git', 'sl-input');
+    expect(text(q(el, '[data-testid="ssh-remote-hint"]'))).toContain('After creating the project');
+
+    // Shared-mode template: template-specific shared-workspace warning
+    await setValue(el, '#startFrom', 'tpl-git-shared', 'sl-change');
+    await setValue(el, '#templateGitRemote', 'git@github.com:org/other.git', 'sl-input');
+    const sharedHint = text(q(el, '[data-testid="ssh-remote-hint"]'));
+    expect(sharedHint).toContain('This template uses a shared workspace');
+    expect(sharedHint).toContain('non-shared template or a blank project');
+    expect(sharedHint).not.toContain('Clone per agent');
+    expect(sharedHint).not.toContain('After creating the project');
+  });
+
+  it('hides SSH hint when git.project_ssh_key is disabled', async () => {
+    setFeatureFlag(PROJECT_SSH_KEY_FLAG, false);
+    const { el } = await createForm({});
+    element = el;
+
+    await setValue(el, '#mode', 'git', 'sl-change');
+    await setValue(el, '#gitRemote', 'git@github.com:org/repo.git', 'sl-input');
+    expect(q(el, '[data-testid="ssh-remote-hint"]')).toBeNull();
+  });
+
+  it('shows provider-neutral remote hints and provider-aware token guidance when scm.multi_provider is enabled', async () => {
+    setFeatureFlag(SCM_MULTI_PROVIDER_FLAG, true);
+    const { el } = await createForm({});
+    element = el;
+
+    await setValue(el, '#mode', 'git', 'sl-change');
+
+    const remoteInput = q(el, '#gitRemote');
+    expect(remoteInput?.getAttribute('placeholder')).toBe('https://host/org/repo.git');
+    expect(remoteInput?.querySelector('sl-icon[slot="prefix"]')?.getAttribute('name')).toBe('git');
+
+    // Entering a GitLab remote updates the icon and replaces the GitHub Token field with provider guidance.
+    await setValue(el, '#gitRemote', 'https://gitlab.com/grp/sub/repo.git', 'sl-input');
+    expect(remoteInput?.querySelector('sl-icon[slot="prefix"]')?.getAttribute('name')).toBe(
+      'gitlab'
+    );
+    expect(q(el, '#githubToken')).toBeNull();
+    const providerHint = text(q(el, '[data-testid="scm-provider-token-hint"]'));
+    expect(providerHint).toContain('GitLab');
+    expect(providerHint).toContain('GITLAB_TOKEN');
+    expect(providerHint).toContain('Project Settings → Git access');
+
+    // Switching back to GitHub restores the GitHub icon and GitHub Token input.
+    await setValue(el, '#gitRemote', 'https://github.com/acme/repo.git', 'sl-input');
+    expect(remoteInput?.querySelector('sl-icon[slot="prefix"]')?.getAttribute('name')).toBe(
+      'github'
+    );
+    expect(q(el, '#githubToken')).not.toBeNull();
+    expect(q(el, '[data-testid="scm-provider-token-hint"]')).toBeNull();
+
+    // Turning the flag off restores GitHub-only placeholder.
+    setFeatureFlag(SCM_MULTI_PROVIDER_FLAG, false);
+    await el.updateComplete;
+    expect(q(el, '#gitRemote')?.getAttribute('placeholder')).toBe(
+      'https://github.com/org/repo.git'
+    );
+  });
+
+  it('omits hidden githubToken on submit when remote is switched to a non-GitHub provider', async () => {
+    setFeatureFlag(SCM_MULTI_PROVIDER_FLAG, true);
+    const { el, requests } = await createForm({});
+    element = el;
+
+    await setValue(el, '#mode', 'git', 'sl-change');
+    await setValue(el, '#name', 'gitlab-project', 'sl-input');
+    // Type a token while the GitHub Token field is visible.
+    await setValue(el, '#githubToken', 'ghp_example_fake_token_123456', 'sl-input');
+
+    // Switch remote to GitLab — the token input hides.
+    await setValue(el, '#gitRemote', 'https://gitlab.com/grp/sub/repo.git', 'sl-input');
+    expect(q(el, '#githubToken')).toBeNull();
+
+    // Submit and verify githubToken is NOT sent in the POST body.
+    await submit(el);
+    const created = posts(requests).find((r) => r.path === '/api/v1/projects');
+    expect(created).toBeDefined();
+    expect((created!.body as Record<string, unknown>).githubToken).toBeUndefined();
+
+    // Switching back to GitHub restores the field with the typed value.
+    await setValue(el, '#gitRemote', 'https://github.com/acme/repo.git', 'sl-input');
+    const restoredInput = q(el, '#githubToken') as (HTMLElement & { value: string }) | null;
+    expect(restoredInput).not.toBeNull();
+    expect(restoredInput!.value).toBe('ghp_example_fake_token_123456');
+  });
+
+  it('shows only the SSH-key hint without conflicting HTTPS token guidance for SSH non-GitHub remotes', async () => {
+    setFeatureFlag(SCM_MULTI_PROVIDER_FLAG, true);
+    setFeatureFlag(PROJECT_SSH_KEY_FLAG, true);
+    const { el } = await createForm({});
+    element = el;
+
+    await setValue(el, '#mode', 'git', 'sl-change');
+    await setValue(el, '#gitRemote', 'git@gitlab.com:grp/repo.git', 'sl-input');
+
+    expect(q(el, '[data-testid="ssh-remote-hint"]')).not.toBeNull();
+    expect(q(el, '[data-testid="scm-provider-token-hint"]')).toBeNull();
+    expect(q(el, '#githubToken')).toBeNull();
+
+    // Switching to an HTTPS GitLab remote shows the token guidance instead of the SSH hint.
+    await setValue(el, '#gitRemote', 'https://gitlab.com/grp/repo.git', 'sl-input');
+    expect(q(el, '[data-testid="ssh-remote-hint"]')).toBeNull();
+    expect(q(el, '[data-testid="scm-provider-token-hint"]')).not.toBeNull();
+  });
+
+  it('shows SSH-feature guidance for an SSH non-GitHub remote when git.project_ssh_key is off', async () => {
+    setFeatureFlag(SCM_MULTI_PROVIDER_FLAG, true);
+    setFeatureFlag(PROJECT_SSH_KEY_FLAG, false);
+    const { el } = await createForm({});
+    element = el;
+
+    await setValue(el, '#mode', 'git', 'sl-change');
+    await setValue(el, '#gitRemote', 'git@gitlab.com:grp/repo.git', 'sl-input');
+
+    expect(q(el, '[data-testid="ssh-remote-hint"]')).toBeNull();
+    expect(q(el, '[data-testid="scm-provider-token-hint"]')).toBeNull();
+    expect(q(el, '#githubToken')).toBeNull();
+    const hint = text(q(el, '[data-testid="scm-ssh-disabled-hint"]'));
+    expect(hint).toContain('SSH remotes require the project SSH key feature');
+    expect(hint).toContain('GITLAB_TOKEN');
   });
 });

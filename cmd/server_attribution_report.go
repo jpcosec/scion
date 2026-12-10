@@ -56,6 +56,7 @@ func init() {
 	serverCmd.AddCommand(serverAttributionReportCmd)
 	serverAttributionReportCmd.Flags().StringVar(&attrReportProject, "project", "", "Report for a specific project ID (default: all)")
 	serverAttributionReportCmd.Flags().StringVar(&attrReportDB, "db", "", "Database DSN (overrides config/env)")
+	serverAttributionReportCmd.Flags().StringVarP(&serverConfigPath, "config", "c", "", "Path to server configuration file")
 }
 
 // AttributionReport holds the results of the attribution completeness scan.
@@ -271,9 +272,8 @@ func runAttributionReportForProject(ctx context.Context, s store.Store, projectI
 				continue
 			}
 
-			// Collect diagnostic examples using DeriveConversationKey
-			// (thread-key precedence handles Divergence 1).
-			collectDiagnosticExample(report, msg, projectID)
+			// Collect diagnostic examples using DeriveConversationKey.
+			collectDiagnosticExample(report, msg, "", projectID)
 		}
 
 		if page.NextCursor == "" {
@@ -328,7 +328,7 @@ func runAttributionReportForProject(ctx context.Context, s store.Store, projectI
 //
 // The Backfillable, SurfaceConflict, and Unresolvable counts are populated
 // from the dry-run backfill result in runAttributionReportForProject, not here.
-func collectDiagnosticExample(report *AttributionReport, msg *store.Message, projectID string) {
+func collectDiagnosticExample(report *AttributionReport, msg *store.Message, legacyThreadID, projectID string) {
 	senderKind, senderID := parsePrincipalForReport(msg.Sender, msg.SenderID)
 	recipientKind, recipientID := parsePrincipalForReport(msg.Recipient, msg.RecipientID)
 
@@ -336,7 +336,7 @@ func collectDiagnosticExample(report *AttributionReport, msg *store.Message, pro
 	// precedence (Case 2) means thread messages succeed regardless of
 	// principal UUID status.
 	_, _, _, deriveErr := messaging.DeriveConversationKey(messaging.KeyInputs{
-		ThreadID:      msg.ThreadID,
+		ThreadID:      legacyThreadID,
 		ProjectID:     projectID,
 		SenderKind:    senderKind,
 		SenderID:      senderID,
@@ -377,7 +377,7 @@ func collectDiagnosticExample(report *AttributionReport, msg *store.Message, pro
 			MessageID:   msg.ID,
 			SenderID:    senderID,
 			RecipientID: recipientID,
-			ThreadID:    msg.ThreadID,
+			ThreadID:    legacyThreadID,
 			DeriveError: deriveErr.Error(),
 		})
 	}

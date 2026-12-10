@@ -529,11 +529,196 @@ func TestUsageIngest_PoisonEventAndDefaultHubID(t *testing.T) {
 	assert.Equal(t, int64(300), rollup.Input)
 	assert.Equal(t, int64(50), rollup.Output)
 
-	// Verify meter_health: seq 2 is missing (rejected), producer's [99,100] ignored.
+	// Verify meter_health: seq 2 was Hub-rejected (not lost), so missing_ranges
+	// is empty, last_contiguous_seq advances to 3, rejected_ranges records [2,2],
+	// rejected_count is 1 (idempotent across the replay above), and producer's
+	// [99,100] missing_ranges is ignored.
 	mhs, err := s.GetMeterHealth(ctx, ag.ID, "run-poison-1")
 	require.NoError(t, err)
 	require.Len(t, mhs, 1)
-	assert.Equal(t, int64(1), mhs[0].LastContiguousSeq)
+	assert.Equal(t, int64(3), mhs[0].LastContiguousSeq)
 	assert.Equal(t, int64(3), mhs[0].MaxSeqSeen)
-	assert.Equal(t, []store.SeqRange{{Start: 2, End: 2}}, mhs[0].MissingRanges)
+	assert.Empty(t, mhs[0].MissingRanges)
+	assert.Equal(t, int64(1), mhs[0].RejectedCount)
+	assert.Equal(t, []store.SeqRange{{Start: 2, End: 2}}, mhs[0].RejectedRanges)
+}
+
+func TestUsageIngest_PopulatesRunAttributionUsageLiveSource(t *testing.T) {
+	ctx := context.Background()
+	srv, s := testServer(t)
+	srv.SetHubID("hub-live-src")
+	setUsageLedgerExperimentForTest(t, srv, true)
+	srv.reconcileUsageLedger(ctx)
+
+	proj := &store.Project{ID: tid("usage-ls-proj"), Name: "usage-ls", Slug: "usage-ls"}
+	require.NoError(t, s.CreateProject(ctx, proj))
+	ag := &store.Agent{
+		ID:        tid("usage-ls-agent"),
+		Slug:      "usage-ls-agent",
+		Name:      "usage-ls-agent",
+		ProjectID: proj.ID,
+		Phase:     string(state.PhaseRunning),
+	}
+	require.NoError(t, s.CreateAgent(ctx, ag))
+	tok := srv.generateRecordedAgentToken(t, ag.ID, proj.ID, []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// 1. Ingest populates usage_live_source for native, hooks, and sqlite_native.
+	for i, src := range []string{
+		telemetrycontract.UsageSourceNative,
+		telemetrycontract.UsageSourceHooks,
+		telemetrycontract.UsageSourceSQLiteNative,
+	} {
+		runID := "run-ls-" + src
+		_, err := s.SetAgentRunID(ctx, ag.ID, runID, nil)
+		require.NoError(t, err)
+
+		ev := makeWireUsageEvent("hub-live-src", ag.ID, proj.ID, runID, "evt-ls-"+src, int64(i+1), now, 50, 20)
+		ev.UsageSource = src
+		rec := doAgentUsageRequest(t, srv, http.MethodPost, telemetrycontract.UsageIngestAgentPath(ag.ID), tok, telemetrycontract.UsageIngestRequest{
+			Events:        []telemetrycontract.UsageEvent{ev},
+			RunID:         runID,
+			ProducerEpoch: "ep-ls",
+			ProducerSeq:   int64(i + 1),
+		})
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		attr, err := s.GetRunAttribution(ctx, runID)
+		require.NoError(t, err)
+		assert.Equal(t, src, attr.UsageLiveSource)
+	}
+
+	// 2. Conflicting second event on the same run preserves the first usage_live_source.
+	conflictEv := makeWireUsageEvent("hub-live-src", ag.ID, proj.ID, "run-ls-native", "evt-ls-conflict", 10, now.Add(time.Second), 10, 5)
+	conflictEv.UsageSource = telemetrycontract.UsageSourceHooks
+	rec := doAgentUsageRequest(t, srv, http.MethodPost, telemetrycontract.UsageIngestAgentPath(ag.ID), tok, telemetrycontract.UsageIngestRequest{
+		Events:        []telemetrycontract.UsageEvent{conflictEv},
+		RunID:         "run-ls-native",
+		ProducerEpoch: "ep-ls",
+		ProducerSeq:   10,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	attr, err := s.GetRunAttribution(ctx, "run-ls-native")
+	require.NoError(t, err)
+	assert.Equal(t, telemetrycontract.UsageSourceNative, attr.UsageLiveSource, "second conflicting event must preserve first usage_live_source")
+}
+
+func TestUsageIngest_PersistsSourceProvenance(t *testing.T) {
+	ctx := context.Background()
+	srv, s := testServer(t)
+	srv.SetHubID("hub-prov")
+	setUsageLedgerExperimentForTest(t, srv, true)
+	srv.reconcileUsageLedger(ctx)
+
+	proj := &store.Project{ID: tid("usage-prov-proj"), Name: "usage-prov", Slug: "usage-prov"}
+	require.NoError(t, s.CreateProject(ctx, proj))
+	ag := &store.Agent{
+		ID:        tid("usage-prov-agent"),
+		Slug:      "usage-prov-agent",
+		Name:      "usage-prov-agent",
+		ProjectID: proj.ID,
+		Phase:     string(state.PhaseRunning),
+	}
+	require.NoError(t, s.CreateAgent(ctx, ag))
+	_, err := s.SetAgentRunID(ctx, ag.ID, "run-prov", nil)
+	require.NoError(t, err)
+	tok := srv.generateRecordedAgentToken(t, ag.ID, proj.ID, []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// Codex-style event whose input was derived from an inclusive count.
+	derived := makeWireUsageEvent("hub-prov", ag.ID, proj.ID, "run-prov", "evt-prov-derived", 1, now, 100, 50)
+	derived.InputDerivation = telemetrycontract.InputDerivationDerived
+	derived.SourceSchemaVersion = "codex-2"
+	// Composite identity, second occurrence of an ambiguous source record.
+	amb := makeWireUsageEvent("hub-prov", ag.ID, proj.ID, "run-prov", "evt-prov-amb", 2, now, 10, 5)
+	amb.SourceIdentity = telemetrycontract.SourceIdentityComposite
+	amb.SourceEventID = "cmp1:abc"
+	amb.SourceOccurrence = 2
+	amb.IdentityAmbiguous = true
+	amb.SourceSchemaVersion = "3"
+
+	rec := doAgentUsageRequest(t, srv, http.MethodPost, telemetrycontract.UsageIngestAgentPath(ag.ID), tok, telemetrycontract.UsageIngestRequest{
+		Events:        []telemetrycontract.UsageEvent{derived, amb},
+		RunID:         "run-prov",
+		ProducerEpoch: "ep-1",
+		ProducerSeq:   2,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp telemetrycontract.UsageIngestResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 2, resp.Accepted, rec.Body.String())
+
+	cs, ok := s.(*entadapter.CompositeStore)
+	require.True(t, ok)
+	entClient := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.SQLite, cs.DB())))
+
+	d, err := entClient.UsageEvent.Query().Where(usageevent.EventIDEQ("evt-prov-derived")).Only(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, d.InputDerivation)
+	assert.Equal(t, "derived", *d.InputDerivation)
+	require.NotNil(t, d.IdentityAmbiguous)
+	assert.False(t, *d.IdentityAmbiguous)
+	require.NotNil(t, d.SourceOccurrence)
+	assert.Equal(t, int64(1), *d.SourceOccurrence)
+	require.NotNil(t, d.SourceEventID)
+	assert.Equal(t, "rid1:evt-prov-derived", *d.SourceEventID)
+	require.NotNil(t, d.SourceSchemaVersion)
+	assert.Equal(t, "codex-2", *d.SourceSchemaVersion)
+
+	a, err := entClient.UsageEvent.Query().Where(usageevent.EventIDEQ("evt-prov-amb")).Only(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, a.IdentityAmbiguous)
+	assert.True(t, *a.IdentityAmbiguous)
+	require.NotNil(t, a.SourceOccurrence)
+	assert.Equal(t, int64(2), *a.SourceOccurrence)
+	require.NotNil(t, a.SourceEventID)
+	assert.Equal(t, "cmp1:abc", *a.SourceEventID)
+	require.NotNil(t, a.SourceSchemaVersion)
+	assert.Equal(t, "3", *a.SourceSchemaVersion)
+}
+
+func TestUsageIngest_RejectsNULByteInSourceSchemaVersionPerEvent(t *testing.T) {
+	ctx := context.Background()
+	srv, s := testServer(t)
+	srv.SetHubID("hub-nul-ssv")
+	setUsageLedgerExperimentForTest(t, srv, true)
+	srv.reconcileUsageLedger(ctx)
+
+	proj := &store.Project{ID: tid("usage-nul-ssv-proj"), Name: "usage-nul-ssv", Slug: "usage-nul-ssv"}
+	require.NoError(t, s.CreateProject(ctx, proj))
+	ag := &store.Agent{
+		ID:        tid("usage-nul-ssv-agent"),
+		Slug:      "usage-nul-ssv-agent",
+		Name:      "usage-nul-ssv-agent",
+		ProjectID: proj.ID,
+		Phase:     string(state.PhaseRunning),
+	}
+	require.NoError(t, s.CreateAgent(ctx, ag))
+	_, err := s.SetAgentRunID(ctx, ag.ID, "run-nul-ssv", nil)
+	require.NoError(t, err)
+	tok := srv.generateRecordedAgentToken(t, ag.ID, proj.ID, []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	ev1 := makeWireUsageEvent("hub-nul-ssv", ag.ID, proj.ID, "run-nul-ssv", "evt-ssv-good-1", 1, now, 100, 20)
+	evBad := makeWireUsageEvent("hub-nul-ssv", ag.ID, proj.ID, "run-nul-ssv", "evt-ssv-nul", 2, now.Add(time.Second), 50, 10)
+	evBad.SourceSchemaVersion = "1\x00poison"
+	ev3 := makeWireUsageEvent("hub-nul-ssv", ag.ID, proj.ID, "run-nul-ssv", "evt-ssv-good-3", 3, now.Add(2*time.Second), 200, 30)
+
+	rec := doAgentUsageRequest(t, srv, http.MethodPost, telemetrycontract.UsageIngestAgentPath(ag.ID), tok, telemetrycontract.UsageIngestRequest{
+		Events:        []telemetrycontract.UsageEvent{ev1, evBad, ev3},
+		RunID:         "run-nul-ssv",
+		ProducerEpoch: "ep-1",
+		ProducerSeq:   3,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp telemetrycontract.UsageIngestResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, 2, resp.Accepted)
+	assert.Equal(t, 0, resp.Duplicates)
+	require.Len(t, resp.Rejected, 1)
+	assert.Equal(t, 1, resp.Rejected[0].Index)
+	assert.Equal(t, "evt-ssv-nul", resp.Rejected[0].EventID)
+	assert.Equal(t, telemetrycontract.UsageRejectInvalidEvent, resp.Rejected[0].Code)
 }

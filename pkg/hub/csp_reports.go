@@ -19,6 +19,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/metric"
@@ -41,14 +42,15 @@ import (
 //
 // A per-client read ceiling, checked before a request is read, bounds the
 // work one client can cause; a request past it is answered 204 unread.
-// Two token buckets bound the log volume, reusing geExchangeRateLimiter and
-// trustedClientIP (client_ip.go) as externalBearerRateLimiter
-// does: one per client, charged once per request that holds a report to
-// log (a request of repeats only is not charged) or that cannot be read,
-// and one for the whole hub, charged per record written. A refused report
-// is answered 204 like any other, since a browser cannot act on a refusal;
-// refusals are counted (cspreport.Handler.Counts) and summarized in at most
-// one csp_violation_refused record a minute.
+// Token buckets built on ipRateLimiter (ip_ratelimit.go) and trustedClientIP
+// (client_ip.go) bound the log volume: one per client charged once per request
+// that holds a report to log (a request of repeats only is not charged) or that
+// cannot be read, and a fair-share hub-wide record budget charged per record
+// written (a per-client share before a shared remainder, capped by a hub-wide
+// total ceiling so one or two heavy clients cannot starve light clients). A
+// refused report is answered 204 like any other, since a browser cannot act on
+// a refusal; refusals are counted (cspreport.Handler.Counts) and summarized in
+// at most one csp_violation_refused record a minute.
 // ---------------------------------------------------------------------------
 
 const (
@@ -74,7 +76,27 @@ const (
 	cspReportGlobalRatePerSecond = 10.0
 	cspReportGlobalBurst         = 100
 
-	// cspReportGlobalKey is the single bucket key of the hub-wide limiter.
+	// cspReportRecordShareRatePerSecond and cspReportRecordShareBurst are
+	// each client's reserved share of the hub-wide record budget before it
+	// draws from the shared remainder. Two heavy clients exhausting their
+	// shares and the shared remainder still leave headroom in the hub-wide
+	// budget for light clients' shares.
+	cspReportRecordShareRatePerSecond = 1.0
+	cspReportRecordShareBurst         = 10
+
+	// cspReportSharedRecordRatePerSecond and cspReportSharedRecordBurst are
+	// the shared remainder of the hub-wide record budget, drawn after a
+	// client uses its per-client share. Kept below the hub-wide cap so a
+	// small number of heavy clients cannot exhaust the hub-wide budget.
+	cspReportSharedRecordRatePerSecond = 6.0
+	cspReportSharedRecordBurst         = 60
+
+	// cspReportRecordShareMaxAge is how long an idle per-client record
+	// share entry is kept before cleanup evicts it. It exceeds the share
+	// bucket's full refill time (10s) so active limits are never reset early.
+	cspReportRecordShareMaxAge = time.Minute
+
+	// cspReportGlobalKey is the single bucket key of the hub-wide limiters.
 	cspReportGlobalKey = "*"
 
 	// cspReportDedupeInterval and cspReportDedupeMaxKeys are the
@@ -84,70 +106,86 @@ const (
 	cspReportDedupeMaxKeys  = 512
 )
 
-// cspReportLimiter is the per-client-IP and hub-wide limit of the report
-// endpoint.
+// cspReportLimiter is the per-client-IP and fair-share hub-wide limit of the
+// report endpoint.
 type cspReportLimiter struct {
-	read        *geExchangeRateLimiter
-	perIP       *geExchangeRateLimiter
-	global      *geExchangeRateLimiter
-	trustedNets []*net.IPNet
+	read         *ipRateLimiter
+	perIP        *ipRateLimiter
+	recordMu     sync.Mutex
+	recordShare  *ipRateLimiter
+	recordShared *ipRateLimiter
+	global       *ipRateLimiter
+	trustedNets  []*net.IPNet
 }
 
 // newCSPReportLimiter builds the limiter. trustedProxies is parsed once,
-// as newExternalBearerRateLimiter does.
+// as newRequestIPRateLimiter does.
 func newCSPReportLimiter(trustedProxies []string) *cspReportLimiter {
-	read := newGEExchangeRateLimiter()
-	read.rate = cspReportReadRatePerSecond
-	read.burst = cspReportReadBurst
-	perIP := newGEExchangeRateLimiter()
-	perIP.rate = cspReportRatePerSecond
-	perIP.burst = cspReportBurst
-	global := newGEExchangeRateLimiter()
-	global.rate = cspReportGlobalRatePerSecond
-	global.burst = cspReportGlobalBurst
+	recordShare := newIPRateLimiter(cspReportRecordShareRatePerSecond, cspReportRecordShareBurst)
+	recordShare.overflowRate = cspReportRecordShareRatePerSecond
+	recordShare.overflowBurst = cspReportRecordShareBurst
+	recordShare.maxAge = cspReportRecordShareMaxAge
 	return &cspReportLimiter{
-		read:        read,
-		perIP:       perIP,
-		global:      global,
-		trustedNets: parseTrustedProxies(trustedProxies),
+		read:         newIPRateLimiter(cspReportReadRatePerSecond, cspReportReadBurst),
+		perIP:        newIPRateLimiter(cspReportRatePerSecond, cspReportBurst),
+		recordShare:  recordShare,
+		recordShared: newIPRateLimiter(cspReportSharedRecordRatePerSecond, cspReportSharedRecordBurst),
+		global:       newIPRateLimiter(cspReportGlobalRatePerSecond, cspReportGlobalBurst),
+		trustedNets:  parseTrustedProxies(trustedProxies),
 	}
 }
 
 // AllowRead reports whether r's client is within its read ceiling.
 func (l *cspReportLimiter) AllowRead(r *http.Request) bool {
-	ok, _ := l.read.Allow(cspReportClientKey(trustedClientIP(r, l.trustedNets)))
+	ok, _ := l.read.Allow(trustedClientIP(r, l.trustedNets))
 	return ok
 }
 
 // Allow reports whether r's client is within its per-request budget.
 func (l *cspReportLimiter) Allow(r *http.Request) bool {
-	ok, _ := l.perIP.Allow(cspReportClientKey(trustedClientIP(r, l.trustedNets)))
+	ok, _ := l.perIP.Allow(trustedClientIP(r, l.trustedNets))
 	return ok
 }
 
-// AllowRecord takes one token of the hub-wide record budget.
+// AllowRecord takes one token of the hub-wide record budget without client
+// attribution.
 func (l *cspReportLimiter) AllowRecord() bool {
+	l.recordMu.Lock()
+	defer l.recordMu.Unlock()
 	ok, _ := l.global.Allow(cspReportGlobalKey)
 	return ok
 }
 
-// cspReportClientKey is the per-client bucket key: the IPv4 address, or
-// the /64 of an IPv6 address, since one IPv6 host usually holds a whole
-// /64. Anything else is used as is.
-func cspReportClientKey(ip string) string {
-	parsed := net.ParseIP(ip)
-	if parsed == nil || parsed.To4() != nil {
-		return ip
+// AllowRecordFor takes one token of the fair-share hub-wide record budget for
+// r's trusted client identity. Each client draws from its per-client share
+// first and then from the shared remainder, while total records across all
+// clients never exceed the hub-wide budget.
+func (l *cspReportLimiter) AllowRecordFor(r *http.Request) bool {
+	clientIP := trustedClientIP(r, l.trustedNets)
+	l.recordMu.Lock()
+	defer l.recordMu.Unlock()
+
+	// Check the hub-wide ceiling first so requests rejected by a full hub-wide
+	// budget neither consume per-client/shared tokens nor insert new entries
+	// into the bounded per-client table.
+	if blocked, _ := l.global.CheckBlocked(cspReportGlobalKey); blocked {
+		return false
 	}
-	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	if ok, _ := l.recordShare.Allow(clientIP); !ok {
+		if ok, _ := l.recordShared.Allow(cspReportGlobalKey); !ok {
+			return false
+		}
+	}
+	ok, _ := l.global.Allow(cspReportGlobalKey)
+	return ok
 }
 
-// StartCleanup evicts stale per-IP buckets until ctx is cancelled. Without
-// it the bounded bucket map fills after maxEntries distinct client IPs and
-// refuses every new one.
+// StartCleanup evicts stale per-IP buckets until ctx is cancelled so idle
+// entries do not linger in the bounded bucket maps.
 func (l *cspReportLimiter) StartCleanup(ctx context.Context) {
 	l.read.StartCleanup(ctx)
 	l.perIP.StartCleanup(ctx)
+	l.recordShare.StartCleanup(ctx)
 }
 
 // newCSPReportHandler returns the report endpoint with its limiter.
@@ -155,12 +193,12 @@ func (l *cspReportLimiter) StartCleanup(ctx context.Context) {
 // report's sample to its record.
 func newCSPReportHandler(limiter *cspReportLimiter, rawSamples bool) *cspreport.Handler {
 	return &cspreport.Handler{
-		AllowRead:   limiter.AllowRead,
-		Allow:       limiter.Allow,
-		AllowRecord: limiter.AllowRecord,
-		Dedupe:      cspreport.NewDedupe(cspReportDedupeInterval, cspReportDedupeMaxKeys),
-		Log:         logging.Subsystem("hub.csp-reports"),
-		RawSamples:  rawSamples,
+		AllowRead:      limiter.AllowRead,
+		Allow:          limiter.Allow,
+		AllowRecordFor: limiter.AllowRecordFor,
+		Dedupe:         cspreport.NewDedupe(cspReportDedupeInterval, cspReportDedupeMaxKeys),
+		Log:            logging.Subsystem("hub.csp-reports"),
+		RawSamples:     rawSamples,
 	}
 }
 

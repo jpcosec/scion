@@ -34,6 +34,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -243,8 +244,7 @@ func newSWFixture(t *testing.T, name string, opts swOptions) *swFixture {
 	logs := installSWDefaultLog(t)
 	m := newLDFixture(t, name, opts.ld)
 	logger := logs.logger()
-	m.d.log = logger
-	m.authz.logger = logger
+	m.setLogger(logger)
 
 	// The start handler places the agent on its project's broker.
 	require.NoError(t, m.store.AddProjectProvider(ctx, &store.ProjectProvider{
@@ -252,6 +252,7 @@ func newSWFixture(t *testing.T, name string, opts swOptions) *swFixture {
 	}))
 	m.agent.Phase = string(state.PhaseStopped)
 	require.NoError(t, m.store.UpdateAgent(ctx, m.agent))
+	require.NoError(t, m.store.UpdateAgentStatus(ctx, m.agent.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 
 	_, metaA, err := m.backend.Set(ctx, &secret.SetSecretInput{
 		Name: swItemA, Value: swValueSentinel, SecretType: store.SecretTypeEnvironment, Target: swItemA,
@@ -350,7 +351,7 @@ func TestSkippedSecretWarning_SyncStart(t *testing.T) {
 	assert.Contains(t, sentSecretNames(f.client.lastStartResolvedSecrets), swItemB, "the broker receives B")
 	assert.NotContains(t, sentSecretNames(f.client.lastStartResolvedSecrets), swItemA, "the broker never receives A")
 	assert.Equal(t, swItemBValue, f.client.lastResolvedEnv[swItemB])
-	assert.NotContains(t, f.client.lastResolvedEnv, swItemA)
+	testutil.AssertEnvMapNotContainsKey(t, f.client.lastResolvedEnv, swItemA)
 
 	assert.Equal(t, []string{swWarning(swItemA+" (project)", "started")}, lifecycleWarnings(t, rec.Body.Bytes()))
 	assertOneSkipLine(t, f.logs, f.agent.ID, PurposeDispatch, []skippedSecretLogItem{{swItemA, "project", skipClassAccess}})
@@ -417,7 +418,7 @@ func TestSkippedSecretWarning_Restart(t *testing.T) {
 	assert.Contains(t, sentSecretNames(f.client.lastStartResolvedSecrets), swItemB, "the start leg carries B")
 	assert.NotContains(t, sentSecretNames(f.client.lastStartResolvedSecrets), swItemA)
 	assert.Equal(t, swItemBValue, f.client.lastResolvedEnv[swItemB])
-	assert.NotContains(t, f.client.lastResolvedEnv, swItemA)
+	testutil.AssertEnvMapNotContainsKey(t, f.client.lastResolvedEnv, swItemA)
 
 	assert.Equal(t, []string{swWarning(swItemA+" (project)", "started")}, lifecycleWarnings(t, rec.Body.Bytes()))
 	assertOneSkipLine(t, f.logs, f.agent.ID, PurposeDispatch, []skippedSecretLogItem{{swItemA, "project", skipClassAccess}})
@@ -437,7 +438,7 @@ func TestSkippedSecretWarning_DispatchAgentRestartVerb(t *testing.T) {
 	assert.Contains(t, sentSecretNames(f.client.lastRestartExtras.ResolvedSecrets), swItemB, "the restart request carries B")
 	assert.NotContains(t, sentSecretNames(f.client.lastRestartExtras.ResolvedSecrets), swItemA)
 	assert.Equal(t, swItemBValue, f.client.lastRestartResolvedEnv[swItemB])
-	assert.NotContains(t, f.client.lastRestartResolvedEnv, swItemA)
+	testutil.AssertEnvMapNotContainsKey(t, f.client.lastRestartResolvedEnv, swItemA)
 
 	assert.Equal(t, []string{swWarning(swItemA+" (project)", "restarted")}, warns.Warnings())
 	assertOneSkipLine(t, f.logs, f.agent.ID, PurposeRestart, []skippedSecretLogItem{{swItemA, "project", skipClassAccess}})
@@ -457,9 +458,11 @@ func TestSkippedSecretWarning_DispatchAgentRestartVerb(t *testing.T) {
 // round trip, not that race.
 type swOwnerNode struct {
 	*HTTPAgentDispatcher
-	s   store.Store
-	bus *ChannelEventPublisher
-	t   *testing.T
+	s                       store.Store
+	bus                     *ChannelEventPublisher
+	t                       *testing.T
+	runningBeforeRowSettles time.Duration
+	ownerDone               chan struct{}
 }
 
 func (o *swOwnerNode) publishWhenRowDone(ctx context.Context, a *store.Agent) {
@@ -485,7 +488,20 @@ func (o *swOwnerNode) publishWhenRowDone(ctx context.Context, a *store.Agent) {
 func (o *swOwnerNode) DispatchAgentStartWithOptions(ctx context.Context, a *store.Agent, task string, resume bool, opts StartDispatchOptions) (*StartDispatchResult, error) {
 	res, err := o.HTTPAgentDispatcher.DispatchAgentStartWithOptions(ctx, a, task, resume, opts)
 	if err == nil {
-		o.publishWhenRowDone(ctx, a)
+		if o.runningBeforeRowSettles > 0 {
+			// Simulate the agent reporting running before the owner returns
+			// from DispatchAgentStartWithOptions and settles the dispatch row
+			// (ptone/scion#6837).
+			running := *a
+			running.Phase = string(state.PhaseRunning)
+			o.bus.PublishAgentStatus(context.Background(), &running)
+			time.Sleep(o.runningBeforeRowSettles)
+			if o.ownerDone != nil {
+				defer close(o.ownerDone)
+			}
+		} else {
+			o.publishWhenRowDone(ctx, a)
+		}
 	}
 	return res, err
 }
@@ -516,6 +532,7 @@ type swCrossNode struct {
 	reqFB, ownerFB   *swFaultBackend
 	reqLog, ownerLog *swLog
 	ownerClient      *mockRuntimeBrokerClient
+	ownerNode        *swOwnerNode
 }
 
 func newSWCrossNode(t *testing.T, f *swFixture) *swCrossNode {
@@ -541,9 +558,9 @@ func newSWCrossNode(t *testing.T, f *swFixture) *swCrossNode {
 	od.SetHubID(f.hubID)
 	c.ownerFB = newFB()
 	od.SetSecretBackend(c.ownerFB)
-	owner.SetDispatcher(&swOwnerNode{HTTPAgentDispatcher: od, s: f.store, bus: bus, t: t})
+	c.ownerNode = &swOwnerNode{HTTPAgentDispatcher: od, s: f.store, bus: bus, t: t}
+	owner.SetDispatcher(c.ownerNode)
 	owner.execDispatch = owner.executeDispatch
-	owner.deliverMsg = owner.deliverMessage
 
 	rd := NewHTTPAgentDispatcherWithClient(f.store, &mockRuntimeBrokerClient{returnErr: ErrLifecycleDeferred}, false, c.reqLog.logger())
 	rd.SetAuthzService(f.authz)
@@ -598,6 +615,81 @@ func TestSkippedSecretWarning_CrossNode(t *testing.T) {
 			assertNoSWLeak(t, rec.Body.Bytes(), f.logs, c.reqLog, c.ownerLog)
 		})
 	}
+}
+
+// Regression test for ptone/scion#6837: on a cross-node synchronous start, the
+// agent can report running before the owner node settles the dispatch row with
+// its warnings. The requester waits briefly (bounded) so warnings are included
+// when the row settles in time, and falls back gracefully without failing start
+// or changing the response shape when the settle bound expires.
+func TestSkippedSecretWarning_CrossNodeRunningBeforeRowSettles(t *testing.T) {
+	t.Run("settles_within_bound", func(t *testing.T) {
+		origGrace := lifecycleResultSettleGrace
+		origPoll := lifecycleResultSettlePollInterval
+		lifecycleResultSettleGrace = 2 * time.Second
+		lifecycleResultSettlePollInterval = 20 * time.Millisecond
+		t.Cleanup(func() {
+			lifecycleResultSettleGrace = origGrace
+			lifecycleResultSettlePollInterval = origPoll
+		})
+
+		f := newSWFixture(t, "sw-xn-race-hit", swOptions{})
+		c := newSWCrossNode(t, f)
+		c.ownerNode.runningBeforeRowSettles = 60 * time.Millisecond
+
+		rec := f.lifecycle(t, f.owner, "start", nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.True(t, c.ownerClient.startCalled)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+		assert.Equal(t, f.agent.ID, payload["id"], "start response shape must keep top-level agent id")
+		assert.Equal(t, "running", payload["phase"], "start response shape must keep top-level phase")
+		assert.Equal(t, []string{swWarning(swItemA+" (project)", "started")}, lifecycleWarnings(t, rec.Body.Bytes()),
+			"owner warnings must reach the requester when the row settles within the bound")
+	})
+
+	t.Run("timeout_is_graceful", func(t *testing.T) {
+		origGrace := lifecycleResultSettleGrace
+		origPoll := lifecycleResultSettlePollInterval
+		lifecycleResultSettleGrace = 30 * time.Millisecond
+		lifecycleResultSettlePollInterval = 10 * time.Millisecond
+		t.Cleanup(func() {
+			lifecycleResultSettleGrace = origGrace
+			lifecycleResultSettlePollInterval = origPoll
+		})
+
+		f := newSWFixture(t, "sw-xn-race-timeout", swOptions{})
+		c := newSWCrossNode(t, f)
+		c.ownerNode.runningBeforeRowSettles = 150 * time.Millisecond
+		c.ownerNode.ownerDone = make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-c.ownerNode.ownerDone:
+			case <-time.After(2 * time.Second):
+				return
+			}
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) {
+				out, err := f.store.HasOutstandingBrokerDispatch(context.Background(), f.agent.RuntimeBrokerID, f.agent.ID)
+				if err != nil || !out {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		})
+
+		rec := f.lifecycle(t, f.owner, "start", nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.True(t, c.ownerClient.startCalled)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+		assert.Equal(t, f.agent.ID, payload["id"], "start response shape must remain unchanged on settle timeout")
+		assert.Equal(t, "running", payload["phase"], "start response shape must remain unchanged on settle timeout")
+		assert.Empty(t, lifecycleWarnings(t, rec.Body.Bytes()),
+			"when the row does not settle within the bound, start still succeeds with no warnings")
+	})
 }
 
 // Test 6 (response classes): a not-found item and a missing result each
@@ -672,8 +764,7 @@ func TestSkippedSecretWarning_FailedSendLogsButDoesNotWarn(t *testing.T) {
 func TestSkippedSecretWarning_AuthzRefusedNotWarned(t *testing.T) {
 	m := newLDFixture(t, "sw-refused", ldOptions{edge: withBoundedCeiling("agent.read")})
 	l := &swLog{}
-	m.d.log = l.logger()
-	m.authz.logger = l.logger()
+	m.setLogger(l.logger())
 	_, meta, err := m.backend.Set(context.Background(), &secret.SetSecretInput{
 		Name: swItemA, Value: swValueSentinel, SecretType: store.SecretTypeEnvironment, Target: swItemA,
 		Scope: store.ScopeProject, ScopeID: m.agent.ProjectID, InjectionMode: store.InjectionModeAlways, CreatedBy: m.projectOwnerID,

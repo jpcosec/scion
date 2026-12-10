@@ -62,6 +62,8 @@ import type {
   AgentInlineConfig,
   AgentResourceSpec,
   AgentSecretInput,
+  AgentSuspendPolicy,
+  AgentTimezoneSource,
   CapabilityField,
   HarnessAdvancedCapabilities,
   MessageMode,
@@ -80,6 +82,7 @@ import {
   AGENT_SECRETS_FLAG,
   FEATURE_FLAGS_CHANGED_EVENT,
   isFeatureEnabled,
+  neverSuspendEnabled,
 } from '../../utils/feature-flags.js';
 import type { AgentConfigPlaceholder } from '../../shared/agent-config-inherited.js';
 import { isZeroDurationLimit } from '../../shared/duration-limit.js';
@@ -176,6 +179,8 @@ export interface AgentConfigTopLevel {
   gcp_identity?: { metadata_mode: GcpMetadataMode; service_account_id?: string };
   /** Edit mode only: a zone name pins it, "" unpins it. */
   explicitTimezone?: string;
+  /** Edit mode only (when lifecycle.never_suspend is on): "auto" or "never". */
+  suspendPolicy?: AgentSuspendPolicy;
 }
 
 /**
@@ -189,6 +194,11 @@ export interface AgentConfigEditValues {
   explicitTimezone?: string | undefined;
   /** The pin was adopted from a TZ an older hub saved in env. */
   explicitTimezoneLegacy?: boolean | undefined;
+  /** Container TZ the agent's next start gets ("" with source "none" when none is sent). */
+  resolvedTimezone?: string | undefined;
+  /** Rung of the agent TZ chain that supplied resolvedTimezone. */
+  timezoneSource?: AgentTimezoneSource | undefined;
+  suspendPolicy?: AgentSuspendPolicy | undefined;
   messageMode?: string | undefined;
   agentRole?: string | undefined;
   /** The agent's live env (AppliedConfig.Env). */
@@ -276,6 +286,7 @@ export type AgentConfigFieldDef = AgentConfigFieldBase &
           | 'gcp-identity'
           | 'name'
           | 'timezone'
+          | 'suspend-policy'
           | 'fixed';
       }
   );
@@ -484,6 +495,15 @@ export const AGENT_CONFIG_FIELDS: ReadonlyArray<AgentConfigFieldDef> = [
     help: "Pins the container's timezone. Clear unpins it.",
     editOnly: true,
   },
+  {
+    key: 'suspendPolicy',
+    control: 'suspend-policy',
+    tab: 'general',
+    label: 'Never suspend',
+    tier: 'T0',
+    help: 'Skips automatic idle/stalled and bulk suspends; manual suspend requires force.',
+    editOnly: true,
+  },
   // Auth & Security
   {
     key: 'agentRole',
@@ -676,6 +696,46 @@ export const AUTO_EXPOSE_SOURCE_LABELS: Record<AutoExposeSource, string> = {
   inherited: 'inherited (hub default shown; template may override)',
 };
 
+/** Human-readable labels for `Agent.timezoneSource` values (pkg/hub/agent_tz.go). */
+export const TIMEZONE_SOURCE_LABELS: Record<string, string> = {
+  user: 'user TZ setting',
+  project: 'project TZ setting',
+  hub: 'hub TZ setting',
+  broker: 'broker TZ setting',
+  progeny: 'ancestor TZ setting',
+  'hub-default': 'hub default',
+  none: 'image default',
+};
+
+const DEFAULT_UNPINNED_TIMEZONE_PLACEHOLDER =
+  'Not pinned: resolved at start from a TZ setting (user, project, hub or broker), then the hub default, then UTC';
+
+function unpinnedTimezonePlaceholder(
+  resolvedTimezone?: string,
+  timezoneSource?: AgentTimezoneSource
+): string {
+  if (
+    resolvedTimezone === undefined ||
+    timezoneSource === 'explicit' ||
+    timezoneSource === 'legacy'
+  ) {
+    return DEFAULT_UNPINNED_TIMEZONE_PLACEHOLDER;
+  }
+  if (resolvedTimezone === '') {
+    if (timezoneSource === 'none') {
+      return `Not pinned: currently UTC (from ${TIMEZONE_SOURCE_LABELS['none']})`;
+    }
+    return DEFAULT_UNPINNED_TIMEZONE_PLACEHOLDER;
+  }
+  if (timezoneSource) {
+    const label = Object.hasOwn(TIMEZONE_SOURCE_LABELS, timezoneSource)
+      ? TIMEZONE_SOURCE_LABELS[timezoneSource]
+      : timezoneSource;
+    return `Not pinned: currently ${resolvedTimezone} (from ${label})`;
+  }
+  return `Not pinned: currently ${resolvedTimezone}`;
+}
+
 /**
  * The effective SCION_AUTO_EXPOSE_PORTS of an agent and its source. The
  * live env holds the explicit or project-derived value; when it lacks the
@@ -800,6 +860,9 @@ export class ScionAgentConfigForm extends LitElement {
   /** Whether the Branch field applies (the project has a git remote, not a shared workspace). */
   @property({ type: Boolean }) branchAvailable = false;
 
+  /** Whether telemetry is enforced by the hub operator (disables opting out). */
+  @property({ type: Boolean }) telemetryLockedByHub = false;
+
   /** The GCP identity picker's state, owned by the page. */
   @property({ attribute: false }) gcpIdentity: GcpIdentityState | null = null;
 
@@ -860,6 +923,7 @@ export class ScionAgentConfigForm extends LitElement {
       // An agent's branch is shown read-only in edit mode whatever its project.
       if (!edit && f.control === 'branch' && !this.branchAvailable) return false;
       if (f.control === 'gcp-identity' && !this.gcpIdentity) return false;
+      if (f.control === 'suspend-policy' && !neverSuspendEnabled()) return false;
       return true;
     });
   }
@@ -962,6 +1026,7 @@ export class ScionAgentConfigForm extends LitElement {
           break;
         }
         case 'telemetry': {
+          if (this.telemetryLockedByHub) break;
           const v: TelemetryConfig | null =
             d.cleared || d.text === '' ? null : { enabled: d.text === 'true' };
           if (v !== null || !create) out.telemetry = v;
@@ -1047,6 +1112,10 @@ export class ScionAgentConfigForm extends LitElement {
           const d = this.drafts[f.key];
           // Clear unpins: "" reverts to the zone resolved at start.
           out.explicitTimezone = d.cleared ? '' : d.text.trim();
+          break;
+        }
+        case 'suspend-policy': {
+          out.suspendPolicy = this.drafts[f.key].text === 'never' ? 'never' : 'auto';
           break;
         }
         case 'branch': {
@@ -1231,6 +1300,8 @@ export class ScionAgentConfigForm extends LitElement {
           return this.editValues.name ?? '';
         case 'timezone':
           return this.editValues.explicitTimezone ?? '';
+        case 'suspend-policy':
+          return this.editValues.suspendPolicy ?? 'auto';
         case 'top-choice':
           return (
             (f.topKey === 'agentRole' ? this.editValues.agentRole : this.editValues.messageMode) ??
@@ -1607,6 +1678,9 @@ export class ScionAgentConfigForm extends LitElement {
       case 'timezone':
         control = this.renderTimezone(f, off, d, id);
         break;
+      case 'suspend-policy':
+        control = this.renderSuspendPolicy(f, off, d, id);
+        break;
       case 'resources':
         control = this.renderResources(off, st.disposition === 'held');
         break;
@@ -1628,7 +1702,13 @@ export class ScionAgentConfigForm extends LitElement {
         control = this.renderText(f, off, d, id);
     }
     return html`
-      <div class="field" data-key=${f.key} data-disposition=${st.disposition} data-tier=${st.tier}>
+      <div
+        class="field"
+        data-key=${f.key}
+        data-control=${f.control}
+        data-disposition=${st.disposition}
+        data-tier=${st.tier}
+      >
         ${this.renderLabel(f, st, id)} ${control} ${this.renderOverrideNote(f)}
         ${this.renderStatus(f, st, d)}
       </div>
@@ -1688,8 +1768,12 @@ export class ScionAgentConfigForm extends LitElement {
     id: string
   ) {
     const text = d ? d.text : this.storedText(f);
-    const unpinned =
-      'Not pinned: resolved at start from a TZ setting (user, project, hub or broker), then the hub default, then UTC';
+    const unpinned = d?.cleared
+      ? DEFAULT_UNPINNED_TIMEZONE_PLACEHOLDER
+      : unpinnedTimezonePlaceholder(
+          this.editValues.resolvedTimezone,
+          this.editValues.timezoneSource
+        );
     const legacy =
       !d && this.editValues.explicitTimezoneLegacy && text
         ? html`<div class="inherited" data-testid="timezone-legacy">
@@ -1700,6 +1784,7 @@ export class ScionAgentConfigForm extends LitElement {
         <scion-timezone-picker
           id=${id}
           label=""
+          size=${this.mode === 'edit' ? 'small' : 'medium'}
           .value=${text}
           placeholder=${d?.cleared ? `Unpinned — ${unpinned}` : text ? text : unpinned}
           ?disabled=${off}
@@ -1711,6 +1796,35 @@ export class ScionAgentConfigForm extends LitElement {
         ${this.renderClear(f, off || (!d && !this.storedText(f)), d)}
       </div>
       ${legacy}`;
+  }
+
+  /**
+   * Never suspend toggle: switches between "never" and "auto" (T0 metadata,
+   * immediate in any phase).
+   */
+  private renderSuspendPolicy(
+    f: AgentConfigFieldDef,
+    off: boolean,
+    d: FieldDraft | undefined,
+    id: string
+  ) {
+    const value = d ? d.text : this.storedText(f);
+    const checked = value === 'never';
+    return html`<div class="row">
+      <sl-checkbox
+        id=${id}
+        data-testid="suspend-policy-toggle"
+        size=${this.mode === 'edit' ? 'small' : 'medium'}
+        ?checked=${checked}
+        ?disabled=${off}
+        @sl-change=${(e: Event) => {
+          const next = (e.target as HTMLInputElement).checked ? 'never' : 'auto';
+          this.editField(f.key, { typed: true, cleared: false, text: next }, f);
+        }}
+      >
+        Prevent automatic idle/stalled and bulk suspension
+      </sl-checkbox>
+    </div>`;
   }
 
   /** A choice that an override setting will replace today is still recorded. */
@@ -1827,6 +1941,19 @@ export class ScionAgentConfigForm extends LitElement {
     d: FieldDraft | undefined,
     id: string
   ) {
+    if (f.control === 'telemetry' && this.telemetryLockedByHub) {
+      return html`<div class="row">
+        <sl-select
+          id=${id}
+          size="small"
+          .value=${'true'}
+          help-text="Required by hub operator"
+          disabled
+        >
+          <sl-option value="true">Enabled</sl-option>
+        </sl-select>
+      </div>`;
+    }
     const options =
       f.control === 'choice' || f.control === 'top-choice' ? f.options : TOGGLE_OPTIONS;
     const value = d ? (d.cleared ? '' : d.text) : this.storedText(f);
@@ -1956,19 +2083,26 @@ export class ScionAgentConfigForm extends LitElement {
 
   /**
    * Edit mode: the user emptied a resource value the agent stores, and the
-   * hub reports (subfieldClearUnsupported on config.resources) that the
-   * agent's broker keeps a value the request leaves out at a start, so the
-   * removal reaches the agent only at its next reincarnation. Without the
-   * flag the broker applies the removal at the next start.
+   * hub reports that the agent's broker cannot apply that clear at the next
+   * start, so the removal reaches the agent only at its next reincarnation.
+   * Emptying every sub-field sends a whole-key clear (resources: null), which
+   * needs reincarnation only when clearNeedsReincarnate is true (broker lacks
+   * clearedFields); a partial removal (other sub-fields remain set) needs
+   * reincarnation when subfieldClearUnsupported is true (broker lacks
+   * clearedResourceSubfields).
    */
   private resourcesRemoveStored(): boolean {
     if (this.mode !== 'edit') return false;
-    if (this.editability?.fields['config.resources']?.subfieldClearUnsupported !== true)
-      return false;
-    return RESOURCE_FIELDS.some((r) => {
+    const st = this.editability?.fields['config.resources'];
+    if (!st) return false;
+    const removedAny = RESOURCE_FIELDS.some((r) => {
       const draft = this.resourceDrafts[r.sub];
       return draft !== undefined && draft.trim() === '' && !!r.get(this.values?.resources);
     });
+    if (!removedAny) return false;
+    return this.emitResources() === null
+      ? st.clearNeedsReincarnate === true
+      : st.subfieldClearUnsupported === true;
   }
 
   private renderAutoExpose(f: AgentConfigFieldDef, off: boolean, id: string) {
@@ -2189,6 +2323,7 @@ export class ScionAgentConfigForm extends LitElement {
         ${this.renderLabel(f, st, 'input-gcp_identity')}
         <sl-select
           id="input-gcp_identity"
+          size=${this.mode === 'edit' ? 'small' : 'medium'}
           placeholder=${placeholder}
           .value=${g.pickerBlank ? '' : g.gcpMetadataMode}
           ?disabled=${off}
@@ -2215,6 +2350,7 @@ export class ScionAgentConfigForm extends LitElement {
                 ? html`
                     <sl-select
                       placeholder="Select a service account..."
+                      size=${this.mode === 'edit' ? 'small' : 'medium'}
                       .value=${g.gcpServiceAccountId}
                       ?disabled=${off}
                       @sl-change=${(e: Event) => {
@@ -2420,20 +2556,24 @@ export class ScionAgentConfigForm extends LitElement {
       `;
     }
     const tier = this.grouping === 'tier';
+    // Edit mode: each section is a card, as on the agent and project
+    // settings pages, with its fields on a responsive grid (.fields).
     return html`
       ${this.showTierSummary ? this.renderSummary() : nothing}
       ${this.sections.map(
         (g) => html`
           <section
-            class="group"
+            class="group card"
             data-grouping=${this.grouping}
             data-section=${g.id}
             data-tab=${tier ? nothing : g.id}
           >
             <h3>${g.title}</h3>
-            ${tier && g.id === 'reincarnate'
-              ? this.renderReincarnateSection(g.fields)
-              : g.fields.map((f) => this.renderField(f))}
+            <div class="fields">
+              ${tier && g.id === 'reincarnate'
+                ? this.renderReincarnateSection(g.fields)
+                : g.fields.map((f) => this.renderField(f))}
+            </div>
           </section>
         `
       )}
@@ -2658,6 +2798,77 @@ export class ScionAgentConfigForm extends LitElement {
       display: flex;
       align-items: center;
       gap: 0.75rem;
+    }
+
+    /* ---- Edit mode: card sections, as on the agent and project settings pages ---- */
+    .group.card {
+      background: var(--scion-surface, #ffffff);
+      border: 1px solid var(--scion-border, #e2e8f0);
+      border-radius: var(--scion-radius-lg, 0.75rem);
+      padding: 1.5rem;
+      margin-bottom: 1.5rem;
+    }
+    .group.card h3 {
+      font-size: 1.125rem;
+      font-weight: 600;
+      color: var(--scion-text, #1e293b);
+      margin: 0 0 1.25rem;
+      padding-bottom: 0.75rem;
+      border-bottom: 1px solid var(--scion-border, #e2e8f0);
+    }
+    /* Short fields pair up on wide screens; long ones take the full row;
+       narrow screens get one column. Each column's minimum is half the row
+       less 1.5rem: with the 2rem gap, three columns can never fit, and the
+       0.5rem left over keeps two columns from dropping to one when the
+       width rounds by a subpixel (fractional widths, 125%/150% scaling). */
+    .group.card .fields {
+      display: grid;
+      grid-template-columns: repeat(
+        auto-fit,
+        minmax(max(min(100%, 22rem), calc(50% - 1.5rem)), 1fr)
+      );
+      gap: 1.25rem 2rem;
+      align-items: start;
+    }
+    .group.card .field {
+      margin-bottom: 0;
+      min-width: 0;
+    }
+    .group.card .field[data-control='textarea'],
+    .group.card .field[data-control='env'],
+    .group.card .field[data-control='labels'],
+    .group.card .field[data-control='resources'],
+    .group.card .field[data-control='suspend-policy'],
+    .group.card .field[data-key^='gcp_identity'],
+    .group.card .subhead {
+      grid-column: 1 / -1;
+    }
+    .group.card .subhead {
+      margin: 0.25rem 0 0;
+    }
+    .group.card .label {
+      font-size: 0.875rem;
+      color: var(--scion-text, #1e293b);
+    }
+    .group.card .row sl-input,
+    .group.card .row sl-select:not(.alias),
+    .group.card .row sl-textarea,
+    .group.card .row sl-range,
+    .group.card scion-timezone-picker {
+      max-width: none;
+    }
+    .group.card .field[data-control='textarea'] .row {
+      align-items: flex-start;
+    }
+    .group.card .grid {
+      max-width: none;
+    }
+    .group.card .status,
+    .group.card .hint,
+    .group.card .inherited,
+    .group.card .sub-label,
+    .group.card .env-readonly {
+      color: var(--scion-text-muted, #64748b);
     }
   `;
 }

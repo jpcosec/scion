@@ -18,6 +18,7 @@ package entadapter
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -31,6 +32,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/groupmembership"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/predicate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/rolebinding"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagereservation"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 )
@@ -178,7 +180,11 @@ func entGroupToStore(g *ent.Group) *store.Group {
 		Created:     g.Created,
 		Updated:     g.Updated,
 		CreatedBy:   g.CreatedBy,
+		SCIMManaged: g.ScimManaged,
 		Fixture:     fixtureProvenanceFromColumns(g.FixtureRootID, g.FixtureIssuerID),
+	}
+	if g.ScimExternalID != nil {
+		sg.SCIMExternalID = *g.ScimExternalID
 	}
 	if g.ProjectID != nil {
 		sg.ProjectID = g.ProjectID.String()
@@ -255,6 +261,11 @@ func (s *GroupStore) CreateGroup(ctx context.Context, g *store.Group) error {
 		}
 		create.SetOwnerID(ownerUID)
 	}
+	g.SCIMExternalID = strings.TrimSpace(g.SCIMExternalID)
+	if g.SCIMExternalID != "" {
+		create.SetScimExternalID(g.SCIMExternalID)
+	}
+	create.SetScimManaged(g.SCIMManaged)
 
 	// ParentID maps to parent_groups edge
 	if g.ParentID != "" {
@@ -319,6 +330,22 @@ func (s *GroupStore) GetGroupBySlug(ctx context.Context, slug string) (*store.Gr
 	return entGroupToStore(g), nil
 }
 
+// GetGroupBySCIMExternalID retrieves a group by its SCIM externalId.
+func (s *GroupStore) GetGroupBySCIMExternalID(ctx context.Context, externalID string) (*store.Group, error) {
+	extID := strings.TrimSpace(externalID)
+	if extID == "" {
+		return nil, store.ErrNotFound
+	}
+	g, err := s.client.Group.Query().
+		Where(group.ScimExternalIDEQ(extID)).
+		Only(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+
+	return entGroupToStore(g), nil
+}
+
 // UpdateGroup updates an existing group.
 func (s *GroupStore) UpdateGroup(ctx context.Context, g *store.Group) error {
 	uid, err := parseUUID(g.ID)
@@ -360,6 +387,13 @@ func (s *GroupStore) UpdateGroup(ctx context.Context, g *store.Group) error {
 	} else {
 		update.ClearProjectID()
 	}
+	g.SCIMExternalID = strings.TrimSpace(g.SCIMExternalID)
+	if g.SCIMExternalID != "" {
+		update.SetScimExternalID(g.SCIMExternalID)
+	} else {
+		update.ClearScimExternalID()
+	}
+	update.SetScimManaged(g.SCIMManaged)
 
 	updated, err := update.Save(ctx)
 	if err != nil {
@@ -370,35 +404,133 @@ func (s *GroupStore) UpdateGroup(ctx context.Context, g *store.Group) error {
 	return nil
 }
 
+// LockGroupRow acquires an exclusive row lock (SELECT ... FOR UPDATE on
+// Postgres) on the group row until the surrounding transaction ends. On SQLite
+// all writes are already database-serialized, so it checks existence.
+func (s *GroupStore) LockGroupRow(ctx context.Context, id string) error {
+	uid, err := parseGetID(id)
+	if err != nil {
+		return err
+	}
+
+	q := s.client.Group.Query().Where(group.IDEQ(uid))
+	if s.client.Driver().Dialect() == dialect.Postgres {
+		q = q.ForUpdate()
+	}
+
+	exists, err := q.Exist(ctx)
+	if err != nil {
+		return fmt.Errorf("lock group row: %w", mapError(err))
+	}
+	if !exists {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
 // DeleteGroup removes a group by ID.
-// It cascades to delete group memberships and any role bindings bound to the group
-// principal, preventing orphan role bindings.
+// It cascades to delete group memberships, any role bindings bound to the group
+// principal, and any active group-scoped usage reservations for the deleted
+// group (its own scope and its child-group membership reservation in any parent
+// group's scope), all in one transaction so a failed delete rolls back every
+// change.
 func (s *GroupStore) DeleteGroup(ctx context.Context, id string) error {
 	uid, err := parseUUID(id)
 	if err != nil {
 		return err
 	}
+	canonicalID := uid.String()
 
-	// Delete memberships first (Ent cascade may handle this, but be explicit)
-	_, _ = s.client.GroupMembership.Delete().
-		Where(groupmembership.GroupIDEQ(uid)).
-		Exec(ctx)
+	return runInEntTx(ctx, s.client, s.inTx, func(c *ent.Client) error {
+		if c.Driver().Dialect() == dialect.Postgres {
+			exists, err := c.Group.Query().
+				Where(group.IDEQ(uid)).
+				ForUpdate().
+				Exist(ctx)
+			if err != nil {
+				return fmt.Errorf("locking group %s: %w", canonicalID, mapError(err))
+			}
+			if !exists {
+				return store.ErrNotFound
+			}
+		}
 
-	// Delete role bindings where this group is the bound principal,
-	// preventing orphan bindings after group removal.
-	_, err = s.client.RoleBinding.Delete().
+		// Record parent groups before deleting the group so any
+		// max_members_per_group reservation held for this group as a child
+		// member of a parent is released in the same transaction.
+		parentIDs, err := c.Group.Query().
+			Where(group.HasChildGroupsWith(group.IDEQ(uid))).
+			IDs(ctx)
+		if err != nil {
+			return fmt.Errorf("querying parent groups for group %s: %w", canonicalID, mapError(err))
+		}
+
+		// Delete memberships first (Ent cascade may handle this, but be explicit)
+		if _, err := c.GroupMembership.Delete().
+			Where(groupmembership.GroupIDEQ(uid)).
+			Exec(ctx); err != nil {
+			return fmt.Errorf("deleting memberships for group %s: %w", canonicalID, mapError(err))
+		}
+
+		// Delete role bindings where this group is the bound principal,
+		// preventing orphan bindings after group removal.
+		if _, err := c.RoleBinding.Delete().
+			Where(
+				rolebinding.PrincipalTypeEQ(rolebinding.PrincipalTypeGroup),
+				rolebinding.PrincipalIDEQ(canonicalID),
+			).
+			Exec(ctx); err != nil {
+			return fmt.Errorf("deleting role bindings for group %s: %w", canonicalID, mapError(err))
+		}
+
+		if err := c.Group.DeleteOneID(uid).Exec(ctx); err != nil {
+			return mapError(err)
+		}
+
+		if err := releaseDeletedGroupReservationsTx(ctx, c, canonicalID, parentIDs); err != nil {
+			return fmt.Errorf("releasing usage reservations for group %s: %w", canonicalID, mapError(err))
+		}
+		return nil
+	})
+}
+
+// releaseDeletedGroupReservationsTx releases active usage reservations tied to
+// a deleted group inside the delete transaction:
+//  1. Every active reservation in the deleted group's own scope
+//     (scope_type="group", scope_id=groupID).
+//  2. Any active child-group membership reservation held by groupID in each
+//     parent group's scope (scope_type="group", scope_id=parentID,
+//     resource_id="<parentID>:group:<groupID>").
+//
+// It never touches system, project, or broker reservations (including any live
+// agent's broker/project capacity reservations) or any unrelated group's
+// reservations.
+func releaseDeletedGroupReservationsTx(ctx context.Context, c *ent.Client, groupID string, parentIDs []uuid.UUID) error {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := c.UsageReservation.Update().
 		Where(
-			rolebinding.PrincipalTypeEQ(rolebinding.PrincipalTypeGroup),
-			rolebinding.PrincipalIDEQ(id),
+			usagereservation.ScopeTypeEQ(usagereservation.ScopeTypeGroup),
+			usagereservation.ScopeIDEQ(groupID),
+			usagereservation.ReleasedAtIsNil(),
 		).
-		Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("deleting role bindings for group %s: %w", id, mapError(err))
+		SetReleasedAt(now).
+		Save(ctx); err != nil {
+		return err
 	}
-
-	err = s.client.Group.DeleteOneID(uid).Exec(ctx)
-	if err != nil {
-		return mapError(err)
+	for _, parentUID := range parentIDs {
+		parentID := parentUID.String()
+		resourceID := fmt.Sprintf("%s:%s:%s", parentID, store.GroupMemberTypeGroup, groupID)
+		if _, err := c.UsageReservation.Update().
+			Where(
+				usagereservation.ScopeTypeEQ(usagereservation.ScopeTypeGroup),
+				usagereservation.ScopeIDEQ(parentID),
+				usagereservation.ResourceIDEQ(resourceID),
+				usagereservation.ReleasedAtIsNil(),
+			).
+			SetReleasedAt(now).
+			Save(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -549,39 +681,65 @@ func (s *GroupStore) AddGroupMember(ctx context.Context, member *store.GroupMemb
 		if err := s.deleteExpiredMembership(ctx, groupmembership.GroupIDEQ(groupUID), groupmembership.UserIDEQ(memberUID)); err != nil {
 			return err
 		}
+		addedAt := time.Now().UTC().Truncate(time.Microsecond)
+		issuanceID := issuanceStamp(shaping)
+		// Single-row Create + OnConflictColumns + DoNothing emits
+		// INSERT ... ON CONFLICT (group_id, user_id) DO NOTHING RETURNING id:
+		// - When inserted, RETURNING yields the new ID in one statement.
+		// - When (group_id, user_id) already exists, DO NOTHING suppresses only
+		//   that unique conflict without aborting an enclosing PostgreSQL
+		//   transaction (SQLSTATE 25P02) and RETURNING yields sql.ErrNoRows,
+		//   which maps to store.ErrAlreadyExists. Other constraint errors (such
+		//   as missing-user foreign-key violations) still surface via mapError.
 		create := s.client.GroupMembership.Create().
 			SetGroupID(groupUID).
 			SetUserID(memberUID).
 			SetRole(groupmembership.Role(member.Role)).
 			SetAddedBy(member.AddedBy).
+			SetAddedAt(addedAt).
 			SetNillableExpiresAt(expiresAt).
-			SetNillableIssuanceID(issuanceStamp(shaping))
-		m, err := create.Save(ctx)
+			SetNillableIssuanceID(issuanceID)
+		_, err = create.
+			OnConflictColumns(groupmembership.FieldGroupID, groupmembership.FieldUserID).
+			DoNothing().
+			ID(ctx)
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.ErrAlreadyExists
+			}
 			return mapError(err)
 		}
-		member.AddedAt = m.AddedAt
-		member.ExpiresAt = m.ExpiresAt
-		member.IssuanceID = m.IssuanceID
+		member.AddedAt = addedAt
+		member.ExpiresAt = expiresAt
+		member.IssuanceID = issuanceID
 
 	case store.GroupMemberTypeAgent:
 		if err := s.deleteExpiredMembership(ctx, groupmembership.GroupIDEQ(groupUID), groupmembership.AgentIDEQ(memberUID)); err != nil {
 			return err
 		}
+		addedAt := time.Now().UTC().Truncate(time.Microsecond)
+		issuanceID := issuanceStamp(shaping)
 		create := s.client.GroupMembership.Create().
 			SetGroupID(groupUID).
 			SetAgentID(memberUID).
 			SetRole(groupmembership.Role(member.Role)).
 			SetAddedBy(member.AddedBy).
+			SetAddedAt(addedAt).
 			SetNillableExpiresAt(expiresAt).
-			SetNillableIssuanceID(issuanceStamp(shaping))
-		m, err := create.Save(ctx)
+			SetNillableIssuanceID(issuanceID)
+		_, err = create.
+			OnConflictColumns(groupmembership.FieldGroupID, groupmembership.FieldAgentID).
+			DoNothing().
+			ID(ctx)
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.ErrAlreadyExists
+			}
 			return mapError(err)
 		}
-		member.AddedAt = m.AddedAt
-		member.ExpiresAt = m.ExpiresAt
-		member.IssuanceID = m.IssuanceID
+		member.AddedAt = addedAt
+		member.ExpiresAt = expiresAt
+		member.IssuanceID = issuanceID
 
 	case store.GroupMemberTypeGroup:
 		// Project members groups are system-managed and cannot be nested
@@ -1012,6 +1170,71 @@ func (s *GroupStore) GetEffectiveGroups(ctx context.Context, userID string) ([]s
 		return []string{}, nil
 	}
 	return s.walkEffectiveGroups(ctx, seedIDs)
+}
+
+// GetEffectiveGroupMemberUserIDs returns all distinct active (non-expired) user
+// IDs who belong to groupID directly or transitively through nested child
+// groups, sorted ascending. Uses a recursive CTE walking child_groups downward
+// from groupID (UNION ends on cycles), then queries active user memberships.
+func (s *GroupStore) GetEffectiveGroupMemberUserIDs(ctx context.Context, groupID string) ([]string, error) {
+	rootUID, err := parseUUID(groupID)
+	if err != nil {
+		return nil, err
+	}
+
+	drv := s.client.Driver()
+	d := drv.Dialect()
+	query := fmt.Sprintf(`WITH RECURSIVE descendants(id) AS (
+    SELECT %s AS id
+    UNION
+    SELECT gc.parent_group_id FROM group_child_groups gc
+    JOIN descendants d ON gc.group_id = d.id
+)
+SELECT id FROM descendants`, sqlUUIDPh(d, 1))
+
+	rows := &entsql.Rows{}
+	if err := drv.Query(ctx, query, []any{rootUID}, rows); err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	descendantUIDs, err := scanUUIDRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(descendantUIDs) == 0 {
+		return []string{}, nil
+	}
+
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for start := 0; start < len(descendantUIDs); start += effectiveGroupsUserChunkSize {
+		end := start + effectiveGroupsUserChunkSize
+		if end > len(descendantUIDs) {
+			end = len(descendantUIDs)
+		}
+		memberships, err := s.client.GroupMembership.Query().
+			Where(
+				groupmembership.GroupIDIn(descendantUIDs[start:end]...),
+				groupmembership.UserIDNotNil(),
+			).
+			All(ctx)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		for _, m := range s.activeMemberships(memberships) {
+			if m.UserID == nil {
+				continue
+			}
+			uidStr := m.UserID.String()
+			if _, dup := seen[uidStr]; !dup {
+				seen[uidStr] = struct{}{}
+				out = append(out, uidStr)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 const (

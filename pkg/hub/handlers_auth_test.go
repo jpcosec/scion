@@ -206,6 +206,346 @@ func TestAuthMe(t *testing.T) {
 	if resp.Email != user.Email {
 		t.Errorf("expected email %q, got %q", user.Email, resp.Email)
 	}
+	if resp.PrincipalKind != "user" {
+		t.Errorf("expected principalKind %q, got %q", "user", resp.PrincipalKind)
+	}
+	if resp.CredentialKind != string(CredentialKindInteractive) {
+		t.Errorf("expected credentialKind %q, got %q", CredentialKindInteractive, resp.CredentialKind)
+	}
+	if resp.CredentialScope != string(BoundaryKindHub) {
+		t.Errorf("expected credentialScope %q, got %q", BoundaryKindHub, resp.CredentialScope)
+	}
+}
+
+func TestAuthMe_PrincipalKind_DevAndAgent(t *testing.T) {
+	srv, s := testServer(t)
+	ctx := context.Background()
+
+	t.Run("dev", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("Authorization", "Bearer "+testDevToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp UserResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("failed to decode response: %v", err)
+		}
+		if resp.PrincipalKind != "dev" {
+			t.Errorf("expected principalKind %q, got %q", "dev", resp.PrincipalKind)
+		}
+		if resp.CredentialKind != string(CredentialKindDev) {
+			t.Errorf("expected credentialKind %q, got %q", CredentialKindDev, resp.CredentialKind)
+		}
+		if resp.CredentialScope != string(BoundaryKindHub) {
+			t.Errorf("expected credentialScope %q, got %q", BoundaryKindHub, resp.CredentialScope)
+		}
+	})
+
+	t.Run("agent", func(t *testing.T) {
+		proj := &store.Project{
+			ID:   tid("proj-authme-agent"),
+			Name: "AuthMe Agent Project",
+			Slug: "authme-agent",
+		}
+		if err := s.CreateProject(ctx, proj); err != nil {
+			t.Fatalf("CreateProject: %v", err)
+		}
+		agent := &store.Agent{
+			ID:              tid("agent-authme-1"),
+			Name:            "authme-agent",
+			Slug:            "authme-agent",
+			ProjectID:       proj.ID,
+			RuntimeBrokerID: tid("broker-authme"),
+			Phase:           "running",
+			RunID:           "run-authme-1",
+		}
+		if err := s.CreateAgent(ctx, agent); err != nil {
+			t.Fatalf("CreateAgent: %v", err)
+		}
+		agentToken, agentCred, err := srv.SignAgentToken(AgentTokenGrant{
+			AgentID:   agent.ID,
+			ProjectID: proj.ID,
+			Scopes:    []AgentTokenScope{ScopeAgentStatusUpdate},
+		}, "run-authme-1")
+		if err != nil {
+			t.Fatalf("SignAgentToken: %v", err)
+		}
+		if err := s.CreateAgentCredential(ctx, agentCred); err != nil {
+			t.Fatalf("CreateAgentCredential: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("X-Scion-Agent-Token", agentToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp UserResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("failed to decode response: %v", err)
+		}
+		if resp.Role != "agent" {
+			t.Errorf("expected role %q, got %q", "agent", resp.Role)
+		}
+		if resp.PrincipalKind != "agent" {
+			t.Errorf("expected principalKind %q, got %q", "agent", resp.PrincipalKind)
+		}
+		if resp.CredentialKind != string(CredentialKindAgentJWT) {
+			t.Errorf("expected credentialKind %q, got %q", CredentialKindAgentJWT, resp.CredentialKind)
+		}
+		if wantScope := "project:" + proj.ID; resp.CredentialScope != wantScope {
+			t.Errorf("expected credentialScope %q, got %q", wantScope, resp.CredentialScope)
+		}
+	})
+}
+
+func TestAuthMe_HubPublicURL(t *testing.T) {
+	t.Run("configured_public_url_for_member_and_agent", func(t *testing.T) {
+		srv, s := testServer(t)
+		srv.config.HubEndpoints = &HubEndpoints{
+			Operator: "http://host.docker.internal:8080",
+			Public:   "https://public.scion.example.com/",
+		}
+		ctx := context.Background()
+
+		// Non-admin member user.
+		member := &store.User{
+			ID:          tid("user-authme-puburl"),
+			Email:       "member-puburl@example.com",
+			DisplayName: "Member User",
+			Role:        store.UserRoleMember,
+			Status:      "active",
+		}
+		require.NoError(t, s.CreateUser(ctx, member))
+		userToken, _, _, err := srv.userTokenService.GenerateTokenPair(
+			member.ID, member.Email, member.DisplayName, member.Role, ClientTypeCLI,
+		)
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("Authorization", "Bearer "+userToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var userResp UserResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &userResp))
+		assert.Equal(t, "https://public.scion.example.com", userResp.HubPublicURL)
+
+		// Agent token.
+		proj := &store.Project{
+			ID:   tid("proj-authme-puburl"),
+			Name: "AuthMe PublicURL Project",
+			Slug: "authme-puburl",
+		}
+		require.NoError(t, s.CreateProject(ctx, proj))
+		agent := &store.Agent{
+			ID:              tid("agent-authme-puburl"),
+			Name:            "authme-puburl-agent",
+			Slug:            "authme-puburl-agent",
+			ProjectID:       proj.ID,
+			RuntimeBrokerID: tid("broker-authme-puburl"),
+			Phase:           "running",
+			RunID:           "run-authme-puburl-1",
+		}
+		require.NoError(t, s.CreateAgent(ctx, agent))
+		agentToken, agentCred, err := srv.SignAgentToken(AgentTokenGrant{
+			AgentID:   agent.ID,
+			ProjectID: proj.ID,
+			Scopes:    []AgentTokenScope{ScopeAgentStatusUpdate},
+		}, "run-authme-puburl-1")
+		require.NoError(t, err)
+		require.NoError(t, s.CreateAgentCredential(ctx, agentCred))
+
+		agentReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		agentReq.Header.Set("X-Scion-Agent-Token", agentToken)
+		agentRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(agentRec, agentReq)
+		require.Equal(t, http.StatusOK, agentRec.Code, agentRec.Body.String())
+
+		var agentResp UserResponse
+		require.NoError(t, json.Unmarshal(agentRec.Body.Bytes(), &agentResp))
+		assert.Equal(t, "https://public.scion.example.com", agentResp.HubPublicURL)
+	})
+
+	t.Run("omitted_when_unset", func(t *testing.T) {
+		srv, _ := testServer(t)
+		srv.config.HubEndpoint = ""
+		srv.config.HubEndpoints = &HubEndpoints{}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("Authorization", "Bearer "+testDevToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
+		_, hasField := raw["hubPublicUrl"]
+		assert.False(t, hasField, "hubPublicUrl should be omitted when unset")
+	})
+
+	t.Run("normalizes_configured_url_to_bare_origin", func(t *testing.T) {
+		srv, _ := testServer(t)
+		srv.config.HubEndpoints = &HubEndpoints{
+			Public: "https://user:pass@Public.Scion.Example.Com:8443/some/path?token=fake#frag",
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("Authorization", "Bearer "+testDevToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var resp UserResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "https://public.scion.example.com:8443", resp.HubPublicURL)
+		assert.NotContains(t, rec.Body.String(), "user:pass")
+		assert.NotContains(t, rec.Body.String(), "token=fake")
+	})
+
+	t.Run("omits_unnormalizable_public_url", func(t *testing.T) {
+		cases := []struct {
+			name string
+			url  string
+		}{
+			{name: "ambiguous_at_sign", url: "https://u:1234/x@public.scion.example.com"},
+			{name: "non_http_scheme", url: "ftp://public.scion.example.com"},
+			{name: "non_ascii_host", url: "https://\u009bpublic.scion.example.com"},
+			{name: "invalid_port", url: "https://public.scion.example.com:70000"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, _ := testServer(t)
+				srv.config.HubEndpoints = &HubEndpoints{Public: tc.url}
+
+				req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+				req.Header.Set("Authorization", "Bearer "+testDevToken)
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+				var raw map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
+				_, hasField := raw["hubPublicUrl"]
+				assert.False(t, hasField, "hubPublicUrl should be omitted for %q", tc.url)
+			})
+		}
+	})
+}
+
+func TestAuthMe_CredentialKindAndScope_PersonalAccessTokens(t *testing.T) {
+	srv, s := testServer(t)
+	ctx := context.Background()
+
+	user := &store.User{
+		ID:          tid("user_pat_authme"),
+		Email:       "pat-me@example.com",
+		DisplayName: "PAT Me",
+		Role:        store.UserRoleMember,
+		Status:      store.UserStatusActive,
+		Created:     time.Now(),
+	}
+	if err := s.CreateUser(ctx, user); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	proj := &store.Project{
+		ID:   tid("proj_pat_authme"),
+		Name: "PAT AuthMe Project",
+		Slug: "pat-authme-project",
+	}
+	if err := s.CreateProject(ctx, proj); err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	createTestUserWithProjectRole(t, s, user.ID, user.Email, proj.ID, store.ProjectRoleOwner)
+
+	t.Run("project_scoped_pat", func(t *testing.T) {
+		rawToken, tokRow, err := srv.uatService.CreateTokenWithParams(rs4MintContext(user.ID), CreateTokenParams{
+			UserID:   user.ID,
+			Name:     "proj-pat",
+			Boundary: TokenBoundary{Kind: BoundaryKindProject, ProjectID: proj.ID},
+			Scopes:   []string{"agent:read"},
+		})
+		if err != nil {
+			t.Fatalf("CreateTokenWithParams: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("Authorization", "Bearer "+rawToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		for _, forbidden := range []string{rawToken, tokRow.KeyHash, tokRow.ID} {
+			if forbidden != "" && strings.Contains(body, forbidden) {
+				t.Errorf("response body leaked sensitive token material %q", forbidden)
+			}
+		}
+
+		var resp UserResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.ID != user.ID || resp.Email != user.Email || resp.PrincipalKind != "user" {
+			t.Errorf("unexpected user fields: %+v", resp)
+		}
+		if resp.CredentialKind != string(CredentialKindUAT) {
+			t.Errorf("expected credentialKind %q, got %q", CredentialKindUAT, resp.CredentialKind)
+		}
+		if wantScope := "project:" + proj.ID; resp.CredentialScope != wantScope {
+			t.Errorf("expected credentialScope %q, got %q", wantScope, resp.CredentialScope)
+		}
+	})
+
+	t.Run("hub_scoped_pat", func(t *testing.T) {
+		rawToken, tokRow, err := srv.uatService.CreateTokenWithParams(rs4MintContext(user.ID), CreateTokenParams{
+			UserID:   user.ID,
+			Name:     "hub-pat",
+			Boundary: hubBoundary(),
+			Scopes:   []string{"agent:read"},
+		})
+		if err != nil {
+			t.Fatalf("CreateTokenWithParams: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("Authorization", "Bearer "+rawToken)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		for _, forbidden := range []string{rawToken, tokRow.KeyHash, tokRow.ID} {
+			if forbidden != "" && strings.Contains(body, forbidden) {
+				t.Errorf("response body leaked sensitive token material %q", forbidden)
+			}
+		}
+
+		var resp UserResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.ID != user.ID || resp.Email != user.Email || resp.PrincipalKind != "user" {
+			t.Errorf("unexpected user fields: %+v", resp)
+		}
+		if resp.CredentialKind != string(CredentialKindUAT) {
+			t.Errorf("expected credentialKind %q, got %q", CredentialKindUAT, resp.CredentialKind)
+		}
+		if resp.CredentialScope != string(BoundaryKindHub) {
+			t.Errorf("expected credentialScope %q, got %q", BoundaryKindHub, resp.CredentialScope)
+		}
+	})
 }
 
 // TestAuthRefreshRoleReevaluation covers the role re-evaluation that happens on
@@ -1251,9 +1591,6 @@ func TestColdStartSuperAdminBinding(t *testing.T) {
 
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 	_ = s.DeleteHubSetting(ctx, "migration_delegation_edge_backfill_v1")
@@ -1332,9 +1669,6 @@ func TestD11Fix2_LoginDemotionDeletesBinding(t *testing.T) {
 
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 	_ = s.DeleteHubSetting(ctx, "migration_delegation_edge_backfill_v1")
@@ -2091,22 +2425,32 @@ func webTestLogin(t *testing.T, s store.Store, email, role string) {
 
 func TestHandleTestLogin_GrantsFollowRole(t *testing.T) {
 	srv, s := newLoginGrantServer(t, store.UserRoleMember, nil)
-	const email = "testlogin@example.com"
 
-	webTestLogin(t, s, email, store.UserRoleViewer)
-	assertViewerGrants(t, srv, s, email)
+	const (
+		viewerEmail = "testlogin-viewer@example.com"
+		memberEmail = "testlogin-member@example.com"
+		adminEmail  = "testlogin-admin@example.com"
+	)
 
-	webTestLogin(t, s, email, store.UserRoleMember)
-	assertMemberGrants(t, srv, s, email)
+	webTestLogin(t, s, viewerEmail, store.UserRoleViewer)
+	assertViewerGrants(t, srv, s, viewerEmail)
 
-	webTestLogin(t, s, email, store.UserRoleAdmin)
-	assertAdminGrants(t, s, email)
+	webTestLogin(t, s, memberEmail, store.UserRoleMember)
+	assertMemberGrants(t, srv, s, memberEmail)
 
-	webTestLogin(t, s, email, store.UserRoleMember)
-	assertMemberGrants(t, srv, s, email)
+	webTestLogin(t, s, adminEmail, store.UserRoleAdmin)
+	assertAdminGrants(t, s, adminEmail)
 
-	webTestLogin(t, s, email, store.UserRoleViewer)
-	assertViewerGrants(t, srv, s, email)
+	// Re-signing in as an existing user with a different requested role keeps
+	// both the stored role and its hub grants intact.
+	webTestLogin(t, s, adminEmail, store.UserRoleMember)
+	assertAdminGrants(t, s, adminEmail)
+
+	webTestLogin(t, s, memberEmail, store.UserRoleAdmin)
+	assertMemberGrants(t, srv, s, memberEmail)
+
+	webTestLogin(t, s, viewerEmail, store.UserRoleAdmin)
+	assertViewerGrants(t, srv, s, viewerEmail)
 }
 
 // TestHandleTestLogin_ColdStartAdminHasEffectiveGrant verifies that on a fresh
@@ -2119,9 +2463,6 @@ func TestHandleTestLogin_ColdStartAdminHasEffectiveGrant(t *testing.T) {
 
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 	_ = s.DeleteHubSetting(ctx, "migration_delegation_edge_backfill_v1")
@@ -2200,6 +2541,12 @@ func (f *failingUpdateUserStore) UpdateUser(context.Context, *store.User) error 
 	return errors.New("injected UpdateUser failure")
 }
 
+func (f *failingUpdateUserStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	return f.Store.WithTx(ctx, func(tx store.Store) error {
+		return fn(&failingUpdateUserStore{Store: tx})
+	})
+}
+
 // When UpdateUser fails, the web login paths must skip the grant sync (and
 // the super-admin change) so hub grants keep following the persisted role,
 // and the login itself must still complete.
@@ -2222,6 +2569,65 @@ func TestWebLogin_UpdateUserFailure_SkipsGrantSync(t *testing.T) {
 			assert.Equal(t, store.UserRoleAdmin, stored.Role, "role update was injected to fail")
 			assert.Equal(t, before, observeHubRoleGrants(t, s, u.ID),
 				"grants must follow the persisted role when UpdateUser fails")
+		})
+	}
+}
+
+func TestAuthLogout_Handler(t *testing.T) {
+	srv, _ := testServer(t)
+
+	accessToken, _, _, err := srv.userTokenService.MintTokenPair(UserTokenSubject{
+		UserID:      "logout-user-1",
+		Email:       "logout@example.com",
+		DisplayName: "Logout User",
+		Role:        store.UserRoleMember,
+		ClientType:  ClientTypeCLI,
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name       string
+		authHeader string
+		body       string
+	}{
+		{
+			name:       "authenticated session",
+			authHeader: "Bearer " + accessToken,
+		},
+		{
+			name: "unauthenticated",
+		},
+		{
+			name:       "invalid bearer token succeeds idempotently",
+			authHeader: "Bearer not-a-valid-token",
+		},
+		{
+			name: "with refresh token body",
+			body: `{"refreshToken":"some-refresh-token"}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader *strings.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			} else {
+				bodyReader = strings.NewReader("")
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", bodyReader)
+			req.Header.Set("Content-Type", "application/json")
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
+			rec := httptest.NewRecorder()
+
+			srv.Handler().ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+			var resp AuthLogoutResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.True(t, resp.Success)
 		})
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
 )
 
@@ -44,6 +45,10 @@ type AgentService interface {
 
 	// Update updates an agent's metadata.
 	Update(ctx context.Context, agentID string, req *UpdateAgentRequest) (*Agent, error)
+
+	// UpdateLabels merges label additions/updates and removals on an agent
+	// without replacing unrelated labels.
+	UpdateLabels(ctx context.Context, agentID string, req *UpdateAgentLabelsRequest) (*Agent, error)
 
 	// Delete removes an agent.
 	Delete(ctx context.Context, agentID string, opts *DeleteAgentOptions) error
@@ -86,11 +91,6 @@ type AgentService interface {
 	// recipient, and fans out a TypeMention to each. Callers on these send
 	// paths do not fan mentions out client-side; the server does it.
 	SendStructuredMessageWithOptions(ctx context.Context, agentID string, msg *messages.StructuredMessage, opts SendMessageOptions) (*MessageResponse, error)
-
-	// BroadcastMessage broadcasts a structured message to all running agents in the project.
-	// Uses the Hub's broadcast endpoint which routes through the message broker (if available)
-	// or performs direct fan-out as a fallback.
-	BroadcastMessage(ctx context.Context, msg *messages.StructuredMessage, interrupt bool) (*BroadcastResponse, error)
 
 	// SubmitEnv submits gathered environment variables for an agent after a 202 env-gather response.
 	SubmitEnv(ctx context.Context, agentID string, req *SubmitEnvRequest) (*CreateAgentResponse, error)
@@ -344,6 +344,13 @@ type GCPIdentityConfig struct {
 type CreateAgentResponse struct {
 	Agent    *Agent   `json:"agent"`
 	Warnings []string `json:"warnings,omitempty"`
+	// Provisioned reports whether the runtime broker provisioned the agent on
+	// a provision-only create (ptone/scion#2876). Nil when omitted by older
+	// hubs or on non-provision-only responses.
+	Provisioned *bool `json:"provisioned,omitempty"`
+	// AlreadyRunning is true when an explicit resume request targeted an agent
+	// that was already running; no broker dispatch or state mutation occurred.
+	AlreadyRunning bool `json:"alreadyRunning,omitempty"`
 	// UploadURLs is populated during workspace bootstrap (non-git projects).
 	UploadURLs []transfer.UploadURLInfo `json:"uploadUrls,omitempty"`
 	// Expires indicates when the upload URLs expire.
@@ -352,6 +359,10 @@ type CreateAgentResponse struct {
 	// EnvGather is populated when the Hub returns HTTP 202, indicating the
 	// broker needs additional env vars that only the CLI can provide.
 	EnvGather *EnvGatherResponse `json:"envGather,omitempty"`
+
+	// TrajectoryCapture reports the effective Track 2 trajectory capture policy
+	// for the agent's project when experiment tokenomics.trajectory_capture is on.
+	TrajectoryCapture *telemetrycontract.TrajectoryCapturePolicyStatus `json:"trajectory_capture,omitempty"`
 }
 
 // EnvGatherResponse contains env requirements returned by the Hub when the
@@ -383,6 +394,13 @@ type EnvSource struct {
 // after receiving a 202 env-gather response.
 type SubmitEnvRequest struct {
 	Env map[string]string `json:"env"`
+}
+
+// UpdateAgentLabelsRequest is the request body for PATCH /agents/{id}/labels.
+type UpdateAgentLabelsRequest struct {
+	Set          map[string]string `json:"set,omitempty"`
+	Remove       []string          `json:"remove,omitempty"`
+	StateVersion int64             `json:"stateVersion,omitempty"`
 }
 
 // UpdateAgentRequest is the request body for updating an agent.
@@ -591,6 +609,15 @@ func (s *agentService) Update(ctx context.Context, agentID string, req *UpdateAg
 		return nil, err
 	}
 	resp, err := s.c.patch(ctx, s.agentPath(agentID), body, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[Agent](resp)
+}
+
+// UpdateLabels merges label additions/updates and removals on an agent.
+func (s *agentService) UpdateLabels(ctx context.Context, agentID string, req *UpdateAgentLabelsRequest) (*Agent, error) {
+	resp, err := s.c.patch(ctx, s.agentPath(agentID)+"/labels", req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -807,6 +834,38 @@ type ScopeReissuer interface {
 	ReissueScopes(ctx context.Context, agentID string, dryRun bool) (*ScopeReissueResult, error)
 }
 
+// AcknowledgeMountsResult is the response from
+// POST /api/v1/agents/{id}/acknowledge-mounts (ptone/scion#7171).
+type AcknowledgeMountsResult struct {
+	AgentID        string    `json:"agentId,omitempty"`
+	Status         string    `json:"status"`
+	Agent          string    `json:"agent"`
+	ContainerID    string    `json:"containerId,omitempty"`
+	MissingIndices []int     `json:"missingIndices,omitempty"`
+	BindsDigest    string    `json:"bindsDigest,omitempty"`
+	AcknowledgedBy string    `json:"acknowledgedBy,omitempty"`
+	AcknowledgedAt time.Time `json:"acknowledgedAt"`
+}
+
+// MountAcknowledger runs a live bind-mount check on an agent's container and
+// acknowledges a missing host bind source hold (hub admin only). It is a
+// separate interface so AgentService implementations outside this package are
+// not affected; the client's agent service implements it.
+type MountAcknowledger interface {
+	AcknowledgeMounts(ctx context.Context, agentID string) (*AcknowledgeMountsResult, error)
+}
+
+var _ MountAcknowledger = (*agentService)(nil)
+
+// AcknowledgeMounts calls POST /api/v1/agents/{id}/acknowledge-mounts.
+func (s *agentService) AcknowledgeMounts(ctx context.Context, agentID string) (*AcknowledgeMountsResult, error) {
+	resp, err := s.c.post(ctx, s.agentPath(agentID)+"/acknowledge-mounts", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[AcknowledgeMountsResult](resp)
+}
+
 // ScopeReissueWithheld is one candidate scope left out of the re-issued set.
 type ScopeReissueWithheld struct {
 	Scope string `json:"scope"`
@@ -966,6 +1025,7 @@ func (s *agentService) SendMessage(ctx context.Context, agentID string, message 
 type MessageResponse struct {
 	MessageID  string `json:"message_id"`
 	Status     string `json:"status"`
+	Held       bool   `json:"held,omitempty"`
 	Agent      string `json:"agent"`
 	AgentPhase string `json:"agent_phase"`
 	// Deferred is set when Status is "deferred": the recipient is
@@ -976,6 +1036,9 @@ type MessageResponse struct {
 	// the sender can reply into it. Empty on hubs that predate this field,
 	// or when the message was not recorded in a conversation.
 	ConversationID string `json:"conversation_id,omitempty"`
+	// Cursor is the opaque eventfeed cursor positioned at the persisted
+	// message's conversation sequence, allocated atomically with the message.
+	Cursor string `json:"cursor,omitempty"`
 	// MentionResults reports the outcome of server-side @mention fan-out,
 	// one entry per resolved mention name. Empty when the message had no
 	// mentions, or on hubs that predate this field.
@@ -990,11 +1053,14 @@ type MessageResponse struct {
 	AttachmentWarnings []AttachmentWarning `json:"attachment_warnings,omitempty"`
 }
 
-// AttachmentWarning names one attachment the hub could not record on a sent
-// message, for example because the file was staged on a different broker
-// than the hub and so does not exist on the hub host.
+// AttachmentWarning names one attachment the hub could not record or bind on a
+// sent message, for example because the file was staged on a different broker
+// than the hub or because a named upload was already bound to another message.
 type AttachmentWarning struct {
-	// Path is the attachment path as sent.
+	// ID is the uploaded attachment ID when the warning concerns a named
+	// attachment upload that could not be bound.
+	ID string `json:"id,omitempty"`
+	// Path is the attachment path or filename as sent.
 	Path string `json:"path"`
 	// Reason is the hub's short explanation.
 	Reason string `json:"reason"`
@@ -1016,6 +1082,15 @@ type SendMessageOptions struct {
 	// AttachmentIDs names attachments the sender uploaded
 	// (AttachmentUploader.UploadAttachments), by id (ptone/scion#4596).
 	AttachmentIDs []string
+	// ClientTimezone is the client's auto-detected IANA time zone name, used
+	// by the hub when the human sender has no pinned profile time zone
+	// (ptone/scion#10366).
+	ClientTimezone string
+	// ThreadRef carries a Google Chat thread resource name
+	// ("spaces/<space>/threads/<thread>") for user-authenticated scion-chat-app
+	// inbound messages.
+	// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+	ThreadRef string
 }
 
 // SendStructuredMessage sends a structured message to an agent.
@@ -1039,6 +1114,9 @@ func (s *agentService) SendStructuredMessageWithOptions(ctx context.Context, age
 		Wake              bool                        `json:"wake,omitempty"`
 		Mentions          []string                    `json:"mentions,omitempty"`
 		AttachmentIDs     []string                    `json:"attachment_ids,omitempty"`
+		ClientTimezone    string                      `json:"client_timezone,omitempty"`
+		// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+		ThreadRef string `json:"thread_ref,omitempty"`
 	}{
 		StructuredMessage: msg,
 		Interrupt:         opts.Interrupt,
@@ -1046,6 +1124,8 @@ func (s *agentService) SendStructuredMessageWithOptions(ctx context.Context, age
 		Wake:              opts.Wake,
 		Mentions:          opts.Mentions,
 		AttachmentIDs:     opts.AttachmentIDs,
+		ClientTimezone:    opts.ClientTimezone,
+		ThreadRef:         opts.ThreadRef,
 	}
 	resp, err := s.c.post(ctx, s.agentPath(agentID)+"/message", body, nil)
 	if err != nil {
@@ -1117,8 +1197,6 @@ type OutboundMessageRequest struct {
 	Type            string            `json:"type,omitempty"`
 	Urgent          bool              `json:"urgent,omitempty"`
 	Attachments     []string          `json:"attachments,omitempty"`
-	Channel         string            `json:"channel,omitempty"`
-	ThreadID        string            `json:"thread_id,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
 	ConversationID  string            `json:"conversation_id,omitempty"`
 	ConversationRef string            `json:"conversation_ref,omitempty"`
@@ -1217,6 +1295,11 @@ type OutboundMessageResult struct {
 	// sent; empty for any other message.
 	Decisions []DecisionSendResult `json:"decisions,omitempty"`
 
+	// DecisionArtifactNotice is set when a --update decision prompt replaces
+	// a prompt that carried artifact references which were omitted from the
+	// new prompt, so the sending agent can catch an accidental drop.
+	DecisionArtifactNotice string `json:"decision_artifact_notice,omitempty"`
+
 	// SecretRequests lists the secret requests of a secret-request prompt, one
 	// per key sent; empty for any other message.
 	SecretRequests []messages.SecretRequestSendResult `json:"secret_requests,omitempty"`
@@ -1237,38 +1320,6 @@ func (s *agentService) SendOutboundMessage(ctx context.Context, agentID string, 
 	}
 	// No body is valid here: the CLI prints a minimal confirmation on a 204.
 	return apiclient.DecodeResponse[OutboundMessageResult](resp)
-}
-
-// BroadcastResponse is the parsed response from a broadcast message delivery.
-type BroadcastResponse struct {
-	Status           string         `json:"status"`
-	Total            int            `json:"total"`
-	Targeted         int            `json:"targeted"`
-	Skipped          int            `json:"skipped"`
-	SkippedBreakdown map[string]int `json:"skipped_breakdown,omitempty"`
-	// Starting counts targeted agents that are still initializing; the
-	// message is held until their harness is ready. Included in Targeted.
-	Starting int `json:"starting,omitempty"`
-}
-
-// BroadcastMessage broadcasts a structured message to all running agents in the project.
-func (s *agentService) BroadcastMessage(ctx context.Context, msg *messages.StructuredMessage, interrupt bool) (*BroadcastResponse, error) {
-	if s.projectID == "" {
-		return nil, fmt.Errorf("broadcast requires a project-scoped agent service")
-	}
-	body := struct {
-		StructuredMessage *messages.StructuredMessage `json:"structured_message"`
-		Interrupt         bool                        `json:"interrupt,omitempty"`
-	}{
-		StructuredMessage: msg,
-		Interrupt:         interrupt,
-	}
-	resp, err := s.c.post(ctx, "/api/v1/projects/"+url.PathEscape(s.projectID)+"/broadcast", body, nil)
-	if err != nil {
-		return nil, err
-	}
-	// No body is valid here: the CLI reports "Broadcast accepted." on a 204.
-	return apiclient.DecodeResponse[BroadcastResponse](resp)
 }
 
 // Exec executes a command in an agent container.

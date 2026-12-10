@@ -68,6 +68,8 @@ const (
 	FieldActionType = "action_type"
 	// FieldActionPayload holds the string denoting the action_payload field in the database.
 	FieldActionPayload = "action_payload"
+	// FieldActions holds the string denoting the actions field in the database.
+	FieldActions = "actions"
 	// FieldSubjectDialect holds the string denoting the subject_dialect field in the database.
 	FieldSubjectDialect = "subject_dialect"
 	// FieldSubjectRule holds the string denoting the subject_rule field in the database.
@@ -80,10 +82,16 @@ const (
 	FieldMaxFiresPerMinute = "max_fires_per_minute"
 	// FieldMaxConcurrentDispatches holds the string denoting the max_concurrent_dispatches field in the database.
 	FieldMaxConcurrentDispatches = "max_concurrent_dispatches"
+	// FieldIncludeAgentMessages holds the string denoting the include_agent_messages field in the database.
+	FieldIncludeAgentMessages = "include_agent_messages"
+	// FieldNotify holds the string denoting the notify field in the database.
+	FieldNotify = "notify"
 	// FieldStatus holds the string denoting the status field in the database.
 	FieldStatus = "status"
 	// FieldStatusReason holds the string denoting the status_reason field in the database.
 	FieldStatusReason = "status_reason"
+	// FieldRevision holds the string denoting the revision field in the database.
+	FieldRevision = "revision"
 	// FieldLastFireAt holds the string denoting the last_fire_at field in the database.
 	FieldLastFireAt = "last_fire_at"
 	// FieldLastFireStatus holds the string denoting the last_fire_status field in the database.
@@ -134,14 +142,18 @@ var Columns = []string{
 	FieldMatchForm,
 	FieldActionType,
 	FieldActionPayload,
+	FieldActions,
 	FieldSubjectDialect,
 	FieldSubjectRule,
 	FieldSubjectMode,
 	FieldCoalesceWindowSeconds,
 	FieldMaxFiresPerMinute,
 	FieldMaxConcurrentDispatches,
+	FieldIncludeAgentMessages,
+	FieldNotify,
 	FieldStatus,
 	FieldStatusReason,
+	FieldRevision,
 	FieldLastFireAt,
 	FieldLastFireStatus,
 	FieldLastFireError,
@@ -185,10 +197,12 @@ var (
 	DefaultMatchRule string
 	// DefaultMatchRules holds the default value on creation for the "match_rules" field.
 	DefaultMatchRules string
-	// ActionTypeValidator is a validator for the "action_type" field. It is called by the builders before save.
-	ActionTypeValidator func(string) error
+	// DefaultActionType holds the default value on creation for the "action_type" field.
+	DefaultActionType string
 	// DefaultActionPayload holds the default value on creation for the "action_payload" field.
 	DefaultActionPayload string
+	// DefaultActions holds the default value on creation for the "actions" field.
+	DefaultActions string
 	// DefaultSubjectDialect holds the default value on creation for the "subject_dialect" field.
 	DefaultSubjectDialect string
 	// DefaultSubjectRule holds the default value on creation for the "subject_rule" field.
@@ -201,8 +215,12 @@ var (
 	DefaultMaxFiresPerMinute int
 	// DefaultMaxConcurrentDispatches holds the default value on creation for the "max_concurrent_dispatches" field.
 	DefaultMaxConcurrentDispatches int
+	// DefaultIncludeAgentMessages holds the default value on creation for the "include_agent_messages" field.
+	DefaultIncludeAgentMessages bool
 	// DefaultStatus holds the default value on creation for the "status" field.
 	DefaultStatus string
+	// DefaultRevision holds the default value on creation for the "revision" field.
+	DefaultRevision int64
 	// DefaultFireCount holds the default value on creation for the "fire_count" field.
 	DefaultFireCount int
 	// DefaultErrorCount holds the default value on creation for the "error_count" field.
@@ -360,6 +378,11 @@ func ByActionPayload(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldActionPayload, opts...).ToFunc()
 }
 
+// ByActions orders the results by the actions field.
+func ByActions(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldActions, opts...).ToFunc()
+}
+
 // BySubjectDialect orders the results by the subject_dialect field.
 func BySubjectDialect(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSubjectDialect, opts...).ToFunc()
@@ -390,6 +413,16 @@ func ByMaxConcurrentDispatches(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldMaxConcurrentDispatches, opts...).ToFunc()
 }
 
+// ByIncludeAgentMessages orders the results by the include_agent_messages field.
+func ByIncludeAgentMessages(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldIncludeAgentMessages, opts...).ToFunc()
+}
+
+// ByNotify orders the results by the notify field.
+func ByNotify(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldNotify, opts...).ToFunc()
+}
+
 // ByStatus orders the results by the status field.
 func ByStatus(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStatus, opts...).ToFunc()
@@ -398,6 +431,11 @@ func ByStatus(opts ...sql.OrderTermOption) OrderOption {
 // ByStatusReason orders the results by the status_reason field.
 func ByStatusReason(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStatusReason, opts...).ToFunc()
+}
+
+// ByRevision orders the results by the revision field.
+func ByRevision(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRevision, opts...).ToFunc()
 }
 
 // ByLastFireAt orders the results by the last_fire_at field.

@@ -13,6 +13,17 @@ Scion loads settings from the following locations, merging them in order (later 
 2.  **Project Settings**: `.scion/settings.yaml` (Project-specific overrides)
 3.  **Environment Variables**: `SCION_*` overrides.
 
+### Keys read from project settings
+
+A project's settings (`.scion/settings.*`, or the project's external settings directory) are read through a deny-by-default allow-list of top-level keys. Only these top-level keys are read from them:
+
+- Project identity and format: `schema_version`, `project_type`, `project_id`, and `hub` (the project's Hub link; `hub.token`, `hub.apiKey` and `hub.lastSyncedAt` are never read from files).
+- Agent defaults: `active_profile`, `default_template`, `default_harness_config`, `default_model`, `default_thinking_level`, `default_max_turns`, `default_max_model_calls`, `default_max_duration` and `default_resources`.
+- Runtimes, profiles and harness configs: `runtimes`, `runtime`, `profiles` and `harness_configs`.
+- Images, telemetry, CLI and workspace: `image_registry`, `image_tag`, `telemetry`, `cli`, `workspace_path`, `shared_dirs` and `local_experiments`.
+
+Every other top-level key in a project's settings is ignored, including `server`, `hub_connections`, `use_host_credentials`, `auto_inject_gcloud_adc`, `managed_agents`, `agent_policy`, `quotas`, `agent_secrets`, `broker_policy`, `project_defaults`, `auto_expose_ports`, the Hub-level defaults (`default_runtime_broker`, `default_timezone`, `default_gcp_identity_mode`, `default_gcp_identity_service_account_id`, `default_max_agent_role`, `default_agent_role`) and any key Scion does not recognize. Legacy aliases that resolve under an ignored key, such as `hub.brokerId`, `hub.brokerToken` and `hub.brokerNickname` (now `server.broker.*`), are ignored too. The value from the global settings and the defaults applies instead, and Scion logs one warning, `project settings set keys that are not read from project settings (project settings are moving to the Hub); ignored`, naming the ignored key paths and files (never their values). [`scion config set`](/scion/reference/cli/#scion-config) refuses to write these keys to a project's settings; use `--global` to write a known key to the global settings file.
+
 ## Versioned Format
 
 Settings files use a versioned format identified by the `schema_version` field. The current version is `1`.
@@ -195,10 +206,20 @@ Tiers merge field by field: a field set at a higher tier wins, and fields it lea
 **Defaults.**
 
 - All runtimes: `limits.cpu: "2"` is applied when no tier sets a CPU limit, unless `runtime.enforce_resource_defaults` is `false` (default `true`). There is no default memory limit.
+- Docker only: every agent container starts with `--pids-limit 4096`, capping the processes and threads it can hold at 4,096 so a runaway agent cannot exhaust the host's process table. The cap is fixed (no `resources` field or setting changes it) and applies regardless of `runtime.enforce_resource_defaults`. Busy agents use a few hundred threads, but a very wide parallel build or test run inside one agent can reach the cap, and new processes or threads then fail to start (for example `fork: Resource temporarily unavailable`). Podman, Kubernetes and Cloud Run agents get no process cap from Scion.
 - Cloud Run (`cloudrun`): each resource uses `resources.limits.cpu` / `resources.limits.memory`, falling back to `resources.requests.cpu` / `resources.requests.memory` when no limit is set (unless `runtime.enforce_resource_defaults` is `false`, `limits.cpu` is already set to the built-in `"2"`, raised to `requests.cpu` when `requests.cpu` is above `2`), and a resource left unset is checked at its platform default (`2` vCPU, `2048Mi` (`2Gi`)). Values are validated before any workspace or home directory is provisioned on the NFS share: CPU must be `1`, `2`, `4`, `6` or `8` whole vCPU (`"a Cloud Run instance takes 1, 2, 4, 6 or 8 vCPU"`), and memory must be a whole number of `Mi` or `M` (`"memory must be a whole number of Mi or M on Cloud Run"`) from `512Mi` to `32768Mi` (`32Gi`) within the vCPU's allowed memory range (`1` vCPU: `512Mi` to `4096Mi`; `2` vCPU: `512Mi` to `8192Mi`; `4` vCPU: `2048Mi` to `16384Mi`; `6` vCPU: `4096Mi` to `24576Mi`; `8` vCPU: `4096Mi` to `32768Mi`). A value outside these limits (`ResourceLimitsError`) answers HTTP `400` (`validation_error`) on synchronous create, start, and restart, and ends an asynchronous launch with launch error code `container_config`. `resources.disk` is not mapped (logged as `disk_not_applied` when set).
 - Kubernetes only: `cpu`, `memory` and `ephemeral-storage` each get a default **request** (`250m`, `512Mi` and `10Gi`) only when neither a request nor a limit is set for that resource, in `resources` or in `kubernetes.resources`. When a limit is set without a request, the request is left unset and Kubernetes sets it equal to the limit. So with the built-in CPU limit a pod requests and is limited to 2 CPU, and a profile that sets only `limits.memory` is scheduled at that limit.
 - Kubernetes never adds a default memory or ephemeral-storage limit. Those limits apply only when you set `limits.memory` or `disk` (or the same key in `kubernetes.resources.limits`). With `runtime.enforce_resource_defaults: false` and no resources set, a Kubernetes pod gets the three default requests and no limits.
 - The built-in CPU limit never ends up below a larger CPU request. If `requests.cpu` is above `2` and no tier sets `limits.cpu`, the built-in limit is raised to the request, on every runtime. If `kubernetes.resources.requests.cpu` is above the resulting limit and `kubernetes.resources.limits.cpu` is unset, `kubernetes.resources.limits.cpu` is set to that request; Docker and Podman keep `--cpus 2`. A CPU limit you set yourself is never changed, so keep it at or above your CPU request.
+
+**Effective limits visibility (Go runtime env and startup banner).**
+
+Inside a container, tools such as `nproc` and `free` report host totals rather than cgroup quotas. To help agents and build tools size parallel work accurately:
+
+- **Go runtime environment (`GOMAXPROCS`, `GOMEMLIMIT`):** Docker, Podman, and Kubernetes derive `GOMAXPROCS` (the CPU limit rounded up to whole cores, at least `1`) and `GOMEMLIMIT` (90% of the memory limit, rounded down to whole `MiB`) from `resources.limits`. Inside Linux containers, `sciontool init` also reads effective cgroup limits (cgroup v2 `cpu.max` / `memory.max`, with cgroup v1 fallback) and exports any unset `GOMAXPROCS` or `GOMEMLIMIT`. Explicit values in agent `env` (for example `GOMEMLIMIT: "off"` or a custom `GOMAXPROCS`) always win.
+- **Startup banner and init log:** At container startup, `sciontool init` logs the effective cgroup limits and prints a single-line banner at the top of the tmux `agent` window (for inline tmux starts such as Docker and Podman):
+  - When limits are set: `Resources: CPU 2 (host: 32 CPUs) | Memory 8 GiB`
+  - When a limit is unset: `Resources: CPU 2 (host: 32 CPUs) | Memory unlimited (host: 64 GiB, 10 GiB avail)` (showing host CPU count and host memory total/available headroom from `/proc/meminfo`).
 
 ### Required Secrets
 
@@ -277,7 +298,7 @@ profiles:
 
 #### Removed: profile `timezone`
 
-The profile `timezone` field was removed. A request to `PUT /api/v1/admin/server-config` that still sends `profiles.<name>.timezone`, even as an empty string, is rejected with `422`. At startup a Postgres-backed Hub strips stored values from its profile settings. If exactly one zone was set and no Hub default existed, it is copied into `agent_defaults.default_timezone`, and `agent_defaults` then becomes admin-managed, so `settings.yaml` no longer seeds it on that Hub. A file-based Hub never rewrites `settings.yaml`; it logs each leftover key, and the `default_timezone: <zone>` line to add when one zone would have been copied.
+The profile `timezone` field was removed. A request to `PUT /api/v1/admin/server-config` that still sends `profiles.<name>.timezone`, even as an empty string, is rejected with `422`. At startup, a Hub with operational settings runs a one-time retirement step that strips stored `profiles.<name>.timezone` keys from its `profiles` settings; if exactly one valid IANA zone was set and no Hub default existed, it copies that zone into the Hub default timezone. On Postgres (or when `agent_defaults` is already admin-managed), it writes `agent_defaults.default_timezone` in the database and marks `agent_defaults` as admin-managed, so `settings.yaml` no longer seeds it on that Hub. On SQLite while `settings.yaml` owns `agent_defaults`, it writes top-level `default_timezone` into `settings.yaml` in place (preserving comments), logs the edit, and keeps `agent_defaults` seeded so `settings.yaml` retains ownership; any `profiles.<name>.timezone` keys in `settings.yaml` itself are not removed and are logged as ignored. When operational settings are unavailable (file-only mode), `settings.yaml` is not rewritten; the Hub logs each leftover key and the `default_timezone: <zone>` line to add when one zone would have been copied.
 
 ## Volume Source Restrictions
 
@@ -497,6 +518,34 @@ Controls event filtering, attribute redaction, and sampling.
 | `sampling.rates` | map | `{}` | Per-event-type sampling rate overrides. |
 
 Default redacted attributes: `prompt`, `user.email`, `tool_output`, `tool_input`.
+
+### Usage Ledger Retention (`telemetry.retention`)
+
+Hub-only bounded retention settings for the Track 1 usage ledger (`tokenomics.usage_ledger`). These keys are consumed only by the Hub's single-leader retention sweeper and usage read APIs; they are not forwarded to brokers or agent containers.
+
+Every `*_days` field accepts an explicit `0` to opt into unlimited retention (no automatic deletion for that table). Non-zero values below each table's minimum are rejected on validation.
+
+| Key | Type | Default | Minimum (`0` = unlimited) | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `usage_events_days` | int | `45` | `35` | Retention window in days for `usage_events`. |
+| `hourly_rollups_days` | int | `14` | `1` | Retention window in days for `usage_rollups_hourly`. Also bounds the hourly granularity horizon on scoped usage read APIs. |
+| `daily_rollups_days` | int | `365` | `90` | Retention window in days for `usage_rollups_daily`. Also derives `run_attribution` retention (`max(365, daily_rollups_days)`, or unlimited when `0`). |
+| `scope_counters_days` | int | `90` | `65` | Retention window in days for `usage_scope_counters_daily` (always preserves the current and previous UTC calendar months). |
+| `meter_health_days` | int | `30` | `1` | Retention window in days for closed or abandoned `meter_health` rows (never deletes the current run of a live agent). |
+| `sweep_interval` | string | `"24h"` | `"1m"` | Minimum Go duration between completed retention passes across replicas. |
+| `batch_size` | int | `5000` | `1` (max `50000`) | Maximum rows deleted per transaction batch. |
+
+```yaml
+telemetry:
+  retention:
+    usage_events_days: 45
+    hourly_rollups_days: 14
+    daily_rollups_days: 365
+    scope_counters_days: 90
+    meter_health_days: 30
+    sweep_interval: "24h"
+    batch_size: 5000
+```
 
 ### Resource Attributes (`telemetry.resource`)
 

@@ -26,6 +26,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -68,11 +69,12 @@ func TestHandleAuthScopes_Authenticated(t *testing.T) {
 		if scope.Description == "" {
 			t.Errorf("scope %q has empty description", scope.ID)
 		}
-		if !strings.HasSuffix(scope.ID, ":"+scope.Action) {
-			t.Errorf("scope ID %q does not end in the action %q", scope.ID, ":"+scope.Action)
-		}
-		if expected := selectorForPermissionID(scope.PermissionID); scope.ID != expected {
-			t.Errorf("scope ID %q of permission %q does not match the derived selector %q", scope.ID, scope.PermissionID, expected)
+		if err := validateUATScopeFormat(permissions.Permission{
+			ID:       scope.PermissionID,
+			Action:   scope.Action,
+			UATScope: scope.ID,
+		}); err != nil {
+			t.Error(err)
 		}
 	}
 
@@ -338,20 +340,60 @@ func selectorForPermissionID(id string) string {
 	return strings.Join(segments[:last], "_") + ":" + segments[last]
 }
 
+// validateUATScopeFormat enforces that a permission's UATScope equals
+// selectorForPermissionID(perm.ID) and ends in ":" + perm.Action (or, for
+// multi-segment dotted IDs such as "project.trajectory.read" whose Action is
+// the underscore-joined suffix "trajectory_read" to avoid colliding with
+// (ResourceProject, ActionRead), that perm.Action equals strings.Join(segments[1:], "_")).
+func validateUATScopeFormat(perm permissions.Permission) error {
+	if perm.UATScope == "" {
+		return nil
+	}
+	expected := selectorForPermissionID(perm.ID)
+	if perm.UATScope != expected {
+		return fmt.Errorf("permission %q has UATScope %q, expected %q", perm.ID, perm.UATScope, expected)
+	}
+	if !strings.HasSuffix(perm.UATScope, ":"+perm.Action) {
+		segments := strings.Split(perm.ID, ".")
+		if len(segments) <= 2 || perm.Action != strings.Join(segments[1:], "_") {
+			return fmt.Errorf("permission %q has UATScope %q, which does not end in %q", perm.ID, perm.UATScope, ":"+perm.Action)
+		}
+	}
+	return nil
+}
+
 // TestUATScopes_FormatConsistency requires every selector to equal the one
 // selectorForPermissionID derives from its permission ID and to end in ":"
-// plus the permission's action.
+// plus the permission's action (with the narrow multi-segment dotted-ID
+// underscored-action exception).
 func TestUATScopes_FormatConsistency(t *testing.T) {
 	for _, perm := range permissions.Registry {
-		if perm.UATScope == "" {
-			continue
+		if err := validateUATScopeFormat(perm); err != nil {
+			t.Error(err)
 		}
-		if !strings.HasSuffix(perm.UATScope, ":"+perm.Action) {
-			t.Errorf("permission %q has UATScope %q, which does not end in %q", perm.ID, perm.UATScope, ":"+perm.Action)
-		}
-		if expected := selectorForPermissionID(perm.ID); perm.UATScope != expected {
-			t.Errorf("permission %q has UATScope %q, expected %q", perm.ID, perm.UATScope, expected)
-		}
+	}
+
+	// Prove that a genuinely mismatched scope or action still fails.
+	if err := validateUATScopeFormat(permissions.Permission{
+		ID:       "project.trajectory.read",
+		Action:   "trajectory_read",
+		UATScope: "project:trajectory_read",
+	}); err == nil {
+		t.Error("expected mismatched selector project:trajectory_read to fail")
+	}
+	if err := validateUATScopeFormat(permissions.Permission{
+		ID:       "project.trajectory.read",
+		Action:   "unrelated_action",
+		UATScope: "project_trajectory:read",
+	}); err == nil {
+		t.Error("expected mismatched action unrelated_action to fail")
+	}
+	if err := validateUATScopeFormat(permissions.Permission{
+		ID:       "project.read",
+		Action:   "write",
+		UATScope: "project:read",
+	}); err == nil {
+		t.Error("expected 2-segment action mismatch to fail")
 	}
 }
 
@@ -477,7 +519,7 @@ func TestAuthScopes_ProjectEligibilityForMember(t *testing.T) {
 		assert.Empty(t, entry.Eligibility.Reason)
 		assert.NotEmpty(t, entry.Eligibility.Note)
 	}
-	assert.Equal(t, "checked on each target: your own agents and their descendants",
+	assert.Equal(t, "checked on each target: with built-in project roles, your own agents and their descendants (or any agent where a binding grants agent.attach)",
 		byID["agent:attach"].Eligibility.Note)
 	assert.Contains(t, byID["agent:port_access"].Eligibility.Note,
 		"plus agents in projects where your role grants agent.port_access",
@@ -1098,4 +1140,80 @@ func TestAuthScopes_TokenCannotRequestBoundaryEligibility(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHandleAuthScopes_UATSecretReadSelectorExperimentGate verifies E2 (AC1, AC6):
+// GET /api/v1/auth/scopes omits project:secret_read while hub.uat_secret_read_selector
+// is disabled (the default), includes it with normal eligibility when enabled, and
+// omits it again once disabled.
+func TestHandleAuthScopes_UATSecretReadSelectorExperimentGate(t *testing.T) {
+	srv, s := testServer(t)
+	ctx := context.Background()
+
+	projectID := tid("authscopes-secret-read-gate-proj")
+	ownerID := tid("authscopes-secret-read-gate-owner")
+	memberID := tid("authscopes-secret-read-gate-member")
+	createRS1Project(t, s, projectID, ownerID)
+	ensureHubMembership(ctx, s, ownerID)
+	uatpMember(t, s, projectID, memberID)
+
+	member, err := s.GetUser(ctx, memberID)
+	require.NoError(t, err)
+
+	owner, err := s.GetUser(ctx, ownerID)
+	require.NoError(t, err)
+
+	findSecretRead := func(t *testing.T, rec *httptest.ResponseRecorder) (AuthScopeEntry, bool) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp AuthScopesResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		for _, entry := range resp.Scopes {
+			if entry.ID == permissions.UATScopeProjectSecretRead {
+				return entry, true
+			}
+		}
+		return AuthScopeEntry{}, false
+	}
+
+	projPath := "/api/v1/auth/scopes?boundary=project&projectId=" + projectID
+
+	// AC1: default (flag off) — omitted from catalog and project-boundary responses.
+	_, found := findSecretRead(t, doRequestAsUser(t, srv, owner, http.MethodGet, "/api/v1/auth/scopes", nil))
+	assert.False(t, found, "project:secret_read must be omitted from catalog when experiment is off")
+	_, found = findSecretRead(t, doRequestAsUser(t, srv, owner, http.MethodGet, projPath, nil))
+	assert.False(t, found, "project:secret_read must be omitted from project-boundary scopes when experiment is off")
+
+	// Flag on: appears in catalog, eligible for project-owner, ineligible for project-member,
+	// and boundary_not_allowed on hub boundary.
+	setExperimentOverrides(t, srv, map[string]bool{experiments.UATSecretReadSelector: true})
+
+	catEntry, found := findSecretRead(t, doRequestAsUser(t, srv, owner, http.MethodGet, "/api/v1/auth/scopes", nil))
+	require.True(t, found, "project:secret_read must appear in catalog when experiment is on")
+	assert.Equal(t, "project.secret_read", catEntry.PermissionID)
+	assert.Equal(t, []string{"project"}, catEntry.AllowedBoundaries)
+
+	ownerEntry, found := findSecretRead(t, doRequestAsUser(t, srv, owner, http.MethodGet, projPath, nil))
+	require.True(t, found, "project:secret_read must appear for project-owner when experiment is on")
+	require.NotNil(t, ownerEntry.Eligibility)
+	assert.True(t, ownerEntry.Eligibility.Eligible, "project-owner should be eligible for project:secret_read")
+
+	memberEntry, found := findSecretRead(t, doRequestAsUser(t, srv, member, http.MethodGet, projPath, nil))
+	require.True(t, found, "project:secret_read must appear for project-member when experiment is on")
+	require.NotNil(t, memberEntry.Eligibility)
+	assert.False(t, memberEntry.Eligibility.Eligible, "project-member must not be eligible for project:secret_read")
+
+	hubEntry, found := findSecretRead(t, doRequestAsUser(t, srv, owner, http.MethodGet, "/api/v1/auth/scopes?boundary=hub", nil))
+	require.True(t, found, "project:secret_read must appear on hub boundary query when experiment is on")
+	require.NotNil(t, hubEntry.Eligibility)
+	assert.False(t, hubEntry.Eligibility.Eligible)
+	assert.Equal(t, string(MintDenialBoundaryNotAllowed), hubEntry.Eligibility.Reason)
+
+	// AC6: turning flag back off omits project:secret_read again.
+	setExperimentOverrides(t, srv, map[string]bool{experiments.UATSecretReadSelector: false})
+
+	_, found = findSecretRead(t, doRequestAsUser(t, srv, owner, http.MethodGet, "/api/v1/auth/scopes", nil))
+	assert.False(t, found, "project:secret_read must be omitted from catalog after flag is turned off")
+	_, found = findSecretRead(t, doRequestAsUser(t, srv, owner, http.MethodGet, projPath, nil))
+	assert.False(t, found, "project:secret_read must be omitted from project-boundary scopes after flag is turned off")
 }

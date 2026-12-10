@@ -33,7 +33,7 @@ import (
 // expectedTableCount is the number of domain tables in the hub schema
 // (excluding the schema_migrations bookkeeping table). The fixture must cover
 // every one of them.
-const expectedTableCount = 123
+const expectedTableCount = 144
 
 // TestFixtureCoverage is the CI coverage gate: it generates the fixture and
 // fails if any domain table has zero rows.
@@ -120,6 +120,13 @@ func TestFixtureLoadable(t *testing.T) {
 	execOut, err := entadapter.NewScheduleStore(client).GetScheduledExecRunOutput(ctx, "5e000000-0000-0000-0000-000000000002")
 	require.NoError(t, err, "exec_run_outputs fixture row must be readable via ScheduleStore")
 	assert.Equal(t, `{"ok":true}`, string(execOut))
+
+	// The scim_tokens row must be readable through the real store adapter.
+	scimTok, err := entadapter.NewSCIMTokenStore(client).GetSCIMToken(ctx, "5c100000-0000-0000-0000-000000000001")
+	require.NoError(t, err, "scim_tokens fixture row must be readable via SCIMTokenStore")
+	assert.Equal(t, "fixture-idp-token", scimTok.Name)
+	assert.Equal(t, "scion_scim_ab", scimTok.Prefix)
+	assert.False(t, scimTok.Revoked)
 
 	// The command_requests and command_runs rows must be readable through the
 	// real store adapter (field.UUID id/request_id/exec_agent_id/exec_project_id).
@@ -225,11 +232,26 @@ func TestFixtureLoadable(t *testing.T) {
 	assert.Equal(t, "b2000000-0000-0000-0000-000000000001", msgDecs.Items[1].ID)
 	assert.Empty(t, msgDecs.Items[1].MessageID)
 
+	ruleProp, err := composite.GetRuleProposal(ctx, "b3000000-0000-0000-0000-000000000001")
+	require.NoError(t, err, "rule_proposals fixture row must be readable via CompositeStore")
+	assert.Equal(t, store.RuleProposalConsumerTrigger, ruleProp.Consumer)
+	assert.Equal(t, store.RuleProposalVerbCreate, ruleProp.Verb)
+	assert.Equal(t, store.RuleProposalStatusPending, ruleProp.Status)
+	assert.Equal(t, store.ComputeRuleProposalDigest([]byte(ruleProp.Content)), ruleProp.ContentDigest)
+	assert.Nil(t, ruleProp.TargetID)
+	assert.Nil(t, ruleProp.BaseRevision)
+
 	// The agent_delivery_holds marker and awaiting_session message row
 	// (ptone/scion#7881) must decode through the real store adapters.
 	hasDeliveryHold, err := composite.HasAgentDeliveryHold(ctx, agentID)
 	require.NoError(t, err, "agent_delivery_holds fixture row must be readable via MessageHoldStore")
 	assert.True(t, hasDeliveryHold)
+
+	readinessStreak, err := composite.GetReadinessStreak(ctx, agentID)
+	require.NoError(t, err, "agent_readiness_streaks fixture row must be readable via MessageHoldStore")
+	require.NotNil(t, readinessStreak)
+	assert.Equal(t, 3, readinessStreak.Consecutive)
+	assert.Equal(t, "pane_unmatched", readinessStreak.LastReason)
 
 	savedScreen, err := composite.GetAgentSuspendScreen(ctx, agentID)
 	require.NoError(t, err, "agent_suspend_screens fixture row must be readable via AgentSuspendScreenStore")
@@ -245,6 +267,21 @@ func TestFixtureLoadable(t *testing.T) {
 	ep, err := composite.GetWebhookEndpoint(ctx, webhookEndpointID)
 	require.NoError(t, err, "webhook_endpoints fixture row must be readable via TriggerStore")
 	assert.Equal(t, "fixture-webhook", ep.Name)
+
+	jiraSA, err := composite.GetJiraServiceAccount(ctx, "9d000000-0000-0000-0000-000000000001")
+	require.NoError(t, err, "jira_service_accounts fixture row must be readable via JiraServiceAccountStore")
+	assert.Equal(t, "eng-agents", jiraSA.Name)
+	assert.Equal(t, store.JiraASAStateOK, jiraSA.Status.State)
+
+	jiraLink, err := composite.GetJiraProjectLink(ctx, projectID)
+	require.NoError(t, err, "jira_project_links fixture row must be readable via JiraProjectLinkStore")
+	assert.Equal(t, "9d000000-0000-0000-0000-000000000001", jiraLink.ServiceAccountID)
+	assert.Equal(t, store.JiraAccessLevelReadWrite, jiraLink.AccessLevel)
+	assert.Equal(t, store.JiraLinkStateOK, jiraLink.Status.State)
+
+	jiraBinding, err := composite.GetJiraProjectBinding(ctx, projectID, "10001")
+	require.NoError(t, err, "jira_project_bindings fixture row must be readable via JiraProjectLinkStore")
+	assert.Equal(t, "ENG", jiraBinding.JiraProjectKey)
 
 	tr, err := composite.GetTrigger(ctx, triggerID)
 	require.NoError(t, err, "triggers fixture row must be readable via TriggerStore")
@@ -263,7 +300,7 @@ func TestFixtureLoadable(t *testing.T) {
 	assert.Equal(t, "cel", trFire.DecidedDialect)
 	assert.Contains(t, trFire.RuleTrace, `"class":"matched"`)
 
-	trClaim, err := composite.GetActiveTriggerSubjectClaim(ctx, triggerID, "webhook:"+webhookEndpointID)
+	trClaim, err := composite.GetActiveTriggerSubjectClaim(ctx, triggerID, 0, "webhook:"+webhookEndpointID)
 	require.NoError(t, err, "trigger_subject_claims fixture row must be readable via TriggerStore")
 	assert.Equal(t, triggerSubjectClaimID, trClaim.ID)
 	assert.Equal(t, store.TriggerSubjectClaimStateActive, trClaim.State)
@@ -294,6 +331,32 @@ func TestFixtureLoadable(t *testing.T) {
 	require.NotNil(t, otherDec.EffectiveAnswer())
 	assert.Equal(t, "$other", otherDec.EffectiveAnswer().ChoiceID)
 	assert.Equal(t, "europe-west4 canary", otherDec.EffectiveAnswer().OtherText)
+
+	budgetState, err := composite.GetUsageBudgetState(ctx, store.UsageBudgetStateKey{
+		LimitDefinitionID: limitDefID,
+		ScopeKind:         store.UsageScopeKindProject,
+		ScopeID:           projectID,
+		WindowStartUTC:    time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC),
+	})
+	require.NoError(t, err, "usage_budget_state fixture row must be readable via UsageBudgetStore")
+	assert.Equal(t, store.UsageBudgetStateOK, budgetState.State)
+	assert.Equal(t, int64(185), budgetState.ConsumedAtEval)
+	assert.Equal(t, int64(100000), budgetState.CapAtEval)
+	assert.Equal(t, int64(1), budgetState.StateVersion)
+
+	groupRollupSum, err := composite.SumUsageGroupRollupWindow(ctx, groupID, "",
+		time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC),
+	)
+	require.NoError(t, err, "usage_group_rollups_daily fixture row must be readable via UsageBudgetStore")
+	assert.Equal(t, int64(185), groupRollupSum.TokensSummable)
+
+	// The chat_trigger_bindings row must be readable through the real store
+	// adapter (field.UUID id, project_id, and conversation_id columns).
+	chatBinding, err := entadapter.NewTriggerStore(client).GetChatTriggerBinding(ctx, projectID, chatTriggerBindingID)
+	require.NoError(t, err, "chat_trigger_bindings fixture row must be readable via TriggerStore")
+	assert.Equal(t, groupConversationID, chatBinding.ConversationID)
+	assert.Equal(t, userID, chatBinding.BoundBy)
 }
 
 // TestFixtureDeterministic verifies the spec produces a stable set of row

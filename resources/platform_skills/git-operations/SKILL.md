@@ -27,6 +27,8 @@ In-container per-agent clones (`SCION_GIT_DEPTH` set — `clone-per-agent`, or a
 - **Inspect deeper commit/tree history without downloading all blobs:** `git fetch --filter=blob:none --deepen=200 <remote> <branch>` (trees are fetched, blobs are not: `--name-only`/`--name-status` and `git log -1 --no-patch <sha>` stay local, while `git show --stat`, `-p`, and other content diffs fetch missing blobs on demand).
 - **Fetch complete history (for full `git log -S`, `blame`, or `rebase`):** `git fetch --unshallow`.
 - **Diff against an explicit base commit:** when your brief names the base SHA and only a diff is needed, fetch that commit by its full 40-character SHA (`git fetch origin <full-40-char-sha>` — short SHAs always fail with `couldn't find remote ref`, which matters most for commits no longer on any branch after a rebase or force-push) and run `git diff <base-sha> HEAD`.
+- **Before rebasing onto a freshly fetched ref (especially from another remote or URL):** confirm `git merge-base HEAD <target>` prints a commit. If it is empty, deepen both refs (`git fetch --deepen=50 <remote> <branch>` on each) until `merge-base` succeeds, or replay only your commits with `git rebase --onto <target> <old-base-sha>`. If a rebase starts replaying thousands of unrelated commits with `add/add` conflicts, run `git rebase --abort` and deepen first.
+- **Avoid stale refs and oversized first pushes in shallow clones:** fetch updated remote branches with a force-updating refspec (`git fetch <remote> +refs/heads/<branch>:refs/remotes/<remote>/<branch>`) and verify the remote tip with `git ls-remote` if a fetch reports `shallow file has changed`. Before the first `git push` of a branch created from another remote, run `git fetch --depth=1 origin main` (while shallow) so `origin` negotiates a common base instead of uploading thousands of objects.
 
 ## Working Tree Reset Safety
 
@@ -51,3 +53,7 @@ After rebasing a deletion, **grep for the deleted name**. Any inbound-reference 
 
 - **Bypass interactive editors with `GIT_EDITOR=true`:** Use `GIT_EDITOR=true git rebase --continue` (or `--no-edit` on `commit`/`merge`). Do **not** rely on `git -c core.editor=true <subcommand>` — agent harnesses often export `GIT_EDITOR=false` in command subshells, which overrides `-c core.editor` and aborts the command.
 - **Keep disallowed keys out of `.git/config`:** Never write `core.editor`, `core.hooksPath`, or other command-running/credential keys into repository git config; Runtime Brokers refuse to start or resume an agent whose checkout sets unallowed repository config keys. Pass non-editor options per command (`git -c <key>=<val> <subcommand>`).
+
+## Extra Read-Only Repositories
+
+If your project lists extra read-only repositories, `git clone https://<host>/<owner>/<repo>` (as well as `git fetch` and `git submodule update`) works for them through the git credential helper using a separate read-only token (`contents: read`). You cannot push to extra read-only repositories, and `gh` uses only the project repository's token.

@@ -189,9 +189,47 @@ func (c *ContainerScriptHarness) AdvancedCapabilities() api.HarnessAdvancedCapab
 	return caps
 }
 
+// suspendResetNotice is included in resume instructions delivered after a
+// suspended agent's container is recreated when both home and workspace
+// persisted (ptone/scion#10922).
+const suspendResetNotice = "The container root filesystem and /tmp were reset (home, workspace, and mounted volumes are preserved)."
+
+// ResumePersistence describes which parts of an agent's state survived
+// suspension and container recreation (ptone/scion#5456, ptone/scion#10922).
+type ResumePersistence struct {
+	HomePreserved      bool
+	WorkspacePreserved bool
+	// FreshClone is true when /workspace was freshly cloned from a git remote
+	// on resume (so unpushed local commits and files were not preserved).
+	FreshClone bool
+}
+
+// SuspendResetNotice returns a factually accurate reset notice describing
+// which parts of the agent's container, home, and workspace were reset vs
+// preserved on resume.
+func SuspendResetNotice(p ResumePersistence) string {
+	switch {
+	case p.HomePreserved && p.WorkspacePreserved:
+		return suspendResetNotice
+	case !p.HomePreserved && p.WorkspacePreserved:
+		return "The container root filesystem, /tmp, and $HOME (including prior harness session history) were reset; /workspace and mounted volumes were preserved."
+	case p.HomePreserved && !p.WorkspacePreserved:
+		if p.FreshClone {
+			return "The container root filesystem, /tmp, and /workspace were reset (/workspace was freshly cloned from remote; unpushed local work was not preserved); $HOME and mounted volumes were preserved."
+		}
+		return "The container root filesystem, /tmp, and /workspace were reset (unpersisted workspace files were not preserved); $HOME and mounted volumes were preserved."
+	default:
+		if p.FreshClone {
+			return "The container root filesystem, /tmp, $HOME (including prior harness session history), and /workspace were reset (/workspace was freshly cloned from remote; unpushed local work was not preserved); mounted shared volumes were preserved."
+		}
+		return "The container root filesystem, /tmp, $HOME (including prior harness session history), and /workspace were reset (unpersisted workspace files were not preserved); mounted shared volumes were preserved."
+	}
+}
+
 // DefaultResumePrompt is the fallback synthetic prompt injected for
-// task_flag harnesses when resuming without an explicit task or prior status.
-const DefaultResumePrompt = "Continue your previous task. Check for pending work or new messages."
+// task_flag harnesses when resuming from suspension without an explicit task
+// or prior status (when both home and workspace persisted).
+const DefaultResumePrompt = "Resumed session from suspension. " + suspendResetNotice + " Continue your previous task. Check for pending work or new messages."
 
 // HasTaskFlag reports whether this harness declares a task_flag in its command
 // spec (e.g. antigravity, gemini-cli, copilot, opencode).
@@ -231,30 +269,103 @@ func formatPriorStatusClause(prior *api.PriorStatus) (string, bool) {
 }
 
 // ResumePromptForPriorStatus returns a status-aware standalone resume prompt
-// for a task_flag harness when resuming with no explicit task (ptone/scion#8900).
+// for a task_flag harness when resuming with no explicit task (ptone/scion#8900)
+// and both home and workspace persisted.
 // When prior is nil or has no activity, it returns DefaultResumePrompt.
 func ResumePromptForPriorStatus(prior *api.PriorStatus) string {
+	return ResumePromptFor(prior, ResumePersistence{HomePreserved: true, WorkspacePreserved: true})
+}
+
+// ResumePromptFor returns a status-aware standalone resume prompt for a
+// task_flag harness parameterized by which parts of the agent's state
+// persisted across suspension (ptone/scion#5456, ptone/scion#10922).
+func ResumePromptFor(prior *api.PriorStatus, p ResumePersistence) string {
+	notice := SuspendResetNotice(p)
+	prefix := "Resumed session from suspension. "
+	if !p.HomePreserved {
+		prefix = "Resumed from suspension (fresh harness session). "
+	}
 	clause, completed := formatPriorStatusClause(prior)
 	if clause == "" {
-		return DefaultResumePrompt
+		return prefix + notice + " Continue your previous task. Check for pending work or new messages."
 	}
 	if completed {
-		return "Resumed session. " + clause + ". Check for new messages; do not repeat completed work."
+		return prefix + notice + " " + clause + ". Check for new messages; do not repeat completed work."
 	}
-	return "Resumed session. " + clause + ". Check for pending work or new messages."
+	return prefix + notice + " " + clause + ". Check for pending work or new messages."
 }
 
 // WakeResumeInstruction returns the resume instruction appended after the
-// waking message(s) when a suspended agent is woken by an incoming message.
+// waking message(s) when a suspended agent is woken by an incoming message
+// and both home and workspace persisted.
 func WakeResumeInstruction(prior *api.PriorStatus) string {
+	return WakeResumeInstructionFor(prior, ResumePersistence{HomePreserved: true, WorkspacePreserved: true})
+}
+
+// WakeResumeInstructionFor returns the resume instruction appended after the
+// waking message(s) when a suspended agent is woken by an incoming message,
+// parameterized by which parts of the agent's state persisted across
+// suspension (ptone/scion#5456, ptone/scion#10922).
+func WakeResumeInstructionFor(prior *api.PriorStatus, p ResumePersistence) string {
+	notice := SuspendResetNotice(p)
+	prefix := "Resumed session after suspension to handle the message above. "
+	if !p.HomePreserved {
+		prefix = "Resumed after suspension (fresh harness session) to handle the message above. "
+	}
 	clause, completed := formatPriorStatusClause(prior)
 	if clause == "" {
-		return "Resumed session after suspension to handle the message above. Respond to the message first, then check for other pending work."
+		return prefix + notice + " Respond to the message first, then check for other pending work."
 	}
 	if completed {
-		return "Resumed session after suspension to handle the message above. " + clause + ". Respond to the message first; do not repeat completed work."
+		return prefix + notice + " " + clause + ". Respond to the message first; do not repeat completed work."
 	}
-	return "Resumed session after suspension to handle the message above. " + clause + ". Respond to the message first, then check for other pending work."
+	return prefix + notice + " " + clause + ". Respond to the message first, then check for other pending work."
+}
+
+// ErrHermesTaskStartUnsupported is returned when starting the Hermes harness
+// with an initial task/prompt and no command.task_flag configured.
+// hermes-agent 0.19.0's `hermes chat` has no interactive initial-prompt CLI
+// flag or positional prompt argument (-q/--query is single-query
+// non-interactive), so passing a task on argv would exit 2 with
+// `unrecognized arguments`.
+var ErrHermesTaskStartUnsupported = errors.New(
+	"hermes harness does not support starting with an initial task (hermes chat 0.19.0 has no interactive prompt CLI flag); start without a task and send the prompt with 'scion message'",
+)
+
+// ErrHermesResumeWithTaskUnsupported is returned when resuming the Hermes
+// harness with a prompt and no command.task_flag configured.
+// hermes-agent 0.19.0's `hermes chat -c` treats a trailing positional token
+// as a session name (or exits 2 after --model) rather than a prompt.
+var ErrHermesResumeWithTaskUnsupported = errors.New(
+	"hermes harness does not support resuming with a prompt (hermes chat 0.19.0 has no interactive prompt CLI flag); resume without a prompt and send follow-up instructions with 'scion message'",
+)
+
+// validateContainerScriptCommand validates start/resume inputs for a
+// container-script harness config entry before container creation.
+func validateContainerScriptCommand(entry config.HarnessConfigEntry, task string, resume bool) error {
+	if task == "" {
+		return nil
+	}
+	// Hard-coded for hermes until upstream hermes-agent gains an interactive
+	// initial-prompt CLI flag (allowing command.task_flag to be set in
+	// harnesses/hermes/config.yaml) or Scion adds a generic post-ready task
+	// delivery mechanism (ptone/scion#10085); remove this branch once either
+	// lands.
+	if entry.Harness == "hermes" && (entry.Command == nil || strings.TrimSpace(entry.Command.TaskFlag) == "") {
+		if resume {
+			return ErrHermesResumeWithTaskUnsupported
+		}
+		return ErrHermesTaskStartUnsupported
+	}
+	return nil
+}
+
+func (c *ContainerScriptHarness) validateCommand(task string, resume bool, _ []string) error {
+	return validateContainerScriptCommand(c.entry, task, resume)
+}
+
+func (c *ContainerScriptHarness) supportsModelFlag() bool {
+	return true
 }
 
 // GetCommand builds the harness CLI invocation from the declarative
@@ -427,24 +538,17 @@ const (
 	googleAppCredentialsField = "GoogleAppCredentials"
 )
 
-// resolveAuthSynthesisedKeys and resolveAuthClaudeSynthesisedKeys list the
-// environment keys ResolveAuth itself synthesises into resolved.EnvVars
-// (beyond auth.EnvVars). They must change together with ResolveAuth;
-// TestResolveAuthSynthesisedKeysAreRestorable enforces that every key
-// ResolveAuth produces is accepted by RestorableSecretName.
-var (
-	resolveAuthSynthesisedKeys = []string{
-		"SCION_HARNESS_SELECTED_AUTH",
-		"GOOGLE_CLOUD_PROJECT",
-		"GOOGLE_CLOUD_REGION",
-		"GOOGLE_CLOUD_LOCATION",
-	}
-	resolveAuthClaudeSynthesisedKeys = []string{
-		"ANTHROPIC_VERTEX_PROJECT_ID",
-		"CLOUD_ML_REGION",
-		"CLAUDE_CODE_USE_VERTEX",
-	}
-)
+// resolveAuthSynthesisedKeys lists the environment keys ResolveAuth itself
+// synthesises into resolved.EnvVars (beyond auth.EnvVars). It must change
+// together with ResolveAuth; TestResolveAuthSynthesisedKeysAreRestorable
+// enforces that every key ResolveAuth produces is accepted by
+// RestorableSecretName.
+var resolveAuthSynthesisedKeys = []string{
+	"SCION_HARNESS_SELECTED_AUTH",
+	"GOOGLE_CLOUD_PROJECT",
+	"GOOGLE_CLOUD_REGION",
+	"GOOGLE_CLOUD_LOCATION",
+}
 
 // ResolveAuth returns a container-side auth plan: env candidates flow as files
 // under .scion/harness/secrets/, and any harness-native file mappings declared
@@ -538,70 +642,10 @@ func (c *ContainerScriptHarness) ResolveAuth(auth api.AuthConfig) (*api.Resolved
 		}
 	}
 
-	// For the Claude harness with vertex-ai auth, translate GCP env vars into
-	// the Anthropic-specific env vars that Claude Code requires. This is
-	// normally done by the Python provisioner (provision.py), but when the
-	// provisioner type is "builtin" (no command), the Python script never
-	// runs and the translation must happen here on the Go side.
-	if c.entry.Harness == "claude" {
-		selectedAuth := auth.SelectedType
-		region := claudeVertexRegion(resolved.EnvVars)
-		if selectedAuth == "" {
-			// Infer vertex-ai only when a GCP project and a region are both
-			// present and no higher-priority credential is. This matches the
-			// provisioner (provision.py): AUTH order api-key, oauth-token,
-			// auth-file, then vertex-ai (ptone/scion#2071), and vertex-ai
-			// requires the project plus a region (ptone/scion#4557).
-			if auth.GoogleCloudProject != "" && region != "" && !hasHigherPriorityClaudeAuth(auth) {
-				selectedAuth = "vertex-ai"
-			}
-		}
-		if selectedAuth == "vertex-ai" {
-			if proj := resolved.EnvVars["GOOGLE_CLOUD_PROJECT"]; proj != "" {
-				resolved.EnvVars["ANTHROPIC_VERTEX_PROJECT_ID"] = proj
-			}
-			if region != "" {
-				resolved.EnvVars["CLOUD_ML_REGION"] = region
-			} else {
-				// An explicit selection is kept; report what is missing.
-				slog.Warn("claude vertex-ai auth selected but no region is set; set GOOGLE_CLOUD_LOCATION or GOOGLE_CLOUD_REGION")
-			}
-			resolved.EnvVars["CLAUDE_CODE_USE_VERTEX"] = "1"
-		}
-	}
-
 	// The auth_candidates manifest written during Provision() captures the full
 	// candidate set for the script. ResolveAuth provides the env/file material
 	// the runtime needs to project secrets into the container.
 	return resolved, nil
-}
-
-// claudeVertexRegionKeys are the region env names provision.py's vertex-ai
-// method accepts (any_of), in its precedence order.
-var claudeVertexRegionKeys = []string{"GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_REGION"}
-
-// claudeVertexRegion returns the first non-empty value among
-// claudeVertexRegionKeys in env, or "" when none is set.
-func claudeVertexRegion(env map[string]string) string {
-	for _, k := range claudeVertexRegionKeys {
-		if v := env[k]; v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-// hasHigherPriorityClaudeAuth reports whether auth carries a Claude
-// credential that provision.py's AUTH order tries before vertex-ai:
-// api-key (ANTHROPIC_API_KEY), oauth-token (CLAUDE_CODE_OAUTH_TOKEN) or
-// auth-file (the ClaudeAuthFile field of the claude auth-file type).
-// Container-side credentials (an existing ~/.claude/.credentials.json in the
-// container, or a container env var) are not visible here; select the auth
-// type explicitly in that case.
-func hasHigherPriorityClaudeAuth(auth api.AuthConfig) bool {
-	return auth.EnvVars["ANTHROPIC_API_KEY"] != "" ||
-		auth.EnvVars["CLAUDE_CODE_OAUTH_TOKEN"] != "" ||
-		auth.Files["ClaudeAuthFile"] != ""
 }
 
 // DeclaredAuthEnvKeys returns every env key a harness-config's auth metadata
@@ -642,9 +686,6 @@ func (c *ContainerScriptHarness) RestorableSecretName(name string) bool {
 		return false
 	}
 	if slices.Contains(resolveAuthSynthesisedKeys, name) {
-		return true
-	}
-	if c.entry.Harness == "claude" && slices.Contains(resolveAuthClaudeSynthesisedKeys, name) {
 		return true
 	}
 	if c.entry.Auth == nil {

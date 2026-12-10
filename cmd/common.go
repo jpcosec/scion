@@ -868,14 +868,15 @@ func resolveProjectIDByGitRemote(hubCtx *HubContext, failOnAmbiguousGitRemote bo
 		// Under a user access token the hub lists nothing without
 		// project:list, whether or not the project exists: name the
 		// likely missing scopes (ptone/scion#7068).
+		redactedRemote := config.RedactURL(gitRemote)
 		if hubsync.UsesUserAccessToken(hubCtx.CredentialKind) {
-			return "", hubsync.ScopedTokenProjectLookupEmptyError(gitRemote)
+			return "", hubsync.ScopedTokenProjectLookupEmptyError(redactedRemote)
 		}
-		return "", fmt.Errorf("no project found for git remote: %s\n\nRun 'scion hub link' to link this project with the Hub", gitRemote)
+		return "", fmt.Errorf("no project found for git remote: %s\n\nRun 'scion hub link' to link this project with the Hub", redactedRemote)
 	}
 
 	if failOnAmbiguousGitRemote && len(resp.Projects) > 1 {
-		return "", fmt.Errorf("multiple projects match git remote %s; pass --project to disambiguate", gitRemote)
+		return "", fmt.Errorf("multiple projects match git remote %s; pass --project to disambiguate", config.RedactURL(gitRemote))
 	}
 
 	// Return the first matching project
@@ -1188,6 +1189,16 @@ func startAgentViaHub(cmd *cobra.Command, hubCtx *HubContext, agentName, task st
 func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentName, task string, resume bool, inlineCfg *api.ScionConfig, createSecrets []hubclient.AgentSecretInput) error {
 	PrintUsingHub(hubCtx.Endpoint)
 
+	// Warn (without blocking) if a new start prompt references a local file
+	// path that does not exist in the workspace (ptone/scion#10831).
+	if !resume && strings.TrimSpace(task) != "" {
+		errOut := io.Writer(os.Stderr)
+		if cmd != nil {
+			errOut = cmd.ErrOrStderr()
+		}
+		warnMissingPromptPaths(errOut, task, resolvePromptCheckScope(hubCtx, projectPath, workspace, runtimeBrokerID))
+	}
+
 	// Get the project ID for this project
 	projectID, err := GetProjectID(hubCtx)
 	if err != nil {
@@ -1313,6 +1324,13 @@ func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentNa
 		if enableTelemetry {
 			configEnv["SCION_TELEMETRY_ENABLED"] = "true"
 		} else if disableTelemetry {
+			var cmdCtx context.Context
+			if cmd != nil {
+				cmdCtx = cmd.Context()
+			}
+			if err := checkDisableTelemetryAllowed(cmdCtx, hubCtx.Client, projectID); err != nil {
+				return err
+			}
 			configEnv["SCION_TELEMETRY_ENABLED"] = "false"
 		}
 		if len(configEnv) > 0 {
@@ -1440,6 +1458,9 @@ func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentNa
 		printDeleteInProgressWarnings(os.Stderr, err)
 		return wrapHubError(fmt.Errorf("failed to start agent via Hub: %w", err))
 	}
+	if resp == nil || (resp.EnvGather == nil && (resp.Agent == nil || (resp.Agent.ID == "" && resp.Agent.Slug == ""))) {
+		return wrapHubError(fmt.Errorf("failed to start agent '%s': Hub returned an empty response with no agent created", agentName))
+	}
 	// On `scion resume`, warn about config flags the hub does not apply to an
 	// existing agent reused in place (only once the hub has accepted the
 	// request). Exclude provisioning + GatherEnv because the env-gather branch
@@ -1548,16 +1569,12 @@ func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentNa
 		// advisory warnings from the initial 202 response (deduplicated).
 		initialWarnings := resp.Warnings
 		resp = submitResp
-		if len(initialWarnings) > 0 && resp != nil {
+		if resp == nil || resp.Agent == nil || (resp.Agent.ID == "" && resp.Agent.Slug == "") {
+			return wrapHubError(fmt.Errorf("failed to start agent '%s': Hub returned an empty response after env submit with no agent created", agentName))
+		}
+		if len(initialWarnings) > 0 {
 			resp.Warnings = mergeUniqueWarnings(initialWarnings, resp.Warnings)
 		}
-	}
-
-	// Advance watermark to the hub-assigned creation time so this agent
-	// won't trigger a sync warning on the next 'scion ls'.
-	if resp.Agent != nil && !resp.Agent.Created.IsZero() {
-		hubsync.UpdateLastSyncedAt(hubCtx.ProjectPath, resp.Agent.Created)
-		hubsync.AddSyncedAgent(hubCtx.ProjectPath, agentName)
 	}
 
 	// Print info line when broker was auto-resolved (not explicitly specified)
@@ -1649,6 +1666,10 @@ func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentNa
 // not already shown as workspace notices); JSON output carries all of
 // resp.Warnings.
 func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, restarted bool, resp *hubclient.CreateAgentResponse, textWarnings []string, workspaceFinalized bool) error {
+	if resp == nil || resp.Agent == nil || (resp.Agent.ID == "" && resp.Agent.Slug == "") {
+		return wrapHubError(fmt.Errorf("failed to start agent '%s': Hub returned an empty response with no agent created", agentName))
+	}
+
 	// Decide whether to wait for the agent to reach running:
 	//   - after a workspace finalize, which dispatches the start;
 	//   - when the Hub accepted the create for an asynchronous launch;
@@ -1664,6 +1685,18 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 		needWait = true
 	}
 	waitStart := time.Now()
+
+	// When we are not polling for a launch, verify the create response itself
+	// did not already report a failed agent or failed launch; otherwise
+	// scion start would print success and exit 0.
+	if !needWait && !workspaceFinalized {
+		if done, err := launchOutcome(agentName, resp.Agent, ""); done && err != nil {
+			for _, w := range textWarnings {
+				fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+			}
+			return err
+		}
+	}
 
 	finalAgent := resp.Agent
 	// notFollowed is set when the Hub accepted the launch but the wait could
@@ -1807,7 +1840,9 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 		launching = true
 	}
 	message := fmt.Sprintf("Agent '%s' %s via Hub.", agentName, displayStatus)
-	if launching {
+	if resp.AlreadyRunning {
+		message = fmt.Sprintf("Agent '%s' is already running.", agentName)
+	} else if launching {
 		message = fmt.Sprintf("Agent '%s' accepted by Hub and launching.", agentName)
 	}
 
@@ -1821,6 +1856,9 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 			Message:  message,
 			Warnings: resp.Warnings,
 			Details:  map[string]interface{}{},
+		}
+		if resp.AlreadyRunning {
+			result.Details["alreadyRunning"] = true
 		}
 		if finalAgent != nil {
 			result.Details["slug"] = finalAgent.Slug
@@ -1870,6 +1908,11 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 	}
 	for _, w := range textWarnings {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+	}
+	if finalAgent != nil && finalAgent.TrajectoryCapture != nil {
+		printTrajectoryCaptureNotice(finalAgent.TrajectoryCapture)
+	} else if resp.TrajectoryCapture != nil {
+		printTrajectoryCaptureNotice(resp.TrajectoryCapture)
 	}
 	printPendingSecretHint(context.Background(), os.Stderr, hubCtx.Client)
 	if startWaitReady {
@@ -2406,4 +2449,27 @@ func mergeUniqueWarnings(first, second []string) []string {
 		}
 	}
 	return merged
+}
+
+// checkDisableTelemetryAllowed checks resolved project settings before sending
+// --disable-telemetry to a Hub. If the Hub reports telemetry is locked by the
+// hub operator, fail fast with a clear CLI message; if the endpoint is
+// unavailable (e.g. older Hub), fall through to the Hub's create validation.
+func checkDisableTelemetryAllowed(parentCtx context.Context, client hubclient.Client, projectID string) error {
+	if client == nil || projectID == "" {
+		return nil
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+	defer cancel()
+	resolved, err := client.Projects().GetResolvedSettings(ctx, projectID)
+	if err != nil || resolved == nil {
+		return nil
+	}
+	if entry, ok := resolved.Settings[store.AnnotationProjectTelemetryEnabled]; ok && entry.LockedBy != nil && *entry.LockedBy == "hub" {
+		return fmt.Errorf("cannot use --disable-telemetry: telemetry is enforced by the hub operator")
+	}
+	return nil
 }

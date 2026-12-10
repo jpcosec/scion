@@ -46,6 +46,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
 	"github.com/GoogleCloudPlatform/scion/pkg/provision"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/shareddirs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
@@ -162,7 +163,8 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 	}
 
 	// Resolve project name early so we can scope the container lookup below.
-	projectDir, err := config.GetResolvedProjectDir(opts.ProjectPath)
+	ownWorkspace := opts.GitClone != nil || isEmptyPerAgentStart(opts) || opts.SharedWorkspace
+	projectDir, err := resolveExplicitProjectDir(opts.ProjectPath, opts.Workspace, ownWorkspace)
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +296,17 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 					return &a, nil
 				}
 			}
+			// A no-task resume of an entry its runtime suspended natively keeps
+			// it — provided its agent_id label does not belong to a different
+			// agent (ptone/scion#8080): Run's resume branch restores it in place,
+			// with its checkpointed memory and workspace. Only runtimes that
+			// implement the optional Suspender capability report the phase this
+			// way, so every other runtime keeps the delete.
+			if opts.Resume && opts.Task == "" && a.Phase == string(state.PhaseSuspended) && runningContainerMatchesAgent(a, hubDispatchedAgentID) {
+				if _, ok := runtime.AsSuspender(m.Runtime); ok {
+					continue
+				}
+			}
 			// If it exists but not running (or we have a new task, or it is a
 			// stale container for another agent ID), we delete it so we can
 			// recreate it.
@@ -341,16 +354,6 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 			"agent", opts.Name, "run_id", opts.RunID, "error", listErr)
 	}
 
-	// If resuming, verify the agent exists before proceeding. Probe both
-	// worktree and shared-workspace layouts since this runs before the
-	// sharedWorkspace flag is folded into context.
-	if opts.Resume {
-		agentDir := config.ResolveAgentDir(projectDir, opts.Name)
-		if _, err := os.Stat(agentDir); os.IsNotExist(err) {
-			return nil, fmt.Errorf("cannot resume agent '%s': agent does not exist. Use 'scion start' to create a new agent", opts.Name)
-		}
-	}
-
 	if opts.BrokerMode {
 		ctx = api.ContextWithBrokerMode(ctx)
 	}
@@ -382,6 +385,76 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 	if opts.TemplateName != "" {
 		ctx = api.ContextWithTemplateName(ctx, opts.TemplateName)
 	}
+	if opts.HostedMode {
+		ctx = api.ContextWithHostedMode(ctx)
+	}
+
+	// Inspect broker-side agent state before GetAgent runs so we know whether
+	// this start is re-provisioning missing local state (or missing $HOME) and
+	// can enforce resume fail-closed guards consistently with GetAgent's state
+	// directory resolution (ptone/scion#5456). Route the directory probe
+	// through pkg/scionfs so symlink/permission policy refusals fail closed
+	// (#6634).
+	ctx, preAgentDir, preShared, preStateErr := withAgentStateDir(ctx, projectDir, opts.Name)
+	if preStateErr != nil {
+		return nil, preStateErr
+	}
+	reprovisioned := !agentStateProvisioned(preAgentDir)
+	localHomeExisted := true
+	if preDir, preOpenErr := scionfs.Open(preAgentDir, scionfs.Options{Policy: scionfs.PolicyPrivateState}); preOpenErr != nil {
+		if !errors.Is(preOpenErr, fs.ErrNotExist) {
+			if opts.Resume {
+				return nil, fmt.Errorf("cannot resume agent '%s': %w", opts.Name, preOpenErr)
+			}
+		} else {
+			localHomeExisted = false
+		}
+	} else {
+		homePath := config.GetAgentHomePath(projectDir, opts.Name)
+		if filepath.Clean(filepath.Join(preAgentDir, "home")) == filepath.Clean(homePath) {
+			if _, homeStatErr := preDir.Lstat("home"); errors.Is(homeStatErr, fs.ErrNotExist) {
+				localHomeExisted = false
+			}
+		} else if homeParent, hpErr := scionfs.Open(filepath.Dir(homePath), scionfs.Options{Policy: scionfs.PolicyPrivateState}); hpErr != nil {
+			if errors.Is(hpErr, fs.ErrNotExist) {
+				localHomeExisted = false
+			}
+		} else {
+			if _, homeStatErr := homeParent.Lstat(filepath.Base(homePath)); errors.Is(homeStatErr, fs.ErrNotExist) {
+				localHomeExisted = false
+			}
+			_ = homeParent.Close()
+		}
+		_ = preDir.Close()
+	}
+
+	if opts.Resume && reprovisioned {
+		if !opts.BrokerMode {
+			return nil, fmt.Errorf("cannot resume agent '%s': agent does not exist. Use 'scion start' to create a new agent", opts.Name)
+		}
+		if !isKubernetesRuntime(m.Runtime.Name()) {
+			return nil, fmt.Errorf("%w: cannot resume agent '%s': broker-side state directory is missing; re-create the agent", config.ErrAgentStateDirUnavailable, opts.Name)
+		}
+		preSettings, _, _ := config.LoadEffectiveSettingsFor(ctx, projectDir)
+		emptyStart := isEmptyPerAgentStart(opts)
+		nfsWorkspace := hasMountableNFSWorkspaceBackend(preSettings, m.Runtime.Name(), opts, emptyStart)
+		resolvedMode := store.ResolveWorkspaceSharingMode(opts.Env["SCION_WORKSPACE_MODE"])
+		if emptyStart {
+			resolvedMode = store.SharingModeEmptyPerAgent
+		}
+		isSharedMode := preShared || resolvedMode == store.SharingModeSharedPlain
+		isWorktreeMode := resolvedMode == store.SharingModeWorktreePerAgent
+		if (isSharedMode || isWorktreeMode) && !nfsWorkspace {
+			modeLabel := string(resolvedMode)
+			if isSharedMode {
+				modeLabel = string(store.SharingModeSharedPlain)
+			}
+			return nil, fmt.Errorf("%w: cannot resume agent '%s' in %s mode when broker-side state is missing and NFS workspace storage is not configured; re-create the agent", config.ErrAgentStateDirUnavailable, opts.Name, modeLabel)
+		}
+		if isSharedMode && nfsWorkspace {
+			ctx = contextWithAllowSharedReprovision(ctx)
+		}
+	}
 
 	// Build inline config for GetAgent by merging the dispatch InlineConfig
 	// (which carries volumes, env, image, etc. from templates/harness configs)
@@ -400,9 +473,6 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 
 	util.Debugf("Start: calling GetAgent name=%s template=%q image=%q harnessConfig=%q projectPath=%q profile=%q",
 		opts.Name, opts.Template, opts.Image, opts.HarnessConfig, opts.ProjectPath, opts.Profile)
-	if opts.HostedMode {
-		ctx = api.ContextWithHostedMode(ctx)
-	}
 	// Collect the warnings for template environment keys GetAgent ignores
 	// (ptone/scion#4524); they join the start warnings below.
 	ctx, templateEnvWarns := withTemplateEnvWarnings(ctx)
@@ -445,9 +515,14 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 
 	promptFile := filepath.Join(agentDir, "prompt.md")
 	promptFileContent := ""
-	if content, err := os.ReadFile(promptFile); err == nil {
+	agentDirHandle, openErr := scionfs.Open(agentDir, scionfs.Options{Policy: scionfs.PolicyPrivateState})
+	if openErr != nil {
+		return nil, fmt.Errorf("failed to open agent dir %s: %w", agentDir, openErr)
+	}
+	if content, err := agentDirHandle.ReadFile("prompt.md"); err == nil {
 		promptFileContent = strings.TrimSpace(string(content))
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		_ = agentDirHandle.Close()
 		return nil, fmt.Errorf("failed to read prompt file %s: %w", promptFile, err)
 	}
 
@@ -463,10 +538,12 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 		}
 	} else if task != "" {
 		// Explicit prompt always wins — write/overwrite prompt.md
-		if writeErr := os.WriteFile(promptFile, []byte(task), 0644); writeErr != nil {
+		if writeErr := agentDirHandle.WriteFileAtomic("prompt.md", []byte(task), 0644); writeErr != nil {
+			_ = agentDirHandle.Close()
 			return nil, fmt.Errorf("failed to write prompt file %s: %w", promptFile, writeErr)
 		}
 	}
+	_ = agentDirHandle.Close()
 
 	// Load settings for registry resolution
 	settings, settingsWarnings, err := config.LoadEffectiveSettingsFor(ctx, projectDir)
@@ -607,9 +684,11 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 	// environment values applied here on every start, never persisted
 	// (ptone/scion#4561).
 	var fileVolumes, settingsVolumes []api.VolumeMount
-	// The on-disk harness-config's model_aliases, for resolving a size alias
-	// in the effective model (resolveEffectiveModel).
+	// The on-disk harness-config's model_aliases and paired
+	// model_alias_thinking_levels sidecar, for resolving a size alias
+	// in the effective model (resolveEffectiveModelWithLevel).
 	var hcModelAliases map[string]string
+	var hcModelAliasThinkingLevels map[string]int
 	// The on-disk harness-config bundle env layer, captured for per-start
 	// literal delivery and legacy demotion. env_template is read from the
 	// resolved harness config (harness.Resolve below) so warnings and runtime
@@ -627,6 +706,7 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 				}
 			}
 			hcModelAliases = hcDir.Config.ModelAliases
+			hcModelAliasThinkingLevels = hcDir.Config.ModelAliasThinkingLevels
 			rawHCBundleEnv = hcDir.Config.Env
 			hcBundleEnv, _ = BundleEnvLayer(rawHCBundleEnv)
 			if hcDir.Config.Image != "" {
@@ -766,6 +846,9 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 	if finalScionCfg != nil {
 		finalScionCfg = withLimits(finalScionCfg, ownLimits)
 		clampedLimits = applyDefaultLimits(ctx, finalScionCfg, settings)
+		if _, err := finalScionCfg.ParseMaxDuration(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMaxDuration, err)
+		}
 	}
 
 	// Telemetry tiers applied per start: broker settings telemetry < hub
@@ -806,8 +889,13 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 					}
 					return ""
 				}())
+			convertedTel := config.ConvertV1TelemetryToAPI(settings.Telemetry)
+			if convertedTel != nil {
+				// Retention is Hub-only; never carry it into agent configs.
+				convertedTel.Retention = nil
+			}
 			settingsCfg := &api.ScionConfig{
-				Telemetry: config.ConvertV1TelemetryToAPI(settings.Telemetry),
+				Telemetry: convertedTel,
 			}
 			finalScionCfg = config.MergeScionConfig(settingsCfg, finalScionCfg)
 		} else {
@@ -1306,16 +1394,17 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 		// unchanged since its last render is left alone.
 		if len(opts.RerenderKeys) > 0 {
 			rerenderWarns, err := rerenderProvisionedFiles(ctx, rerenderInputs{
-				Keys:       opts.RerenderKeys,
-				AgentName:  opts.Name,
-				AgentDir:   agentDir,
-				AgentHome:  agentHome,
-				ProjectDir: projectDir,
-				Harness:    h,
-				Chain:      envChain,
-				Config:     finalScionCfg,
-				Inline:     opts.InlineConfig,
-				WriteHome:  func(f func() error) error { return writeAgentHome(ctx, f) },
+				Keys:         opts.RerenderKeys,
+				AgentName:    opts.Name,
+				AgentDir:     agentDir,
+				AgentHome:    agentHome,
+				ProjectDir:   projectDir,
+				Harness:      h,
+				Chain:        envChain,
+				Config:       finalScionCfg,
+				Inline:       opts.InlineConfig,
+				WriteHome:    func(f func() error) error { return writeAgentHome(ctx, f) },
+				ExperimentOn: experimentOn(ctx, settings),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("re-render provision-time files: %w", err)
@@ -1390,6 +1479,15 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 		util.Debugf("Start: harness reconciliation failed: %v", err)
 	}
 
+	// Ensure default tmux/shell rc files exist on start and restart so a
+	// restart after a harness crash still has the pane-exited hook and shell
+	// rc file that sources ~/.scion/scion-env. Existing files are never
+	// overwritten.
+	isShellHarness := harnessConfigName == config.ShellHarnessConfigName || (h != nil && h.Name() == config.ShellHarnessConfigName)
+	if err := writeAgentHome(ctx, func() error { return ensureDefaultShellEnvFiles(agentHome, isShellHarness) }); err != nil {
+		util.Debugf("Start: ensure default shell env files failed: %v", err)
+	}
+
 	// Re-stage the project pre-start hook on restart. The script content is
 	// baked into StartOptions at agent-create time and forwarded by the broker,
 	// so no Hub round-trip is needed. A write failure is fatal: if the file is
@@ -1451,11 +1549,6 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 		opts.NoAuth = true
 	}
 
-	canFallbackToNoAuth := func() bool {
-		return opts.HarnessAuth == "" && noAuthConfig != nil &&
-			(noAuthConfig.Behavior == "drop-to-shell" || noAuthConfig.Behavior == "allow")
-	}
-
 	var auth api.AuthConfig
 	var resolvedAuth *api.ResolvedAuth
 	if !opts.NoAuth {
@@ -1487,7 +1580,7 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 		util.Debugf("auth: after overlay — selectedType=%q", auth.SelectedType)
 		resolved, err := h.ResolveAuth(auth)
 		if err != nil {
-			if canFallbackToNoAuth() {
+			if canFallbackToNoAuth(opts.HarnessAuth, noAuthConfig) {
 				util.Debugf("auth: resolution failed, falling back to no-auth mode: %v", err)
 				opts.NoAuth = true
 				warnings = append(warnings, "Auth: no credentials found, starting in no-auth mode")
@@ -1497,7 +1590,7 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 		}
 		if resolved == nil {
 			// ResolveAuth returned nil without error — treat as no auth available.
-			if canFallbackToNoAuth() {
+			if canFallbackToNoAuth(opts.HarnessAuth, noAuthConfig) {
 				util.Debugf("auth: resolution returned nil, falling back to no-auth mode")
 				opts.NoAuth = true
 				warnings = append(warnings, "Auth: no credentials found, starting in no-auth mode")
@@ -1523,7 +1616,7 @@ func (m *AgentManager) Start(ctx context.Context, opts api.StartOptions) (*api.A
 		}
 		util.Debugf("auth: resolved — method=%q, envVarKeys=%v, files=%d", resolved.Method, sortedEnvVarKeys(resolved.EnvVars), len(resolved.Files))
 		if err := harness.ValidateAuth(resolved, opts.BrokerMode); err != nil {
-			if canFallbackToNoAuth() {
+			if canFallbackToNoAuth(opts.HarnessAuth, noAuthConfig) {
 				util.Debugf("auth: validation failed, falling back to no-auth mode: %v", err)
 				opts.NoAuth = true
 				warnings = append(warnings, "Auth: credential validation failed, starting in no-auth mode")
@@ -1632,6 +1725,18 @@ authDone:
 		opts.HarnessAuth = ""
 	}
 
+	// Drop a system-generated prior-completion notice when the harness cannot
+	// accept a task on argv (for example hermes without command.task_flag,
+	// ptone/scion#10085): a user-taskless start/restart of a completed agent
+	// should start promptless rather than fail validation.
+	if priorStatusNotice && h != nil {
+		preTask, preCmdArgs := resolveBaseCommandInputs(finalScionCfg, resolvedHarnessArgs, task)
+		if err := harness.ValidateCommand(h, preTask, harnessResume(opts), preCmdArgs); errors.Is(err, harness.ErrHermesTaskStartUnsupported) || errors.Is(err, harness.ErrHermesResumeWithTaskUnsupported) {
+			task = ""
+			priorStatusNotice = false
+		}
+	}
+
 	// Reject a generic harness start whose command would be empty before
 	// pulling images, writing credentials, or creating any runtime resource
 	// (ptone/scion#5082). Checked before modelCommandArgs so --model alone
@@ -1702,6 +1807,7 @@ authDone:
 	// a template or start env value must not override them.
 	if h != nil {
 		opts.Env[state.HarnessReadyEnv] = state.FormatReadySpecEnv(h.ReadySpec())
+		opts.Env[state.HarnessDeliveryEnv] = state.FormatDeliverySpecEnv(h.DeliverySpec())
 		if h.DeliverySpec().Disabled {
 			opts.Env[state.HarnessDeliveryDisabledEnv] = "1"
 		} else {
@@ -1714,22 +1820,22 @@ authDone:
 	// env (the hub-resolved model, or an explicit --env) wins over the
 	// broker's own config, so a broker template or harness-config default
 	// cannot override the hub's request > project > template > hub order.
-	effectiveModel := resolveEffectiveModel(opts.Env["SCION_MODEL"], finalScionCfg, hcModelAliases, aliasHarness)
+	effectiveModel, aliasThinkingLevel := resolveEffectiveModelWithLevel(opts.Env["SCION_MODEL"], finalScionCfg, hcModelAliases, hcModelAliasThinkingLevels, aliasHarness)
 	if effectiveModel != "" {
 		if prev := opts.Env["SCION_MODEL"]; prev != "" && prev != effectiveModel {
 			util.Debugf("RunAgent: resolved model alias %q → %q", prev, effectiveModel)
 		}
 		opts.Env["SCION_MODEL"] = effectiveModel
 	}
-	if _, ok := opts.Env["SCION_THINKING_LEVEL"]; !ok && finalScionCfg != nil && finalScionCfg.ThinkingLevel != nil {
-		opts.Env["SCION_THINKING_LEVEL"] = strconv.Itoa(*finalScionCfg.ThinkingLevel)
-	}
+	fillBrokerThinkingLevelEnv(opts.Env, finalScionCfg, aliasThinkingLevel)
 	if _, ok := opts.Env["SCION_CREATOR"]; !ok {
 		if u, err := user.Current(); err == nil {
 			opts.Env["SCION_CREATOR"] = u.Username
 		}
 	}
-	opts.Env["SCION_CLI_MODE"] = "agent"
+	if !isShell {
+		opts.Env["SCION_CLI_MODE"] = "agent"
+	}
 
 	// Determine whether hub is explicitly disabled in project settings.
 	// When disabled, we suppress hub env var injection from agent config
@@ -1755,6 +1861,13 @@ authDone:
 		if !hubDisabled && finalScionCfg.Hub != nil && finalScionCfg.Hub.Endpoint != "" {
 			opts.Env["SCION_HUB_ENDPOINT"] = finalScionCfg.Hub.Endpoint
 			opts.Env["SCION_HUB_URL"] = finalScionCfg.Hub.Endpoint
+		}
+	}
+	// Config-derived max_duration is already checked above; this also guards
+	// a direct SCION_MAX_DURATION override supplied via opts.Env.
+	if rawDur, ok := opts.Env["SCION_MAX_DURATION"]; ok {
+		if _, err := api.ParseDuration(rawDur); err != nil {
+			return nil, fmt.Errorf("%w (SCION_MAX_DURATION): %w", ErrInvalidMaxDuration, err)
 		}
 	}
 
@@ -2095,12 +2208,32 @@ authDone:
 		relayedWarnings = append(relayedWarnings, hostNetWarning)
 	}
 
-	// Check the OTLP TLS settings in the final env, after every merge. Only
-	// a warning: in the container sciontool logs a failed telemetry start
-	// and runs the agent anyway (cmd/sciontool/commands/init.go), so a
-	// start that worked without telemetry must not fail here.
-	if err := config.ValidateTelemetryEnv(agentEnvSnapshot); err != nil {
+	// Check the OTLP TLS settings on the merged ScionConfig and in the final
+	// env, after every merge. Checking finalScionCfg directly catches a half
+	// cert/key pair or plaintext conflict in the merged config even when
+	// another env source supplies the missing variable. Only a warning: in the
+	// container sciontool logs a failed telemetry start and runs the agent
+	// anyway (cmd/sciontool/commands/init.go), so a start that worked without
+	// telemetry must not fail here.
+	var mergedTLSErr error
+	if finalScionCfg != nil && finalScionCfg.Telemetry != nil && finalScionCfg.Telemetry.Cloud != nil {
+		mergedTLSErr = config.ValidateTelemetryTLS(finalScionCfg.Telemetry.Cloud.TLS)
+		if mergedTLSErr != nil {
+			warnings = append(warnings, fmt.Sprintf("Warning: %v; with cloud telemetry export configured, the agent starts without telemetry", mergedTLSErr))
+		}
+	}
+	if err := config.ValidateTelemetryEnv(agentEnvSnapshot); err != nil && (mergedTLSErr == nil || err.Error() != mergedTLSErr.Error()) {
 		warnings = append(warnings, fmt.Sprintf("Warning: %v; with cloud telemetry export configured, the agent starts without telemetry", err))
+	}
+
+	// When the Hub dispatches clone-per-agent with no explicit workspace
+	// (e.g., after a project migrates from shared-plain to clone-per-agent),
+	// honor the hub-provided clone-per-agent mode over a stale persisted
+	// ExplicitWorkspace flag or /workspace volume in scion-agent.json.
+	clonePerAgent := isClonePerAgentStart(opts) && opts.Workspace == "" && !opts.SharedWorkspace
+	if clonePerAgent && finalScionCfg != nil {
+		finalScionCfg.ExplicitWorkspace = false
+		finalScionCfg.Volumes = filterWorkspaceVolume(finalScionCfg.Volumes)
 	}
 
 	// Determine the effective workspace path. If agentWorkspace is empty but we have
@@ -2190,50 +2323,73 @@ authDone:
 	// afterward -- a value this validator never sees, computed by that
 	// backend's own resolver rather than read back from persisted or
 	// request-supplied state.
-	var roots []string
-	if emptyPerAgentWorkspace != "" {
-		// Contained in itself: settings.WorkspacePath or the project's repo
-		// root, which workspaceSourceRoots derives, need not contain it, so
-		// skip deriving them (and any error doing so) entirely.
-		roots = []string{emptyPerAgentWorkspace}
-	} else if cloudRunClonePerAgentStart(m.Runtime.Name(), opts, explicitWorkspace) {
-		// Contained in itself too: the cloudrun runtime mounts a Cloud Run
-		// clone-per-agent agent's own workspace on the share
-		// (agents/<slug>/workspace), so this broker-local workspace is
-		// never mounted. On a shared Layout it lies outside the project's
-		// root on the share (sharedLayoutAgentWorkspace).
-		roots = []string{effectiveWorkspace}
+	var resolvedWorkspace string
+	if emptyPerAgentWorkspace == "" &&
+		!cloudRunClonePerAgentStart(m.Runtime.Name(), opts, explicitWorkspace) &&
+		(!clonePerAgent || effectiveWorkspace == "") &&
+		explicitWorkspace && opts.HostedMode {
+		resolvedWorkspace, err = validateAndResolveHostedAbsoluteWorkspace(ctx, opts.ProjectPath, projectDir, effectiveWorkspace)
+		if err != nil {
+			return nil, err
+		}
 	} else {
-		var rootsErr error
-		roots, rootsErr = workspaceSourceRootsForMode(ctx, explicitWorkspace, opts.HostedMode, effectiveWorkspace, settings, opts.ProjectPath, projectDir)
-		if rootsErr != nil {
-			if explicitWorkspace && opts.HostedMode {
-				return nil, newWorkspaceNotPermittedError(rootsErr)
+		var roots []string
+		if emptyPerAgentWorkspace != "" {
+			// Contained in itself: settings.WorkspacePath or the project's repo
+			// root, which workspaceSourceRoots derives, need not contain it, so
+			// skip deriving them (and any error doing so) entirely.
+			roots = []string{emptyPerAgentWorkspace}
+		} else if cloudRunClonePerAgentStart(m.Runtime.Name(), opts, explicitWorkspace) {
+			// Contained in itself too: the cloudrun runtime mounts a Cloud Run
+			// clone-per-agent agent's own workspace on the share
+			// (agents/<slug>/workspace), so this broker-local workspace is
+			// never mounted. On a shared Layout it lies outside the project's
+			// root on the share (sharedLayoutAgentWorkspace).
+			roots = []string{effectiveWorkspace}
+		} else if clonePerAgent && effectiveWorkspace != "" {
+			// Clone-per-agent with no explicit workspace mounts the agent's own
+			// per-agent workspace directory (<agentDir>/workspace on local, or
+			// sharedLayoutAgentWorkspace on a shared Layout). When a local project
+			// migrated from shared-plain to clone-per-agent, settings.WorkspacePath
+			// may still point to the pre-migration shared directory, so deriving
+			// roots from settings.WorkspacePath would reject the agent's own
+			// workspace. Constrain roots strictly to the broker-computed per-agent
+			// workspace directory (mirroring emptyPerAgentWorkspace above).
+			expectedCloneWS := filepath.Join(agentDir, "workspace")
+			sharedWS, sharedErr := sharedLayoutAgentWorkspace(ctx, settings, projectDir, opts.Name, agentDir)
+			if sharedErr != nil {
+				return nil, sharedErr
 			}
-			return nil, rootsErr
+			if sharedWS != "" {
+				expectedCloneWS = sharedWS
+			}
+			roots = []string{expectedCloneWS}
+		} else {
+			var rootsErr error
+			roots, rootsErr = workspaceSourceRootsForMode(ctx, explicitWorkspace, opts.HostedMode, effectiveWorkspace, settings, opts.ProjectPath, projectDir)
+			if rootsErr != nil {
+				return nil, rootsErr
+			}
+			if legacy := legacyAgentWorkspaceRoot(projectDir, opts.Name, agentDir, explicitWorkspace || opts.SharedWorkspace); legacy != "" {
+				roots = append(roots, legacy)
+			}
 		}
-		if legacy := legacyAgentWorkspaceRoot(projectDir, opts.Name, agentDir, explicitWorkspace || opts.SharedWorkspace); legacy != "" {
-			roots = append(roots, legacy)
+		resolvedWorkspace, err = runtime.ValidateWorkspaceSource(effectiveWorkspace, roots...)
+		if err != nil {
+			// A global agent provisioned before <projectDir>/workspace existed
+			// (or one whose persisted workspace was otherwise never brought
+			// under it) is intentionally refused here on resume, now that the
+			// global project's root is <projectDir>/workspace itself. The same
+			// applies to a hub-dispatched, non-git project-configs project
+			// whose persisted workspace is its own bare externalized directory
+			// rather than a per-agent subdirectory under it (isAllowedProjectConfigsSubtree
+			// never admits the bare directory itself). Name the two ways to
+			// recover, since neither is obvious from the base error.
+			if !explicitWorkspace && (config.IsGlobalProjectDir(projectDir) || isProjectConfigsPath(projectDir)) {
+				return nil, fmt.Errorf("%w (delete and recreate this agent, or restart it with an explicit --workspace, to use a workspace under the project's own directory)", err)
+			}
+			return nil, err
 		}
-	}
-	resolvedWorkspace, err := runtime.ValidateWorkspaceSource(effectiveWorkspace, roots...)
-	if err != nil {
-		if explicitWorkspace && opts.HostedMode {
-			return nil, newWorkspaceNotPermittedError(err)
-		}
-		// A global agent provisioned before <projectDir>/workspace existed
-		// (or one whose persisted workspace was otherwise never brought
-		// under it) is intentionally refused here on resume, now that the
-		// global project's root is <projectDir>/workspace itself. The same
-		// applies to a hub-dispatched, non-git project-configs project
-		// whose persisted workspace is its own bare externalized directory
-		// rather than a per-agent subdirectory under it (isAllowedProjectConfigsSubtree
-		// never admits the bare directory itself). Name the two ways to
-		// recover, since neither is obvious from the base error.
-		if !explicitWorkspace && (config.IsGlobalProjectDir(projectDir) || isProjectConfigsPath(projectDir)) {
-			return nil, fmt.Errorf("%w (delete and recreate this agent, or restart it with an explicit --workspace, to use a workspace under the project's own directory)", err)
-		}
-		return nil, err
 	}
 	if detectErr != nil {
 		return nil, detectErr
@@ -2297,7 +2453,7 @@ authDone:
 	// Layout was built from, when it was loaded; the home storage below is
 	// resolved from the same snapshot.
 	var startGlobalSettings *config.VersionedSettings
-	if len(effectiveSharedDirs) > 0 {
+	if len(effectiveSharedDirs) > 0 || opts.AppSnapshot != nil {
 		globalSettings, _, gErr := config.LoadGlobalSettingsWithOverlayFor(ctx)
 		if gErr != nil {
 			// A broken global settings file must fail closed (design G5)
@@ -2412,6 +2568,28 @@ authDone:
 		opts.Env["SCION_VOLUMES"] = "/scion-volumes"
 	}
 
+	var appSnapshotVolume *api.VolumeMount
+	var appSnapshotStorage *runtime.SharedDirRealization
+	if opts.AppSnapshot != nil {
+		appVol, appStorage, appEnv, appErr := ResolveAppSnapshotForRuntime(
+			opts.AppSnapshot,
+			opts.AppSnapshotHostDir,
+			effectiveSharedDirs,
+			sdLayout,
+			m.Runtime.Name(),
+			containerWorkspace,
+		)
+		if appErr != nil {
+			return nil, appErr
+		}
+		appSnapshotVolume = appVol
+		appSnapshotStorage = appStorage
+		for k, v := range appEnv {
+			opts.Env[k] = v
+			agentEnv.Set(k, v, envOriginBrokerSystem)
+		}
+	}
+
 	workspaceBackendName := ""
 	nfsUID := 0
 	nfsGID := 0
@@ -2488,6 +2666,7 @@ authDone:
 			resolvedWorkspace, err := backend.Resolve(runtime.ResolveInput{
 				ProjectID:      projectID,
 				AgentID:        agentID,
+				AgentSlug:      opts.Name,
 				ProjectSlug:    api.Slugify(projectName),
 				Mode:           sharingMode,
 				SharedDirNames: sharedDirNames,
@@ -2860,13 +3039,53 @@ authDone:
 	// opencode). Non-task_flag harnesses (claude, codex, grok-build, pi, ...)
 	// stay promptless (ptone/scion#8900).
 	//
+	// Compute actual home/workspace persistence across suspension so the
+	// harness session-resume flag and the #10922 wake notice both reflect
+	// reality (ptone/scion#5456).
+	resumePersistence := resumePersistenceFor(resumePersistenceInput{
+		Runtime:            m.Runtime.Name(),
+		HomeStorageBackend: homeStorageBackend,
+		WorkspacePlacement: workspacePlacement,
+		HasGitClone:        opts.GitClone != nil,
+		Reprovisioned:      reprovisioned,
+		LocalHomeExisted:   localHomeExisted,
+		Ephemeral:          opts.Persistence.IsEphemeral(),
+	})
+	effectiveHarnessResume := harnessResume(opts) && resumePersistence.HomePreserved
+
 	// On a message-triggered wake, hold the instruction back via
 	// OnDeferredResume so the harness starts promptless and the broker appends
-	// the wake instruction to the waking message(s) in one buffered delivery.
+	// the wake instruction to the waking message(s) in one buffered delivery —
+	// skipped when a native-suspending runtime restores guest memory in place
+	// without restarting the harness process (runCfg.OnMemoryRestored).
+	var (
+		deferredWake       string
+		deferredStandalone string
+		hasDeferredResume  bool
+		deferredArmed      bool
+		deferredCancelled  bool
+		memoryRestored     bool
+	)
+	cancelDeferredResume := func() {
+		if hasDeferredResume && !deferredCancelled && opts.OnDeferredResumeCancel != nil {
+			deferredCancelled = true
+			opts.OnDeferredResumeCancel()
+		}
+	}
 	if opts.Resume && task == "" && harnessUsesTaskFlag(h, finalScionCfg) {
-		standalone := harness.ResumePromptForPriorStatus(opts.PriorStatus)
+		standalone := harness.ResumePromptFor(opts.PriorStatus, resumePersistence)
 		if opts.WakeForMessage && opts.OnDeferredResume != nil {
-			opts.OnDeferredResume(harness.WakeResumeInstruction(opts.PriorStatus), standalone)
+			deferredWake = harness.WakeResumeInstructionFor(opts.PriorStatus, resumePersistence)
+			deferredStandalone = standalone
+			hasDeferredResume = true
+			if opts.OnDeferredResumePrepare != nil {
+				opts.OnDeferredResumePrepare(deferredWake, deferredStandalone, h.ReadySpec())
+			}
+			defer func() {
+				if !deferredArmed {
+					cancelDeferredResume()
+				}
+			}()
 		} else {
 			task = standalone
 			priorStatusNotice = true
@@ -2968,6 +3187,25 @@ authDone:
 		}
 	}
 
+	if opts.Resume && !opts.Persistence.IsEphemeral() {
+		if resumeWarn := resumeStateLossWarning(reprovisioned, resumePersistence); resumeWarn != "" {
+			slog.Warn("Start: resumed agent with non-persistent or re-provisioned state",
+				"agent", opts.Name, "runtime", m.Runtime.Name(),
+				"reprovisioned", reprovisioned,
+				"home_preserved", resumePersistence.HomePreserved,
+				"workspace_preserved", resumePersistence.WorkspacePreserved,
+				"fresh_clone", resumePersistence.FreshClone,
+				"warning", resumeWarn)
+			warnings = append(warnings, resumeWarn)
+			relayedWarnings = append(relayedWarnings, resumeWarn)
+			if startNotice == "" {
+				startNotice = resumeWarn
+			} else {
+				startNotice = startNotice + "; " + resumeWarn
+			}
+		}
+	}
+
 	homeResetID, err := readHomeResetID(agentDir)
 	if err != nil {
 		return nil, err
@@ -3033,6 +3271,9 @@ authDone:
 		}(),
 		CommandArgs: func() []string {
 			_, baseArgs := resolveBaseCommandInputs(finalScionCfg, resolvedHarnessArgs, task)
+			if !harness.SupportsModelFlag(h) {
+				return baseArgs
+			}
 			// The model flag comes before user args, from the same
 			// effective model as SCION_MODEL.
 			return modelCommandArgs(effectiveModel, baseArgs)
@@ -3041,6 +3282,7 @@ authDone:
 		HookWithheldEnv:             agentEnv.HarnessConfigKeys(),
 		ResolvedSecrets:             opts.ResolvedSecrets,
 		GitHubTokenInstallationOnly: opts.GitHubTokenInstallationOnly,
+		GitSSH:                      opts.GitSSH,
 
 		FallbackEnv:            templateFallbackEnv,
 		SuppressedFallbackKeys: suppressedFallbackKeys,
@@ -3070,6 +3312,9 @@ authDone:
 			}
 			// Append shared directory volumes
 			volumes = append(volumes, sharedDirVolumes...)
+			if appSnapshotVolume != nil {
+				volumes = append(volumes, *appSnapshotVolume)
+			}
 			return volumes
 		}(),
 		Resources: func() *api.ResourceSpec {
@@ -3147,6 +3392,8 @@ authDone:
 		InitFirewall:       opts.InitFirewall,
 		SharedDirs:         effectiveSharedDirs,
 		SharedDirStorage:   sharedDirStorage,
+		AppSnapshot:        opts.AppSnapshot,
+		AppSnapshotStorage: appSnapshotStorage,
 		HomeStorageBackend: homeStorageBackend,
 		HomeStorage:        homeStorage,
 		HomeResetID:        homeResetID,
@@ -3164,8 +3411,12 @@ authDone:
 			}
 			return ""
 		}(),
-		Debug:                util.DebugEnabled(),
-		Resume:               harnessResume(opts),
+		Debug:  util.DebugEnabled(),
+		Resume: effectiveHarnessResume,
+		OnMemoryRestored: func() {
+			memoryRestored = true
+			cancelDeferredResume()
+		},
 		Persistence:          opts.Persistence,
 		MetadataInterception: metadataInterceptionGranted(m.Runtime.Name(), networkMode, finalAgentEnv),
 		ExtraHosts:           runExtraHosts,
@@ -3210,6 +3461,22 @@ authDone:
 		// Observes every created resource (flat instance ownership
 		// records) without changing cleanup ownership.
 		ObserveResourceCreated: opts.ObserveResourceCreated,
+	}
+	var runDeadlineStr string
+	if api.HubAgentDefaultsFromContext(ctx).ExperimentEnabled(experiments.AgentPolicyDurationBackstop) {
+		// Defense-in-depth: the earlier ParseMaxDuration check after
+		// applyDefaultLimits is the authoritative guard for config-derived values.
+		effDur, err := finalScionCfg.ParseMaxDuration()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMaxDuration, err)
+		}
+		if effDur > 0 {
+			totalBudget := effDur + api.DurationBackstopTotalGrace
+			deadline := time.Now().UTC().Add(totalBudget)
+			runCfg.RunDeadline = deadline
+			runCfg.RunDeadlineDuration = totalBudget
+			runDeadlineStr = deadline.Format(time.RFC3339)
+		}
 	}
 	// The agent policy's single choke point: the RunConfig is final here,
 	// and Runtime.Run (below) is the only call that creates an agent
@@ -3309,8 +3576,19 @@ authDone:
 		}
 		return nil, err
 	}
+	var resolvedK8sIdentity *api.AgentKubernetesIdentity
+	if resolver, ok := m.Runtime.(runtime.KubernetesIdentityResolver); ok {
+		resolvedK8sIdentity = resolver.ResolveKubernetesIdentity(ctx, runCfg)
+		if resolvedK8sIdentity != nil {
+			resolvedK8sIdentity.MetadataMode = resolvedK8sMetadataMode(opts, runCfg.Env)
+		}
+	}
 	slog.Info("agent start: runtime.Run complete", "agent", opts.Name,
 		"total_elapsed_ms", time.Since(startEntry).Milliseconds())
+	if hasDeferredResume && !memoryRestored {
+		deferredArmed = true
+		opts.OnDeferredResume(deferredWake, deferredStandalone)
+	}
 	if copiedHome {
 		// Run has returned, so the harness may now start. On this runtime
 		// the host's agent-info.json is a host-only copy, not shared with
@@ -3384,6 +3662,7 @@ authDone:
 				if updateErr := UpdateAgentConfig(opts.Name, opts.ProjectPath, string(state.PhaseError), m.Runtime.Name(), profileName); updateErr != nil {
 					util.Debugf("Start: failed to mark agent error in local config: %v", updateErr)
 				}
+				cancelDeferredResume()
 				return nil, fmt.Errorf("container started but exited immediately (status: %s). Container logs:\n%s", a.ContainerStatus, logs)
 			}
 			a.Detached = detached
@@ -3403,9 +3682,11 @@ authDone:
 				a.TemplateHash = th
 			}
 			a.EffectiveMaxTurns, a.EffectiveMaxModelCalls, a.EffectiveMaxDuration = effectiveLimitsFromConfig(finalScionCfg)
+			a.EffectiveRunDeadline = runDeadlineStr
 			if len(clampedLimits) > 0 {
 				a.LimitsClampedBy = append([]string(nil), clampedLimits...)
 			}
+			a.KubernetesIdentity = resolvedK8sIdentity.Clone()
 			a.HarnessAuth = opts.HarnessAuth
 			a.Profile = profileName
 			a.WorkspacePlacement = workspacePlacement
@@ -3443,7 +3724,9 @@ authDone:
 		EffectiveMaxTurns:      effMaxTurns,
 		EffectiveMaxModelCalls: effMaxModelCalls,
 		EffectiveMaxDuration:   effMaxDuration,
+		EffectiveRunDeadline:   runDeadlineStr,
 		LimitsClampedBy:        append([]string(nil), clampedLimits...),
+		KubernetesIdentity:     resolvedK8sIdentity.Clone(),
 		HarnessAuth:            opts.HarnessAuth,
 		Profile:                profileName,
 		WorkspacePlacement:     workspacePlacement,
@@ -3456,6 +3739,124 @@ authDone:
 // kept and so always starts fresh (ptone/scion#7780).
 func harnessResume(opts api.StartOptions) bool {
 	return opts.Resume && !opts.Persistence.IsEphemeral()
+}
+
+type resumePersistenceInput struct {
+	Runtime            string
+	HomeStorageBackend string
+	WorkspacePlacement string
+	HasGitClone        bool
+	Reprovisioned      bool
+	LocalHomeExisted   bool
+	Ephemeral          bool
+}
+
+// resumePersistenceFor computes which parts of an agent's state actually
+// survived suspension so RunConfig.Resume and the #10922 wake notice both
+// match reality (ptone/scion#5456).
+func resumePersistenceFor(in resumePersistenceInput) harness.ResumePersistence {
+	if in.Ephemeral {
+		return harness.ResumePersistence{
+			HomePreserved:      false,
+			WorkspacePreserved: false,
+			FreshClone:         in.HasGitClone,
+		}
+	}
+	if isKubernetesRuntime(in.Runtime) {
+		homePreserved := in.HomeStorageBackend == runtime.HomeStorageNFS
+		workspacePreserved := in.WorkspacePlacement == api.WorkspacePlacementExport
+		return harness.ResumePersistence{
+			HomePreserved:      homePreserved,
+			WorkspacePreserved: workspacePreserved,
+			FreshClone:         !workspacePreserved && in.HasGitClone,
+		}
+	}
+	homePreserved := !in.Reprovisioned && in.LocalHomeExisted
+	workspacePreserved := in.WorkspacePlacement == api.WorkspacePlacementExport || !in.Reprovisioned
+	return harness.ResumePersistence{
+		HomePreserved:      homePreserved,
+		WorkspacePreserved: workspacePreserved,
+		FreshClone:         !workspacePreserved && in.HasGitClone,
+	}
+}
+
+// hasMountableNFSWorkspaceBackend reports whether the effective settings select
+// the NFS workspace backend (via startUsesNFSWorkspaceBackend) and, on
+// Kubernetes, configure a mountable share (pv_name or inline server+export).
+// Used before GetAgent to gate whether a missing broker-side agentDir in shared
+// or worktree-per-agent mode can safely re-provision on Kubernetes without
+// falling back to an ephemeral EmptyDir (ptone/scion#5456).
+func hasMountableNFSWorkspaceBackend(settings *config.VersionedSettings, runtimeName string, opts api.StartOptions, emptyPerAgent bool) bool {
+	if !startUsesNFSWorkspaceBackend(settings, opts, emptyPerAgent) {
+		return false
+	}
+	if isKubernetesRuntime(runtimeName) {
+		ws := settings.Server.EffectiveWorkspaceStorage()
+		if ws == nil || ws.NFS == nil || len(ws.NFS.Shares) == 0 {
+			return false
+		}
+		s := ws.NFS.Shares[0]
+		if !(runtime.NFSPodShare{ClaimName: s.PVName, Server: s.Server, Export: s.Export}).Mountable() {
+			return false
+		}
+	}
+	return true
+}
+
+// resumeStateLossWarning returns a user-visible warning when a non-ephemeral
+// resume re-provisions missing broker state or loses workspace state across
+// suspension (e.g. a fresh git clone on stateless Kubernetes).
+func resumeStateLossWarning(reprovisioned bool, p harness.ResumePersistence) string {
+	if !p.WorkspacePreserved && p.FreshClone {
+		if reprovisioned {
+			if p.HomePreserved {
+				return "Resumed agent after broker state was lost: re-provisioned broker metadata from template with a fresh git clone (unpushed local work was not preserved; home on shared storage was preserved)."
+			}
+			return "Resumed agent after local state was lost: re-provisioned from template with a fresh git clone (unpushed local work and prior harness session history were not preserved)."
+		}
+		return "Resumed agent with a fresh git clone: unpushed local work in the previous workspace was not preserved."
+	}
+	if !reprovisioned {
+		return ""
+	}
+	if p.WorkspacePreserved {
+		if !p.HomePreserved {
+			return "Resumed agent after broker state was lost: re-provisioned from template (prior harness session history was not preserved; workspace on shared storage was preserved)."
+		}
+		return "Resumed agent after broker state was lost: re-provisioned broker metadata from template (home and workspace on shared storage were preserved)."
+	}
+	if p.HomePreserved {
+		return "Resumed agent after broker state was lost: re-provisioned broker metadata from template with a fresh empty workspace (unpersisted workspace files were not preserved; home on shared storage was preserved)."
+	}
+	return "Resumed agent after local state was lost: re-provisioned from template with a fresh empty workspace (unpersisted workspace files and prior harness session history were not preserved)."
+}
+
+// resolvedK8sMetadataMode returns the effective GCP metadata mode ("assign",
+// "passthrough", or "block") for a Kubernetes pod launch. On Kubernetes,
+// "assign" mode rewrites SCION_METADATA_MODE to "passthrough" in pod env so
+// GKE Workload Identity handles credentials natively; opts.KubernetesBlockIdentity
+// and opts.ResolvedKubernetesServiceAccountName preserve the authoritative mode.
+// For env entries, the last SCION_METADATA_MODE entry wins (matching
+// k8sMetadataModeLabelValue and Kubernetes container env precedence).
+func resolvedK8sMetadataMode(opts api.StartOptions, env []string) string {
+	if opts.KubernetesBlockIdentity != nil {
+		return "block"
+	}
+	if opts.ResolvedKubernetesServiceAccountName != "" {
+		return "assign"
+	}
+	var mode string
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == "SCION_METADATA_MODE" {
+			mode = v
+		}
+	}
+	switch mode {
+	case "assign", "passthrough", "block":
+		return mode
+	default:
+		return ""
+	}
 }
 
 // workspacePlacementInput is what a start resolved about its workspace.
@@ -4714,18 +5115,6 @@ func refusedHostEnvWarning(name string) string {
 // sciontool presents to the hub's conduit endpoint as its launch id.
 const envLaunchID = "SCION_LAUNCH_ID"
 
-// withLaunchIDEnv returns env with every SCION_LAUNCH_ID entry replaced by
-// a single one set to runID.
-func withLaunchIDEnv(env []string, runID string) []string {
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		if !strings.HasPrefix(kv, envLaunchID+"=") {
-			out = append(out, kv)
-		}
-	}
-	return append(out, envLaunchID+"="+runID)
-}
-
 // isPriorStatusCompleted reports whether prior records a completed previous run.
 func isPriorStatusCompleted(prior *api.PriorStatus) bool {
 	return prior != nil && strings.EqualFold(strings.TrimSpace(prior.Activity), string(state.ActivityCompleted))
@@ -4886,6 +5275,42 @@ func buildAuthEnvOverlay(baseEnv map[string]string, secrets []api.ResolvedSecret
 		}
 	}
 	return overlay
+}
+
+// ensureDefaultShellEnvFiles seeds missing embedded default tmux/shell
+// dotfiles (.tmux.conf, and .zshrc for non-shell harnesses) into agentHome
+// without overwriting existing files. This ensures a restart after a harness
+// crash still has the pane-exited hook and the shell rc file that sources
+// ~/.scion/scion-env.
+func ensureDefaultShellEnvFiles(agentHome string, isShellHarness bool) error {
+	if agentHome == "" {
+		return nil
+	}
+	home, err := agenthome.OpenCreate(agentHome, 0o755)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = home.Close() }()
+
+	files := []string{".tmux.conf"}
+	if !isShellHarness {
+		files = append(files, ".zshrc")
+	}
+	for _, name := range files {
+		if _, err := home.Lstat(name); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		data, err := config.EmbedsFS.ReadFile("embeds/templates/default/home/" + name)
+		if err != nil {
+			return err
+		}
+		if err := home.WriteFile(name, data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // isNoAuthSelection reports whether the effective auth selection for a
@@ -5221,29 +5646,57 @@ func containerHarnessEnv(ctx context.Context, env map[string]string, launched st
 // not: that model may be a broker template or harness-config default, which
 // ranks below the hub-resolved model.
 func resolveEffectiveModel(envModel string, cfg *api.ScionConfig, hcAliases map[string]string, harnessName string) string {
+	model, _ := resolveEffectiveModelWithLevel(envModel, cfg, hcAliases, nil, harnessName)
+	return model
+}
+
+// resolveEffectiveModelWithLevel resolves the agent's effective model and, when
+// a size alias was resolved, the paired alias thinking level from the same
+// source (on-disk harness-config sidecar when hcAliases resolved it, else the
+// harness's built-in sidecar when DefaultModelAliases resolved it). Concrete
+// model IDs return a nil thinking level.
+func resolveEffectiveModelWithLevel(envModel string, cfg *api.ScionConfig, hcAliases map[string]string, hcLevels map[string]int, harnessName string) (string, *int) {
 	model := envModel
 	if model == "" && cfg != nil {
 		model = cfg.Model
 	}
 	if model == "" || !config.KnownModelAliases[config.NormalizeModelAlias(model)] {
-		return model
+		return model, nil
 	}
 	// Normalize once ("L" -> "large"), so an alias a partial on-disk table
 	// lacks still falls through to the built-in table.
 	model = config.NormalizeModelAlias(model)
 	if len(hcAliases) > 0 {
-		if resolved := config.ResolveModelAlias(model, hcAliases); resolved != model {
-			return resolved
+		if resolved := config.ResolveModelAliasWithLevel(model, hcAliases, hcLevels); resolved.Model != model {
+			return resolved.Model, resolved.ThinkingLevel
 		}
 	}
 	if harnessName != "" {
 		if aliases := harness.DefaultModelAliases(harnessName); len(aliases) > 0 {
-			if resolved := config.ResolveModelAlias(model, aliases); resolved != model {
-				return resolved
+			levels := harness.DefaultModelAliasThinkingLevels(harnessName)
+			if resolved := config.ResolveModelAliasWithLevel(model, aliases, levels); resolved.Model != model {
+				return resolved.Model, resolved.ThinkingLevel
 			}
 		}
 	}
-	return model
+	return model, nil
+}
+
+// fillBrokerThinkingLevelEnv fills SCION_THINKING_LEVEL when the hub did not
+// already supply one: finalScionCfg.ThinkingLevel first, then the broker's
+// alias-resolved thinking level as a floor (ptone/scion#10674). Never
+// overwrites a hub-sent SCION_THINKING_LEVEL.
+func fillBrokerThinkingLevelEnv(env map[string]string, cfg *api.ScionConfig, aliasLevel *int) {
+	if _, ok := env["SCION_THINKING_LEVEL"]; ok {
+		return
+	}
+	if cfg != nil && cfg.ThinkingLevel != nil {
+		env["SCION_THINKING_LEVEL"] = strconv.Itoa(*cfg.ThinkingLevel)
+		return
+	}
+	if aliasLevel != nil {
+		env["SCION_THINKING_LEVEL"] = strconv.Itoa(*aliasLevel)
+	}
 }
 
 // resolveBaseCommandInputs computes the task and non-model command arguments

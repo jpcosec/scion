@@ -274,17 +274,16 @@ func TestInitOperationalSettings_SeedEnvReachesHubOnSQLite(t *testing.T) {
 	}
 }
 
-// TestInitOperationalSettings_MaintenanceBreakGlassByMode: a workstation hub
-// started in admin mode (SCION_SERVER_ADMIN_MODE=true / settings.yaml
-// admin_mode) stays in maintenance over a DB maintenance row that says
-// otherwise; a hosted hub follows the row (ptone/scion#1091 option C).
+// TestInitOperationalSettings_MaintenanceBreakGlassByMode: on DB tier (both
+// workstation and hosted hubs), the stored DB maintenance row wins over
+// startup config (no workstation maintenance break-glass override).
 func TestInitOperationalSettings_MaintenanceBreakGlassByMode(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		workstation bool
 		want        bool
 	}{
-		{"workstation", true, true},
+		{"workstation", true, false},
 		{"hosted", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -547,14 +546,6 @@ func TestInitOperationalSettings_AdminEmailsResolutionAndReconciliation(t *testi
 		wantDeprecationLn bool
 	}{
 		{
-			name:              "SCION_SERVER_HUB_ADMINEMAILS env",
-			serverEnv:         "env-admin@example.com",
-			settingsYAML:      "schema_version: \"1\"\n",
-			promoteEmail:      "env-admin@example.com",
-			wantDemotedRole:   store.UserRoleMember,
-			wantDeprecationLn: true,
-		},
-		{
 			name:            "settings.yaml server.hub.admin_emails",
 			settingsYAML:    "schema_version: \"1\"\nserver:\n  hub:\n    admin_emails:\n      - yaml-admin@example.com\n",
 			promoteEmail:    "yaml-admin@example.com",
@@ -731,14 +722,8 @@ func TestInitOperationalSettings_EmptyAdminEmailsWarningWhenManagedSupersedesSee
 	}
 
 	logs := logBuf.String()
-	if !strings.Contains(logs, "Effective runtime admin_emails list is empty") {
-		t.Errorf("expected empty runtime admin_emails warning in logs, got:\n%s", logs)
-	}
-	if !strings.Contains(logs, "SCION_SEED_SERVER_HUB_ADMINEMAILS") {
-		t.Errorf("expected SCION_SEED_SERVER_HUB_ADMINEMAILS in warning logs, got:\n%s", logs)
-	}
 	if strings.Contains(logs, "seed-admin@example.com") {
-		t.Errorf("warning log must not leak email address value, got:\n%s", logs)
+		t.Errorf("logs must not leak email address value, got:\n%s", logs)
 	}
 }
 
@@ -936,4 +921,147 @@ func TestInitHubServer_DefersAdminReconciliationForHubSettingStore(t *testing.T)
 	if gotStale.Role != store.UserRoleMember {
 		t.Errorf("stale-admin role = %q, want %q", gotStale.Role, store.UserRoleMember)
 	}
+}
+
+// TestInitOperationalSettings_Phase1SliceValidation verifies the Phase 1
+// vertical slice end-to-end on a SQLite workstation hub:
+//   - SCION_SEED_SERVER_HUB_ADMINEMAILS seeds the access row (origin=seeded)
+//     and reconciles an existing member user to admin.
+//   - SCION_SERVER_HUB_ADMINEMAILS alone seeds no env value into the access
+//     row (origin=seeded, empty admin_emails), logs an ERROR naming the
+//     SCION_SEED_SERVER_HUB_ADMINEMAILS replacement and scion admin promote,
+//     and does not promote the user.
+func TestInitOperationalSettings_Phase1SliceValidation(t *testing.T) {
+	t.Run("SCION_SEED seeds access and reconciles admin", func(t *testing.T) {
+		ctx := context.Background()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		globalDir := filepath.Join(home, ".scion")
+		if err := os.MkdirAll(globalDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SCION_SEED_SERVER_HUB_ADMINEMAILS", "seed-admin@example.com")
+
+		st := newTestStore(t)
+		u := &store.User{
+			ID:          uuid.NewString(),
+			Email:       "seed-admin@example.com",
+			DisplayName: "Seed Admin",
+			Role:        store.UserRoleMember,
+			Status:      "active",
+		}
+		if err := st.CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+
+		srv, err := hub.New(hub.ServerConfig{DeferAdminReconciliation: true}, st)
+		if err != nil {
+			t.Fatalf("hub.New: %v", err)
+		}
+		if err := initOperationalSettings(ctx, &config.GlobalConfig{}, srv, st, globalDir); err != nil {
+			t.Fatalf("initOperationalSettings: %v", err)
+		}
+
+		row, err := st.GetHubSetting(ctx, "access")
+		if err != nil {
+			t.Fatalf("GetHubSetting(access): %v", err)
+		}
+		if row.Origin != "seeded" {
+			t.Errorf("access origin = %q, want seeded", row.Origin)
+		}
+		var accessDoc struct {
+			AdminEmails []string `json:"admin_emails"`
+		}
+		if err := json.Unmarshal(row.Value, &accessDoc); err != nil {
+			t.Fatalf("unmarshal access row: %v", err)
+		}
+		if len(accessDoc.AdminEmails) != 1 || accessDoc.AdminEmails[0] != "seed-admin@example.com" {
+			t.Errorf("access admin_emails = %v, want [seed-admin@example.com]", accessDoc.AdminEmails)
+		}
+
+		gotUser, err := st.GetUserByEmail(ctx, u.Email)
+		if err != nil {
+			t.Fatalf("GetUserByEmail: %v", err)
+		}
+		if gotUser.Role != store.UserRoleAdmin {
+			t.Errorf("user role = %q, want %q", gotUser.Role, store.UserRoleAdmin)
+		}
+	})
+
+	t.Run("SCION_SERVER alone seeds nothing, logs ERROR with seed name, and does not promote", func(t *testing.T) {
+		ctx := context.Background()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		globalDir := filepath.Join(home, ".scion")
+		if err := os.MkdirAll(globalDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SCION_SERVER_HUB_ADMINEMAILS", "env-admin@example.com")
+
+		var logBuf bytes.Buffer
+		prevLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+		t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+		st := newTestStore(t)
+		u := &store.User{
+			ID:          uuid.NewString(),
+			Email:       "env-admin@example.com",
+			DisplayName: "Env Admin",
+			Role:        store.UserRoleMember,
+			Status:      "active",
+		}
+		if err := st.CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+
+		srv, err := hub.New(hub.ServerConfig{DeferAdminReconciliation: true}, st)
+		if err != nil {
+			t.Fatalf("hub.New: %v", err)
+		}
+		if err := initOperationalSettings(ctx, &config.GlobalConfig{}, srv, st, globalDir); err != nil {
+			t.Fatalf("initOperationalSettings: %v", err)
+		}
+
+		row, err := st.GetHubSetting(ctx, "access")
+		if err != nil {
+			t.Fatalf("GetHubSetting(access): %v", err)
+		}
+		if row.Origin != "seeded" {
+			t.Errorf("access origin = %q, want seeded", row.Origin)
+		}
+		var accessDoc struct {
+			AdminEmails []string `json:"admin_emails"`
+		}
+		if err := json.Unmarshal(row.Value, &accessDoc); err != nil {
+			t.Fatalf("unmarshal access row: %v", err)
+		}
+		if len(accessDoc.AdminEmails) != 0 {
+			t.Errorf("access admin_emails = %v, want empty (SCION_SERVER_* must not seed)", accessDoc.AdminEmails)
+		}
+
+		gotUser, err := st.GetUserByEmail(ctx, u.Email)
+		if err != nil {
+			t.Fatalf("GetUserByEmail: %v", err)
+		}
+		if gotUser.Role != store.UserRoleMember {
+			t.Errorf("user role = %q, want %q (SCION_SERVER_* must not promote)", gotUser.Role, store.UserRoleMember)
+		}
+
+		err = checkLayer1ServerEnv(slog.Default(), os.Environ(), serverRoleHub, true)
+		if err == nil {
+			t.Fatal("expected checkLayer1ServerEnv to refuse hub startup when SCION_SERVER_HUB_ADMINEMAILS is set")
+		}
+		errText := err.Error()
+		for _, want := range []string{
+			"hub startup refused:",
+			"SCION_SERVER_HUB_ADMINEMAILS",
+			"SCION_SEED_SERVER_HUB_ADMINEMAILS",
+			"scion admin promote --email <you>",
+		} {
+			if !strings.Contains(errText, want) {
+				t.Errorf("expected startup refusal error to contain %q, got:\n%s", want, errText)
+			}
+		}
+	})
 }

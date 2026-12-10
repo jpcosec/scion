@@ -48,6 +48,32 @@ const (
 	FieldEvents = "events"
 	// FieldNullTokenEvents holds the string denoting the null_token_events field in the database.
 	FieldNullTokenEvents = "null_token_events"
+	// FieldInputKnownEvents holds the string denoting the input_known_events field in the database.
+	FieldInputKnownEvents = "input_known_events"
+	// FieldOutputKnownEvents holds the string denoting the output_known_events field in the database.
+	FieldOutputKnownEvents = "output_known_events"
+	// FieldCacheReadKnownEvents holds the string denoting the cache_read_known_events field in the database.
+	FieldCacheReadKnownEvents = "cache_read_known_events"
+	// FieldCacheWriteKnownEvents holds the string denoting the cache_write_known_events field in the database.
+	FieldCacheWriteKnownEvents = "cache_write_known_events"
+	// FieldCacheWrite1hKnownEvents holds the string denoting the cache_write_1h_known_events field in the database.
+	FieldCacheWrite1hKnownEvents = "cache_write_1h_known_events"
+	// FieldReasoningKnownEvents holds the string denoting the reasoning_known_events field in the database.
+	FieldReasoningKnownEvents = "reasoning_known_events"
+	// FieldPresenceTrackedEvents holds the string denoting the presence_tracked_events field in the database.
+	FieldPresenceTrackedEvents = "presence_tracked_events"
+	// FieldReportedCostKnownEvents holds the string denoting the reported_cost_known_events field in the database.
+	FieldReportedCostKnownEvents = "reported_cost_known_events"
+	// FieldCostUsdNanos holds the string denoting the cost_usd_nanos field in the database.
+	FieldCostUsdNanos = "cost_usd_nanos"
+	// FieldCostPricedEvents holds the string denoting the cost_priced_events field in the database.
+	FieldCostPricedEvents = "cost_priced_events"
+	// FieldCostUnpricedEvents holds the string denoting the cost_unpriced_events field in the database.
+	FieldCostUnpricedEvents = "cost_unpriced_events"
+	// FieldCostUnpricedTokens holds the string denoting the cost_unpriced_tokens field in the database.
+	FieldCostUnpricedTokens = "cost_unpriced_tokens"
+	// FieldCostMeteredEvents holds the string denoting the cost_metered_events field in the database.
+	FieldCostMeteredEvents = "cost_metered_events"
 	// FieldFirstEventTs holds the string denoting the first_event_ts field in the database.
 	FieldFirstEventTs = "first_event_ts"
 	// FieldLastEventTs holds the string denoting the last_event_ts field in the database.
@@ -77,6 +103,19 @@ var Columns = []string{
 	FieldReportedCostMicros,
 	FieldEvents,
 	FieldNullTokenEvents,
+	FieldInputKnownEvents,
+	FieldOutputKnownEvents,
+	FieldCacheReadKnownEvents,
+	FieldCacheWriteKnownEvents,
+	FieldCacheWrite1hKnownEvents,
+	FieldReasoningKnownEvents,
+	FieldPresenceTrackedEvents,
+	FieldReportedCostKnownEvents,
+	FieldCostUsdNanos,
+	FieldCostPricedEvents,
+	FieldCostUnpricedEvents,
+	FieldCostUnpricedTokens,
+	FieldCostMeteredEvents,
 	FieldFirstEventTs,
 	FieldLastEventTs,
 }
@@ -126,6 +165,32 @@ var (
 	DefaultEvents int64
 	// DefaultNullTokenEvents holds the default value on creation for the "null_token_events" field.
 	DefaultNullTokenEvents int64
+	// DefaultInputKnownEvents holds the default value on creation for the "input_known_events" field.
+	DefaultInputKnownEvents int64
+	// DefaultOutputKnownEvents holds the default value on creation for the "output_known_events" field.
+	DefaultOutputKnownEvents int64
+	// DefaultCacheReadKnownEvents holds the default value on creation for the "cache_read_known_events" field.
+	DefaultCacheReadKnownEvents int64
+	// DefaultCacheWriteKnownEvents holds the default value on creation for the "cache_write_known_events" field.
+	DefaultCacheWriteKnownEvents int64
+	// DefaultCacheWrite1hKnownEvents holds the default value on creation for the "cache_write_1h_known_events" field.
+	DefaultCacheWrite1hKnownEvents int64
+	// DefaultReasoningKnownEvents holds the default value on creation for the "reasoning_known_events" field.
+	DefaultReasoningKnownEvents int64
+	// DefaultPresenceTrackedEvents holds the default value on creation for the "presence_tracked_events" field.
+	DefaultPresenceTrackedEvents int64
+	// DefaultReportedCostKnownEvents holds the default value on creation for the "reported_cost_known_events" field.
+	DefaultReportedCostKnownEvents int64
+	// DefaultCostUsdNanos holds the default value on creation for the "cost_usd_nanos" field.
+	DefaultCostUsdNanos int64
+	// DefaultCostPricedEvents holds the default value on creation for the "cost_priced_events" field.
+	DefaultCostPricedEvents int64
+	// DefaultCostUnpricedEvents holds the default value on creation for the "cost_unpriced_events" field.
+	DefaultCostUnpricedEvents int64
+	// DefaultCostUnpricedTokens holds the default value on creation for the "cost_unpriced_tokens" field.
+	DefaultCostUnpricedTokens int64
+	// DefaultCostMeteredEvents holds the default value on creation for the "cost_metered_events" field.
+	DefaultCostMeteredEvents int64
 	// DefaultID holds the default value on creation for the "id" field.
 	DefaultID func() uuid.UUID
 )
@@ -226,6 +291,71 @@ func ByEvents(opts ...sql.OrderTermOption) OrderOption {
 // ByNullTokenEvents orders the results by the null_token_events field.
 func ByNullTokenEvents(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldNullTokenEvents, opts...).ToFunc()
+}
+
+// ByInputKnownEvents orders the results by the input_known_events field.
+func ByInputKnownEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldInputKnownEvents, opts...).ToFunc()
+}
+
+// ByOutputKnownEvents orders the results by the output_known_events field.
+func ByOutputKnownEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldOutputKnownEvents, opts...).ToFunc()
+}
+
+// ByCacheReadKnownEvents orders the results by the cache_read_known_events field.
+func ByCacheReadKnownEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCacheReadKnownEvents, opts...).ToFunc()
+}
+
+// ByCacheWriteKnownEvents orders the results by the cache_write_known_events field.
+func ByCacheWriteKnownEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCacheWriteKnownEvents, opts...).ToFunc()
+}
+
+// ByCacheWrite1hKnownEvents orders the results by the cache_write_1h_known_events field.
+func ByCacheWrite1hKnownEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCacheWrite1hKnownEvents, opts...).ToFunc()
+}
+
+// ByReasoningKnownEvents orders the results by the reasoning_known_events field.
+func ByReasoningKnownEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldReasoningKnownEvents, opts...).ToFunc()
+}
+
+// ByPresenceTrackedEvents orders the results by the presence_tracked_events field.
+func ByPresenceTrackedEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldPresenceTrackedEvents, opts...).ToFunc()
+}
+
+// ByReportedCostKnownEvents orders the results by the reported_cost_known_events field.
+func ByReportedCostKnownEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldReportedCostKnownEvents, opts...).ToFunc()
+}
+
+// ByCostUsdNanos orders the results by the cost_usd_nanos field.
+func ByCostUsdNanos(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCostUsdNanos, opts...).ToFunc()
+}
+
+// ByCostPricedEvents orders the results by the cost_priced_events field.
+func ByCostPricedEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCostPricedEvents, opts...).ToFunc()
+}
+
+// ByCostUnpricedEvents orders the results by the cost_unpriced_events field.
+func ByCostUnpricedEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCostUnpricedEvents, opts...).ToFunc()
+}
+
+// ByCostUnpricedTokens orders the results by the cost_unpriced_tokens field.
+func ByCostUnpricedTokens(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCostUnpricedTokens, opts...).ToFunc()
+}
+
+// ByCostMeteredEvents orders the results by the cost_metered_events field.
+func ByCostMeteredEvents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCostMeteredEvents, opts...).ToFunc()
 }
 
 // ByFirstEventTs orders the results by the first_event_ts field.

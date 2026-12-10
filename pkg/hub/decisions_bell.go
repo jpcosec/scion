@@ -488,7 +488,7 @@ func (s *Server) executeDecisionBellWorkItem(item decisionBellWorkItem) {
 					slog.Error("decisions bell: topic worker panic",
 						"project_id", item.topic.projectID,
 						"chat_key", item.topic.chatKey,
-						"panic", fmt.Sprint(rec),
+						"panic_type", fmt.Sprintf("%T", rec),
 					)
 				}
 			}()
@@ -520,7 +520,7 @@ func (s *Server) executeDecisionBellWorkItem(item decisionBellWorkItem) {
 	func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				slog.Error("decisions bell: worker panic", "user_id", item.userID, "panic", fmt.Sprint(rec))
+				slog.Error("decisions bell: worker panic", "user_id", item.userID, "panic_type", fmt.Sprintf("%T", rec))
 			}
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), s.chatSearchTimeout())
@@ -730,7 +730,7 @@ func (s *Server) projectMemberCandidateUserIDs(ctx context.Context, projectID st
 	}
 
 	if s.authzService != nil {
-		active, err = membershipBindings(active, s.authzService.roleDefsLoader(ctx))
+		active, err = membershipBindings(active, s.authzService.RoleDefsLoader(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -836,7 +836,7 @@ func (s *Server) expandDecisionBellTopic(ctx context.Context, projectID, chatKey
 	ctx = withAuthzInputMemo(ctx)
 	var preloaded map[string]*preloadedUserInputs
 	if s.authzService != nil {
-		preloaded, err = s.authzService.preloadUserAuthzInputs(ctx, activeUsers)
+		preloaded, err = s.authzService.PreloadUserAuthzInputs(ctx, activeUsers)
 		if err != nil {
 			slog.Warn("decisions bell: batch authz preload failed", "project_id", projectID, "error", err)
 			return nil
@@ -850,11 +850,11 @@ func (s *Server) expandDecisionBellTopic(ctx context.Context, projectID, chatKey
 		var mem EffectiveMembershipResult
 		if preloaded != nil {
 			in := preloaded[uid]
-			if in == nil || in.err != nil {
+			if in == nil || in.Err() != nil {
 				continue
 			}
-			directBindings, groupBindings := splitUserAndGroupBindings(in.bindings)
-			mem = evaluateEffectiveMembership(uid, projectID, now, directBindings, groupBindings, in.rawRoleDefs)
+			directBindings, groupBindings := splitUserAndGroupBindings(in.Bindings())
+			mem = evaluateEffectiveMembership(uid, projectID, now, directBindings, groupBindings, in.RawRoleDefs())
 		} else {
 			mem = s.CheckEffectiveMembership(ctx, uid, projectID)
 		}
@@ -957,7 +957,7 @@ func (s *Server) reconcileDecisionBellInline(userID string, total, projects int,
 	func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				slog.Error("decisions bell: inline reconcile panic", "user_id", userID, "panic", fmt.Sprint(rec))
+				slog.Error("decisions bell: inline reconcile panic", "user_id", userID, "panic_type", fmt.Sprintf("%T", rec))
 			}
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), s.chatSearchTimeout())

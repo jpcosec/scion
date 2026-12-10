@@ -85,6 +85,28 @@ const (
 	FieldChargedGroupIds = "charged_group_ids"
 	// FieldRelocatedFromHubID holds the string denoting the relocated_from_hub_id field in the database.
 	FieldRelocatedFromHubID = "relocated_from_hub_id"
+	// FieldInputDerivation holds the string denoting the input_derivation field in the database.
+	FieldInputDerivation = "input_derivation"
+	// FieldIdentityAmbiguous holds the string denoting the identity_ambiguous field in the database.
+	FieldIdentityAmbiguous = "identity_ambiguous"
+	// FieldSourceOccurrence holds the string denoting the source_occurrence field in the database.
+	FieldSourceOccurrence = "source_occurrence"
+	// FieldSourceEventID holds the string denoting the source_event_id field in the database.
+	FieldSourceEventID = "source_event_id"
+	// FieldSourceSchemaVersion holds the string denoting the source_schema_version field in the database.
+	FieldSourceSchemaVersion = "source_schema_version"
+	// FieldCostUsdNanos holds the string denoting the cost_usd_nanos field in the database.
+	FieldCostUsdNanos = "cost_usd_nanos"
+	// FieldCostSource holds the string denoting the cost_source field in the database.
+	FieldCostSource = "cost_source"
+	// FieldCostUnpricedReason holds the string denoting the cost_unpriced_reason field in the database.
+	FieldCostUnpricedReason = "cost_unpriced_reason"
+	// FieldPricingRevision holds the string denoting the pricing_revision field in the database.
+	FieldPricingRevision = "pricing_revision"
+	// FieldBudgetChargeNanos holds the string denoting the budget_charge_nanos field in the database.
+	FieldBudgetChargeNanos = "budget_charge_nanos"
+	// FieldCostCountsUnpriced holds the string denoting the cost_counts_unpriced field in the database.
+	FieldCostCountsUnpriced = "cost_counts_unpriced"
 	// EdgeRunAttribution holds the string denoting the run_attribution edge name in mutations.
 	EdgeRunAttribution = "run_attribution"
 	// RunAttributionFieldID holds the string denoting the ID field of the RunAttribution.
@@ -138,6 +160,17 @@ var Columns = []string{
 	FieldAnomalous,
 	FieldChargedGroupIds,
 	FieldRelocatedFromHubID,
+	FieldInputDerivation,
+	FieldIdentityAmbiguous,
+	FieldSourceOccurrence,
+	FieldSourceEventID,
+	FieldSourceSchemaVersion,
+	FieldCostUsdNanos,
+	FieldCostSource,
+	FieldCostUnpricedReason,
+	FieldPricingRevision,
+	FieldBudgetChargeNanos,
+	FieldCostCountsUnpriced,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -364,6 +397,61 @@ func ByAnomalous(opts ...sql.OrderTermOption) OrderOption {
 // ByRelocatedFromHubID orders the results by the relocated_from_hub_id field.
 func ByRelocatedFromHubID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldRelocatedFromHubID, opts...).ToFunc()
+}
+
+// ByInputDerivation orders the results by the input_derivation field.
+func ByInputDerivation(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldInputDerivation, opts...).ToFunc()
+}
+
+// ByIdentityAmbiguous orders the results by the identity_ambiguous field.
+func ByIdentityAmbiguous(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldIdentityAmbiguous, opts...).ToFunc()
+}
+
+// BySourceOccurrence orders the results by the source_occurrence field.
+func BySourceOccurrence(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSourceOccurrence, opts...).ToFunc()
+}
+
+// BySourceEventID orders the results by the source_event_id field.
+func BySourceEventID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSourceEventID, opts...).ToFunc()
+}
+
+// BySourceSchemaVersion orders the results by the source_schema_version field.
+func BySourceSchemaVersion(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSourceSchemaVersion, opts...).ToFunc()
+}
+
+// ByCostUsdNanos orders the results by the cost_usd_nanos field.
+func ByCostUsdNanos(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCostUsdNanos, opts...).ToFunc()
+}
+
+// ByCostSource orders the results by the cost_source field.
+func ByCostSource(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCostSource, opts...).ToFunc()
+}
+
+// ByCostUnpricedReason orders the results by the cost_unpriced_reason field.
+func ByCostUnpricedReason(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCostUnpricedReason, opts...).ToFunc()
+}
+
+// ByPricingRevision orders the results by the pricing_revision field.
+func ByPricingRevision(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldPricingRevision, opts...).ToFunc()
+}
+
+// ByBudgetChargeNanos orders the results by the budget_charge_nanos field.
+func ByBudgetChargeNanos(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBudgetChargeNanos, opts...).ToFunc()
+}
+
+// ByCostCountsUnpriced orders the results by the cost_counts_unpriced field.
+func ByCostCountsUnpriced(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCostCountsUnpriced, opts...).ToFunc()
 }
 
 // ByRunAttributionField orders the results by run_attribution field.

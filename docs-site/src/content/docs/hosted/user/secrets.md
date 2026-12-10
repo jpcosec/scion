@@ -69,7 +69,7 @@ An agent created from a [user access token](/scion/hosted/user/personal-access-t
 
 As for any agent, launch material reaches the agent only while the user who created it is still a member of the project. A token-created agent, or one of its sub-agents, whose creator has left the project starts without it, and the `Warn` line for each item names the cause, `root user not admitted to the project`.
 
-Reading project-scoped secrets at runtime (`scion secret get --value`, `scion secret list`, and the agent secret endpoints) is not covered: the agent token the Hub issues to such an agent does not carry `project:secret:read`, so project-scope runtime reads and lists are refused. The full agent role is not available from a token for the same reason. When `hub.agent_secrets` is enabled, an agent can still read its own **agent-scoped** secrets without `project:secret:read`.
+Reading project-scoped secrets at runtime (`scion secret get --value`, `scion secret list`, and the agent secret endpoints) by a UAT-created agent requires the opt-in project-bounded selector `project:secret_read` (gated by the `hub.uat_secret_read_selector` server experiment, off by default, and mintable only by `project-owner`, `project-admin`, or a custom project role holding `project.secret_read`). Without `project:secret_read` — or while `hub.uat_secret_read_selector` is off — the agent token the Hub issues to such an agent does not carry `project:secret:read`, so project-scope runtime reads and lists are refused and the `full` agent role is not available from the token. When `hub.uat_secret_read_selector` is enabled and the token holds `project:secret_read` alongside the other `full`-role selectors (see [Tiered Agent Authorization Roles](/scion/hosted/ha/permissions/#tiered-agent-authorization-roles)), UAT-created `full` agents receive `project:secret:read` in their JWT and can read project-scoped secrets at runtime while the issuer still holds `project.secret_read` on the project. When `hub.agent_secrets` is enabled, an agent can still read its own **agent-scoped** secrets without `project:secret:read`.
 
 ### Your Own User Values Follow the Agent's Delegation Chain
 
@@ -280,7 +280,7 @@ scion hub secret set \
   scion-telemetry-gcp-credentials @/path/to/sa-key.json
 ```
 
-At Hub scope, the secret is delivered only with exactly this name and type and a target path whose last two parts are `.scion/telemetry-gcp-credentials.json`, and it is not listed to agents (see [Hub-Scoped Secrets](#hub-scoped-secrets)). Once set, every agent that starts will have the credential file mounted at `~/.scion/telemetry-gcp-credentials.json` and GCP-native telemetry will be enabled automatically — no additional environment variable configuration required. See [Metrics & OpenTelemetry](/scion/hosted/single-node/metrics/#4-gcp-credentials-for-agent-containers-non-adc-environments) for the full setup guide.
+At Hub scope, the secret is delivered only with exactly this name and type and a target path whose last two parts are `.scion/telemetry-gcp-credentials.json`, and it is not listed to agents (see [Hub-Scoped Secrets](#hub-scoped-secrets)). In hosted mode, both the `scion-telemetry-gcp-credentials` secret name (of any type, including `on_demand`) and the `.scion/telemetry-gcp-credentials.json` file target (matched case-insensitively after path normalization) are reserved for Hub-scoped secrets only: creating or updating a project-, user-, agent-, or broker-scoped secret using that name or file target is rejected with `400` (`reserved_target`), and any pre-existing non-Hub row matching either is skipped at agent create/start before shadowing or merging with a warning while the Hub-scoped `scion-telemetry-gcp-credentials` secret is still delivered. Once set, every agent that starts will have the credential file mounted at `~/.scion/telemetry-gcp-credentials.json` and GCP-native telemetry will be enabled automatically — no additional environment variable configuration required. See [Metrics & OpenTelemetry](/scion/hosted/single-node/metrics/#4-gcp-credentials-for-agent-containers-non-adc-environments) for the full setup guide.
 
 ---
 
@@ -323,7 +323,7 @@ From inside an agent container, read secrets with `scion secret`. The calls are 
     *Note: `--scope` accepts `project` (default), `user`, or `agent`. `--scope agent` stores a secret private to the calling agent and needs the `hub.agent_secrets` experiment; the agent removes it with `sciontool secret delete KEY --scope agent`. See [Agent-Scoped Secrets](#agent-scoped-secrets).*
 
     *Hub admins can restrict agents to writing user (profile) scope only. If the "Restrict
-    agent-written secrets to profile scope" setting is on (Admin > Server Config), a project-scope
+    agent-written secrets to profile scope" setting is on (Admin > Access Settings > Agent & Broker Access), a project-scope
     write from an agent — including one that omits `--scope` — is rejected with a 403 and a message
     telling you to retry with `--scope user`. This does not affect writes you make yourself through
     the web UI or `scion hub secret set --project`.*
@@ -607,7 +607,7 @@ scion message @alice@example.com --secret-request-file req.json
 
 Each entry in `--secret-request-file` (pass `-` for stdin) is a JSON object with `key` (required, `[A-Za-z_][A-Za-z0-9_]{0,127}`), and optional `description` (up to 1,000 characters), `type` (`on_demand` default, `environment`, or `file`), and `target` (required for `file`, must be under `~/` without `..`; not supported for `on_demand`). Use `environment` only when a tool must find the value in its environment at the next restart.
 
-- **Destinations:** Users or conversations only (`user:<email>`, `@<email>`, `conv:<id>`, `#<thread>`). Agents, `group[...]`, and broadcasts are refused. Cannot be combined with `--decisions`/`--decisions-file`, `--attach`, `--artifact`, or `--wake`.
+- **Destinations:** Users or conversations only (`user:<email>`, `@<email>`, `conv:<id>`, `#<thread>`). Agents and `group[...]` recipients are refused. Cannot be combined with `--decisions`/`--decisions-file`, `--attach`, `--artifact`, or `--wake`.
 - **Versioning and `--update`:** Keys compare case-insensitively, and an agent can have at most one `pending` version per key. Sending a key that is already `pending` without `--update` is refused with `409 secret_request_key_pending` (listing the version, card message ID, and a hint to pass `--update` or `scion secret request withdraw KEY`). Passing `--update` marks the pending version `replaced` and creates `v(n+1)` (if a fulfill is currently in flight, the send is refused with `409 secret_request_submitting`). Sending a key whose latest version is terminal (`fulfilled`, `withdrawn`, `dismissed`, or `expired`) creates the next version without `--update` — this is the normal way to ask for a secret rotation.
 
 #### Inspecting and withdrawing requests (agent mode only)
@@ -739,15 +739,32 @@ Other scopes use the same names, read from their own credentials only:
 | Global scope (Hub-level) | Hub-scope `GH_{OWNER}__{REPO}`, `GH_{OWNER}`, then `GITHUB_TOKEN`. There is no GitHub App step: App installations belong to projects. |
 | User scope | Your own user-scope `GH_{OWNER}__{REPO}`, `GH_{OWNER}`, then `GITHUB_TOKEN`. An import uses them only when you are the user it imports for, never for another user. |
 | `scion templates import-url` | Runs on the Hub (`POST /api/v1/resources/import`) and uses the target scope's Hub secrets in the same order above (project, global, or user). No GitHub token is sent from the CLI. |
-| `scion harness-config install` and `scion templates import` | The `GH_{OWNER}__{REPO}`, `GH_{OWNER}`, then `GITHUB_TOKEN` environment variables of the shell running the CLI. The CLI fetches the source itself. |
+| `scion harness-config install` and `scion templates import` | Deepest-first provider convention environment variables (`GH_{OWNER}__{REPO}` / `GH_{OWNER}`, `GL_{GROUP}[__{SUBGROUP}]__{REPO}` / `GL_{GROUP}`, `ADO_{ORG}__{PROJECT}__{REPO}` / `ADO_{ORG}__{PROJECT}` / `ADO_{ORG}`, `BB_{WORKSPACE}__{REPO}` / `BB_{WORKSPACE}`), then that provider's default environment variable (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `AZURE_DEVOPS_EXT_PAT`, or `BITBUCKET_TOKEN`) in the shell running the CLI. Only the URL's own provider's keys are read (for example, `GITHUB_TOKEN` is never sent to GitLab). The CLI fetches the source itself. |
 
 In every scope the first match wins, and with no match the fetch is unauthenticated, which works for public repos only. A global or user-scope import never reads project credentials.
 
-Reimporting an existing template (`POST /api/v1/templates/{id}/reimport`) uses the same lookup order for the template's own scope: a project template's project credentials and App token, a global template's Hub credentials, and a user template's credentials only when you are that user. With a credential, the Hub requests the archive from `api.github.com`. When an import runs `git` instead (`git ls-remote` to resolve a branch name that contains `/`, or a sparse checkout when the archive download fails), the credential reaches `git` only through a credential helper scoped to `https://github.com`, with terminal prompts off (and `GIT_LFS_SKIP_SMUDGE=1` for the checkout); it is never put in the repository URL. `git` offers no credential of the Hub host's own (its git config, `~/.netrc`, ssh or Kerberos credentials), so without a credential it runs anonymously. The CLI's own imports work the same way.
+Reimporting an existing template (`POST /api/v1/templates/{id}/reimport`) or harness-config (`POST /api/v1/harness-configs/{id}/reimport`) uses the same lookup order for the resource's own scope: a project resource's project credentials and App token, a global resource's Hub credentials, and a user resource's credentials only when you are that user. Both the Hub and the CLI resolve the ref (branch, slashed branch, tag, or 40-character commit SHA) via the GitHub API without invoking `git` (and with no `git` fallback). Small folders (up to 64 files and 4 MiB) are fetched per file from `raw.githubusercontent.com` at the resolved commit SHA — with a credential, the `Authorization` header is sent on that initial `raw.githubusercontent.com` hop only (never on redirects). Larger or truncated folders stream the repository tarball: with a credential, the `Authorization` header is sent only to the initial `api.github.com` hop and is stripped on the redirect to `codeload.github.com`; without a credential, the archive is fetched anonymously from `https://github.com/<owner>/<repo>/archive/<sha>.tar.gz`. Neither the Hub nor the CLI reads git config, git credential helpers, `~/.netrc`, or SSH keys — CLI users who previously relied on a git credential helper or SSH for private repositories must set `GITHUB_TOKEN`, `GH_{OWNER}`, or `GH_{OWNER}__{REPO}` in their environment.
 
-Only GitHub folder URLs use a credential. Archive URLs (`.tar.gz`, `.tgz`, `.zip`, including `github.com/.../archive/...` links), rclone sources and other hosts are always fetched without one.
+### Multi-Provider Git Credentials
 
-On a hosted Hub, archive URLs that redirect (for example `github.com/.../archive/...` links and release assets) are refused; give the final URL.
+When the `scm.multi_provider` experiment is enabled, Scion applies the same default-key and convention-prefix resolution to all built-in SaaS git providers:
+
+| Provider | Default Key | Convention Prefix |
+| :--- | :--- | :--- |
+| **GitHub** | `GITHUB_TOKEN` | `GH_*` |
+| **GitLab** | `GITLAB_TOKEN` | `GL_*` |
+| **Azure DevOps** | `AZURE_DEVOPS_EXT_PAT` | `ADO_*` |
+| **Bitbucket** | `BITBUCKET_TOKEN` | `BB_*` |
+
+In the web dashboard, **Project → Settings → Git access** displays per-provider HTTPS token status (read from secret metadata only, never values) and links directly to the project's **Secrets** tab (for project admins; other members see a read-only view). **Profile → Access Tokens** similarly lists your user-scoped default keys per provider and links to **Profile → Secrets**.
+
+:::note[Bitbucket access token plans]
+For Bitbucket Cloud, **repository** access tokens work on all Bitbucket plans, whereas **workspace** access tokens require Bitbucket Premium.
+:::
+
+Only SCM folder URLs on a supported provider use a credential. Archive URLs (`.tar.gz`, `.tgz`, `.zip`, including `github.com/.../archive/...` links), rclone sources and other hosts are always fetched without one.
+
+On a hosted Hub, `https://github.com/...` archive URLs (such as `github.com/.../archive/...` links) follow redirects only to `github.com` and `codeload.github.com` (up to 3 hops, anonymously). Redirects to other hosts (such as GitHub release asset redirects to third-party storage) and all redirects on allowlisted non-GitHub `https://` archive URLs are refused; give the final URL when needed.
 
 ### Injection Mode Behavior
 

@@ -19,9 +19,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 )
 
 // Review request states, access modes, and per-reviewer create outcomes
@@ -51,6 +55,11 @@ var ErrRequestClosed = errors.New("artifacts: review request is no longer open")
 // artifact has no published version yet (current_seq == 0).
 var ErrNothingToReview = errors.New("artifacts: artifact has no published version")
 
+// ErrBoundedGrantConflict is returned by CreateOrRemindReviewRequest when the
+// bounded-grant path encounters an existing unexpired ordinary grant that
+// cannot be overwritten by an agent.
+var ErrBoundedGrantConflict = errors.New("artifacts: cannot write bounded grant over existing grant")
+
 // ReviewRequest is one row of artifact_review_request.
 type ReviewRequest struct {
 	ID             string
@@ -72,6 +81,12 @@ type ReviewRequest struct {
 	UpdatedAt      time.Time
 	RemindedAt     *time.Time
 	ResolvedAt     *time.Time
+
+	// RemovedGrant is non-persisted; populated when WithdrawReviewRequest or
+	// DismissReviewRequest deletes a still-role-gated bounded review grant in
+	// the same transaction so the handler can emit the grant_removed decision
+	// log.
+	RemovedGrant *Grant
 }
 
 // migrationReviewRequests adds the artifact_review_request table and its three
@@ -178,8 +193,28 @@ func scanReviewRequest(r rowScanner) (ReviewRequest, error) {
 // so a test can race another transition and verify ErrRequestClosed.
 var reviewRequestDismissHook func(ctx context.Context)
 
+// ReviewRequestKey identifies one review request row for keyset pagination in
+// the maintenance reaper.
+type ReviewRequestKey struct {
+	ArtifactID string
+	ID         string
+}
+
+// ReviewRequestGrantOption asks CreateOrRemindReviewRequest to write or raise
+// a principal review grant inside the same lockLiveArtifact transaction.
+// Put is populated on return with the GrantPut outcome (created, changed, or
+// unchanged) so the caller can emit the matching decision-log entry.
+type ReviewRequestGrantOption struct {
+	Grant            *Grant
+	MaxGrants        int
+	Bounded          bool
+	MaxBoundedGrants int
+	Actor            *Actor
+	Put              GrantPut
+}
+
 // CreateOrRemindReviewRequest implements Store.
-func (s *sqlStore) CreateOrRemindReviewRequest(ctx context.Context, req ReviewRequest, remindCooldown time.Duration, now time.Time, actor *Actor) (ReviewRequest, string, error) {
+func (s *sqlStore) CreateOrRemindReviewRequest(ctx context.Context, req ReviewRequest, remindCooldown time.Duration, now time.Time, actor *Actor, grantOpt *ReviewRequestGrantOption) (ReviewRequest, string, error) {
 	if req.ArtifactID == "" || req.ReviewerKind == "" || req.ReviewerRef == "" ||
 		req.RequesterKind == "" || req.RequesterRef == "" || req.Access == "" {
 		return ReviewRequest{}, "", errors.New("artifacts: CreateOrRemindReviewRequest missing required fields")
@@ -189,7 +224,7 @@ func (s *sqlStore) CreateOrRemindReviewRequest(ctx context.Context, req ReviewRe
 	}
 	at := now.UTC().Truncate(time.Microsecond)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return ReviewRequest{}, "", fmt.Errorf("artifacts: begin review request: %w", err)
 	}
@@ -201,6 +236,9 @@ func (s *sqlStore) CreateOrRemindReviewRequest(ctx context.Context, req ReviewRe
 	if err := s.refuseAttachmentTx(ctx, tx, req.ArtifactID); err != nil {
 		return ReviewRequest{}, "", err
 	}
+	if err := s.checkExpect(ctx, tx, req.ArtifactID, actor); err != nil {
+		return ReviewRequest{}, "", err
+	}
 
 	var currentSeq int
 	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(current_seq, 0) FROM artifact WHERE id = ?`), req.ArtifactID).Scan(&currentSeq); err != nil {
@@ -210,8 +248,54 @@ func (s *sqlStore) CreateOrRemindReviewRequest(ctx context.Context, req ReviewRe
 		return ReviewRequest{}, "", ErrNothingToReview
 	}
 
+	// If the caller is raising (step 5b) or bounding (step 5c) the reviewer's
+	// access to review, apply the grant in the same lockLiveArtifact
+	// transaction through putGrantTx and under maxGrants / maxBoundedGrants.
+	var writtenGrantID string
+	if grantOpt != nil && grantOpt.Grant != nil {
+		g := grantOpt.Grant
+		g.ArtifactID = req.ArtifactID
+		if g.ID == "" {
+			g.ID = uuid.NewString()
+		}
+		if g.CreatedAt.IsZero() {
+			g.CreatedAt = at
+		}
+		put, _, err := s.putGrantTx(ctx, tx, g, grantOpt.MaxGrants, false, grantOpt.Actor, false, at, true, grantOpt.Bounded, grantOpt.MaxBoundedGrants)
+		if err != nil {
+			return ReviewRequest{}, "", err
+		}
+		grantOpt.Put = put
+		writtenGrantID = g.ID
+	}
+
 	remindExisting := func(existing ReviewRequest) (ReviewRequest, string, error) {
+		nextAccess := existing.Access
+		nextGrantID := existing.GrantID
+		if writtenGrantID != "" {
+			nextAccess = req.Access
+			nextGrantID = writtenGrantID
+		}
 		if existing.RemindedAt != nil && at.Sub(*existing.RemindedAt) < remindCooldown {
+			if writtenGrantID != "" {
+				res, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact_review_request
+					SET access = ?, grant_id = ?, updated_at = ?
+					WHERE id = ? AND state = ?`),
+					nextAccess, nullString(nextGrantID), s.timeArg(at), existing.ID, ReviewRequestStateOpen)
+				if err != nil {
+					return ReviewRequest{}, "", fmt.Errorf("artifacts: update raised grant on review request: %w", err)
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return ReviewRequest{}, "", fmt.Errorf("artifacts: update raised grant on review request: %w", err)
+				}
+				if n == 0 {
+					return ReviewRequest{}, "", ErrRequestClosed
+				}
+				existing.Access = nextAccess
+				existing.GrantID = nextGrantID
+				existing.UpdatedAt = at
+			}
 			if err := tx.Commit(); err != nil {
 				return ReviewRequest{}, "", fmt.Errorf("artifacts: commit review request unchanged: %w", err)
 			}
@@ -222,9 +306,9 @@ func (s *sqlStore) CreateOrRemindReviewRequest(ctx context.Context, req ReviewRe
 			nextNote = req.Note
 		}
 		res, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact_review_request
-			SET note = ?, reminded_at = ?, updated_at = ?
+			SET note = ?, access = ?, grant_id = ?, reminded_at = ?, updated_at = ?
 			WHERE id = ? AND state = ?`),
-			nextNote, s.timeArg(at), s.timeArg(at), existing.ID, ReviewRequestStateOpen)
+			nextNote, nextAccess, nullString(nextGrantID), s.timeArg(at), s.timeArg(at), existing.ID, ReviewRequestStateOpen)
 		if err != nil {
 			return ReviewRequest{}, "", fmt.Errorf("artifacts: remind review request: %w", err)
 		}
@@ -248,6 +332,8 @@ func (s *sqlStore) CreateOrRemindReviewRequest(ctx context.Context, req ReviewRe
 			return ReviewRequest{}, "", fmt.Errorf("artifacts: commit review request remind: %w", err)
 		}
 		existing.Note = nextNote
+		existing.Access = nextAccess
+		existing.GrantID = nextGrantID
 		existing.RemindedAt = &at
 		existing.UpdatedAt = at
 		return existing, ReviewRequestOutcomeReminded, nil
@@ -267,6 +353,9 @@ func (s *sqlStore) CreateOrRemindReviewRequest(ctx context.Context, req ReviewRe
 	out := req
 	if out.ID == "" {
 		out.ID = uuid.NewString()
+	}
+	if writtenGrantID != "" {
+		out.GrantID = writtenGrantID
 	}
 	out.RequestedSeq = currentSeq
 	out.State = ReviewRequestStateOpen
@@ -323,7 +412,10 @@ func (s *sqlStore) CreateOrRemindReviewRequest(ctx context.Context, req ReviewRe
 	return out, ReviewRequestOutcomeCreated, nil
 }
 
-// DismissReviewRequest implements Store.
+// DismissReviewRequest implements Store: transitions the caller's open review
+// request to dismissed under lockLiveArtifact + CAS on state='open' (design
+// §4.6 writer 2). A still-role-gated bounded review grant is deleted in the
+// same transaction; raised grants and human-owned grants are left in place.
 func (s *sqlStore) DismissReviewRequest(ctx context.Context, artifactID, reviewerKind, reviewerRef, responseNote string, now time.Time, actor *Actor) (ReviewRequest, error) {
 	if artifactID == "" || reviewerKind == "" || reviewerRef == "" {
 		return ReviewRequest{}, errors.New("artifacts: DismissReviewRequest missing required fields")
@@ -341,18 +433,35 @@ func (s *sqlStore) DismissReviewRequest(ctx context.Context, artifactID, reviewe
 		hook(ctx)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return ReviewRequest{}, fmt.Errorf("artifacts: begin dismiss review request: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := s.lockLiveArtifact(ctx, tx, artifactID); err != nil {
+		return ReviewRequest{}, err
+	}
+
+	locked, err := scanReviewRequest(tx.QueryRowContext(ctx, s.rebind(`SELECT `+reviewRequestColumns+`
+		FROM artifact_review_request
+		WHERE id = ? AND artifact_id = ?`), existing.ID, artifactID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReviewRequest{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewRequest{}, fmt.Errorf("artifacts: query review request for dismiss: %w", err)
+	}
+	if locked.State != ReviewRequestStateOpen {
+		return ReviewRequest{}, ErrRequestClosed
+	}
+
 	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact_review_request
 		SET state = ?, response_note = ?, resolved_by_kind = ?, resolved_by_ref = ?,
 		    resolved_at = ?, updated_at = ?
-		WHERE id = ? AND state = ?`),
+		WHERE id = ? AND artifact_id = ? AND state = ?`),
 		ReviewRequestStateDismissed, responseNote, actor.Kind, actor.Ref,
-		s.timeArg(at), s.timeArg(at), existing.ID, ReviewRequestStateOpen)
+		s.timeArg(at), s.timeArg(at), locked.ID, artifactID, ReviewRequestStateOpen)
 	if err != nil {
 		return ReviewRequest{}, fmt.Errorf("artifacts: dismiss review request: %w", err)
 	}
@@ -364,10 +473,15 @@ func (s *sqlStore) DismissReviewRequest(ctx context.Context, artifactID, reviewe
 		return ReviewRequest{}, ErrRequestClosed
 	}
 
+	removedGrant, err := s.cleanupBoundedRequestGrantTx(ctx, tx, locked, actor, at)
+	if err != nil {
+		return ReviewRequest{}, err
+	}
+
 	detail := map[string]any{
-		"requestId":    existing.ID,
-		"reviewerKind": existing.ReviewerKind,
-		"reviewerRef":  existing.ReviewerRef,
+		"requestId":    locked.ID,
+		"reviewerKind": locked.ReviewerKind,
+		"reviewerRef":  locked.ReviewerRef,
 	}
 	if err := s.insertEvent(ctx, tx, artifactID, EventReviewRequestDismissed, actor, at, detail); err != nil {
 		return ReviewRequest{}, err
@@ -376,13 +490,14 @@ func (s *sqlStore) DismissReviewRequest(ctx context.Context, artifactID, reviewe
 		return ReviewRequest{}, fmt.Errorf("artifacts: commit dismiss review request: %w", err)
 	}
 
-	out := *existing
+	out := locked
 	out.State = ReviewRequestStateDismissed
 	out.ResponseNote = responseNote
 	out.ResolvedByKind = actor.Kind
 	out.ResolvedByRef = actor.Ref
 	out.ResolvedAt = &at
 	out.UpdatedAt = at
+	out.RemovedGrant = removedGrant
 	return out, nil
 }
 
@@ -399,4 +514,404 @@ func (s *sqlStore) GetOpenReviewRequest(ctx context.Context, artifactID, reviewe
 		return nil, fmt.Errorf("artifacts: get open review request: %w", err)
 	}
 	return &rr, nil
+}
+
+// GetOpenReviewRequestsFor implements Store.
+func (s *sqlStore) GetOpenReviewRequestsFor(ctx context.Context, artifactIDs []string, reviewerKind, reviewerRef string) (map[string]ReviewRequest, error) {
+	out := make(map[string]ReviewRequest)
+	if len(artifactIDs) == 0 || reviewerKind == "" || reviewerRef == "" {
+		return out, nil
+	}
+	if len(artifactIDs) > MaxGrantsForIDs {
+		return nil, fmt.Errorf("artifacts: GetOpenReviewRequestsFor accepts at most %d ids", MaxGrantsForIDs)
+	}
+	placeholders := strings.Repeat("?,", len(artifactIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, 3+len(artifactIDs))
+	args = append(args, ReviewRequestStateOpen, reviewerKind, reviewerRef)
+	for _, id := range artifactIDs {
+		args = append(args, id)
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT `+reviewRequestColumns+`
+		FROM artifact_review_request
+		WHERE state = ? AND reviewer_kind = ? AND reviewer_ref = ? AND artifact_id IN (`+placeholders+`)`), args...)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: get open review requests for artifacts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		rr, err := scanReviewRequest(rows)
+		if err != nil {
+			return nil, fmt.Errorf("artifacts: scan open review request: %w", err)
+		}
+		out[rr.ArtifactID] = rr
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("artifacts: get open review requests for artifacts: %w", err)
+	}
+	return out, nil
+}
+
+// GetReviewRequest implements Store.
+func (s *sqlStore) GetReviewRequest(ctx context.Context, artifactID, requestID string) (*ReviewRequest, error) {
+	rr, err := scanReviewRequest(s.db.QueryRowContext(ctx, s.rebind(`SELECT `+reviewRequestColumns+`
+		FROM artifact_review_request
+		WHERE artifact_id = ? AND id = ?`),
+		artifactID, requestID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: get review request: %w", err)
+	}
+	return &rr, nil
+}
+
+// ListReviewRequests implements Store: returns all open requests for
+// artifactID (newest first) followed by up to closedLimit most recent closed
+// requests.
+func (s *sqlStore) ListReviewRequests(ctx context.Context, artifactID string, closedLimit int) ([]ReviewRequest, error) {
+	return s.listReviewRequests(ctx, artifactID, "", "", closedLimit)
+}
+
+// ListReviewRequestsForReviewer implements Store: returns all open requests
+// for (artifactID, reviewerKind, reviewerRef) followed by up to closedLimit
+// most recent closed requests.
+func (s *sqlStore) ListReviewRequestsForReviewer(ctx context.Context, artifactID, reviewerKind, reviewerRef string, closedLimit int) ([]ReviewRequest, error) {
+	return s.listReviewRequests(ctx, artifactID, reviewerKind, reviewerRef, closedLimit)
+}
+
+func (s *sqlStore) listReviewRequests(ctx context.Context, artifactID, reviewerKind, reviewerRef string, closedLimit int) ([]ReviewRequest, error) {
+	openQ := `SELECT ` + reviewRequestColumns + ` FROM artifact_review_request WHERE artifact_id = ? AND state = ?`
+	openArgs := []any{artifactID, ReviewRequestStateOpen}
+	if reviewerKind != "" {
+		openQ += ` AND reviewer_kind = ? AND reviewer_ref = ?`
+		openArgs = append(openArgs, reviewerKind, reviewerRef)
+	}
+	openQ += ` ORDER BY created_at DESC, id DESC`
+
+	rows, err := s.db.QueryContext(ctx, s.rebind(openQ), openArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: list open review requests: %w", err)
+	}
+	var out []ReviewRequest
+	for rows.Next() {
+		rr, err := scanReviewRequest(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("artifacts: scan open review request: %w", err)
+		}
+		out = append(out, rr)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("artifacts: list open review requests: %w", err)
+	}
+	_ = rows.Close()
+
+	if closedLimit <= 0 {
+		return out, nil
+	}
+
+	closedQ := `SELECT ` + reviewRequestColumns + ` FROM artifact_review_request WHERE artifact_id = ? AND state != ?`
+	closedArgs := []any{artifactID, ReviewRequestStateOpen}
+	if reviewerKind != "" {
+		closedQ += ` AND reviewer_kind = ? AND reviewer_ref = ?`
+		closedArgs = append(closedArgs, reviewerKind, reviewerRef)
+	}
+	closedQ += ` ORDER BY resolved_at DESC, id DESC LIMIT ` + strconv.Itoa(closedLimit)
+
+	crows, err := s.db.QueryContext(ctx, s.rebind(closedQ), closedArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: list closed review requests: %w", err)
+	}
+	defer func() { _ = crows.Close() }()
+	for crows.Next() {
+		rr, err := scanReviewRequest(crows)
+		if err != nil {
+			return nil, fmt.Errorf("artifacts: scan closed review request: %w", err)
+		}
+		out = append(out, rr)
+	}
+	if err := crows.Err(); err != nil {
+		return nil, fmt.Errorf("artifacts: list closed review requests: %w", err)
+	}
+	return out, nil
+}
+
+// WithdrawReviewRequest implements Store: transitions an open review request
+// to withdrawn under lockLiveArtifact + CAS on state='open' (design §4.6
+// writer 3). A raised grant is left in place; bounded grant cleanup is hooked
+// for Phase 4.
+func (s *sqlStore) WithdrawReviewRequest(ctx context.Context, artifactID, requestID string, now time.Time, actor *Actor) (ReviewRequest, error) {
+	if artifactID == "" || requestID == "" {
+		return ReviewRequest{}, errors.New("artifacts: WithdrawReviewRequest missing required fields")
+	}
+	if !actor.valid() {
+		return ReviewRequest{}, errNoActor
+	}
+	at := now.UTC().Truncate(time.Microsecond)
+
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
+	if err != nil {
+		return ReviewRequest{}, fmt.Errorf("artifacts: begin withdraw review request: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.lockLiveArtifact(ctx, tx, artifactID); err != nil {
+		return ReviewRequest{}, err
+	}
+	if err := s.checkExpect(ctx, tx, artifactID, actor); err != nil {
+		return ReviewRequest{}, err
+	}
+
+	existing, err := scanReviewRequest(tx.QueryRowContext(ctx, s.rebind(`SELECT `+reviewRequestColumns+`
+		FROM artifact_review_request
+		WHERE artifact_id = ? AND id = ?`), artifactID, requestID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReviewRequest{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewRequest{}, fmt.Errorf("artifacts: query review request for withdraw: %w", err)
+	}
+	if existing.State != ReviewRequestStateOpen {
+		return ReviewRequest{}, ErrRequestClosed
+	}
+
+	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact_review_request
+		SET state = ?, resolved_by_kind = ?, resolved_by_ref = ?,
+		    resolved_at = ?, updated_at = ?
+		WHERE id = ? AND artifact_id = ? AND state = ?`),
+		ReviewRequestStateWithdrawn, actor.Kind, actor.Ref,
+		s.timeArg(at), s.timeArg(at), existing.ID, artifactID, ReviewRequestStateOpen)
+	if err != nil {
+		return ReviewRequest{}, fmt.Errorf("artifacts: withdraw review request: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return ReviewRequest{}, fmt.Errorf("artifacts: withdraw review request: %w", err)
+	}
+	if n == 0 {
+		return ReviewRequest{}, ErrRequestClosed
+	}
+
+	// Clean up a still-role-gated bounded grant; see cleanupBoundedRequestGrantTx.
+	removedGrant, err := s.cleanupBoundedRequestGrantTx(ctx, tx, existing, actor, at)
+	if err != nil {
+		return ReviewRequest{}, err
+	}
+
+	detail := map[string]any{
+		"requestId":    existing.ID,
+		"reviewerKind": existing.ReviewerKind,
+		"reviewerRef":  existing.ReviewerRef,
+	}
+	if err := s.insertEvent(ctx, tx, artifactID, EventReviewRequestWithdrawn, actor, at, detail); err != nil {
+		return ReviewRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ReviewRequest{}, fmt.Errorf("artifacts: commit withdraw review request: %w", err)
+	}
+
+	out := existing
+	out.State = ReviewRequestStateWithdrawn
+	out.ResolvedByKind = actor.Kind
+	out.ResolvedByRef = actor.Ref
+	out.ResolvedAt = &at
+	out.UpdatedAt = at
+	out.RemovedGrant = removedGrant
+	return out, nil
+}
+
+// cleanupBoundedRequestGrantTx deletes a still-role-gated bounded grant when
+// its review request is withdrawn, dismissed, or expired (design §4.4, §4.6
+// writers 2, 3, and 7). If a human edited the grant (replacing created_by_ref
+// or changing permission) or it was already removed, the grant is left
+// untouched. Raised and existing grants are intentionally left in place.
+func (s *sqlStore) cleanupBoundedRequestGrantTx(ctx context.Context, tx *sql.Tx, existing ReviewRequest, actor *Actor, at time.Time) (*Grant, error) {
+	if existing.Access != ReviewRequestAccessBounded || existing.GrantID == "" {
+		return nil, nil
+	}
+	var subjectKind, subjectRef, perm string
+	err := tx.QueryRowContext(ctx, s.rebind(`SELECT subject_kind, subject_ref, permission
+		FROM artifact_grant
+		WHERE id = ? AND artifact_id = ? AND subject_kind = ? AND created_by_ref = ? AND permission = ?`),
+		existing.GrantID, existing.ArtifactID, SubjectPrincipal, BoundedReviewCreator, GrantReview).Scan(&subjectKind, &subjectRef, &perm)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: find bounded grant for cleanup: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_grant
+		WHERE id = ? AND artifact_id = ? AND subject_kind = ? AND created_by_ref = ? AND permission = ?`),
+		existing.GrantID, existing.ArtifactID, SubjectPrincipal, BoundedReviewCreator, GrantReview)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: delete bounded grant: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: delete bounded grant: %w", err)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if err := s.insertEvent(ctx, tx, existing.ArtifactID, EventGrantRemoved, actor, at, map[string]any{
+		"grantId": existing.GrantID, "subjectKind": subjectKind, "subjectRef": subjectRef, "permission": perm,
+	}); err != nil {
+		return nil, err
+	}
+	return &Grant{
+		ID:           existing.GrantID,
+		ArtifactID:   existing.ArtifactID,
+		SubjectKind:  subjectKind,
+		SubjectRef:   subjectRef,
+		Permission:   perm,
+		CreatedByRef: BoundedReviewCreator,
+	}, nil
+}
+
+// ListOpenReviewRequests implements Store: walks open review requests in
+// (artifact_id, id) order for the maintenance reaper.
+func (s *sqlStore) ListOpenReviewRequests(ctx context.Context, after *ReviewRequestKey, limit int) ([]ReviewRequest, error) {
+	if limit <= 0 {
+		return nil, errors.New("artifacts: ListOpenReviewRequests needs a positive limit")
+	}
+	var (
+		query string
+		args  []any
+	)
+	if after == nil {
+		query = `SELECT ` + reviewRequestColumns + `
+			FROM artifact_review_request
+			WHERE state = ?
+			ORDER BY artifact_id, id
+			LIMIT ` + strconv.Itoa(limit)
+		args = []any{ReviewRequestStateOpen}
+	} else {
+		query = `SELECT ` + reviewRequestColumns + `
+			FROM artifact_review_request
+			WHERE state = ? AND (artifact_id, id) > (?, ?)
+			ORDER BY artifact_id, id
+			LIMIT ` + strconv.Itoa(limit)
+		args = []any{ReviewRequestStateOpen, after.ArtifactID, after.ID}
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(query), args...)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: list open review requests: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ReviewRequest
+	for rows.Next() {
+		rr, err := scanReviewRequest(rows)
+		if err != nil {
+			return nil, fmt.Errorf("artifacts: scan open review request: %w", err)
+		}
+		out = append(out, rr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("artifacts: list open review requests: %w", err)
+	}
+	return out, nil
+}
+
+// ExpireReviewRequest implements Store: CAS-transitions an open review request
+// to expired under the artifact row lock only if its state is still 'open' and
+// updated_at matches expectUpdatedAt (design §4.6 writer 7). A still-role-gated
+// bounded review grant is deleted in the same transaction; raised grants and
+// human-owned grants are left in place.
+func (s *sqlStore) ExpireReviewRequest(ctx context.Context, artifactID, requestID string, expectUpdatedAt time.Time, reason string, now time.Time, actor *Actor) (bool, *Grant, error) {
+	if artifactID == "" || requestID == "" {
+		return false, nil, errors.New("artifacts: ExpireReviewRequest missing required fields")
+	}
+	if !actor.valid() {
+		return false, nil, errNoActor
+	}
+	at := now.UTC().Truncate(time.Microsecond)
+	expAt := expectUpdatedAt.UTC().Truncate(time.Microsecond)
+
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
+	if err != nil {
+		return false, nil, fmt.Errorf("artifacts: begin expire review request: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Lock the artifact row first to serialize grant mutations and cap checks
+	// with putGrantTx / withdraw / dismiss, without failing on a soft-deleted
+	// artifact (reason == "artifact_deleted").
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET id = id WHERE id = ?`), artifactID); err != nil {
+		return false, nil, fmt.Errorf("artifacts: lock artifact for expire: %w", err)
+	}
+
+	existing, err := scanReviewRequest(tx.QueryRowContext(ctx, s.rebind(`SELECT `+reviewRequestColumns+`
+		FROM artifact_review_request
+		WHERE id = ? AND artifact_id = ? AND state = ? AND updated_at = ?`),
+		requestID, artifactID, ReviewRequestStateOpen, s.timeArg(expAt)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, fmt.Errorf("artifacts: query review request for expire: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact_review_request
+		SET state = ?, resolved_by_kind = ?, resolved_by_ref = ?,
+		    resolved_at = ?, updated_at = ?
+		WHERE id = ? AND artifact_id = ? AND state = ? AND updated_at = ?`),
+		ReviewRequestStateExpired, actor.Kind, actor.Ref,
+		s.timeArg(at), s.timeArg(at), requestID, artifactID, ReviewRequestStateOpen, s.timeArg(expAt))
+	if err != nil {
+		return false, nil, fmt.Errorf("artifacts: expire review request: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, nil, fmt.Errorf("artifacts: expire review request: %w", err)
+	}
+	if n == 0 {
+		return false, nil, nil
+	}
+
+	removedGrant, err := s.cleanupBoundedRequestGrantTx(ctx, tx, existing, actor, at)
+	if err != nil {
+		return false, nil, err
+	}
+
+	detail := map[string]any{
+		"requestId":    requestID,
+		"reviewerKind": existing.ReviewerKind,
+		"reviewerRef":  existing.ReviewerRef,
+	}
+	if reason != "" {
+		detail["reason"] = reason
+	}
+	if err := s.insertEvent(ctx, tx, artifactID, EventReviewRequestExpired, actor, at, detail); err != nil {
+		return false, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, nil, fmt.Errorf("artifacts: commit expire review request: %w", err)
+	}
+	return true, removedGrant, nil
+}
+
+// PurgeClosedReviewRequests implements Store: deletes up to limit closed
+// review request rows whose resolved_at is at or before resolvedBefore.
+func (s *sqlStore) PurgeClosedReviewRequests(ctx context.Context, resolvedBefore time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, errors.New("artifacts: PurgeClosedReviewRequests needs a positive limit")
+	}
+	cutoff := resolvedBefore.UTC().Truncate(time.Microsecond)
+	res, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM artifact_review_request
+		WHERE id IN (
+			SELECT id FROM artifact_review_request
+			WHERE state != ? AND resolved_at IS NOT NULL AND resolved_at <= ?
+			ORDER BY resolved_at ASC LIMIT `+strconv.Itoa(limit)+`)`),
+		ReviewRequestStateOpen, s.timeArg(cutoff))
+	if err != nil {
+		return 0, fmt.Errorf("artifacts: purge closed review requests: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("artifacts: purge closed review requests: %w", err)
+	}
+	return int(n), nil
 }

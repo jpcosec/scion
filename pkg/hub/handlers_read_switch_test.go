@@ -131,6 +131,9 @@ func (s *rsWebChatStore) CreateTopic(context.Context, WebChatTopic) error { retu
 func (s *rsWebChatStore) ListTopics(context.Context, string) ([]WebChatTopic, error) {
 	return nil, nil
 }
+func (s *rsWebChatStore) ListTopicsWithFilter(context.Context, string, store.ArchivedFilter) ([]WebChatTopic, error) {
+	return nil, nil
+}
 func (s *rsWebChatStore) ListTopicsIncludingDeleted(context.Context, string) ([]WebChatTopic, error) {
 	return nil, nil
 }
@@ -140,8 +143,17 @@ func (s *rsWebChatStore) ListTopicsIncludingDeletedForProjects(context.Context, 
 func (s *rsWebChatStore) ListTopicsByProjects(context.Context, []string) ([]WebChatTopic, error) {
 	return nil, nil
 }
+func (s *rsWebChatStore) ListTopicsByProjectsWithFilter(context.Context, []string, store.ArchivedFilter) ([]WebChatTopic, error) {
+	return nil, nil
+}
 func (s *rsWebChatStore) UpdateTopic(context.Context, string, TopicUpdate) error { return nil }
 func (s *rsWebChatStore) DeleteTopic(context.Context, string) error              { return nil }
+func (s *rsWebChatStore) DeleteTopicWithOptions(context.Context, string, DeleteTopicOptions) error {
+	return nil
+}
+func (s *rsWebChatStore) ArchiveTopicGuarded(context.Context, string, *time.Time, *time.Time) error {
+	return nil
+}
 func (s *rsWebChatStore) TouchTopicActivity(_ context.Context, _, _ string) error {
 	return nil
 }
@@ -188,6 +200,9 @@ func (s *rsWebChatStore) LinkAttachmentToMessage(context.Context, string, string
 func (s *rsWebChatStore) ListMessageIDsForAttachment(context.Context, string, int) ([]string, error) {
 	return nil, nil
 }
+func (s *rsWebChatStore) ListAttachments(context.Context, string, int) ([]AttachmentMeta, error) {
+	return nil, nil
+}
 func (s *rsWebChatStore) SetMessageReplyTo(context.Context, string, string) error { return nil }
 func (s *rsWebChatStore) GetMessageExt(context.Context, string) (*WebChatMessageExt, error) {
 	return nil, nil
@@ -205,11 +220,12 @@ func (s *rsWebChatStore) UpdateMessageContent(context.Context, string, string) e
 func (s *rsWebChatStore) PromoteDM(context.Context, WebChatTopic, PromoteKeys) (*WebChatTopic, error) {
 	return nil, nil
 }
-func (s *rsWebChatStore) UpdateThreadID(context.Context, string, string) (int, error) { return 0, nil }
-func (s *rsWebChatStore) DeleteDM(context.Context, string) error                      { return nil }
-func (s *rsWebChatStore) MigrateReadState(context.Context, string, string) error      { return nil }
-func (s *rsWebChatStore) CountPendingMessages(context.Context, string) (int, error)   { return 0, nil }
-func (s *rsWebChatStore) CountMessages(context.Context, string) (int, error)          { return 0, nil }
+func (s *rsWebChatStore) SoftDeleteDM(context.Context, string, string, *time.Time) (string, error) {
+	return "", nil
+}
+func (s *rsWebChatStore) MigrateReadState(context.Context, string, string) error    { return nil }
+func (s *rsWebChatStore) CountPendingMessages(context.Context, string) (int, error) { return 0, nil }
+func (s *rsWebChatStore) CountMessages(context.Context, string) (int, error)        { return 0, nil }
 func (s *rsWebChatStore) RecordMentions(context.Context, string, string, []string) error {
 	return nil
 }
@@ -820,7 +836,6 @@ func TestG3_AC1_Regression_SwitchOn_Resolvable(t *testing.T) {
 		Msg:            "regression test message",
 		Type:           "output",
 		Channel:        "web",
-		ThreadID:       key,
 		ConversationID: convID,
 	}
 	if err := s.CreateMessage(context.Background(), msg); err != nil {
@@ -928,7 +943,6 @@ func TestG3_D_ChannelConstraintPreserved(t *testing.T) {
 		Msg:            "web channel message",
 		Type:           "output",
 		Channel:        "web",
-		ThreadID:       key,
 		ConversationID: convID,
 	}
 	if err := s.CreateMessage(context.Background(), webMsg); err != nil {
@@ -947,7 +961,6 @@ func TestG3_D_ChannelConstraintPreserved(t *testing.T) {
 		Msg:            "discord channel message",
 		Type:           "output",
 		Channel:        "discord",
-		ThreadID:       key,
 		ConversationID: convID,
 	}
 	if err := s.CreateMessage(context.Background(), discordMsg); err != nil {
@@ -1026,7 +1039,6 @@ func TestG3_F_ThreadOnProjectlessAgent_SwitchOn(t *testing.T) {
 		Msg:            "DM message that must not be served for a thread query",
 		Type:           "output",
 		Channel:        "web",
-		ThreadID:       key,
 		ConversationID: "",
 	}
 	if err := s.CreateMessage(context.Background(), dmMsg); err != nil {

@@ -91,6 +91,8 @@ export class ScionChatStarredList extends LitElement {
   @state() private open = false;
   /** Shown as the bottom sheet (decided when it opens). */
   @state() private sheet = false;
+  /** Whether this conversation currently has at least one starred message. */
+  @state() private hasStarred = false;
   @state() private items: StarItem[] = [];
   @state() private nextCursor: string | undefined;
   /** A first page or a reconcile is running. */
@@ -108,6 +110,8 @@ export class ScionChatStarredList extends LitElement {
   private generation = 0;
   private abort: AbortController | null = null;
   private moreAbort: AbortController | null = null;
+  private presenceGeneration = 0;
+  private presenceAbort: AbortController | null = null;
   /** An invalidation arrived while a reconcile ran: run once more after. */
   private reconcileAgain = false;
   /**
@@ -147,6 +151,10 @@ export class ScionChatStarredList extends LitElement {
       cursor: pointer;
       transition: var(--sl-transition-x-fast, 100ms) color;
       -webkit-appearance: none;
+    }
+
+    .trigger.has-starred {
+      color: var(--scion-primary, #3b82f6);
     }
 
     .trigger:hover {
@@ -410,6 +418,10 @@ export class ScionChatStarredList extends LitElement {
     stateManager.addEventListener('chat-message-deleted', this.handleMessageDeleted);
     stateManager.addEventListener('connected', this.handleInvalidate);
     chatStarsLocalChanges.addEventListener('changed', this.handleLocalChange);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    if (this.hasUpdated && this.conversationKey) {
+      void this.checkPresence();
+    }
   }
 
   override disconnectedCallback(): void {
@@ -418,17 +430,24 @@ export class ScionChatStarredList extends LitElement {
     stateManager.removeEventListener('chat-message-deleted', this.handleMessageDeleted);
     stateManager.removeEventListener('connected', this.handleInvalidate);
     chatStarsLocalChanges.removeEventListener('changed', this.handleLocalChange);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     this.stopListening();
     this.reconciler.stop();
+    this.cancelPresence();
     this.generation++;
     this.abort?.abort();
     this.moreAbort?.abort();
   }
 
   protected override willUpdate(changed: PropertyValues<this>): void {
-    if (changed.has('conversationKey') && changed.get('conversationKey') !== undefined) {
-      this.closePanel(false);
-      this.reset();
+    if (changed.has('conversationKey')) {
+      if (changed.get('conversationKey') !== undefined) {
+        this.closePanel(false);
+        this.reset();
+      }
+      if (this.isConnected && this.conversationKey) {
+        void this.checkPresence();
+      }
     }
   }
 
@@ -462,6 +481,7 @@ export class ScionChatStarredList extends LitElement {
     }
     this.sheet = shouldUseMenuSheet();
     this.open = true;
+    this.cancelPresence();
     if (!this.sheet) document.addEventListener('pointerdown', this.handleOutsidePointer, true);
     window.addEventListener('resize', this.handleResize);
     window.addEventListener('popstate', this.handlePopState);
@@ -505,6 +525,8 @@ export class ScionChatStarredList extends LitElement {
   }
 
   private reset(): void {
+    this.cancelPresence();
+    this.hasStarred = false;
     this.generation++;
     this.abort?.abort();
     this.moreAbort?.abort();
@@ -518,6 +540,35 @@ export class ScionChatStarredList extends LitElement {
     this.moreError = '';
     this.reconcileAgain = false;
     this.pendingFocus = null;
+  }
+
+  private cancelPresence(): void {
+    this.presenceGeneration++;
+    this.presenceAbort?.abort();
+    this.presenceAbort = null;
+  }
+
+  /**
+   * Lightweight check (limit=1) to keep the header star highlight accurate
+   * while the list is closed. Superseded by opening the list or switching
+   * conversations; transient errors leave the prior state intact.
+   */
+  private async checkPresence(): Promise<void> {
+    const key = this.conversationKey;
+    if (!key || this.open) return;
+    const generation = ++this.presenceGeneration;
+    this.presenceAbort?.abort();
+    const abort = new AbortController();
+    this.presenceAbort = abort;
+    try {
+      const page = await fetchStarPage(key, 1, undefined, abort.signal);
+      if (generation !== this.presenceGeneration || abort.signal.aborted || this.open) return;
+      this.hasStarred = page.items.some((i) => !this.deleted.has(i.messageId));
+    } catch {
+      // Transient failure: keep prior state until the next invalidation or open.
+    } finally {
+      if (this.presenceAbort === abort) this.presenceAbort = null;
+    }
   }
 
   /** Open or close the native sheet dialog to match `open`. */
@@ -574,6 +625,11 @@ export class ScionChatStarredList extends LitElement {
     const generation = this.generation;
     const abort = new AbortController();
     this.abort = abort;
+    // Empty-list Retry removes the focused button as soon as loading renders;
+    // keep focus on the list container so Escape still closes it.
+    if (this.items.length === 0 && this.focusIsOnRetry()) {
+      this.focusContainer();
+    }
     this.loading = true;
     this.reconciler.noteRefetched();
     const want = Math.max(this.items.length, STARRED_LIST_PAGE);
@@ -591,9 +647,13 @@ export class ScionChatStarredList extends LitElement {
         // the scan runs only on an explicit Load more.
         short = page.items.length < limit;
       } while (cursor && !short && rows.length < want);
+      const retryFocused = this.error !== '' && this.focusIsOnRetry();
       this.replaceItems(rows, cursor);
       this.error = '';
       this.moreError = '';
+      if (retryFocused && !this.pendingFocus) {
+        this.focusContainer();
+      }
     } catch (err) {
       if (generation !== this.generation || abort.signal.aborted) return;
       this.error = errorText(err);
@@ -623,6 +683,7 @@ export class ScionChatStarredList extends LitElement {
     }
     this.items = next;
     this.nextCursor = cursor;
+    this.hasStarred = next.length > 0;
   }
 
   /** Append the next page (explicit Load more). */
@@ -645,6 +706,7 @@ export class ScionChatStarredList extends LitElement {
       );
       this.items = [...this.items, ...added];
       this.nextCursor = page.nextCursor;
+      if (this.items.length > 0) this.hasStarred = true;
       // Keyboard users continue at the first new row; the button they
       // pressed may be gone (the last page) or far below.
       if (added.length > 0 && this.focusIsOnLoadMore()) this.pendingFocus = { index: firstNew };
@@ -680,6 +742,17 @@ export class ScionChatStarredList extends LitElement {
     return !!active?.closest?.('.more');
   }
 
+  private focusIsOnRetry(): boolean {
+    const active = (this.renderRoot as ShadowRoot).activeElement as HTMLElement | null;
+    return !!active?.closest?.('.status[role="alert"]');
+  }
+
+  private focusContainer(): void {
+    this.renderRoot
+      .querySelector<HTMLElement>(this.sheet ? '.close' : '.panel')
+      ?.focus({ preventScroll: false });
+  }
+
   /**
    * Move focus after a render: to the entry at the remembered index (or
    * the last one), else Load more, else the list container.
@@ -696,10 +769,20 @@ export class ScionChatStarredList extends LitElement {
     el?.focus({ preventScroll: false });
   }
 
-  /** The user's stars changed somewhere: reconcile while the list shows. */
+  /** The user's stars changed somewhere: reconcile while open, else re-check presence. */
   private handleInvalidate = (): void => {
-    if (!this.open) return;
-    void this.reconcile();
+    if (this.open) {
+      void this.reconcile();
+    } else {
+      void this.checkPresence();
+    }
+  };
+
+  /** Returning to the page while closed: re-check presence in case an SSE event was missed. */
+  private handleVisibilityChange = (): void => {
+    if (!this.open && document.visibilityState === 'visible') {
+      void this.checkPresence();
+    }
   };
 
   /**
@@ -708,7 +791,13 @@ export class ScionChatStarredList extends LitElement {
    * refetch cannot bring it back.
    */
   private handleMessageDeleted = (e: Event): void => {
-    const detail = (e as CustomEvent<{ data?: { messageId?: string }; messageId?: string }>).detail;
+    const detail = (
+      e as CustomEvent<{
+        data?: { messageId?: string; conversationKey?: string };
+        messageId?: string;
+        conversationKey?: string;
+      }>
+    ).detail;
     const messageId = detail?.data?.messageId ?? detail?.messageId;
     if (!messageId) return;
     this.deleted.delete(messageId);
@@ -720,7 +809,19 @@ export class ScionChatStarredList extends LitElement {
     if (this.items.some((i) => i.messageId === messageId)) {
       const focused = this.focusedEntry();
       if (focused?.messageId === messageId) this.pendingFocus = { index: focused.index };
-      this.items = this.items.filter((i) => i.messageId !== messageId);
+      const next = this.items.filter((i) => i.messageId !== messageId);
+      if (next.length === 0 && this.loading && this.focusIsOnRetry()) this.focusContainer();
+      this.items = next;
+      if (this.items.length === 0 && !this.nextCursor) {
+        this.hasStarred = false;
+      } else if (!this.open && this.items.length === 0) {
+        void this.checkPresence();
+      }
+    } else if (!this.open && this.hasStarred) {
+      const deletedConvKey = detail?.data?.conversationKey ?? detail?.conversationKey;
+      if (!deletedConvKey || deletedConvKey === this.conversationKey) {
+        void this.checkPresence();
+      }
     }
   };
 
@@ -962,7 +1063,7 @@ export class ScionChatStarredList extends LitElement {
         <sl-tooltip content="Starred messages in this conversation" ?disabled=${this.open}>
           <button
             type="button"
-            class="trigger"
+            class=${this.hasStarred ? 'trigger has-starred' : 'trigger'}
             aria-label="Starred messages in this conversation"
             aria-haspopup="dialog"
             aria-expanded=${this.open ? 'true' : 'false'}

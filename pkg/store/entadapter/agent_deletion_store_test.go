@@ -18,6 +18,7 @@ package entadapter
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -338,30 +339,51 @@ func TestAgentStore_MarkAgentContainerMissing_DeletionGuard(t *testing.T) {
 	}
 
 	// The clause is state-based, so a lease-expired deleting/finalizing row
-	// is left alone too (only retry, force or the engine moves it on).
+	// and a held row (capture custody hold) are left alone too (only retry,
+	// force or the engine moves them on).
 	for _, tc := range []struct {
 		state   string
 		leaseIn time.Duration
+		code    string
 	}{
-		{store.DeletionStateDeleting, time.Minute},
-		{store.DeletionStateFinalizing, time.Minute},
-		{store.DeletionStateDeleting, -time.Minute},
-		{store.DeletionStateFinalizing, -time.Minute},
+		{store.DeletionStateDeleting, time.Minute, ""},
+		{store.DeletionStateFinalizing, time.Minute, ""},
+		{store.DeletionStateDeleting, -time.Minute, ""},
+		{store.DeletionStateFinalizing, -time.Minute, ""},
+		{store.DeletionStateHeld, 0, store.DeletionCodeCapturePending},
 	} {
 		st := tc.state
 		label := st + "-live"
 		if tc.leaseIn < 0 {
 			label = st + "-expired"
+		} else if tc.leaseIn == 0 {
+			label = st
 		}
 		t.Run(label+" is left alone", func(t *testing.T) {
 			a := create("dd-" + label)
-			seedDeletion(t, s, a.ID, st, time.Now().Add(tc.leaseIn), "")
+			seedDeletion(t, s, a.ID, st, time.Now().Add(tc.leaseIn), tc.code)
+			// Error path (non-halt runtime).
 			got, err := s.MarkAgentContainerMissing(ctx, a.ID, "broker-1", cutoff, "", "gone")
 			require.NoError(t, err)
 			assert.Nil(t, got, "0 rows affected")
+			// Halt-eligible runtime path (must not move to halted either).
+			got, err = s.MarkAgentContainerMissing(ctx, a.ID, "broker-1", cutoff, "kubernetes", "gone")
+			require.NoError(t, err)
+			assert.Nil(t, got, "0 rows affected on halt-eligible runtime")
+			// Exec agent_not_found path (MarkAgentContainerMissingIfUnchanged).
 			stored, err := s.GetAgent(ctx, a.ID)
 			require.NoError(t, err)
+			got, err = s.MarkAgentContainerMissingIfUnchanged(ctx, a.ID, "broker-1", cutoff, store.ContainerMissingPrecondition{
+				StateVersion: stored.StateVersion,
+				RunID:        stored.RunID,
+			}, "gone")
+			require.NoError(t, err)
+			assert.Nil(t, got, "0 rows affected on MarkAgentContainerMissingIfUnchanged")
+
+			stored, err = s.GetAgent(ctx, a.ID)
+			require.NoError(t, err)
 			assert.Equal(t, "running", stored.Phase)
+			assert.Equal(t, st, stored.DeletionState)
 		})
 	}
 
@@ -399,6 +421,29 @@ func TestAgentStore_UpdateAgentStatus_DeletionGuard(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "running", got.Phase)
 		assert.Equal(t, "thinking", got.Activity)
+		assert.Equal(t, "", got.Message)
+		assert.Equal(t, "", got.ExitReason)
+		assert.Nil(t, got.ExitCode)
+	})
+
+	t.Run("held row", func(t *testing.T) {
+		a := makeAgent(projectID, "c-held")
+		a.Phase = "stopped"
+		a.Activity = ""
+		require.NoError(t, s.CreateAgent(ctx, a))
+		held := store.DeletionStateHeld
+		code := store.DeletionCodeCapturePending
+		n, err := s.UpdateAgentDeletion(ctx, a.ID, store.DeletionPredicate{}, store.DeletionFields{
+			State: &held, Code: &code, ClearLeaseAt: true, BumpClaim: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, report))
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "stopped", got.Phase)
+		assert.Equal(t, "", got.Activity)
 		assert.Equal(t, "", got.Message)
 		assert.Equal(t, "", got.ExitReason)
 		assert.Nil(t, got.ExitCode)
@@ -477,6 +522,158 @@ func TestAgentStore_UpdateAgentStatus_DeletionGuard(t *testing.T) {
 	})
 }
 
+// TestAgentStore_UpdateAgentStatus_SkipContainerStatusIfDeleteHeld verifies
+// Option C (ptone/scion#3886): SkipContainerStatusIfDeleteHeld extends Guard 0c
+// to ContainerStatus using DeletionHoldsRow, leaving default callers unchanged,
+// preserving LastSeen when paired with PreserveLastSeen, and ignoring external
+// JSON input (json:"-").
+func TestAgentStore_UpdateAgentStatus_SkipContainerStatusIfDeleteHeld(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	const notice = "Stop queued; will apply when broker reconnects"
+
+	// Security: json:"-" prevents external callers from setting the flag.
+	var decoded store.AgentStatusUpdate
+	require.NoError(t, json.Unmarshal([]byte(`{"containerStatus":"running","skipContainerStatusIfDeleteHeld":true}`), &decoded))
+	assert.Equal(t, "running", decoded.ContainerStatus)
+	assert.False(t, decoded.SkipContainerStatusIfDeleteHeld, "SkipContainerStatusIfDeleteHeld must not be settable via JSON")
+
+	future := time.Now().Add(time.Minute)
+	past := time.Now().Add(-time.Minute)
+
+	cases := []struct {
+		name              string
+		seed              func(t *testing.T, id string)
+		skipFlag          bool
+		wantStatus        string
+		wantMessage       string
+		wantPreservesSeen bool
+	}{
+		{
+			name:              "live deleting row with flag skips ContainerStatus and ClearMessageIf",
+			seed:              func(t *testing.T, id string) { seedDeletion(t, s, id, store.DeletionStateDeleting, future, "") },
+			skipFlag:          true,
+			wantStatus:        store.ContainerStatusStopQueued,
+			wantMessage:       notice,
+			wantPreservesSeen: true,
+		},
+		{
+			name:              "live deleting row without flag keeps default behavior (writes ContainerStatus)",
+			seed:              func(t *testing.T, id string) { seedDeletion(t, s, id, store.DeletionStateDeleting, future, "") },
+			skipFlag:          false,
+			wantStatus:        "running",
+			wantMessage:       notice,
+			wantPreservesSeen: true,
+		},
+		{
+			name:              "finalizing row with expired lease and flag skips ContainerStatus and ClearMessageIf",
+			seed:              func(t *testing.T, id string) { seedDeletion(t, s, id, store.DeletionStateFinalizing, past, "") },
+			skipFlag:          true,
+			wantStatus:        store.ContainerStatusStopQueued,
+			wantMessage:       notice,
+			wantPreservesSeen: true,
+		},
+		{
+			name:              "finalizing row with expired lease without flag keeps default behavior",
+			seed:              func(t *testing.T, id string) { seedDeletion(t, s, id, store.DeletionStateFinalizing, past, "") },
+			skipFlag:          false,
+			wantStatus:        "running",
+			wantMessage:       "",
+			wantPreservesSeen: true,
+		},
+		{
+			name: "capture-held row (DeletionStateHeld) with flag skips ContainerStatus",
+			seed: func(t *testing.T, id string) {
+				held := store.DeletionStateHeld
+				code := store.DeletionCodeCapturePending
+				n, err := s.UpdateAgentDeletion(ctx, id, store.DeletionPredicate{}, store.DeletionFields{
+					State: &held, Code: &code, ClearLeaseAt: true, BumpClaim: true,
+				})
+				require.NoError(t, err)
+				require.Equal(t, 1, n)
+			},
+			skipFlag:          true,
+			wantStatus:        store.ContainerStatusStopQueued,
+			wantMessage:       notice,
+			wantPreservesSeen: true,
+		},
+		{
+			name: "capture-pending retry (deleting + expired lease + capture_pending) with flag skips ContainerStatus",
+			seed: func(t *testing.T, id string) {
+				seedDeletion(t, s, id, store.DeletionStateDeleting, past, store.DeletionCodeCapturePending)
+			},
+			skipFlag:          true,
+			wantStatus:        store.ContainerStatusStopQueued,
+			wantMessage:       notice,
+			wantPreservesSeen: true,
+		},
+		{
+			name: "soft-deleted row with flag skips ContainerStatus",
+			seed: func(t *testing.T, id string) {
+				require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(id)).SetDeletedAt(time.Now()).Exec(ctx))
+			},
+			skipFlag:          true,
+			wantStatus:        store.ContainerStatusStopQueued,
+			wantMessage:       notice,
+			wantPreservesSeen: true,
+		},
+		{
+			name:              "lease-expired deleting row with flag applies",
+			seed:              func(t *testing.T, id string) { seedDeletion(t, s, id, store.DeletionStateDeleting, past, "") },
+			skipFlag:          true,
+			wantStatus:        "running",
+			wantMessage:       "",
+			wantPreservesSeen: true,
+		},
+		{
+			name:              "failed delete row with flag applies",
+			seed:              func(t *testing.T, id string) { seedDeletion(t, s, id, store.DeletionStateFailed, past, "") },
+			skipFlag:          true,
+			wantStatus:        "running",
+			wantMessage:       "",
+			wantPreservesSeen: true,
+		},
+		{
+			name:              "live row with flag applies",
+			seed:              nil,
+			skipFlag:          true,
+			wantStatus:        "running",
+			wantMessage:       "",
+			wantPreservesSeen: true,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := makeAgent(projectID, "skip-cs-"+uuid.NewString()[:8])
+			a.ContainerStatus = store.ContainerStatusStopQueued
+			a.Message = notice
+			require.NoError(t, s.CreateAgent(ctx, a))
+			if tc.seed != nil {
+				tc.seed(t, a.ID)
+			}
+			before, err := s.GetAgent(ctx, a.ID)
+			require.NoError(t, err)
+
+			require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+				ContainerStatus:                 "running",
+				ClearMessageIf:                  notice,
+				SkipContainerStatusIfDeleteHeld: tc.skipFlag,
+				PreserveLastSeen:                true,
+			}), "case %d", i)
+
+			got, err := s.GetAgent(ctx, a.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantStatus, got.ContainerStatus)
+			assert.Equal(t, tc.wantMessage, got.Message)
+			if tc.wantPreservesSeen {
+				assert.True(t, before.LastSeen.Equal(got.LastSeen), "PreserveLastSeen must keep LastSeen unchanged")
+			}
+		})
+	}
+}
+
 // Review round 2 (A): every DeletionFields field written through
 // UpdateAgentDeletion reads back through GetAgent (entAgentToStore), and
 // every field can be cleared again.
@@ -534,4 +731,48 @@ func TestUpdateAgentDeletion_RoundTripsEveryColumn(t *testing.T) {
 	assert.Empty(t, got.DeletionError)
 	assert.Empty(t, got.DeletionPrior)
 	assert.Empty(t, got.DeletionRequest)
+}
+
+func TestAgentStore_NeverSuspendCounts_ExcludeHeld(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	createNever := func(slug string) *store.Agent {
+		a := makeAgent(projectID, slug)
+		a.RuntimeBrokerID = "broker-1"
+		a.SuspendPolicy = store.SuspendPolicyNever
+		require.NoError(t, s.CreateAgent(ctx, a))
+		return a
+	}
+
+	active := createNever("ns-active")
+	failedDel := createNever("ns-failed-del")
+	seedDeletion(t, s, failedDel.ID, store.DeletionStateFailed, time.Now().Add(-time.Minute), store.DeletionCodeRuntimeError)
+
+	held := createNever("ns-held")
+	seedDeletion(t, s, held.ID, store.DeletionStateHeld, time.Now(), store.DeletionCodeCapturePending)
+
+	heldRetrying := createNever("ns-held-retrying")
+	seedDeletion(t, s, heldRetrying.ID, store.DeletionStateDeleting, time.Now().Add(time.Minute), store.DeletionCodeCapturePending)
+
+	inProj, err := s.CountNeverSuspendAgentsInProject(ctx, projectID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), inProj, "only non-held agents (active + failed delete) should count")
+
+	total, err := s.CountNeverSuspendAgents(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), total)
+
+	listed, err := s.ListNeverSuspendAgents(ctx)
+	require.NoError(t, err)
+	ids := make([]string, 0, len(listed))
+	for _, item := range listed {
+		ids = append(ids, item.ID)
+	}
+	assert.ElementsMatch(t, []string{active.ID, failedDel.ID}, ids)
+
+	running, err := s.CountRunningNeverSuspendAgents(ctx)
+	require.NoError(t, err)
+	require.Len(t, running, 1)
+	assert.Equal(t, int64(2), running[0].Count)
 }

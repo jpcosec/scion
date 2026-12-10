@@ -584,8 +584,8 @@ async function noteDialogKeyboardJourney(page: Page, title: string): Promise<voi
   await page.keyboard.press('Escape');
   await expect(dialog.locator('div.dialog[part="base"]')).toBeHidden();
   const clearedVars = await page.locator('scion-review-note-dialog').evaluate((host) => ({
-    h: (host as HTMLElement).style.getPropertyValue('--note-dialog-vv-height'),
-    t: (host as HTMLElement).style.getPropertyValue('--note-dialog-vv-top'),
+    h: (host as HTMLElement).style.getPropertyValue('--scion-dialog-vv-height'),
+    t: (host as HTMLElement).style.getPropertyValue('--scion-dialog-vv-top'),
   }));
   expect(clearedVars).toEqual({ h: '', t: '' });
 }
@@ -646,9 +646,11 @@ test.describe('desktop width', () => {
 
     const dialog = page.locator('scion-review-note-dialog sl-dialog');
     await expect(dialog).toHaveAttribute('open', '');
+    const note = page.locator('scion-review-note-dialog textarea');
+    await expect(note).toBeFocused();
 
     // Even if visualViewport shrinks on desktop, desktop CSS ignores mobile
-    // --note-dialog-vv-* rules so sl-dialog::part(base) stays full-viewport centered.
+    // --scion-dialog-vv-* rules so sl-dialog::part(base) stays full-viewport centered.
     await page.evaluate(() =>
       (window as unknown as VisualViewportWindow).__setReviewVisualViewport?.(400, 50)
     );
@@ -687,47 +689,62 @@ async function setReviewDrafts(value: boolean | null): Promise<void> {
 
 /**
  * Verifies real browser geometry of the sticky review toolbar on phone widths
- * (ptone/scion#9488): single-row (`flex-wrap: nowrap`), no horizontal overflow
- * (`scrollWidth <= clientWidth`), and every sticky review action button sits
+ * (ptone/scion#9488, ptone/scion#11079): wraps cleanly (`flex-wrap: wrap`),
+ * no horizontal overflow (`scrollWidth <= clientWidth`), every toolbar button
+ * meets the 44x44 CSS px minimum touch target with consistent height, buttons
+ * within each group share vertical alignment, and every control sits
  * completely inside the toolbar and viewport.
  */
-async function assertStickyToolbarFitsSingleRow(page: Page, contextLabel: string): Promise<void> {
+async function assertStickyToolbarMobileLayout(
+  page: Page,
+  contextLabel: string,
+  options?: { singleRow?: boolean }
+): Promise<void> {
   const bar = toolbar(page);
   await expect(bar).toBeVisible();
   const metrics = await bar.evaluate((el) => {
     const cs = getComputedStyle(el);
     const barRect = el.getBoundingClientRect();
-    const actions = Array.from(el.querySelectorAll('.g-review-actions sl-button')).map((btn) => {
-      const r = btn.getBoundingClientRect();
+    const toBox = (
+      node: Element
+    ): {
+      cls: string;
+      left: number;
+      right: number;
+      top: number;
+      bottom: number;
+      width: number;
+      height: number;
+      midY: number;
+    } => {
+      const r = node.getBoundingClientRect();
       return {
-        cls: btn.className,
+        cls:
+          node.className || node.getAttribute('label') || node.textContent?.trim() || node.tagName,
         left: r.left,
         right: r.right,
         top: r.top,
         bottom: r.bottom,
         width: r.width,
         height: r.height,
+        midY: (r.top + r.bottom) / 2,
       };
-    });
-    const visibleButtons = Array.from(el.querySelectorAll('sl-button'))
-      .map((btn) => {
-        const r = btn.getBoundingClientRect();
-        return {
-          cls: btn.className || btn.textContent?.trim() || 'sl-button',
-          left: r.left,
-          right: r.right,
-          top: r.top,
-          bottom: r.bottom,
-          width: r.width,
-          height: r.height,
-        };
-      })
+    };
+    const actions = Array.from(el.querySelectorAll('.g-review-actions sl-button')).map(toBox);
+    const actionGroup = Array.from(
+      el.querySelectorAll('.g-review-actions sl-button, .g-review-actions sl-icon-button')
+    )
+      .map(toBox)
       .filter((r) => r.width > 0 && r.height > 0);
-    const visibleControls = Array.from(el.querySelectorAll('sl-button, sl-radio-button'))
-      .map((c) => c.getBoundingClientRect())
+    const viewGroup = Array.from(el.querySelectorAll('.view-toggle sl-radio-button'))
+      .map(toBox)
       .filter((r) => r.width > 0 && r.height > 0);
-    const midYs = visibleControls.map((r) => (r.top + r.bottom) / 2);
-    const rowSpread = midYs.length > 0 ? Math.max(...midYs) - Math.min(...midYs) : 0;
+    const visibleControls = Array.from(
+      el.querySelectorAll('sl-button, sl-radio-button, sl-icon-button')
+    )
+      .map(toBox)
+      .filter((r) => r.width > 0 && r.height > 0);
+    const trackControls = el.querySelectorAll('.track-wrap, sl-switch.track').length;
     return {
       flexWrap: cs.flexWrap,
       clientWidth: el.clientWidth,
@@ -738,25 +755,52 @@ async function assertStickyToolbarFitsSingleRow(page: Page, contextLabel: string
       barBottom: barRect.bottom,
       viewportWidth: window.innerWidth,
       actions,
-      visibleButtons,
-      rowSpread,
+      actionGroup,
+      viewGroup,
+      visibleControls,
+      trackControls,
     };
   });
 
-  expect(metrics.flexWrap, `${contextLabel}: flex-wrap`).toBe('nowrap');
+  expect(metrics.trackControls, `${contextLabel}: no track-changes toggle`).toBe(0);
+  expect(metrics.flexWrap, `${contextLabel}: flex-wrap`).toBe('wrap');
   expect(metrics.scrollWidth, `${contextLabel}: scrollWidth <= clientWidth`).toBeLessThanOrEqual(
     metrics.clientWidth
   );
-  expect(metrics.rowSpread, `${contextLabel}: single-row vertical alignment`).toBeLessThanOrEqual(
-    6
-  );
   expect(metrics.actions.length, `${contextLabel}: sticky review actions count`).toBe(3);
 
-  for (const btn of metrics.actions) {
-    expect(btn.width, `${contextLabel} (${btn.cls}): visible width`).toBeGreaterThan(0);
-    expect(btn.height, `${contextLabel} (${btn.cls}): visible height`).toBeGreaterThan(0);
+  const heights = metrics.visibleControls.map((c) => c.height);
+  expect(
+    Math.max(...heights) - Math.min(...heights),
+    `${contextLabel}: consistent control height`
+  ).toBeLessThanOrEqual(1);
+
+  if (options?.singleRow) {
+    const allMidYs = metrics.visibleControls.map((c) => c.midY);
+    expect(
+      Math.max(...allMidYs) - Math.min(...allMidYs),
+      `${contextLabel}: all controls fit on a single row`
+    ).toBeLessThanOrEqual(2);
   }
-  for (const btn of metrics.visibleButtons) {
+
+  for (const [groupName, group] of [
+    ['g-review-actions', metrics.actionGroup],
+    ['view-toggle', metrics.viewGroup],
+  ] as const) {
+    if (group.length > 1) {
+      const midYs = group.map((c) => c.midY);
+      expect(
+        Math.max(...midYs) - Math.min(...midYs),
+        `${contextLabel} (${groupName}): vertical alignment`
+      ).toBeLessThanOrEqual(2);
+    }
+  }
+
+  for (const btn of metrics.visibleControls) {
+    expect(btn.width, `${contextLabel} (${btn.cls}): min touch width`).toBeGreaterThanOrEqual(43.5);
+    expect(btn.height, `${contextLabel} (${btn.cls}): min touch height`).toBeGreaterThanOrEqual(
+      43.5
+    );
     expect(btn.left, `${contextLabel} (${btn.cls}): inside toolbar left`).toBeGreaterThanOrEqual(
       metrics.barLeft - 0.5
     );
@@ -778,7 +822,7 @@ async function assertStickyToolbarFitsSingleRow(page: Page, contextLabel: string
   }
 }
 
-test.describe('sticky review toolbar single-row geometry on phone widths', () => {
+test.describe('sticky review toolbar touch-target geometry on phone widths', () => {
   test.beforeAll(async () => {
     await setReviewDrafts(true);
   });
@@ -787,8 +831,8 @@ test.describe('sticky review toolbar single-row geometry on phone widths', () =>
     await setReviewDrafts(null);
   });
 
-  for (const width of [320, 375, 414]) {
-    test(`fits single row without overflow at ${width}px in graphical and source views`, async ({
+  for (const width of [320, 360, 375, 414, 430]) {
+    test(`wraps cleanly with >=44px touch targets and no overflow at ${width}px in graphical and source views`, async ({
       page,
     }) => {
       await page.setViewportSize({ width, height: 740 });
@@ -801,8 +845,11 @@ test.describe('sticky review toolbar single-row geometry on phone widths', () =>
       await openArtifact(page, project, a.id);
       await startGraphicalReview(page);
 
-      // Graphical view with drafts enabled.
-      await assertStickyToolbarFitsSingleRow(page, `${width}px graphical`);
+      // Graphical view with drafts enabled: all seven review controls fit on
+      // one row at 360-430px (ptone/scion#11291); 320px wraps cleanly.
+      await assertStickyToolbarMobileLayout(page, `${width}px graphical`, {
+        singleRow: width >= 360,
+      });
 
       // Switch to Source view and re-verify geometry.
       await page
@@ -811,13 +858,13 @@ test.describe('sticky review toolbar single-row geometry on phone widths', () =>
       await expect(
         page.locator('scion-page-artifact-detail scion-code-editor.review-editor')
       ).toBeVisible();
-      await assertStickyToolbarFitsSingleRow(page, `${width}px source`);
+      await assertStickyToolbarMobileLayout(page, `${width}px source`);
 
       // Trigger a source-view reviewHint (Delete with no selection) and verify
       // it renders in .hint-strip without overflowing .g-toolbar.
       await toolbar(page).locator('sl-button', { hasText: 'Delete' }).click();
       await expect(hint(page)).toBeVisible();
-      await assertStickyToolbarFitsSingleRow(page, `${width}px source + reviewHint`);
+      await assertStickyToolbarMobileLayout(page, `${width}px source + reviewHint`);
     });
   }
 
@@ -833,7 +880,7 @@ test.describe('sticky review toolbar single-row geometry on phone widths', () =>
       body: { error: 'forbidden' },
     },
   ]) {
-    test(`fits single row without overflow in ${draftCase.name} draft state at 320px, 375px, and 414px`, async ({
+    test(`wraps cleanly with >=44px touch targets in ${draftCase.name} draft state at 320px, 375px, and 414px`, async ({
       page,
     }) => {
       await page.setViewportSize({ width: 320, height: 740 });
@@ -874,7 +921,7 @@ test.describe('sticky review toolbar single-row geometry on phone widths', () =>
       for (const width of [320, 375, 414]) {
         await page.setViewportSize({ width, height: 740 });
         await expect(downloadBtn).toBeVisible();
-        await assertStickyToolbarFitsSingleRow(page, `${width}px ${draftCase.name} graphical`);
+        await assertStickyToolbarMobileLayout(page, `${width}px ${draftCase.name} graphical`);
       }
 
       await page
@@ -887,7 +934,7 @@ test.describe('sticky review toolbar single-row geometry on phone widths', () =>
       for (const width of [320, 375, 414]) {
         await page.setViewportSize({ width, height: 740 });
         await expect(downloadBtn).toBeVisible();
-        await assertStickyToolbarFitsSingleRow(page, `${width}px ${draftCase.name} source`);
+        await assertStickyToolbarMobileLayout(page, `${width}px ${draftCase.name} source`);
       }
     });
   }

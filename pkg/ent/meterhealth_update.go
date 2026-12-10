@@ -104,6 +104,45 @@ func (_u *MeterHealthUpdate) ClearMissingRanges() *MeterHealthUpdate {
 	return _u
 }
 
+// SetRejectedCount sets the "rejected_count" field.
+func (_u *MeterHealthUpdate) SetRejectedCount(v int64) *MeterHealthUpdate {
+	_u.mutation.ResetRejectedCount()
+	_u.mutation.SetRejectedCount(v)
+	return _u
+}
+
+// SetNillableRejectedCount sets the "rejected_count" field if the given value is not nil.
+func (_u *MeterHealthUpdate) SetNillableRejectedCount(v *int64) *MeterHealthUpdate {
+	if v != nil {
+		_u.SetRejectedCount(*v)
+	}
+	return _u
+}
+
+// AddRejectedCount adds value to the "rejected_count" field.
+func (_u *MeterHealthUpdate) AddRejectedCount(v int64) *MeterHealthUpdate {
+	_u.mutation.AddRejectedCount(v)
+	return _u
+}
+
+// SetRejectedRanges sets the "rejected_ranges" field.
+func (_u *MeterHealthUpdate) SetRejectedRanges(v []store.SeqRange) *MeterHealthUpdate {
+	_u.mutation.SetRejectedRanges(v)
+	return _u
+}
+
+// AppendRejectedRanges appends value to the "rejected_ranges" field.
+func (_u *MeterHealthUpdate) AppendRejectedRanges(v []store.SeqRange) *MeterHealthUpdate {
+	_u.mutation.AppendRejectedRanges(v)
+	return _u
+}
+
+// ClearRejectedRanges clears the value of the "rejected_ranges" field.
+func (_u *MeterHealthUpdate) ClearRejectedRanges() *MeterHealthUpdate {
+	_u.mutation.ClearRejectedRanges()
+	return _u
+}
+
 // SetLastSourceActivityAt sets the "last_source_activity_at" field.
 func (_u *MeterHealthUpdate) SetLastSourceActivityAt(v time.Time) *MeterHealthUpdate {
 	_u.mutation.SetLastSourceActivityAt(v)
@@ -174,6 +213,48 @@ func (_u *MeterHealthUpdate) SetNillableSchemaDriftDetected(v *bool) *MeterHealt
 	if v != nil {
 		_u.SetSchemaDriftDetected(*v)
 	}
+	return _u
+}
+
+// SetRelocatedUndelivered sets the "relocated_undelivered" field.
+func (_u *MeterHealthUpdate) SetRelocatedUndelivered(v int64) *MeterHealthUpdate {
+	_u.mutation.ResetRelocatedUndelivered()
+	_u.mutation.SetRelocatedUndelivered(v)
+	return _u
+}
+
+// SetNillableRelocatedUndelivered sets the "relocated_undelivered" field if the given value is not nil.
+func (_u *MeterHealthUpdate) SetNillableRelocatedUndelivered(v *int64) *MeterHealthUpdate {
+	if v != nil {
+		_u.SetRelocatedUndelivered(*v)
+	}
+	return _u
+}
+
+// AddRelocatedUndelivered adds value to the "relocated_undelivered" field.
+func (_u *MeterHealthUpdate) AddRelocatedUndelivered(v int64) *MeterHealthUpdate {
+	_u.mutation.AddRelocatedUndelivered(v)
+	return _u
+}
+
+// SetRelocatedHubCount sets the "relocated_hub_count" field.
+func (_u *MeterHealthUpdate) SetRelocatedHubCount(v int64) *MeterHealthUpdate {
+	_u.mutation.ResetRelocatedHubCount()
+	_u.mutation.SetRelocatedHubCount(v)
+	return _u
+}
+
+// SetNillableRelocatedHubCount sets the "relocated_hub_count" field if the given value is not nil.
+func (_u *MeterHealthUpdate) SetNillableRelocatedHubCount(v *int64) *MeterHealthUpdate {
+	if v != nil {
+		_u.SetRelocatedHubCount(*v)
+	}
+	return _u
+}
+
+// AddRelocatedHubCount adds value to the "relocated_hub_count" field.
+func (_u *MeterHealthUpdate) AddRelocatedHubCount(v int64) *MeterHealthUpdate {
+	_u.mutation.AddRelocatedHubCount(v)
 	return _u
 }
 
@@ -273,6 +354,23 @@ func (_u *MeterHealthUpdate) sqlSave(ctx context.Context) (_node int, err error)
 	if _u.mutation.MissingRangesCleared() {
 		_spec.ClearField(meterhealth.FieldMissingRanges, field.TypeJSON)
 	}
+	if value, ok := _u.mutation.RejectedCount(); ok {
+		_spec.SetField(meterhealth.FieldRejectedCount, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedRejectedCount(); ok {
+		_spec.AddField(meterhealth.FieldRejectedCount, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.RejectedRanges(); ok {
+		_spec.SetField(meterhealth.FieldRejectedRanges, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedRejectedRanges(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, meterhealth.FieldRejectedRanges, value)
+		})
+	}
+	if _u.mutation.RejectedRangesCleared() {
+		_spec.ClearField(meterhealth.FieldRejectedRanges, field.TypeJSON)
+	}
 	if value, ok := _u.mutation.LastSourceActivityAt(); ok {
 		_spec.SetField(meterhealth.FieldLastSourceActivityAt, field.TypeTime, value)
 	}
@@ -298,6 +396,18 @@ func (_u *MeterHealthUpdate) sqlSave(ctx context.Context) (_node int, err error)
 	}
 	if value, ok := _u.mutation.SchemaDriftDetected(); ok {
 		_spec.SetField(meterhealth.FieldSchemaDriftDetected, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.RelocatedUndelivered(); ok {
+		_spec.SetField(meterhealth.FieldRelocatedUndelivered, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedRelocatedUndelivered(); ok {
+		_spec.AddField(meterhealth.FieldRelocatedUndelivered, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.RelocatedHubCount(); ok {
+		_spec.SetField(meterhealth.FieldRelocatedHubCount, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedRelocatedHubCount(); ok {
+		_spec.AddField(meterhealth.FieldRelocatedHubCount, field.TypeInt64, value)
 	}
 	if value, ok := _u.mutation.FinalState(); ok {
 		_spec.SetField(meterhealth.FieldFinalState, field.TypeString, value)
@@ -399,6 +509,45 @@ func (_u *MeterHealthUpdateOne) ClearMissingRanges() *MeterHealthUpdateOne {
 	return _u
 }
 
+// SetRejectedCount sets the "rejected_count" field.
+func (_u *MeterHealthUpdateOne) SetRejectedCount(v int64) *MeterHealthUpdateOne {
+	_u.mutation.ResetRejectedCount()
+	_u.mutation.SetRejectedCount(v)
+	return _u
+}
+
+// SetNillableRejectedCount sets the "rejected_count" field if the given value is not nil.
+func (_u *MeterHealthUpdateOne) SetNillableRejectedCount(v *int64) *MeterHealthUpdateOne {
+	if v != nil {
+		_u.SetRejectedCount(*v)
+	}
+	return _u
+}
+
+// AddRejectedCount adds value to the "rejected_count" field.
+func (_u *MeterHealthUpdateOne) AddRejectedCount(v int64) *MeterHealthUpdateOne {
+	_u.mutation.AddRejectedCount(v)
+	return _u
+}
+
+// SetRejectedRanges sets the "rejected_ranges" field.
+func (_u *MeterHealthUpdateOne) SetRejectedRanges(v []store.SeqRange) *MeterHealthUpdateOne {
+	_u.mutation.SetRejectedRanges(v)
+	return _u
+}
+
+// AppendRejectedRanges appends value to the "rejected_ranges" field.
+func (_u *MeterHealthUpdateOne) AppendRejectedRanges(v []store.SeqRange) *MeterHealthUpdateOne {
+	_u.mutation.AppendRejectedRanges(v)
+	return _u
+}
+
+// ClearRejectedRanges clears the value of the "rejected_ranges" field.
+func (_u *MeterHealthUpdateOne) ClearRejectedRanges() *MeterHealthUpdateOne {
+	_u.mutation.ClearRejectedRanges()
+	return _u
+}
+
 // SetLastSourceActivityAt sets the "last_source_activity_at" field.
 func (_u *MeterHealthUpdateOne) SetLastSourceActivityAt(v time.Time) *MeterHealthUpdateOne {
 	_u.mutation.SetLastSourceActivityAt(v)
@@ -469,6 +618,48 @@ func (_u *MeterHealthUpdateOne) SetNillableSchemaDriftDetected(v *bool) *MeterHe
 	if v != nil {
 		_u.SetSchemaDriftDetected(*v)
 	}
+	return _u
+}
+
+// SetRelocatedUndelivered sets the "relocated_undelivered" field.
+func (_u *MeterHealthUpdateOne) SetRelocatedUndelivered(v int64) *MeterHealthUpdateOne {
+	_u.mutation.ResetRelocatedUndelivered()
+	_u.mutation.SetRelocatedUndelivered(v)
+	return _u
+}
+
+// SetNillableRelocatedUndelivered sets the "relocated_undelivered" field if the given value is not nil.
+func (_u *MeterHealthUpdateOne) SetNillableRelocatedUndelivered(v *int64) *MeterHealthUpdateOne {
+	if v != nil {
+		_u.SetRelocatedUndelivered(*v)
+	}
+	return _u
+}
+
+// AddRelocatedUndelivered adds value to the "relocated_undelivered" field.
+func (_u *MeterHealthUpdateOne) AddRelocatedUndelivered(v int64) *MeterHealthUpdateOne {
+	_u.mutation.AddRelocatedUndelivered(v)
+	return _u
+}
+
+// SetRelocatedHubCount sets the "relocated_hub_count" field.
+func (_u *MeterHealthUpdateOne) SetRelocatedHubCount(v int64) *MeterHealthUpdateOne {
+	_u.mutation.ResetRelocatedHubCount()
+	_u.mutation.SetRelocatedHubCount(v)
+	return _u
+}
+
+// SetNillableRelocatedHubCount sets the "relocated_hub_count" field if the given value is not nil.
+func (_u *MeterHealthUpdateOne) SetNillableRelocatedHubCount(v *int64) *MeterHealthUpdateOne {
+	if v != nil {
+		_u.SetRelocatedHubCount(*v)
+	}
+	return _u
+}
+
+// AddRelocatedHubCount adds value to the "relocated_hub_count" field.
+func (_u *MeterHealthUpdateOne) AddRelocatedHubCount(v int64) *MeterHealthUpdateOne {
+	_u.mutation.AddRelocatedHubCount(v)
 	return _u
 }
 
@@ -598,6 +789,23 @@ func (_u *MeterHealthUpdateOne) sqlSave(ctx context.Context) (_node *MeterHealth
 	if _u.mutation.MissingRangesCleared() {
 		_spec.ClearField(meterhealth.FieldMissingRanges, field.TypeJSON)
 	}
+	if value, ok := _u.mutation.RejectedCount(); ok {
+		_spec.SetField(meterhealth.FieldRejectedCount, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedRejectedCount(); ok {
+		_spec.AddField(meterhealth.FieldRejectedCount, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.RejectedRanges(); ok {
+		_spec.SetField(meterhealth.FieldRejectedRanges, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedRejectedRanges(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, meterhealth.FieldRejectedRanges, value)
+		})
+	}
+	if _u.mutation.RejectedRangesCleared() {
+		_spec.ClearField(meterhealth.FieldRejectedRanges, field.TypeJSON)
+	}
 	if value, ok := _u.mutation.LastSourceActivityAt(); ok {
 		_spec.SetField(meterhealth.FieldLastSourceActivityAt, field.TypeTime, value)
 	}
@@ -623,6 +831,18 @@ func (_u *MeterHealthUpdateOne) sqlSave(ctx context.Context) (_node *MeterHealth
 	}
 	if value, ok := _u.mutation.SchemaDriftDetected(); ok {
 		_spec.SetField(meterhealth.FieldSchemaDriftDetected, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.RelocatedUndelivered(); ok {
+		_spec.SetField(meterhealth.FieldRelocatedUndelivered, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedRelocatedUndelivered(); ok {
+		_spec.AddField(meterhealth.FieldRelocatedUndelivered, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.RelocatedHubCount(); ok {
+		_spec.SetField(meterhealth.FieldRelocatedHubCount, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedRelocatedHubCount(); ok {
+		_spec.AddField(meterhealth.FieldRelocatedHubCount, field.TypeInt64, value)
 	}
 	if value, ok := _u.mutation.FinalState(); ok {
 		_spec.SetField(meterhealth.FieldFinalState, field.TypeString, value)

@@ -87,10 +87,8 @@ func clearDecisionBellQueuedUsers(srv *Server) {
 // preserves B2 semantics (in-sync no-op, acknowledged decrease, clear at zero),
 // and does not enqueue an async recompute.
 func TestDecisionsBell_ReconcileReuse_SessionUnfiltered(t *testing.T) {
-	srv, _, alice, bob, project, spy, fault := setupDemoPolicyTestWithFault(t, func(inner store.Store, f *storeFaultSwitch) *notificationWriteCountStore {
-		return &notificationWriteCountStore{Store: inner, fault: f}
-	})
-	f := newDecisionsFixtureOn(t, srv, spy, alice, bob, project)
+	srv, _, alice, bob, project, spy, fault := setupDemoPolicyTestWithFault(t, newNotificationWriteCountStore)
+	f := newDecisionsFixtureOn(t, srv, spy.asStore(), alice, bob, project)
 	fault.Arm()
 	setDecisionsExperiment(t, f.srv, true)
 	holdDecisionBellWorkers(t, f.srv)
@@ -127,7 +125,7 @@ func TestDecisionsBell_ReconcileReuse_SessionUnfiltered(t *testing.T) {
 	_, err = f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "chat", ThreadID: f.topicID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, f.topicID), Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		AskerAgentID: f.agent.ID, AskerAgentName: f.agent.Name,
 		Decisions: []messages.Decision{
@@ -140,7 +138,7 @@ func TestDecisionsBell_ReconcileReuse_SessionUnfiltered(t *testing.T) {
 	_, err = f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
 			ID: api.NewUUID(), ProjectID: proj2.ID, Sender: "agent:bot2", SenderID: bot2ID,
-			Recipient: "chat", ThreadID: topic2, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, proj2.ID, topic2), Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		AskerAgentID: bot2ID, AskerAgentName: "bot2",
 		Decisions: []messages.Decision{
@@ -247,7 +245,7 @@ func TestDecisionsBell_ReconcileReuse_FallbackToAsync(t *testing.T) {
 		_, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 			Message: &store.Message{
 				ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-				Recipient: "chat", ThreadID: f.topicID, Channel: "web", CreatedAt: time.Now().UTC(),
+				Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, f.topicID), Channel: "web", CreatedAt: time.Now().UTC(),
 			},
 			AskerAgentID: f.agent.ID, AskerAgentName: f.agent.Name,
 			Decisions: []messages.Decision{{Key: "ship", Question: "Ship release?", Choices: choices}},
@@ -337,7 +335,7 @@ func TestDecisionsBell_ReconcileReuse_FallbackToAsync(t *testing.T) {
 			_, cerr := f.s.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 				Message: &store.Message{
 					ID: api.NewUUID(), ProjectID: projID, Sender: "agent:" + agent.Slug, SenderID: agent.ID,
-					Recipient: recipient, ThreadID: chatKey, Channel: "web", CreatedAt: time.Now().UTC(),
+					Recipient: recipient, ConversationID: testEnsureConvForKey(t, f.s, projID, chatKey), Channel: "web", CreatedAt: time.Now().UTC(),
 				},
 				Intro: key, AskerAgentID: agent.ID, AskerAgentName: agent.Slug, Decisions: decs,
 			})
@@ -394,7 +392,7 @@ func TestDecisionsBell_ReconcileReuse_FallbackToAsync(t *testing.T) {
 		_, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 			Message: &store.Message{
 				ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-				Recipient: "chat", ThreadID: f.topicID, Channel: "web", CreatedAt: time.Now().UTC(),
+				Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, f.topicID), Channel: "web", CreatedAt: time.Now().UTC(),
 			},
 			AskerAgentID: f.agent.ID, AskerAgentName: f.agent.Name,
 			Decisions: []messages.Decision{{Key: "vam", Question: "VAM?", Choices: choices}},
@@ -670,7 +668,7 @@ func TestDecisionsScale_TrayOpen(t *testing.T) {
 				_, err = f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 					Message: &store.Message{
 						ID: api.NewUUID(), ProjectID: osd.projID, Sender: "agent:bot", SenderID: osd.botID,
-						Recipient: "chat", ThreadID: osd.tpID, Channel: "web", CreatedAt: base.Add(24 * time.Hour),
+						Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, osd.projID, osd.tpID), Channel: "web", CreatedAt: base.Add(24 * time.Hour),
 					},
 					AskerAgentID: osd.botID, AskerAgentName: "bot",
 					Decisions: []messages.Decision{{Key: fmt.Sprintf("open-%03d", osd.pIdx), Question: "Ship?", Choices: choices}},
@@ -758,7 +756,7 @@ func TestDecisionsBell_ReconcileReuse_RaceSerialization(t *testing.T) {
 			_, err := spy.Store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 				Message: &store.Message{
 					ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-					Recipient: "chat", ThreadID: f.topicID, Channel: "web", CreatedAt: time.Now().UTC(),
+					Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, f.topicID), Channel: "web", CreatedAt: time.Now().UTC(),
 				},
 				AskerAgentID: f.agent.ID, AskerAgentName: f.agent.Name,
 				Decisions: []messages.Decision{{Key: key, Question: key + "?", Choices: choices}},

@@ -31,6 +31,7 @@ import type {
   AgentAppliedConfig,
   AgentLaunch,
   AgentInlineConfig,
+  AgentKubernetesIdentity,
   TelemetryConfig,
   GCPIdentityConfig,
   GCPServiceAccount,
@@ -45,6 +46,7 @@ import {
   can,
   canLifecycle,
   canMessageAgent,
+  effectiveRestingPhase,
   isTerminalAvailable,
   isAgentRunning,
   isAgentLaunching,
@@ -57,15 +59,52 @@ import { agentParentTrail, current, type Named } from '../../client/crumbs.js';
 import { projectDisplayName, projectLabelNow } from '../../client/project-label.js';
 import { isZeroDurationLimit } from '../../shared/duration-limit.js';
 
+const IDLE_SUSPEND_ACTIVITIES = new Set<string>([
+  'idle',
+  'completed',
+  'harness_error',
+  'quota_exhausted',
+  'degenerate_output',
+]);
+
 interface AgentNotificationsResponse {
   userNotifications: Notification[];
   agentNotifications: Notification[];
+}
+
+export interface AgentConversationSummary {
+  id: string;
+  projectId?: string;
+  kind: string;
+  surface: string;
+  externalRef?: string;
+  displayName?: string;
+  threadName?: string;
+  dmPeer?: {
+    kind: string;
+    id: string;
+    name?: string;
+  };
+  lastActivityAt: string;
+  createdAt?: string;
+}
+
+interface AgentConversationsResponse {
+  conversations?: AgentConversationSummary[];
 }
 import {
   agentStatusBadge,
   stateLabel,
   suspendReasonHint,
 } from '../../shared/agent-state-display.js';
+import {
+  canForceSuspend,
+  isNeverSuspendActive,
+  neverSuspendBadge,
+  neverSuspendBadgeStyles,
+  resolveSuspendAction,
+  showSuspendAction,
+} from '../../shared/never-suspend.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
 import { showPendingSecretsStartHint } from '../../client/pending-secrets.js';
 import { agentPlacementView } from './agent-placement.js';
@@ -103,19 +142,31 @@ import '../shared/agent-schedules-tab.js';
 import type { ScionAgentSchedulesTab } from '../shared/agent-schedules-tab.js';
 import '../shared/agent-usage-panel.js';
 import type { ScionAgentUsagePanel } from '../shared/agent-usage-panel.js';
+import '../shared/agent-trajectory-panel.js';
+import type { ScionAgentTrajectoryPanel } from '../shared/agent-trajectory-panel.js';
 import '../shared/agent-suspend-screen.js';
-import '../shared/chat/chat-thread.js';
-import type { ScionChatThread } from '../shared/chat/chat-thread.js';
+import { conversationChatPath } from '../../client/chat-routes.js';
 import {
   AGENT_SECRETS_FLAG,
   execContainersEnabled,
   FEATURE_FLAGS_CHANGED_EVENT,
   idleSuspendEnabled,
   isFeatureEnabled,
+  neverSuspendEnabled,
+  trajectoryCaptureEnabled,
   usageLedgerEnabled,
 } from '../../utils/feature-flags.js';
+import {
+  formatTrajectoryCaptureNotice,
+  isTrajectoryCaptureEffective,
+} from '../../shared/trajectory-capture-notice.js';
 import '../shared/secret-list.js';
-import { REINCARNATE_CONFIRM_MESSAGE } from '../../shared/agent-reincarnate.js';
+import {
+  buildReincarnatePrepareMessage,
+  reincarnatePrepareAvailability,
+} from '../../shared/agent-reincarnate.js';
+import '../shared/reincarnate-dialog.js';
+import type { ReincarnateChoiceDetail } from '../shared/reincarnate-dialog.js';
 import '../shared/hash-display.js';
 import '../shared/quick-message-dialog.js';
 import '../shared/cascade-mode-dialog.js';
@@ -312,9 +363,34 @@ export class ScionPageAgentDetail extends LitElement {
   @state()
   private reincarnateError: string | null = null;
 
-  /** Whether the Chat|Log toggle is in "chat" mode (vs "log" mode). */
+  /** Whether the Reincarnate choice dialog is open. */
+  @state()
+  private reincarnateDialogOpen = false;
+
+  /** Inline confirmation shown after "Ask the agent to prepare" succeeds. */
+  @state()
+  private reincarnatePrepareSent = false;
+
+  /** Whether the Conversations|Log toggle is in "conversations" mode (vs "log" mode). */
   @state()
   private chatViewActive = true;
+
+  /** Shared conversations between the viewing user and this agent. */
+  @state()
+  private sharedConversations: AgentConversationSummary[] = [];
+
+  @state()
+  private sharedConversationsLoading = false;
+
+  @state()
+  private sharedConversationsLoaded = false;
+
+  @state()
+  private sharedConversationsError: string | null = null;
+
+  private sharedConversationsReqSeq = 0;
+
+  private activeTab = 'status';
 
   /** Current user ID for constructing the DM conversation key. */
   @state()
@@ -332,6 +408,14 @@ export class ScionPageAgentDetail extends LitElement {
 
   private get usageLedgerEnabled(): boolean {
     return usageLedgerEnabled();
+  }
+
+  private get trajectoryCaptureEnabled(): boolean {
+    return trajectoryCaptureEnabled();
+  }
+
+  private get trajectoryTabVisible(): boolean {
+    return trajectoryCaptureEnabled() && can(this.project?._capabilities, 'trajectory_read');
   }
 
   /** Whether an agent uses the built-in shell execution container harness. */
@@ -363,536 +447,694 @@ export class ScionPageAgentDetail extends LitElement {
   /** `projectId/serviceAccountId` the record above was requested for; '' for none. */
   private gcpServiceAccountKey = '';
 
-  static override styles = css`
-    :host {
-      display: block;
-    }
+  static override styles = [
+    neverSuspendBadgeStyles,
+    css`
+      :host {
+        display: block;
+      }
 
-    /* ---- Header (layout in scion-detail-header) ---- */
-    .header-meta {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.5rem 1rem;
-      margin-top: 0.5rem;
-    }
-    .template-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.25rem;
-      padding: 0.25rem 0.75rem;
-      background: var(--scion-bg-subtle, #f1f5f9);
-      border-radius: var(--scion-radius, 0.5rem);
-      font-size: 0.875rem;
-      color: var(--scion-text-muted, #64748b);
-      /* One long template name breaks inside its own item. */
-      min-width: 0;
-      overflow-wrap: anywhere;
-    }
-    .project-link,
-    .broker-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.25rem;
-      color: var(--scion-text-muted, #64748b);
-      text-decoration: none;
-      font-size: 0.875rem;
-      /* One long project or broker name breaks inside its own item. */
-      min-width: 0;
-      overflow-wrap: anywhere;
-    }
-    /* The icon keeps its size when a long name wraps beside it. */
-    .template-badge sl-icon,
-    .project-link sl-icon,
-    .broker-link sl-icon {
-      flex-shrink: 0;
-    }
-    .exec-container-badge sl-icon {
-      margin-right: 0.25rem;
-    }
-    .project-link:hover,
-    .broker-link:hover {
-      color: var(--scion-primary, #3b82f6);
-    }
-    /* ---- Error banner ---- */
-    scion-deletion-banner.deletion-banner {
-      margin-bottom: 1.5rem;
-    }
+      /* ---- Header (layout in scion-detail-header) ---- */
+      .header-labels {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.35em;
+        min-width: 0;
+        max-width: 100%;
+      }
+      .header-labels sl-tag {
+        max-width: 100%;
+      }
+      .header-labels sl-tag::part(base) {
+        max-width: min(20rem, 100%);
+        overflow: hidden;
+      }
+      .header-labels sl-tag::part(content) {
+        display: block;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .header-labels-tooltip {
+        display: flex;
+        flex-direction: column;
+        gap: 0.125rem;
+      }
+      .header-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem 1rem;
+        margin-top: 0.5rem;
+      }
+      .template-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+        padding: 0.25rem 0.75rem;
+        background: var(--scion-bg-subtle, #f1f5f9);
+        border-radius: var(--scion-radius, 0.5rem);
+        font-size: 0.875rem;
+        color: var(--scion-text-muted, #64748b);
+        /* One long template name breaks inside its own item. */
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .project-link,
+      .broker-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+        color: var(--scion-text-muted, #64748b);
+        text-decoration: none;
+        font-size: 0.875rem;
+        /* One long project or broker name breaks inside its own item. */
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      /* The icon keeps its size when a long name wraps beside it. */
+      .template-badge sl-icon,
+      .project-link sl-icon,
+      .broker-link sl-icon {
+        flex-shrink: 0;
+      }
+      .exec-container-badge sl-icon {
+        margin-right: 0.25rem;
+      }
+      .project-link:hover,
+      .broker-link:hover {
+        color: var(--scion-primary, #3b82f6);
+      }
+      /* ---- Error banner ---- */
+      scion-deletion-banner.deletion-banner {
+        margin-bottom: 1.5rem;
+      }
 
-    .agent-error-banner {
-      background: var(--sl-color-danger-50, #fef2f2);
-      border: 1px solid var(--sl-color-danger-200, #fecaca);
-      border-radius: var(--scion-radius-lg, 0.75rem);
-      padding: 1rem 1.25rem;
-      margin-bottom: 1.5rem;
-      display: flex;
-      align-items: flex-start;
-      gap: 0.75rem;
-    }
-    .agent-error-banner sl-icon {
-      color: var(--sl-color-danger-500, #ef4444);
-      font-size: 1.25rem;
-      flex-shrink: 0;
-      margin-top: 0.125rem;
-    }
-    .agent-error-banner .error-content {
-      flex: 1;
-      min-width: 0;
-    }
-    .agent-error-banner .error-title {
-      font-weight: 600;
-      color: var(--sl-color-danger-700, #b91c1c);
-      margin-bottom: 0.25rem;
-    }
-    .agent-error-banner .error-message {
-      font-size: 0.875rem;
-      color: var(--sl-color-danger-600, #dc2626);
-      font-family: var(--scion-font-mono, monospace);
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .agent-error-banner .error-code {
-      font-size: 0.8125rem;
-      font-family: var(--scion-font-mono, monospace);
-      color: var(--sl-color-danger-700, #b91c1c);
-      margin-bottom: 0.25rem;
-    }
-    .agent-error-banner .error-cause,
-    .agent-error-banner .error-step {
-      font-size: 0.8125rem;
-      color: var(--sl-color-danger-700, #b91c1c);
-      margin-bottom: 0.25rem;
-    }
-    .agent-error-banner .error-hint {
-      font-size: 0.875rem;
-      color: var(--scion-text-secondary, #475569);
-      margin-top: 0.5rem;
-    }
-    .agent-error-banner .error-recreate {
-      display: grid;
-      grid-template-columns: max-content 1fr;
-      gap: 0.25rem 0.75rem;
-      margin: 0.5rem 0 0;
-      font-size: 0.875rem;
-    }
-    .agent-error-banner .error-recreate dt {
-      font-weight: 600;
-      color: var(--scion-text-secondary, #475569);
-    }
-    .agent-error-banner .error-recreate dd {
-      margin: 0;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .agent-error-banner .error-actions {
-      display: flex;
-      gap: 0.5rem;
-      margin-top: 0.75rem;
-    }
-    .agent-error-banner .error-actions sl-icon {
-      color: inherit;
-      font-size: inherit;
-      margin-top: 0;
-    }
-    .agent-launch-banner {
-      background: var(--sl-color-primary-50, #eff6ff);
-      border: 1px solid var(--sl-color-primary-200, #bfdbfe);
-      border-radius: var(--scion-radius-lg, 0.75rem);
-      padding: 1rem 1.25rem;
-      margin-bottom: 1.5rem;
-      display: flex;
-      align-items: flex-start;
-      gap: 0.75rem;
-    }
-    .agent-launch-banner sl-spinner {
-      font-size: 1.25rem;
-      flex-shrink: 0;
-      margin-top: 0.125rem;
-    }
-    .agent-launch-banner .launch-content {
-      flex: 1;
-      min-width: 0;
-    }
-    .agent-launch-banner .launch-title {
-      font-weight: 600;
-      color: var(--sl-color-primary-700, #1d4ed8);
-      margin-bottom: 0.25rem;
-    }
-    .agent-launch-banner .launch-step {
-      font-size: 0.875rem;
-      font-family: var(--scion-font-mono, monospace);
-      color: var(--sl-color-primary-700, #1d4ed8);
-    }
-    .agent-launch-banner .launch-message {
-      font-size: 0.875rem;
-      color: var(--scion-text-secondary, #475569);
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
+      .agent-error-banner {
+        background: var(--sl-color-danger-50, #fef2f2);
+        border: 1px solid var(--sl-color-danger-200, #fecaca);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+        padding: 1rem 1.25rem;
+        margin-bottom: 1.5rem;
+        display: flex;
+        align-items: flex-start;
+        gap: 0.75rem;
+      }
+      .agent-error-banner sl-icon {
+        color: var(--sl-color-danger-500, #ef4444);
+        font-size: 1.25rem;
+        flex-shrink: 0;
+        margin-top: 0.125rem;
+      }
+      .agent-error-banner .error-content {
+        flex: 1;
+        min-width: 0;
+      }
+      .agent-error-banner .error-title {
+        font-weight: 600;
+        color: var(--sl-color-danger-700, #b91c1c);
+        margin-bottom: 0.25rem;
+      }
+      .agent-error-banner .error-message {
+        font-size: 0.875rem;
+        color: var(--sl-color-danger-600, #dc2626);
+        font-family: var(--scion-font-mono, monospace);
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .agent-error-banner .error-code {
+        font-size: 0.8125rem;
+        font-family: var(--scion-font-mono, monospace);
+        color: var(--sl-color-danger-700, #b91c1c);
+        margin-bottom: 0.25rem;
+      }
+      .agent-error-banner .error-cause,
+      .agent-error-banner .error-step {
+        font-size: 0.8125rem;
+        color: var(--sl-color-danger-700, #b91c1c);
+        margin-bottom: 0.25rem;
+      }
+      .agent-error-banner .error-hint {
+        font-size: 0.875rem;
+        color: var(--scion-text-secondary, #475569);
+        margin-top: 0.5rem;
+      }
+      .agent-error-banner .error-recreate {
+        display: grid;
+        grid-template-columns: max-content 1fr;
+        gap: 0.25rem 0.75rem;
+        margin: 0.5rem 0 0;
+        font-size: 0.875rem;
+      }
+      .agent-error-banner .error-recreate dt {
+        font-weight: 600;
+        color: var(--scion-text-secondary, #475569);
+      }
+      .agent-error-banner .error-recreate dd {
+        margin: 0;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .agent-error-banner .error-actions {
+        display: flex;
+        gap: 0.5rem;
+        margin-top: 0.75rem;
+      }
+      .agent-error-banner .error-actions sl-icon {
+        color: inherit;
+        font-size: inherit;
+        margin-top: 0;
+      }
+      .agent-launch-banner {
+        background: var(--sl-color-primary-50, #eff6ff);
+        border: 1px solid var(--sl-color-primary-200, #bfdbfe);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+        padding: 1rem 1.25rem;
+        margin-bottom: 1.5rem;
+        display: flex;
+        align-items: flex-start;
+        gap: 0.75rem;
+      }
+      .agent-launch-banner sl-spinner {
+        font-size: 1.25rem;
+        flex-shrink: 0;
+        margin-top: 0.125rem;
+      }
+      .agent-launch-banner .launch-content {
+        flex: 1;
+        min-width: 0;
+      }
+      .agent-launch-banner .launch-title {
+        font-weight: 600;
+        color: var(--sl-color-primary-700, #1d4ed8);
+        margin-bottom: 0.25rem;
+      }
+      .agent-launch-banner .launch-step {
+        font-size: 0.875rem;
+        font-family: var(--scion-font-mono, monospace);
+        color: var(--sl-color-primary-700, #1d4ed8);
+      }
+      .agent-launch-banner .launch-message {
+        font-size: 0.875rem;
+        color: var(--scion-text-secondary, #475569);
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .trajectory-capture-banner {
+        display: flex;
+        align-items: center;
+        gap: 0.625rem;
+        padding: 0.625rem 1rem;
+        margin-bottom: 1rem;
+        background: var(--scion-bg-subtle);
+        border: 1px solid var(--scion-border);
+        border-radius: var(--scion-radius);
+        font-size: 0.8125rem;
+        color: var(--scion-text-secondary);
+      }
+      .trajectory-capture-banner sl-icon {
+        flex-shrink: 0;
+        font-size: 1rem;
+        color: var(--scion-text-muted);
+      }
+      .trajectory-capture-banner.effective sl-icon {
+        color: var(--scion-primary);
+      }
 
-    /* ---- Tabs ---- */
-    sl-tab-group {
-      --track-color: var(--scion-border, #e2e8f0);
-    }
-    sl-tab-group::part(body) {
-      padding-top: 1.5rem;
-    }
+      /* ---- Tabs ---- */
+      sl-tab-group {
+        --track-color: var(--scion-border, #e2e8f0);
+      }
+      sl-tab-group::part(body) {
+        padding-top: 1.5rem;
+      }
 
-    /* The chat thread's message list is its own scroller, so the thread needs
-     * a bounded height, as it has on the chat page. Unbounded, it grows to
-     * fit every message: the composer ends up below the fold and the wheel
-     * over the messages does nothing, because the list's
-     * overscroll-behavior: contain keeps it from reaching the page. 24rem is
-     * the page above the thread plus the tab panel's and the shell's bottom
-     * padding. */
-    .messages-chat-thread {
-      height: calc(var(--scion-app-height, 100dvh) - 24rem);
-    }
+      /* ---- Messages tab: shared conversations list ---- */
+      .messages-view-bar {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        margin-bottom: 1rem;
+      }
+      .messages-view-toggle::part(form-control-label) {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+      .shared-conversations-card {
+        background: var(--scion-surface);
+        border: 1px solid var(--scion-border);
+        border-radius: var(--scion-radius-lg);
+        overflow: hidden;
+      }
+      .shared-conversations-list {
+        display: flex;
+        flex-direction: column;
+      }
+      .shared-conversation-row {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        padding: 0.875rem 1rem;
+        border-bottom: 1px solid var(--scion-border);
+        color: var(--scion-text);
+        text-decoration: none;
+        transition: background-color 0.15s ease;
+      }
+      .shared-conversation-row:last-child {
+        border-bottom: none;
+      }
+      .shared-conversation-row--link:hover,
+      .shared-conversation-row--link:focus-visible {
+        background: var(--scion-bg-subtle);
+        outline: none;
+      }
+      .shared-conversation-row--link:focus-visible {
+        box-shadow: inset 0 0 0 2px var(--scion-primary);
+      }
+      .shared-conversation-icon {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 2rem;
+        height: 2rem;
+        border-radius: var(--scion-radius);
+        background: var(--scion-bg-subtle);
+        color: var(--scion-text-secondary);
+      }
+      .shared-conversation-main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.25rem;
+      }
+      .shared-conversation-title-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        min-width: 0;
+      }
+      .shared-conversation-name {
+        font-weight: 500;
+        color: var(--scion-text);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .shared-conversation-meta {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        color: var(--scion-text-muted);
+        font-size: 0.8125rem;
+      }
+      .shared-conversation-chevron {
+        color: var(--scion-text-muted);
+        font-size: 0.875rem;
+      }
+      .shared-conversations-state {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 0.5rem;
+        padding: 2rem 1.5rem;
+        text-align: center;
+        color: var(--scion-text-muted);
+      }
+      .shared-conversations-state-title {
+        font-size: 0.9375rem;
+        font-weight: 500;
+        color: var(--scion-text);
+      }
+      .shared-conversations-state-desc {
+        font-size: 0.875rem;
+        color: var(--scion-text-muted);
+        margin: 0;
+      }
 
-    /* ---- Cards ---- */
-    .reincarnate-help {
-      margin: 0 0 1rem;
-      color: var(--scion-text-secondary, #475569);
-      font-size: 0.875rem;
-    }
-    .reincarnate-error {
-      margin-bottom: 1rem;
-    }
-    .card {
-      background: var(--scion-surface, #ffffff);
-      border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: var(--scion-radius-lg, 0.75rem);
-      padding: 1.5rem;
-      margin-bottom: 1.5rem;
-    }
-    .card-title-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 1rem;
-      padding-bottom: 0.75rem;
-      border-bottom: 1px solid var(--scion-border, #e2e8f0);
-    }
-    .card-title {
-      font-size: 1rem;
-      font-weight: 600;
-      color: var(--scion-text, #1e293b);
-      margin: 0;
-    }
+      /* ---- Cards ---- */
+      .reincarnate-help {
+        margin: 0 0 1rem;
+        color: var(--scion-text-secondary, #475569);
+        font-size: 0.875rem;
+      }
+      .reincarnate-meta {
+        margin-bottom: 1rem;
+      }
+      .reincarnate-error,
+      .reincarnate-prepare-sent {
+        margin-bottom: 1rem;
+      }
+      .card {
+        background: var(--scion-surface, #ffffff);
+        border: 1px solid var(--scion-border, #e2e8f0);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+        padding: 1.5rem;
+        margin-bottom: 1.5rem;
+      }
+      .card-title-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 1rem;
+        padding-bottom: 0.75rem;
+        border-bottom: 1px solid var(--scion-border, #e2e8f0);
+      }
+      .card-title {
+        font-size: 1rem;
+        font-weight: 600;
+        color: var(--scion-text, #1e293b);
+        margin: 0;
+      }
 
-    /* ---- Info grid ---- */
-    .info-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-      gap: 1.5rem;
-    }
-    .info-item {
-      display: flex;
-      flex-direction: column;
-    }
-    .info-label {
-      font-size: 0.75rem;
-      color: var(--scion-text-muted, #64748b);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      margin-bottom: 0.25rem;
-    }
-    .info-value {
-      font-size: 1rem;
-      color: var(--scion-text, #1e293b);
-    }
-    .info-value.mono {
-      font-family: var(--scion-font-mono, monospace);
-      font-size: 0.875rem;
-    }
-    .info-subvalue {
-      font-size: 0.8125rem;
-      color: var(--scion-text-muted, #64748b);
-      margin-top: 0.125rem;
-      word-break: break-all;
-    }
-    .info-subvalue.mono {
-      font-family: var(--scion-font-mono, monospace);
-    }
-    /* Messaging: the mode select needs more room than an info-grid column
+      /* ---- Info grid ---- */
+      .info-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+        gap: 1.5rem;
+      }
+      .info-item {
+        display: flex;
+        flex-direction: column;
+      }
+      .info-label {
+        font-size: 0.75rem;
+        color: var(--scion-text-muted, #64748b);
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-bottom: 0.25rem;
+      }
+      .info-value {
+        font-size: 1rem;
+        color: var(--scion-text, #1e293b);
+      }
+      .info-value.mono {
+        font-family: var(--scion-font-mono, monospace);
+        font-size: 0.875rem;
+      }
+      .info-subvalue {
+        font-size: 0.8125rem;
+        color: var(--scion-text-muted, #64748b);
+        margin-top: 0.125rem;
+        word-break: break-all;
+      }
+      .info-subvalue.mono {
+        font-family: var(--scion-font-mono, monospace);
+      }
+      /* Messaging: the mode select needs more room than an info-grid column
        gives it, so this card wraps instead of letting the select overlap the
        reachability column. */
-    .messaging-grid {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 1.5rem;
-    }
-    .messaging-grid .messaging-mode {
-      flex: 1 1 280px;
-      min-width: 0;
-    }
-    .messaging-grid .messaging-reach {
-      flex: 1 1 200px;
-      min-width: 0;
-    }
-    /* Cap the select, not its column, so a read-only mode description can
+      .messaging-grid {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.5rem;
+      }
+      .messaging-grid .messaging-mode {
+        flex: 1 1 280px;
+        min-width: 0;
+      }
+      .messaging-grid .messaging-reach {
+        flex: 1 1 200px;
+        min-width: 0;
+      }
+      /* Cap the select, not its column, so a read-only mode description can
        use the full column width. */
-    .messaging-mode sl-select {
-      width: 100%;
-      max-width: 360px;
-    }
+      .messaging-mode sl-select {
+        width: 100%;
+        max-width: 360px;
+      }
 
-    /* ---- Task summary ---- */
-    .task-summary {
-      font-size: 1rem;
-      color: var(--scion-text, #1e293b);
-      padding: 1rem;
-      background: var(--scion-bg-subtle, #f1f5f9);
-      border-radius: var(--scion-radius, 0.5rem);
-      white-space: pre-wrap;
-      line-height: 1.5;
-    }
+      /* ---- Task summary ---- */
+      .task-summary {
+        font-size: 1rem;
+        color: var(--scion-text, #1e293b);
+        padding: 1rem;
+        background: var(--scion-bg-subtle, #f1f5f9);
+        border-radius: var(--scion-radius, 0.5rem);
+        white-space: pre-wrap;
+        line-height: 1.5;
+      }
 
-    /* ---- Telemetry tag list ---- */
-    .tag-list {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.375rem;
-    }
-    .tag-item {
-      display: inline-block;
-      font-family: var(--scion-font-mono, monospace);
-      font-size: 0.75rem;
-      padding: 0.125rem 0.5rem;
-      background: var(--scion-bg-subtle, #f1f5f9);
-      border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: var(--scion-radius, 0.5rem);
-      color: var(--scion-text, #1e293b);
-    }
-    .telemetry-section {
-      margin-bottom: 1.25rem;
-    }
-    .telemetry-section:last-child {
-      margin-bottom: 0;
-    }
-    .telemetry-section-title {
-      font-size: 0.8rem;
-      font-weight: 600;
-      color: var(--scion-text-muted, #64748b);
-      margin-bottom: 0.5rem;
-    }
-    .telemetry-empty {
-      font-size: 0.875rem;
-      color: var(--scion-text-muted, #64748b);
-      font-style: italic;
-    }
+      /* ---- Telemetry tag list ---- */
+      .tag-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.375rem;
+      }
+      .tag-item {
+        display: inline-block;
+        font-family: var(--scion-font-mono, monospace);
+        font-size: 0.75rem;
+        padding: 0.125rem 0.5rem;
+        background: var(--scion-bg-subtle, #f1f5f9);
+        border: 1px solid var(--scion-border, #e2e8f0);
+        border-radius: var(--scion-radius, 0.5rem);
+        color: var(--scion-text, #1e293b);
+      }
+      .telemetry-section {
+        margin-bottom: 1.25rem;
+      }
+      .telemetry-section:last-child {
+        margin-bottom: 0;
+      }
+      .telemetry-section-title {
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: var(--scion-text-muted, #64748b);
+        margin-bottom: 0.5rem;
+      }
+      .telemetry-empty {
+        font-size: 0.875rem;
+        color: var(--scion-text-muted, #64748b);
+        font-style: italic;
+      }
 
-    /* ---- Progress bars ---- */
-    .limits-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-      gap: 1.5rem;
-    }
-    .limit-item {
-      display: flex;
-      flex-direction: column;
-      gap: 0.5rem;
-    }
-    .limit-label {
-      font-size: 0.75rem;
-      color: var(--scion-text-muted, #64748b);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-    .limit-value {
-      font-size: 1rem;
-      color: var(--scion-text, #1e293b);
-      font-weight: 500;
-    }
-    .limit-inherited {
-      font-size: 0.875rem;
-      font-weight: 400;
-      color: var(--scion-text-muted, #64748b);
-    }
-    .progress-bar-track {
-      width: 100%;
-      height: 6px;
-      background: var(--scion-bg-subtle, #f1f5f9);
-      border-radius: var(--scion-radius-full);
-      overflow: hidden;
-    }
-    .progress-bar-fill {
-      height: 100%;
-      border-radius: var(--scion-radius-full);
-      transition: width 0.3s ease;
-    }
-    .progress-bar-fill.normal {
-      background: var(--scion-success-500, #22c55e);
-    }
-    .progress-bar-fill.warning {
-      background: var(--scion-warning-500, #f59e0b);
-    }
-    .progress-bar-fill.danger {
-      background: var(--scion-danger-500, #ef4444);
-    }
+      /* ---- Progress bars ---- */
+      .limits-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+        gap: 1.5rem;
+      }
+      .limit-item {
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+      }
+      .limit-label {
+        font-size: 0.75rem;
+        color: var(--scion-text-muted, #64748b);
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+      }
+      .limit-value {
+        font-size: 1rem;
+        color: var(--scion-text, #1e293b);
+        font-weight: 500;
+      }
+      .limit-inherited {
+        font-size: 0.875rem;
+        font-weight: 400;
+        color: var(--scion-text-muted, #64748b);
+      }
+      .progress-bar-track {
+        width: 100%;
+        height: 6px;
+        background: var(--scion-bg-subtle, #f1f5f9);
+        border-radius: var(--scion-radius-full);
+        overflow: hidden;
+      }
+      .progress-bar-fill {
+        height: 100%;
+        border-radius: var(--scion-radius-full);
+        transition: width 0.3s ease;
+      }
+      .progress-bar-fill.normal {
+        background: var(--scion-success-500, #22c55e);
+      }
+      .progress-bar-fill.warning {
+        background: var(--scion-warning-500, #f59e0b);
+      }
+      .progress-bar-fill.danger {
+        background: var(--scion-danger-500, #ef4444);
+      }
 
-    /* ---- Notification items ---- */
-    .notif-section-title {
-      font-size: 0.8125rem;
-      font-weight: 600;
-      color: var(--scion-text-muted, #64748b);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      margin: 1rem 0 0.5rem 0;
-    }
-    .notif-section-title:first-of-type {
-      margin-top: 0;
-    }
-    .notif-list-item {
-      display: flex;
-      gap: 0.625rem;
-      padding: 0.625rem 0;
-      border-bottom: 1px solid var(--scion-border, #e2e8f0);
-    }
-    .notif-list-item:last-child {
-      border-bottom: none;
-    }
-    .notif-icon {
-      flex-shrink: 0;
-      display: flex;
-      align-items: flex-start;
-      padding-top: 2px;
-    }
-    .notif-icon sl-icon {
-      font-size: 1rem;
-    }
-    .notif-icon.status-success sl-icon {
-      color: var(--scion-status-success, #22c55e);
-    }
-    .notif-icon.status-warning sl-icon {
-      color: var(--scion-status-warning, #f59e0b);
-    }
-    .notif-icon.status-danger sl-icon {
-      color: var(--scion-status-danger, #ef4444);
-    }
-    .notif-icon.status-info sl-icon {
-      color: var(--scion-text-muted, #64748b);
-    }
-    .notif-body {
-      flex: 1;
-      min-width: 0;
-    }
-    .notif-message {
-      font-size: 0.8125rem;
-      line-height: 1.4;
-      color: var(--scion-text, #1e293b);
-      word-break: break-word;
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
-    }
-    .notif-truncation-badge {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding: 0 0.375rem;
-      margin-top: 0.125rem;
-      font-size: 0.6875rem;
-      font-weight: 700;
-      line-height: 1.25rem;
-      border-radius: var(--scion-radius);
-      background: var(--scion-bg-subtle, #f1f5f9);
-      color: var(--scion-text-muted, #64748b);
-      cursor: pointer;
-      letter-spacing: 0.05em;
-    }
-    .notif-truncation-badge:hover {
-      background: var(--scion-border, #e2e8f0);
-    }
-    .notif-meta {
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-      margin-top: 0.25rem;
-      font-size: 0.6875rem;
-      color: var(--scion-text-muted, #64748b);
-    }
-    .notif-mark-read {
-      border: none;
-      background: transparent;
-      color: var(--scion-text-muted, #64748b);
-      font-size: 0.6875rem;
-      cursor: pointer;
-      padding: 0;
-      transition: color 0.15s ease;
-    }
-    .notif-mark-read:hover {
-      color: var(--scion-primary, #3b82f6);
-    }
-    .notif-empty {
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-      padding: 1.5rem 0;
-      color: var(--scion-text-muted, #64748b);
-      font-size: 0.8125rem;
-    }
-    .notif-empty sl-icon {
-      font-size: 1.25rem;
-      opacity: 0.4;
-    }
+      /* ---- Notification items ---- */
+      .notif-section-title {
+        font-size: 0.8125rem;
+        font-weight: 600;
+        color: var(--scion-text-muted, #64748b);
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin: 1rem 0 0.5rem 0;
+      }
+      .notif-section-title:first-of-type {
+        margin-top: 0;
+      }
+      .notif-list-item {
+        display: flex;
+        gap: 0.625rem;
+        padding: 0.625rem 0;
+        border-bottom: 1px solid var(--scion-border, #e2e8f0);
+      }
+      .notif-list-item:last-child {
+        border-bottom: none;
+      }
+      .notif-icon {
+        flex-shrink: 0;
+        display: flex;
+        align-items: flex-start;
+        padding-top: 2px;
+      }
+      .notif-icon sl-icon {
+        font-size: 1rem;
+      }
+      .notif-icon.status-success sl-icon {
+        color: var(--scion-status-success, #22c55e);
+      }
+      .notif-icon.status-warning sl-icon {
+        color: var(--scion-status-warning, #f59e0b);
+      }
+      .notif-icon.status-danger sl-icon {
+        color: var(--scion-status-danger, #ef4444);
+      }
+      .notif-icon.status-info sl-icon {
+        color: var(--scion-text-muted, #64748b);
+      }
+      .notif-body {
+        flex: 1;
+        min-width: 0;
+      }
+      .notif-message {
+        font-size: 0.8125rem;
+        line-height: 1.4;
+        color: var(--scion-text, #1e293b);
+        word-break: break-word;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+      .notif-truncation-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0 0.375rem;
+        margin-top: 0.125rem;
+        font-size: 0.6875rem;
+        font-weight: 700;
+        line-height: 1.25rem;
+        border-radius: var(--scion-radius);
+        background: var(--scion-bg-subtle, #f1f5f9);
+        color: var(--scion-text-muted, #64748b);
+        cursor: pointer;
+        letter-spacing: 0.05em;
+      }
+      .notif-truncation-badge:hover {
+        background: var(--scion-border, #e2e8f0);
+      }
+      .notif-meta {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        margin-top: 0.25rem;
+        font-size: 0.6875rem;
+        color: var(--scion-text-muted, #64748b);
+      }
+      .notif-mark-read {
+        border: none;
+        background: transparent;
+        color: var(--scion-text-muted, #64748b);
+        font-size: 0.6875rem;
+        cursor: pointer;
+        padding: 0;
+        transition: color 0.15s ease;
+      }
+      .notif-mark-read:hover {
+        color: var(--scion-primary, #3b82f6);
+      }
+      .notif-empty {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        padding: 1.5rem 0;
+        color: var(--scion-text-muted, #64748b);
+        font-size: 0.8125rem;
+      }
+      .notif-empty sl-icon {
+        font-size: 1.25rem;
+        opacity: 0.4;
+      }
 
-    /* ---- Loading / Error states ---- */
-    .loading-state {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 4rem 2rem;
-      color: var(--scion-text-muted, #64748b);
-    }
-    .loading-state sl-spinner {
-      font-size: 2rem;
-      margin-bottom: 1rem;
-    }
-    .error-state {
-      text-align: center;
-      padding: 3rem 2rem;
-      background: var(--scion-surface, #ffffff);
-      border: 1px solid var(--sl-color-danger-200, #fecaca);
-      border-radius: var(--scion-radius-lg, 0.75rem);
-    }
-    .error-state sl-icon {
-      font-size: 3rem;
-      color: var(--sl-color-danger-500, #ef4444);
-      margin-bottom: 1rem;
-    }
-    .error-state h2 {
-      font-size: 1.25rem;
-      font-weight: 600;
-      color: var(--scion-text, #1e293b);
-      margin: 0 0 0.5rem 0;
-    }
-    .error-state p {
-      color: var(--scion-text-muted, #64748b);
-      margin: 0 0 1rem 0;
-    }
-    .error-details {
-      font-family: var(--scion-font-mono, monospace);
-      font-size: 0.875rem;
-      background: var(--scion-bg-subtle, #f1f5f9);
-      padding: 0.75rem 1rem;
-      border-radius: var(--scion-radius, 0.5rem);
-      color: var(--sl-color-danger-700, #b91c1c);
-      margin-bottom: 1rem;
-    }
+      /* ---- Loading / Error states ---- */
+      .loading-state {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 4rem 2rem;
+        color: var(--scion-text-muted, #64748b);
+      }
+      .loading-state sl-spinner {
+        font-size: 2rem;
+        margin-bottom: 1rem;
+      }
+      .error-state {
+        text-align: center;
+        padding: 3rem 2rem;
+        background: var(--scion-surface, #ffffff);
+        border: 1px solid var(--sl-color-danger-200, #fecaca);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+      }
+      .error-state sl-icon {
+        font-size: 3rem;
+        color: var(--sl-color-danger-500, #ef4444);
+        margin-bottom: 1rem;
+      }
+      .error-state h2 {
+        font-size: 1.25rem;
+        font-weight: 600;
+        color: var(--scion-text, #1e293b);
+        margin: 0 0 0.5rem 0;
+      }
+      .error-state p {
+        color: var(--scion-text-muted, #64748b);
+        margin: 0 0 1rem 0;
+      }
+      .error-details {
+        font-family: var(--scion-font-mono, monospace);
+        font-size: 0.875rem;
+        background: var(--scion-bg-subtle, #f1f5f9);
+        padding: 0.75rem 1rem;
+        border-radius: var(--scion-radius, 0.5rem);
+        color: var(--sl-color-danger-700, #b91c1c);
+        margin-bottom: 1rem;
+      }
 
-    /* ---- Port link ---- */
-    .port-link {
-      color: var(--sl-color-success-600, #16a34a);
-      text-decoration: none;
-    }
-    .port-link:hover {
-      text-decoration: underline;
-      color: var(--sl-color-success-700, #15803d);
-    }
-  `;
+      /* ---- Port link ---- */
+      .port-link {
+        color: var(--sl-color-success-600, #16a34a);
+        text-decoration: none;
+      }
+      .port-link:hover {
+        text-decoration: underline;
+        color: var(--sl-color-success-700, #15803d);
+      }
+    `,
+  ];
 
   private boundOnAgentsChanged = this.onAgentsChanged.bind(this);
   private boundOnProjectsUpdated = this.onProjectsUpdated.bind(this);
@@ -971,11 +1213,30 @@ export class ScionPageAgentDetail extends LitElement {
     }
     const updatedAgent = stateManager.getAgent(this.agentId);
     if (updatedAgent && this.agent) {
-      this.agent = { ...this.agent, ...updatedAgent };
+      const prevPhase = this.agent.phase;
+      const prevActivity = this.agent.activity;
+      const merged: Agent = { ...this.agent, ...updatedAgent };
+      const phaseOrActivityChanged = merged.phase !== prevPhase || merged.activity !== prevActivity;
+      if (phaseOrActivityChanged) {
+        if (
+          merged.phase !== 'running' ||
+          !merged.activity ||
+          !IDLE_SUSPEND_ACTIVITIES.has(merged.activity)
+        ) {
+          delete merged.idleSuspendAt;
+        }
+        if (merged.phase !== 'running') {
+          delete merged.activitySince;
+        }
+      }
+      this.agent = merged;
       setAgentPageCurrentAgent({
         agentId: this.agentId,
         name: this.agent.name || this.agentId,
       });
+      if (phaseOrActivityChanged && merged.phase === 'running' && !this.deleted) {
+        this.backgroundRefresh();
+      }
       return;
     }
     // The agent is missing from stateManager's map. That alone does not
@@ -1107,20 +1368,24 @@ export class ScionPageAgentDetail extends LitElement {
     }
   }
 
-  /** Failure banner with Retry and Force, under the header. */
+  /** Failure or custody-hold banner with Retry / Force, under the header. */
   private renderDeletionBanner(): TemplateResult | typeof nothing {
     const agent = this.agent;
     const view = agent ? this.deletionLease.view(agent) : null;
-    if (!agent || view?.state !== 'failed') return nothing;
+    if (!agent || (view?.state !== 'failed' && view?.state !== 'held')) return nothing;
+    const canForceDelete =
+      view.canForceDelete === true || can(this.project?._capabilities, 'trajectory_force_delete');
     return html`<scion-deletion-banner
       class="deletion-banner"
       live
       .deletion=${view}
       agent-name=${agent.name}
       ?can-delete=${can(agent._capabilities, 'delete')}
+      ?can-force-delete=${canForceDelete}
       ?busy=${this.actionLoading['delete'] || false}
       @deletion-retry=${(): void => void this.deleteAgent({ confirm: false })}
-      @deletion-force=${(): void => void this.deleteAgent({ force: true })}
+      @deletion-force=${(): void =>
+        void this.deleteAgent({ force: true, held: view.state === 'held' })}
     ></scion-deletion-banner>`;
   }
 
@@ -1190,6 +1455,11 @@ export class ScionPageAgentDetail extends LitElement {
   private async loadData(): Promise<void> {
     this.loading = true;
     this.error = null;
+    this.sharedConversations = [];
+    this.sharedConversationsLoaded = false;
+    this.sharedConversationsError = null;
+    this.sharedConversationsLoading = false;
+    this.sharedConversationsReqSeq++;
     // Opened before the agent request, so a live change that lands while
     // any request below is in flight is re-applied over the agent response
     // when it is seeded.
@@ -1327,6 +1597,15 @@ export class ScionPageAgentDetail extends LitElement {
       // Load metrics summary (non-blocking).
       void this.loadMetricsSummary();
 
+      if (
+        this.activeTab === 'messages' &&
+        !this.isShellAgent(this.agent) &&
+        this.nativeChatEnabled &&
+        this.chatViewActive
+      ) {
+        void this.loadSharedConversations();
+      }
+
       this.seedAgent(this.agent, agentId, epoch, epochGeneration);
       setAgentPageCurrentAgent({
         agentId: this.agentId,
@@ -1383,6 +1662,120 @@ export class ScionPageAgentDetail extends LitElement {
     `;
   }
 
+  /**
+   * The Suspend policy row when `lifecycle.never_suspend` is enabled.
+   */
+  private renderSuspendPolicy(agent: Agent) {
+    if (!neverSuspendEnabled()) return nothing;
+    const isNever = agent.suspendPolicy === 'never';
+    const policy = isNever ? 'never' : 'auto';
+    const hint = isNever
+      ? 'Skipped by automatic idle/stalled and bulk suspends; manual suspend requires force.'
+      : 'Eligible for automatic idle and stalled suspension.';
+    return html`
+      <div class="info-item" data-testid="agent-suspend-policy">
+        <span class="info-label">Suspend policy</span>
+        <span class="info-value"
+          >${policy}
+          <span style="color: var(--scion-text-muted, #64748b); font-size: 0.85em;"
+            >${hint}</span
+          ></span
+        >
+      </div>
+    `;
+  }
+
+  /**
+   * Renders an absolute timestamp with a muted relative suffix, or a muted
+   * empty-state label when the timestamp is unset or Go's zero time.
+   */
+  private renderTimestampValue(ts: string | undefined, emptyLabel: string) {
+    if (ts && !this.isZeroDate(ts)) {
+      return html`${this.formatDate(ts)}<span
+          style="color: var(--scion-text-muted, #64748b); font-size: 0.85em; margin-left: 0.5em;"
+          >(${this.formatRelativeTime(ts)})</span
+        >`;
+    }
+    return html`<span style="color: var(--scion-text-muted, #64748b);">${emptyLabel}</span>`;
+  }
+
+  /**
+   * The Container started row inside Status -> Current State.
+   */
+  private renderContainerStarted(agent: Agent) {
+    return html`
+      <div class="info-item" data-testid="agent-container-started">
+        <span class="info-label">Container started</span>
+        <span class="info-value">${this.renderTimestampValue(agent.startedAt, '—')}</span>
+      </div>
+    `;
+  }
+
+  /**
+   * Formats a hub-computed idleSuspendAt timestamp as a countdown string,
+   * clamping past-due instants (within the 5m sweep cadence) to "Suspends soon".
+   */
+  private formatSuspendCountdown(iso: string): string {
+    const targetMs = new Date(iso).getTime();
+    if (Number.isNaN(targetMs)) return '';
+    if (targetMs - Date.now() <= 500) {
+      return 'Suspends soon';
+    }
+    return `Suspends ${formatRelative(iso)}`;
+  }
+
+  /**
+   * The Idle since / Auto-suspend countdown row inside Status -> Current State.
+   * Shows "Idle since …" when running in a suspend-eligible activity with
+   * activitySince, paired with "Suspends in …" / "Suspends soon" when the hub
+   * supplies idleSuspendAt, "Never suspends" when never-suspend applies, or no
+   * countdown when idleSuspendAt is absent.
+   */
+  private renderIdleSuspendStatus(agent: Agent) {
+    const isRunning = agent.phase === 'running';
+    if (!isRunning) return nothing;
+
+    const isIdleActivity = Boolean(agent.activity && IDLE_SUSPEND_ACTIVITIES.has(agent.activity));
+    const hasActivitySince = Boolean(agent.activitySince && !this.isZeroDate(agent.activitySince));
+    const hasIdleSuspendAt = Boolean(agent.idleSuspendAt && !this.isZeroDate(agent.idleSuspendAt));
+    const showIdleSince = hasActivitySince && (isIdleActivity || hasIdleSuspendAt);
+    const isNeverSuspend = isNeverSuspendActive(agent);
+
+    const countdownText = isNeverSuspend
+      ? 'Never suspends'
+      : hasIdleSuspendAt
+        ? this.formatSuspendCountdown(agent.idleSuspendAt!)
+        : '';
+
+    if (!showIdleSince && !countdownText) return nothing;
+
+    const countdownTitle =
+      hasIdleSuspendAt && !isNeverSuspend ? this.formatDate(agent.idleSuspendAt!) : '';
+
+    return html`
+      <div class="info-item" data-testid="agent-idle-suspend">
+        <span class="info-label">Auto-suspend</span>
+        <span class="info-value">
+          ${showIdleSince
+            ? html`<span title=${this.formatDate(agent.activitySince!)}
+                >Idle since ${this.formatRelativeTime(agent.activitySince!)}</span
+              >`
+            : nothing}${showIdleSince && countdownText
+            ? html`<span style="color: var(--scion-text-muted, #64748b); margin: 0 0.35em;"
+                >·</span
+              >`
+            : nothing}${countdownText
+            ? html`<span
+                title=${countdownTitle}
+                style=${isNeverSuspend ? 'color: var(--scion-text-muted, #64748b);' : ''}
+                >${countdownText}</span
+              >`
+            : nothing}
+        </span>
+      </div>
+    `;
+  }
+
   private isZeroDate(dateString: string): boolean {
     if (!dateString) return true;
     const date = new Date(dateString);
@@ -1396,6 +1789,12 @@ export class ScionPageAgentDetail extends LitElement {
 
   private async handleAction(action: AgentLifecycleAction, event?: MouseEvent): Promise<void> {
     if (!this.agent) return;
+
+    if (action === 'suspend') {
+      const resolved = await resolveSuspendAction(this.agent);
+      if (!resolved) return;
+      action = resolved;
+    }
 
     if (action === 'force-resume') {
       if (
@@ -1418,6 +1817,7 @@ export class ScionPageAgentDetail extends LitElement {
       start: 'starting',
       stop: 'stopping',
       suspend: 'stopping',
+      'force-suspend': 'stopping',
       resume: 'starting',
       'force-resume': 'starting',
     };
@@ -1430,6 +1830,7 @@ export class ScionPageAgentDetail extends LitElement {
       start: `/api/v1/agents/${this.agentId}/start`,
       stop: `/api/v1/agents/${this.agentId}/stop`,
       suspend: `/api/v1/agents/${this.agentId}/suspend`,
+      'force-suspend': `/api/v1/agents/${this.agentId}/suspend`,
       resume: `/api/v1/agents/${this.agentId}/start`,
       'force-resume': `/api/v1/agents/${this.agentId}/start`,
     };
@@ -1465,6 +1866,9 @@ export class ScionPageAgentDetail extends LitElement {
   private renderKeepSuspended(agent: Agent) {
     const hubSuspended = agent.suspendReason === 'idle' || agent.suspendReason === 'stalled';
     if (!hubSuspended || !idleSuspendEnabled()) return nothing;
+    if (isNeverSuspendActive(agent) && !canForceSuspend(agent._capabilities)) {
+      return nothing;
+    }
     return html`
       <sl-tooltip content="New work will no longer wake this agent; only a resume brings it back.">
         <sl-button
@@ -1486,11 +1890,13 @@ export class ScionPageAgentDetail extends LitElement {
   /** Converts a hub suspension to a user suspension (POST suspend on a suspended agent). */
   private async keepSuspended(): Promise<void> {
     if (!this.agent) return;
+    const action = await resolveSuspendAction(this.agent, { keepSuspended: true });
+    if (!action) return;
     this.actionLoading = { ...this.actionLoading, 'keep-suspended': true };
     try {
       const response = await apiFetch(
         `/api/v1/agents/${this.agentId}/suspend`,
-        lifecycleActionRequestInit('suspend')
+        lifecycleActionRequestInit(action)
       );
       if (!response.ok) {
         throw new Error(
@@ -1589,7 +1995,36 @@ export class ScionPageAgentDetail extends LitElement {
     this.agent = seeded.agents[0] ?? agent;
   }
 
+  private async loadSharedConversations(): Promise<void> {
+    if (!this.agentId) return;
+    const reqSeq = ++this.sharedConversationsReqSeq;
+    const agentId = this.agentId;
+    this.sharedConversationsLoading = true;
+    this.sharedConversationsError = null;
+
+    try {
+      const res = await apiFetch(`/api/v1/conversations?agent_id=${encodeURIComponent(agentId)}`);
+      if (reqSeq !== this.sharedConversationsReqSeq || agentId !== this.agentId) return;
+      if (!res.ok) {
+        throw new Error(await extractApiError(res, `HTTP ${res.status}: ${res.statusText}`));
+      }
+      const data = (await res.json()) as AgentConversationsResponse;
+      if (reqSeq !== this.sharedConversationsReqSeq || agentId !== this.agentId) return;
+      this.sharedConversations = data.conversations ?? [];
+      this.sharedConversationsLoaded = true;
+    } catch (err) {
+      if (reqSeq !== this.sharedConversationsReqSeq || agentId !== this.agentId) return;
+      this.sharedConversationsError =
+        err instanceof Error ? err.message : 'Failed to load conversations';
+    } finally {
+      if (reqSeq === this.sharedConversationsReqSeq) {
+        this.sharedConversationsLoading = false;
+      }
+    }
+  }
+
   private handleTabShow(e: CustomEvent<{ name: string }>): void {
+    this.activeTab = e.detail.name;
     if (e.detail.name === 'logs') {
       const viewer = this.shadowRoot?.querySelector(
         'scion-agent-log-viewer'
@@ -1598,10 +2033,7 @@ export class ScionPageAgentDetail extends LitElement {
     }
     if (e.detail.name === 'messages') {
       if (this.nativeChatEnabled && this.chatViewActive) {
-        const chatThread = this.shadowRoot?.querySelector(
-          'scion-chat-thread'
-        ) as ScionChatThread | null;
-        chatThread?.loadHistory();
+        void this.loadSharedConversations();
       } else {
         const viewer = this.shadowRoot?.querySelector(
           'scion-agent-message-viewer'
@@ -1615,6 +2047,12 @@ export class ScionPageAgentDetail extends LitElement {
       ) as ScionAgentUsagePanel | null;
       void usagePanel?.loadIfNeeded();
     }
+    if (e.detail.name === 'trajectory') {
+      const trajectoryPanel = this.shadowRoot?.querySelector(
+        'scion-agent-trajectory-panel'
+      ) as ScionAgentTrajectoryPanel | null;
+      void trajectoryPanel?.loadIfNeeded();
+    }
     if (e.detail.name === 'schedules') {
       const schedulesTab = this.shadowRoot?.querySelector(
         'scion-agent-schedules-tab'
@@ -1623,16 +2061,11 @@ export class ScionPageAgentDetail extends LitElement {
     }
   }
 
-  private handleMessageViewToggle(mode: 'chat' | 'log'): void {
-    this.chatViewActive = mode === 'chat';
+  private handleMessageViewToggle(mode: 'conversations' | 'log'): void {
+    this.chatViewActive = mode === 'conversations';
     // Trigger load for the newly active view
     if (this.chatViewActive) {
-      void this.updateComplete.then(() => {
-        const chatThread = this.shadowRoot?.querySelector(
-          'scion-chat-thread'
-        ) as ScionChatThread | null;
-        chatThread?.loadHistory();
-      });
+      void this.loadSharedConversations();
     } else {
       void this.updateComplete.then(() => {
         const viewer = this.shadowRoot?.querySelector(
@@ -1673,7 +2106,9 @@ export class ScionPageAgentDetail extends LitElement {
         <div class="agent-launch-banner" data-testid="agent-launch-banner">
           <sl-spinner></sl-spinner>
           <div class="launch-content">
-            <div class="launch-title">${launchKindTitle(agent.launch?.kind)}</div>
+            <div class="launch-title">
+              ${launchKindTitle(agent.launch?.kind, agent.launch?.priorPhase)}
+            </div>
             ${stepEl} ${messageEl}
           </div>
         </div>
@@ -1710,7 +2145,9 @@ export class ScionPageAgentDetail extends LitElement {
       <div class="agent-error-banner" data-testid="incomplete-create-banner">
         <sl-icon name="exclamation-octagon"></sl-icon>
         <div class="error-content">
-          <div class="error-title">${launchFailedTitle(launch.kind)}</div>
+          <div class="error-title">
+            ${launchFailedTitle(launch.kind, launch.priorPhase ?? launch.resumePhase)}
+          </div>
           ${this.renderLaunchFailureDetails(launch, reason, message)}
           <div class="error-hint">
             This agent cannot be started or resumed. Delete it and create it again.
@@ -1812,7 +2249,9 @@ export class ScionPageAgentDetail extends LitElement {
       <div class="agent-error-banner" data-testid="failed-start-banner">
         <sl-icon name="exclamation-octagon"></sl-icon>
         <div class="error-content">
-          <div class="error-title">${launchFailedTitle(launch.kind)}</div>
+          <div class="error-title">
+            ${launchFailedTitle(launch.kind, launch.priorPhase ?? launch.resumePhase)}
+          </div>
           ${this.renderLaunchFailureDetails(
             launch,
             launchEndReasonLabel(launch.endReason),
@@ -1820,6 +2259,39 @@ export class ScionPageAgentDetail extends LitElement {
           )}
           <div class="error-hint">Start or resume the agent to try again.</div>
         </div>
+      </div>
+    `;
+  }
+
+  /**
+   * Compact Track 2 trajectory capture notice banner rendered inside the Usage
+   * tab, gated on the usage ledger tab being visible, the
+   * tokenomics.trajectory_capture presentation flag, and Hub-provided policy.
+   */
+  private renderTrajectoryCaptureBanner(): TemplateResult | typeof nothing {
+    if (
+      !this.usageLedgerEnabled ||
+      !this.trajectoryCaptureEnabled ||
+      !this.agent?.trajectory_capture
+    ) {
+      return nothing;
+    }
+    const status = this.agent.trajectory_capture;
+    const notice = formatTrajectoryCaptureNotice(status);
+    if (!notice) {
+      return nothing;
+    }
+    const effective = isTrajectoryCaptureEffective(status.policy);
+    return html`
+      <div
+        class="trajectory-capture-banner ${effective ? 'effective' : ''}"
+        role="status"
+        data-testid="trajectory-capture-banner"
+        data-policy=${status.policy}
+        data-enforced=${String(!!status.enforced_by_hub)}
+      >
+        <sl-icon name=${effective ? 'eye' : 'eye-slash'}></sl-icon>
+        <span>${notice}</span>
       </div>
     `;
   }
@@ -1847,6 +2319,11 @@ export class ScionPageAgentDetail extends LitElement {
         ${this.usageLedgerEnabled
           ? html`<sl-tab slot="nav" panel="usage" data-testid="agent-usage-tab">Usage</sl-tab>`
           : nothing}
+        ${this.trajectoryTabVisible
+          ? html`<sl-tab slot="nav" panel="trajectory" data-testid="agent-trajectory-tab"
+              >Trajectory</sl-tab
+            >`
+          : nothing}
         <sl-tab slot="nav" panel="metrics">Metrics</sl-tab>
         <sl-tab slot="nav" panel="logs">Logs</sl-tab>
         ${!isShell ? html`<sl-tab slot="nav" panel="messages">Messages</sl-tab>` : nothing}
@@ -1861,7 +2338,13 @@ export class ScionPageAgentDetail extends LitElement {
         <sl-tab-panel name="status">${this.renderStatusTab()}</sl-tab-panel>
         ${this.usageLedgerEnabled
           ? html`<sl-tab-panel name="usage" data-testid="agent-usage-panel">
+              ${this.renderTrajectoryCaptureBanner()}
               <scion-agent-usage-panel agentId=${this.agent.id}></scion-agent-usage-panel>
+            </sl-tab-panel>`
+          : nothing}
+        ${this.trajectoryTabVisible
+          ? html`<sl-tab-panel name="trajectory" data-testid="agent-trajectory-panel">
+              <scion-agent-trajectory-panel agentId=${this.agent.id}></scion-agent-trajectory-panel>
             </sl-tab-panel>`
           : nothing}
         <sl-tab-panel name="metrics">${this.renderMetricsTab()}</sl-tab-panel>
@@ -1912,11 +2395,12 @@ export class ScionPageAgentDetail extends LitElement {
             ></scion-quick-message-dialog>
           `
         : nothing}
+      ${this.renderReincarnateDialog(this.agent)}
     `;
   }
 
   // ---------------------------------------------------------------------------
-  // Messages Panel (Chat | Log toggle)
+  // Messages Panel (Conversations | Log toggle)
   // ---------------------------------------------------------------------------
 
   /** Render messaging authorization banners (denial warning / sealed notice). */
@@ -1970,21 +2454,23 @@ export class ScionPageAgentDetail extends LitElement {
       `;
     }
 
-    // Feature flag ON: show Chat|Log toggle, default to Chat
+    // Feature flag ON: show Conversations|Log toggle, default to Conversations
     return html`
       ${this.renderMessagingBanners()}
-      <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 1rem;">
+      <div class="messages-view-bar">
         <sl-radio-group
-          value=${this.chatViewActive ? 'chat' : 'log'}
+          class="messages-view-toggle"
+          label="Messages view"
+          value=${this.chatViewActive ? 'conversations' : 'log'}
           size="small"
           @sl-change=${(e: Event) => {
-            const value = (e.target as HTMLInputElement).value as 'chat' | 'log';
+            const value = (e.target as HTMLInputElement).value as 'conversations' | 'log';
             this.handleMessageViewToggle(value);
           }}
         >
-          <sl-radio-button value="chat">
+          <sl-radio-button value="conversations">
             <sl-icon slot="prefix" name="chat-dots" style="font-size: 0.875rem"></sl-icon>
-            Chat
+            Conversations
           </sl-radio-button>
           <sl-radio-button value="log">
             <sl-icon slot="prefix" name="list-ul" style="font-size: 0.875rem"></sl-icon>
@@ -1992,21 +2478,13 @@ export class ScionPageAgentDetail extends LitElement {
           </sl-radio-button>
         </sl-radio-group>
       </div>
-      <scion-chat-thread
-        class="messages-chat-thread"
-        agentId=${this.agentId}
-        agentName=${agent.name || ''}
-        .conversationKey=${this.currentUserId
-          ? `dm:agent:${this.agentId}:user:${this.currentUserId}`
-          : ''}
-        .projectId=${agent.projectId || ''}
-        .currentUserId=${this.currentUserId}
-        ?isDM=${true}
-        ?canSend=${canMessageAgent(agent._capabilities) &&
-        agent._messageability?.canMessage !== false}
-        ?showVisibilityToggle=${true}
+      <div
+        class="shared-conversations-container"
+        data-testid="shared-conversations-panel"
         style="display: ${this.chatViewActive ? '' : 'none'}"
-      ></scion-chat-thread>
+      >
+        ${this.renderSharedConversations(agent)}
+      </div>
       <scion-agent-message-viewer
         agentId=${this.agentId}
         agentName=${agent.name || ''}
@@ -2016,6 +2494,126 @@ export class ScionPageAgentDetail extends LitElement {
         ?cloudLogging=${agent.cloudLogging || false}
         style="display: ${this.chatViewActive ? 'none' : ''}"
       ></scion-agent-message-viewer>
+    `;
+  }
+
+  private sharedConversationLabel(conv: AgentConversationSummary, agent: Agent): string {
+    if (conv.displayName) return conv.displayName;
+    if (conv.threadName) return conv.threadName;
+    if (conv.kind === 'direct') {
+      return conv.dmPeer?.name || agent.name || 'Direct message';
+    }
+    return 'Untitled conversation';
+  }
+
+  private renderSharedConversations(agent: Agent): TemplateResult {
+    if (this.sharedConversationsLoading && !this.sharedConversationsLoaded) {
+      return html`
+        <div class="shared-conversations-card">
+          <div class="shared-conversations-state" data-testid="shared-conversations-loading">
+            <sl-spinner></sl-spinner>
+            <span>Loading conversations...</span>
+          </div>
+        </div>
+      `;
+    }
+
+    if (this.sharedConversationsError) {
+      return html`
+        <div class="shared-conversations-card">
+          <div class="shared-conversations-state" data-testid="shared-conversations-error">
+            <sl-icon name="exclamation-triangle" style="font-size: 1.5rem;"></sl-icon>
+            <div class="shared-conversations-state-title">Failed to load conversations</div>
+            <p class="shared-conversations-state-desc">${this.sharedConversationsError}</p>
+            <sl-button
+              variant="default"
+              size="small"
+              data-testid="shared-conversations-retry"
+              @click=${() => void this.loadSharedConversations()}
+            >
+              <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>
+              Retry
+            </sl-button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (this.sharedConversations.length === 0) {
+      return html`
+        <div class="shared-conversations-card">
+          <div class="shared-conversations-state" data-testid="shared-conversations-empty">
+            <sl-icon name="chat-dots" style="font-size: 1.5rem;"></sl-icon>
+            <div class="shared-conversations-state-title">No shared conversations</div>
+            <p class="shared-conversations-state-desc">
+              Conversations you share with ${agent.name || 'this agent'} will appear here.
+            </p>
+          </div>
+        </div>
+      `;
+    }
+
+    return html`
+      <div class="shared-conversations-card">
+        <div class="shared-conversations-list" data-testid="shared-conversations-list">
+          ${this.sharedConversations.map((conv) => {
+            const label = this.sharedConversationLabel(conv, agent);
+            const isDirect = conv.kind === 'direct';
+            const kindLabel = isDirect ? 'Direct' : conv.kind === 'group' ? 'Group' : conv.kind;
+            const kindIcon = isDirect ? 'chat-dots' : 'people';
+            const href = conversationChatPath(conv);
+            const lastActivity = this.formatRelativeTime(conv.lastActivityAt);
+            const fullDate = this.formatDate(conv.lastActivityAt);
+
+            const content = html`
+              <span class="shared-conversation-icon" aria-hidden="true">
+                <sl-icon name=${kindIcon}></sl-icon>
+              </span>
+              <span class="shared-conversation-main">
+                <span class="shared-conversation-title-row">
+                  <span class="shared-conversation-name">${label}</span>
+                  <sl-badge variant=${isDirect ? 'primary' : 'neutral'}>${kindLabel}</sl-badge>
+                  ${conv.surface && conv.surface !== 'native'
+                    ? html`<sl-badge variant="neutral">${conv.surface}</sl-badge>`
+                    : nothing}
+                </span>
+              </span>
+              <span class="shared-conversation-meta" title=${fullDate}>
+                <span>${lastActivity}</span>
+                ${href
+                  ? html`<sl-icon
+                      class="shared-conversation-chevron"
+                      name="chevron-right"
+                    ></sl-icon>`
+                  : nothing}
+              </span>
+            `;
+
+            if (href) {
+              return html`
+                <a
+                  class="shared-conversation-row shared-conversation-row--link"
+                  data-testid="shared-conversation-row"
+                  data-conversation-id=${conv.id}
+                  href=${href}
+                >
+                  ${content}
+                </a>
+              `;
+            }
+
+            return html`
+              <div
+                class="shared-conversation-row shared-conversation-row--unlinked"
+                data-testid="shared-conversation-row"
+                data-conversation-id=${conv.id}
+              >
+                ${content}
+              </div>
+            `;
+          })}
+        </div>
+      </div>
     `;
   }
 
@@ -2032,6 +2630,34 @@ export class ScionPageAgentDetail extends LitElement {
     return view?.state === 'deleting' ? view : null;
   }
 
+  private renderHeaderLabels(agent: Agent): TemplateResult | typeof nothing {
+    if (!agent.labels) return nothing;
+    const entries = Object.entries(agent.labels).sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length === 0) return nothing;
+    const visible = entries.slice(0, 3);
+    const overflow = entries.slice(3);
+    return html`
+      <span class="header-labels" data-testid="agent-header-labels">
+        ${visible.map(
+          ([k, v]) =>
+            html`<sl-tag size="small" variant="neutral" title="${k}: ${v}">${k}: ${v}</sl-tag>`
+        )}
+        ${overflow.length > 0
+          ? html`
+              <sl-tooltip>
+                <div slot="content" class="header-labels-tooltip">
+                  ${overflow.map(([k, v]) => html`<div>${k}: ${v}</div>`)}
+                </div>
+                <sl-tag size="small" variant="neutral" class="header-labels-more">
+                  +${overflow.length} more
+                </sl-tag>
+              </sl-tooltip>
+            `
+          : nothing}
+      </span>
+    `;
+  }
+
   private renderHeader() {
     const agent = this.agent!;
     const isShell = this.isShellAgent(agent);
@@ -2044,6 +2670,11 @@ export class ScionPageAgentDetail extends LitElement {
     // complete, which the hub refuses to start or resume (409
     // agent_create_incomplete); the launch banner offers delete instead.
     const startOk = lifecycleOk && !isAgentLaunching(agent) && !isIncompleteCreate(agent);
+    // Effective resting phase for start/resume decisions (matching the CLI's
+    // resume-phase rule): after a failed resume from suspended, phase is
+    // "error" with launch.resumePhase === "suspended", so offer Resume rather
+    // than Resume (best effort).
+    const restingPhase = effectiveRestingPhase(agent);
     return html`
       <scion-detail-header heading=${agent.name}>
         <scion-breadcrumb
@@ -2051,7 +2682,7 @@ export class ScionPageAgentDetail extends LitElement {
           .crumbs=${[...agentParentTrail(this.projectNamed), current(agent.name)]}
         ></scion-breadcrumb>
         <sl-icon slot="icon" name="cpu"></sl-icon>
-        ${agentStatusBadge(agent)}
+        ${agentStatusBadge(agent)} ${neverSuspendBadge(agent)}
         ${isShell && execContainersEnabled()
           ? html`
               <sl-badge
@@ -2066,6 +2697,7 @@ export class ScionPageAgentDetail extends LitElement {
           : nothing}
         <scion-deletion-badge .deletion=${this.deletingView(agent)} live></scion-deletion-badge>
         <scion-authority-badge .authority=${agent.authority}></scion-authority-badge>
+        ${this.renderHeaderLabels(agent)}
         ${!isShell
           ? html`
               <scion-message-mode-badge
@@ -2159,12 +2791,13 @@ export class ScionPageAgentDetail extends LitElement {
             ? html`
                 ${lifecycleOk
                   ? html`
-                      ${agent.harnessCapabilities?.resume?.support !== 'no'
+                      ${showSuspendAction(agent)
                         ? html`
                             <sl-button
                               variant="warning"
                               size="small"
                               outline
+                              data-testid="header-suspend"
                               ?loading=${this.actionLoading['suspend']}
                               ?disabled=${this.actionLoading['suspend']}
                               @click=${() => this.handleAction('suspend')}
@@ -2188,7 +2821,7 @@ export class ScionPageAgentDetail extends LitElement {
                     `
                   : nothing}
               `
-            : agent.phase === 'suspended'
+            : restingPhase === 'suspended'
               ? html`${startOk
                   ? html`
                       <sl-button
@@ -2203,10 +2836,12 @@ export class ScionPageAgentDetail extends LitElement {
                         Resume
                       </sl-button>
                     `
-                  : nothing}${lifecycleOk ? this.renderKeepSuspended(agent) : nothing}`
+                  : nothing}${lifecycleOk && agent.phase === 'suspended'
+                  ? this.renderKeepSuspended(agent)
+                  : nothing}`
               : startOk
                 ? html`
-                    ${agent.phase === 'error'
+                    ${restingPhase === 'error'
                       ? html`
                           <sl-button
                             variant="default"
@@ -2295,6 +2930,13 @@ export class ScionPageAgentDetail extends LitElement {
   }
 
   private renderCurrentStateCard(agent: Agent) {
+    const activityTimestamp =
+      (agent.activitySince && !this.isZeroDate(agent.activitySince) && agent.activitySince) ||
+      (agent.lastActivityEvent &&
+        !this.isZeroDate(agent.lastActivityEvent) &&
+        agent.lastActivityEvent) ||
+      agent.updated ||
+      agent.updatedAt;
     return html`
       <div class="card">
         <div class="card-title-row">
@@ -2345,22 +2987,19 @@ export class ScionPageAgentDetail extends LitElement {
                     status: agent.activity,
                     label: stateLabel(agent.activity),
                     size: 'small',
-                  })}${(agent.lastActivityEvent && !this.isZeroDate(agent.lastActivityEvent)) ||
-                  agent.updated ||
-                  agent.updatedAt
+                  })}${activityTimestamp
                     ? html`<span
+                        data-testid="agent-activity-since"
+                        title=${this.formatDate(activityTimestamp)}
                         style="color: var(--scion-text-muted, #64748b); font-size: 0.85em; margin-left: 0.5em;"
-                        >${this.formatRelativeTime(
-                          (agent.lastActivityEvent && !this.isZeroDate(agent.lastActivityEvent)
-                            ? agent.lastActivityEvent
-                            : agent.updated || agent.updatedAt)!
-                        )}</span
+                        >${this.formatRelativeTime(activityTimestamp)}</span
                       >`
                     : ''}`
                 : html`<span style="color: var(--scion-text-muted, #64748b);">—</span>`}
             </span>
           </div>
-          ${this.renderSuspendReason(agent)}
+          ${this.renderContainerStarted(agent)} ${this.renderIdleSuspendStatus(agent)}
+          ${this.renderSuspendReason(agent)} ${this.renderSuspendPolicy(agent)}
           ${agent.detail?.toolName
             ? html`
                 <div class="info-item">
@@ -2834,12 +3473,13 @@ export class ScionPageAgentDetail extends LitElement {
         contextType="agent"
         contextId=${this.agentId}
       ></scion-effective-access-boundary-notice>
-      ${this.renderMessagingCard()} ${this.renderLabelsCard(agent)}
-      ${this.renderHarnessModelCard(agent, cfg, inline)} ${this.renderRuntimeCard(agent, inline)}
+      ${this.renderMessagingCard()} ${this.renderHarnessModelCard(agent, cfg, inline)}
+      ${this.renderRuntimeCard(agent, inline)}
       ${this.renderGCPIdentityCard(
         cfg?.gcpIdentity,
         this.gcpServiceAccount,
-        this.gcpServiceAccountLoading
+        this.gcpServiceAccountLoading,
+        agent.effectiveConfig?.kubernetesIdentity
       )}
       ${this.renderConfigLimitsCard(inline, agent.effectiveConfig)}
       ${this.renderTelemetryCard(inline?.telemetry)} ${this.renderInitialTaskCard(cfg)}
@@ -2864,6 +3504,30 @@ export class ScionPageAgentDetail extends LitElement {
           Stop this agent and provision it again from its current settings and template. Use this to
           apply configuration changes.
         </p>
+        <div class="info-item reincarnate-meta" data-testid="agent-last-reincarnated">
+          <span class="info-label">Last reincarnated</span>
+          <span class="info-value"
+            >${this.renderTimestampValue(agent.lastReincarnatedAt, 'Never')}</span
+          >
+        </div>
+        ${this.reincarnatePrepareSent
+          ? html`<sl-alert
+              variant="primary"
+              open
+              closable
+              class="reincarnate-prepare-sent"
+              data-testid="reincarnate-prepare-sent"
+              @sl-after-hide=${(e: Event) => {
+                if (e.target === e.currentTarget) {
+                  this.reincarnatePrepareSent = false;
+                }
+              }}
+            >
+              <sl-icon slot="icon" name="info-circle"></sl-icon>
+              Asked the agent to prepare. It will reincarnate itself when ready; Last reincarnated
+              updates when it completes.
+            </sl-alert>`
+          : nothing}
         ${this.reincarnateError
           ? html`<sl-alert variant="danger" open class="reincarnate-error">
               <sl-icon slot="icon" name="exclamation-octagon"></sl-icon>
@@ -2875,7 +3539,7 @@ export class ScionPageAgentDetail extends LitElement {
           variant="default"
           ?loading=${this.reincarnating}
           ?disabled=${this.reincarnating}
-          @click=${() => void this.handleReincarnate()}
+          @click=${() => this.openReincarnateDialog()}
         >
           <sl-icon slot="prefix" name="arrow-repeat"></sl-icon>
           Reincarnate
@@ -2884,24 +3548,83 @@ export class ScionPageAgentDetail extends LitElement {
     `;
   }
 
+  private renderReincarnateDialog(agent: Agent): TemplateResult {
+    const prepare = reincarnatePrepareAvailability(agent);
+    return html`
+      <scion-reincarnate-dialog
+        agentName=${agent.name || ''}
+        ?open=${this.reincarnateDialogOpen}
+        .prepareAvailable=${prepare.available}
+        prepareUnavailableReason=${prepare.reason}
+        ?busy=${this.reincarnating}
+        @reincarnate-choice=${(e: CustomEvent<ReincarnateChoiceDetail>) =>
+          void this.handleReincarnateChoice(e.detail)}
+        @reincarnate-cancel=${() => {
+          if (!this.reincarnating) {
+            this.reincarnateDialogOpen = false;
+          }
+        }}
+      ></scion-reincarnate-dialog>
+    `;
+  }
+
+  private openReincarnateDialog(): void {
+    if (!this.agent || this.reincarnateBusy || this.reincarnateDialogOpen) return;
+    this.reincarnateError = null;
+    this.reincarnatePrepareSent = false;
+    this.reincarnateDialogOpen = true;
+  }
+
   /**
-   * Confirm, then POST the reincarnate action on the agent-scoped route the
-   * page uses for every other lifecycle action. The hub decodes a JSON body
-   * (an empty body is a 400), so an empty object is sent. A second click
-   * while the confirm is open or the request runs is ignored.
+   * Executes the choice made in `<scion-reincarnate-dialog>`:
+   * - `now`: POST `/api/v1/agents/{id}/reincarnate` with `{}` and refresh.
+   * - `prepare`: POST `/api/v1/agents/{id}/message` with
+   *   `buildReincarnatePrepareMessage(customInstructions)`, `interrupt: false`,
+   *   and `wake: true`.
    */
-  private async handleReincarnate(): Promise<void> {
+  private async handleReincarnateChoice(detail: ReincarnateChoiceDetail): Promise<void> {
+    const { mode, customInstructions } = detail;
     if (!this.agent || this.reincarnateBusy) return;
     this.reincarnateBusy = true;
-    try {
-      const confirmed = await showConfirm(REINCARNATE_CONFIRM_MESSAGE, {
-        title: 'Reincarnate agent',
-        confirmText: 'Reincarnate',
-      });
-      if (!confirmed) return;
+    this.reincarnating = true;
+    this.reincarnateError = null;
+    this.reincarnatePrepareSent = false;
+    this.reincarnateDialogOpen = false;
 
-      this.reincarnating = true;
-      this.reincarnateError = null;
+    try {
+      if (mode === 'prepare') {
+        const msg = buildReincarnatePrepareMessage(customInstructions);
+        const response = await apiFetch(`/api/v1/agents/${this.agentId}/message`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            structured_message: { msg },
+            interrupt: false,
+            wake: true,
+          }),
+        });
+        if (!response.ok) {
+          try {
+            const errorBody = (await response.clone().json()) as {
+              error?: { code?: string; details?: { reason?: string } };
+            };
+            if (errorBody.error?.code === 'message_denied' && errorBody.error?.details?.reason) {
+              this.reincarnateError = getDenialMessage(
+                errorBody.error.details.reason,
+                this.agent.name || ''
+              );
+              return;
+            }
+          } catch {
+            // Fall through to generic API error extraction.
+          }
+          this.reincarnateError = await extractApiError(response, 'Failed to send message');
+          return;
+        }
+        this.reincarnatePrepareSent = true;
+        return;
+      }
+
       const response = await apiFetch(`/api/v1/agents/${this.agentId}/reincarnate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2914,7 +3637,9 @@ export class ScionPageAgentDetail extends LitElement {
     } catch (err) {
       console.error('Failed to reincarnate agent:', err);
       this.reincarnateError = err instanceof Error ? err.message : 'Failed to reincarnate agent';
-      this.backgroundRefresh();
+      if (mode === 'now') {
+        this.backgroundRefresh();
+      }
     } finally {
       this.reincarnating = false;
       this.reincarnateBusy = false;
@@ -3189,20 +3914,14 @@ export class ScionPageAgentDetail extends LitElement {
                 </div>
               `
             : ''}
-        </div>
-      </div>
-    `;
-  }
-
-  private renderLabelsCard(agent: Agent) {
-    if (!agent.labels || Object.keys(agent.labels).length === 0) return nothing;
-    return html`
-      <div class="card">
-        <h3 class="card-title">Labels</h3>
-        <div style="display: flex; flex-wrap: wrap; gap: 0.35em; padding: 0.25em 0;">
-          ${Object.entries(agent.labels).map(
-            ([k, v]) => html`<sl-tag size="small" variant="neutral">${k}: ${v}</sl-tag>`
-          )}
+          ${agent.withheldScopes && agent.withheldScopes.length > 0
+            ? html`
+                <div class="info-item" data-testid="withheld-scopes">
+                  <span class="info-label">Scopes Withheld by Ancestor Ceiling</span>
+                  <span class="info-value mono">${agent.withheldScopes.join(', ')}</span>
+                </div>
+              `
+            : ''}
         </div>
       </div>
     `;
@@ -3349,15 +4068,23 @@ export class ScionPageAgentDetail extends LitElement {
   private renderGCPIdentityCard(
     gcpIdentity: GCPIdentityConfig | undefined,
     account: GCPServiceAccount | null = null,
-    accountLoading = false
+    accountLoading = false,
+    k8sIdentity?: AgentKubernetesIdentity
   ) {
-    if (!gcpIdentity) return nothing;
+    const hasK8sIdentity = Boolean(
+      k8sIdentity &&
+      (k8sIdentity.namespace ||
+        k8sIdentity.serviceAccountName ||
+        k8sIdentity.gcpServiceAccount ||
+        k8sIdentity.metadataMode)
+    );
+    if (!gcpIdentity && !hasK8sIdentity) return nothing;
 
-    const mode = gcpIdentity.metadataMode;
-    const record = matchingAccount(gcpIdentity, account);
-    const email = gcpIdentity.serviceAccountEmail || record?.email || '';
+    const mode = gcpIdentity?.metadataMode || k8sIdentity?.metadataMode;
+    const record = gcpIdentity ? matchingAccount(gcpIdentity, account) : null;
+    const email = gcpIdentity?.serviceAccountEmail || record?.email || '';
     const displayName = record?.displayName?.trim() || '';
-    const hasAccount = mode === 'assign' && Boolean(gcpIdentity.serviceAccountId || email);
+    const hasAccount = mode === 'assign' && Boolean(gcpIdentity?.serviceAccountId || email);
     const verification = gcpVerificationDisplay(record, accountLoading);
     const verificationBadge = html`<sl-badge
       class="gcp-verification"
@@ -3370,14 +4097,18 @@ export class ScionPageAgentDetail extends LitElement {
       <div class="card">
         <h3 class="card-title">GCP Identity</h3>
         <div class="info-grid">
-          <div class="info-item">
-            <span class="info-label">Metadata Mode</span>
-            <span class="info-value">
-              <sl-badge class="gcp-mode" variant=${gcpModeVariant(mode)}
-                >${gcpModeLabel(mode)}</sl-badge
-              >
-            </span>
-          </div>
+          ${mode
+            ? html`
+                <div class="info-item">
+                  <span class="info-label">Metadata Mode</span>
+                  <span class="info-value">
+                    <sl-badge class="gcp-mode" variant=${gcpModeVariant(mode)}
+                      >${gcpModeLabel(mode)}</sl-badge
+                    >
+                  </span>
+                </div>
+              `
+            : nothing}
           ${email || displayName
             ? html`
                 <div class="info-item">
@@ -3407,7 +4138,7 @@ export class ScionPageAgentDetail extends LitElement {
                 </div>
               `
             : nothing}
-          ${gcpIdentity.projectId
+          ${gcpIdentity?.projectId
             ? html`
                 <div class="info-item">
                   <span class="info-label">GCP Project</span>
@@ -3415,6 +4146,37 @@ export class ScionPageAgentDetail extends LitElement {
                 </div>
               `
             : nothing}
+          ${k8sIdentity?.namespace
+            ? html`
+                <div class="info-item">
+                  <span class="info-label">Kubernetes Namespace</span>
+                  <span class="info-value mono gcp-k8s-namespace">${k8sIdentity.namespace}</span>
+                </div>
+              `
+            : nothing}
+          ${k8sIdentity?.serviceAccountName
+            ? html`
+                <div class="info-item">
+                  <span class="info-label">Kubernetes ServiceAccount</span>
+                  <span class="info-value mono gcp-k8s-ksa">${k8sIdentity.serviceAccountName}</span>
+                </div>
+              `
+            : nothing}
+          ${k8sIdentity?.gcpServiceAccount
+            ? html`
+                <div class="info-item">
+                  <span class="info-label">Workload Identity GSA</span>
+                  <span class="info-value mono gcp-k8s-gsa">${k8sIdentity.gcpServiceAccount}</span>
+                </div>
+              `
+            : k8sIdentity?.namespace || k8sIdentity?.serviceAccountName
+              ? html`
+                  <div class="info-item">
+                    <span class="info-label">Workload Identity GSA</span>
+                    <span class="info-value gcp-k8s-gsa-none">Not annotated</span>
+                  </div>
+                `
+              : nothing}
         </div>
       </div>
     `;

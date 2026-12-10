@@ -21,12 +21,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 
 	yamlv3 "gopkg.in/yaml.v3"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
-	"github.com/GoogleCloudPlatform/scion/pkg/util/urlredact"
 )
 
 // server.hub.content_url (config.ContentURLKey) on the server-config write
@@ -56,7 +54,7 @@ const contentURLSameSiteWarning = config.ContentURLKey + " shares the hub's regi
 // and the one the request sends ("" when none), since the guard would
 // confine the host agents reach the hub on, now or after the restart that
 // applies the sent one (S2). It reports whether the request may continue.
-func validateContentURLRequest(w http.ResponseWriter, req *ServerConfigUpdateRequest, public string, allowSameSite bool, agents ...string) bool {
+func validateContentURLRequest(w http.ResponseWriter, req *ServerConfigUpdateRequest, public string, allowSameSite bool, publicIngressURL string, agents ...string) bool {
 	if req == nil || req.Server == nil || req.Server.Hub == nil || req.Server.Hub.ContentURL == "" {
 		return true
 	}
@@ -69,6 +67,11 @@ func validateContentURLRequest(w http.ResponseWriter, req *ServerConfigUpdateReq
 	if sameHost {
 		writeSettingsFieldError(w, config.ContentURLKey,
 			config.ContentURLKey+": must not be on the hub's own host name ("+config.PublicURLKey+"), at any scheme or port; use a separate host name, ideally on a separate registrable domain")
+		return false
+	}
+	if config.ContentURLSameHost(normalized, publicIngressURL) {
+		writeSettingsFieldError(w, config.ContentURLKey,
+			config.ContentURLKey+": must not be on the host name of "+config.HubPublicIngressURLKey+", at any scheme or port; each non-IAP role requires a distinct host name")
 		return false
 	}
 	for _, agent := range agents {
@@ -139,30 +142,9 @@ func contentURLHostForLog(raw string) string {
 }
 
 // contentURLForAudit returns a content URL value as its audit record and
-// the audit's log line show it: the scheme, host and port of what
-// urlredact.HostAndPath keeps (no user info, query or fragment), with the
-// path dropped too, since a valid content URL is a bare origin; or
-// urlredact.Mask when HostAndPath cannot show the value (it does not parse,
-// or holds an '@' it cannot delimit) or when the value is not an http or
-// https URL with a host (a scheme-less, opaque or "word:rest" value): only
-// http and https origins are shown; anything else is the mask. A stored
-// value that was never validated, such as a hand-edited settings file, is
-// never recorded raw. Because the summary drops parts of the value, equal
-// before and after summaries can still describe a real change.
+// the audit's log line show it; see endpointURLForAudit for the redaction rules.
 func contentURLForAudit(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	u, ok := urlredact.HostAndPath(raw)
-	if !ok {
-		return urlredact.Mask
-	}
-	// url.Parse already lower-cases the scheme; ToLower keeps this rule independent of that.
-	if scheme := strings.ToLower(u.Scheme); (scheme != "http" && scheme != "https") || u.Host == "" {
-		return urlredact.Mask
-	}
-	u.Path, u.RawPath, u.Opaque = "", "", ""
-	return u.String()
+	return endpointURLForAudit(raw)
 }
 
 // contentURLAllowSameSiteAfter returns the server.hub.content_url_allow_same_site

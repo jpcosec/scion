@@ -31,37 +31,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// erroringCredentialStore wraps a store.Store but makes
+// newErroringCredentialStore wraps a store.Store and makes
 // GetAgentCredentialByJTIHash fail with a fixed error while fault is active
 // (always, when fault is nil), simulating a credential-store outage. All
 // other methods delegate to the embedded store.
-type erroringCredentialStore struct {
-	store.Store
-	err   error
-	fault *storeFaultSwitch
-}
-
-func (e *erroringCredentialStore) GetAgentCredentialByJTIHash(ctx context.Context, jtiHash string) (*store.AgentCredential, error) {
-	if !e.fault.Active() {
-		return e.Store.GetAgentCredentialByJTIHash(ctx, jtiHash)
+func newErroringCredentialStore(inner store.Store, err error, fault *storeFaultSwitch) store.Store {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		Fault: fault,
+		OnGetAgentCredentialByJTIHash: func(_ context.Context, _ string) (*store.AgentCredential, error) {
+			return nil, err
+		},
 	}
-	return nil, e.err
 }
 
 // setupCredentialTestServerWithCredFault is setupCredentialTestServer with
-// the server's store wrapped in an erroringCredentialStore (returning err)
+// the server's store wrapped in newErroringCredentialStore (returning err)
 // before setup. The wrapper delegates until the returned switch is
 // armed; arm it instead of reassigning srv.store after setup, which races
 // the setup's emitMutationAudit goroutines (ptone/scion#2577).
 func setupCredentialTestServerWithCredFault(t *testing.T, err error) (*Server, store.Store, *store.User, *store.Project, *storeFaultSwitch) {
 	t.Helper()
-	srv, s, _, fault := testServerWithStoreFault(t, func(inner store.Store, fault *storeFaultSwitch) *erroringCredentialStore {
-		return &erroringCredentialStore{Store: inner, err: err, fault: fault}
+	srv, s, _, fault := testServerWithStoreFault(t, func(inner store.Store, fault *storeFaultSwitch) store.Store {
+		return newErroringCredentialStore(inner, err, fault)
 	})
 	srv, s, user, project := setupCredentialTestServerOn(t, srv, s)
 	return srv, s, user, project, fault
@@ -83,36 +81,74 @@ func (f *fakeAgentCredentialStore) GetAgentCredentialByJTIHash(ctx context.Conte
 }
 
 func TestEvaluateAgentCredentialStatus_Active(t *testing.T) {
-	cred := &store.AgentCredential{ID: "cred-1"}
+	cred := &store.AgentCredential{ID: "cred-1", AgentID: "agent-1"}
 	fake := &fakeAgentCredentialStore{cred: cred}
 
-	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti")
+	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti", "agent-1")
 	require.NoError(t, err)
 	assert.Equal(t, cred, got)
 }
 
 func TestEvaluateAgentCredentialStatus_Revoked(t *testing.T) {
 	revokedAt := time.Now()
-	cred := &store.AgentCredential{ID: "cred-1", RevokedAt: &revokedAt}
+	cred := &store.AgentCredential{ID: "cred-1", AgentID: "agent-1", RevokedAt: &revokedAt}
 	fake := &fakeAgentCredentialStore{cred: cred}
 
-	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti")
+	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti", "agent-1")
 	assert.ErrorIs(t, err, errAgentCredentialRevoked)
 	assert.Nil(t, got)
+}
+
+func TestEvaluateAgentCredentialStatus_SubjectMismatch(t *testing.T) {
+	t.Run("different agent ID rejected", func(t *testing.T) {
+		cred := &store.AgentCredential{ID: "cred-1", AgentID: "agent-other"}
+		fake := &fakeAgentCredentialStore{cred: cred}
+
+		got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti", "agent-1")
+		assert.ErrorIs(t, err, errAgentCredentialSubjectMismatch)
+		assert.Nil(t, got)
+	})
+
+	t.Run("empty subject rejected", func(t *testing.T) {
+		cred := &store.AgentCredential{ID: "cred-1", AgentID: "agent-1"}
+		fake := &fakeAgentCredentialStore{cred: cred}
+
+		got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti", "")
+		assert.ErrorIs(t, err, errAgentCredentialSubjectMismatch)
+		assert.Nil(t, got)
+	})
+
+	t.Run("empty credential agent ID rejected", func(t *testing.T) {
+		cred := &store.AgentCredential{ID: "cred-1", AgentID: ""}
+		fake := &fakeAgentCredentialStore{cred: cred}
+
+		got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti", "agent-1")
+		assert.ErrorIs(t, err, errAgentCredentialSubjectMismatch)
+		assert.Nil(t, got)
+	})
+
+	t.Run("both empty rejected", func(t *testing.T) {
+		cred := &store.AgentCredential{ID: "cred-1", AgentID: ""}
+		fake := &fakeAgentCredentialStore{cred: cred}
+
+		got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti", "")
+		assert.ErrorIs(t, err, errAgentCredentialSubjectMismatch)
+		assert.Nil(t, got)
+	})
 }
 
 func TestEvaluateAgentCredentialStatus_NotFoundRejected(t *testing.T) {
 	fake := &fakeAgentCredentialStore{err: store.ErrNotFound}
 
-	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti")
+	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti", "agent-1")
 	assert.ErrorIs(t, err, errAgentCredentialNotFound)
 	assert.Nil(t, got)
 }
 
 func TestEvaluateAgentCredentialStatus_EmptyJTIRejected(t *testing.T) {
-	fake := &fakeAgentCredentialStore{cred: &store.AgentCredential{ID: "cred-1"}}
+	fake := &fakeAgentCredentialStore{cred: &store.AgentCredential{ID: "cred-1", AgentID: "agent-1"}}
 
-	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "")
+	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "", "agent-1")
 	assert.ErrorIs(t, err, errAgentCredentialEmptyJTI)
 	assert.Nil(t, got)
 }
@@ -121,7 +157,7 @@ func TestEvaluateAgentCredentialStatus_StoreErrorIsRetryable(t *testing.T) {
 	storeErr := errors.New("credential status lookup failed")
 	fake := &fakeAgentCredentialStore{err: storeErr}
 
-	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti")
+	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti", "agent-1")
 	assert.ErrorIs(t, err, storeErr)
 	assert.False(t, errors.Is(err, errAgentCredentialRevoked))
 	assert.False(t, errors.Is(err, errAgentCredentialNotFound))
@@ -144,10 +180,7 @@ func TestAgentAuthStoreErrorReturns503(t *testing.T) {
 
 	// From this point on, credential-status evaluation cannot succeed or
 	// determine "not found" — simulate a credential-store outage.
-	srv.authConfig.CredentialStore = &erroringCredentialStore{
-		Store: s,
-		err:   errors.New("credential store unavailable for testing"),
-	}
+	srv.authConfig.CredentialStore = newErroringCredentialStore(s, errors.New("credential store unavailable for testing"), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/agents/"+agentID, nil)
 	req.Header.Set("X-Scion-Agent-Token", token)
@@ -382,6 +415,7 @@ func TestAgentRefresh_SuspendedAgentDenied(t *testing.T) {
 			if tc.suspended {
 				agent.Phase = "suspended"
 				require.NoError(t, s.UpdateAgent(ctx, agent))
+				require.NoError(t, s.UpdateAgentStatus(ctx, agent.ID, store.AgentStatusUpdate{Phase: "suspended"}))
 			}
 
 			credentialID := ""
@@ -462,8 +496,7 @@ func TestAgentRefresh_DeletedAgentDenied(t *testing.T) {
 	claims, err := srv.agentTokenService.ValidateAgentToken(token)
 	require.NoError(t, err)
 
-	agent.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(context.Background(), agent))
+	markAgentSoftDeletedAt(t, context.Background(), s, agent.ID, time.Now())
 
 	req := buildAgentRefreshRequest(agentID, claims, "")
 	rec := httptest.NewRecorder()
@@ -483,7 +516,7 @@ func TestAgentRefresh_DeletedAgentDenied(t *testing.T) {
 func TestEvaluateAgentCredentialStatus_NilCredentialNilErrorIsStoreFailure(t *testing.T) {
 	fake := &fakeAgentCredentialStore{}
 
-	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti")
+	got, err := evaluateAgentCredentialStatus(context.Background(), fake, "some-jti", "agent-1")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errAgentCredentialMissing)
 	assert.False(t, errors.Is(err, errAgentCredentialRevoked))
@@ -501,7 +534,7 @@ func TestAgentAuthNilCredentialNilErrorReturns503(t *testing.T) {
 	require.NoError(t, err)
 
 	// A nil err makes the wrapper return (nil, nil).
-	srv.authConfig.CredentialStore = &erroringCredentialStore{Store: s}
+	srv.authConfig.CredentialStore = newErroringCredentialStore(s, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/agents/"+agentID, nil)
 	req.Header.Set("X-Scion-Agent-Token", token)

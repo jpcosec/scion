@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -96,8 +97,8 @@ func rejectLegacyChoicesFields(w http.ResponseWriter, hasChoices, hasChoicesUpda
 // prepareDecisionPromptSend checks a send that carries decisions, before any
 // routing: the experiment (400 experiment_disabled when off, never a silent
 // drop), --update without decisions, a recipient that is an agent or a
-// broadcast, attachments, and the decisions themselves. It returns nil and
-// true for an ordinary send, and false when it wrote the refusal.
+// broadcast, and the decisions themselves. It returns nil and true for an
+// ordinary send, and false when it wrote the refusal.
 func (s *Server) prepareDecisionPromptSend(w http.ResponseWriter, req *OutboundMessageRequest) (*decisionPromptSend, bool) {
 	if req.Decisions == nil && !req.DecisionsUpdate {
 		return nil, true
@@ -116,10 +117,6 @@ func (s *Server) prepareDecisionPromptSend(w http.ResponseWriter, req *OutboundM
 	if strings.HasPrefix(recipient, "agent:") || isBroadcastRecipient(recipient) {
 		ValidationError(w, "decisions can be sent only to a user or a conversation, not to an agent or a broadcast",
 			map[string]interface{}{"field": "recipient"})
-		return nil, false
-	}
-	if len(req.Attachments) > 0 || len(req.AttachmentIDs) > 0 {
-		ValidationError(w, "a message with decisions cannot carry attachments", map[string]interface{}{"field": "attachments"})
 		return nil, false
 	}
 	decisions, err := messages.NormalizeDecisions("decisions", req.Decisions)
@@ -186,27 +183,39 @@ func writeDecisionStoreError(w http.ResponseWriter, err error) bool {
 }
 
 // decisionAnswerURL is the absolute link to the prompt in web chat, or "" when
-// the hub has no public URL or the message has no thread to link to.
-func (s *Server) decisionAnswerURL(m *store.Message) string {
+// the hub has no public URL or the message has no conversation to link to.
+func (s *Server) decisionAnswerURL(ctx context.Context, m *store.Message) string {
 	base := strings.TrimRight(s.HubEndpoints().Public, "/")
-	if base == "" || m.ThreadID == "" {
+	if base == "" || m == nil {
 		return ""
 	}
-	if strings.HasPrefix(m.ThreadID, "dm:") {
-		return base + starDMPermalink(m.ThreadID, m.ID)
+	chatKey, _ := s.chatKeyForConversationID(ctx, m.ConversationID)
+	if chatKey == "" {
+		return ""
 	}
-	return base + starPermalink(m.ProjectID, m.ThreadID, m.ID)
+	if strings.HasPrefix(chatKey, "dm:") {
+		return base + starDMPermalink(chatKey, m.ID)
+	}
+	return base + starPermalink(m.ProjectID, chatKey, m.ID)
 }
 
 // storeDecisionPrompt stores the prompt message and its decisions in one
 // transaction (CreateDecisionPrompt renders msg and sets the type), then
 // copies the stored body and type onto the structured message that is
 // published. A refusal comes back as a decisionStoreError.
-func (s *Server) storeDecisionPrompt(ctx context.Context, dp *decisionPromptSend, agent *store.Agent, storeMsg *store.Message, structuredMsg *messages.StructuredMessage) error {
+func (s *Server) storeDecisionPrompt(ctx context.Context, dp *decisionPromptSend, agent *store.Agent, storeMsg *store.Message, structuredMsg *messages.StructuredMessage, artifactRefs []artifacts.MessageRef) error {
+	var refURIs []string
+	if len(artifactRefs) > 0 {
+		refURIs = make([]string, len(artifactRefs))
+		for i, r := range artifactRefs {
+			refURIs[i] = r.String()
+		}
+	}
 	res, err := s.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message:        storeMsg,
 		Intro:          dp.intro,
-		AnswerURL:      s.decisionAnswerURL(storeMsg),
+		AnswerURL:      s.decisionAnswerURL(ctx, storeMsg),
+		ArtifactRefs:   refURIs,
 		AskerAgentID:   agent.ID,
 		AskerAgentName: agentDisplayName(agent),
 		Decisions:      dp.decisions,
@@ -241,12 +250,15 @@ func (s *Server) publishReplacedDecisions(ctx context.Context, res *store.Decisi
 		}
 		chatKey := old.ChatKey
 		if chatKey == "" {
-			prompt, err := s.store.GetMessage(ctx, old.MessageID)
-			if err != nil {
-				s.messageLog.Warn("decisions: replaced decision's prompt not found for decision.updated", "row_id", old.ID, "message_id", old.MessageID, "error", err)
-				continue
+			convID := old.ConversationID
+			if convID == "" {
+				if prompt, err := s.store.GetMessage(ctx, old.MessageID); err == nil && prompt != nil {
+					convID = prompt.ConversationID
+				}
 			}
-			chatKey = prompt.ThreadID
+			if convID != "" {
+				chatKey, _ = s.chatKeyForConversationID(ctx, convID)
+			}
 		}
 		if chatKey == "" {
 			s.messageLog.Warn("decisions: replaced decision has no chat_key for decision.updated", "row_id", old.ID, "message_id", old.MessageID)
@@ -254,6 +266,58 @@ func (s *Server) publishReplacedDecisions(ctx context.Context, res *store.Decisi
 		}
 		s.publishDecisionUpdatedAt(ctx, old.ProjectID, old.MessageID, chatKey, s.decisionViewFor(ctx, old))
 	}
+}
+
+// decisionUpdateDroppedArtifactsNotice returns an agent-facing notice when a
+// --update decision prompt replaces one or more prompts that carried artifact
+// references which are not present in kept (compared by artifact ID, so
+// bumping @seq is not treated as a drop). Best effort: returns "" on error or
+// when no references were dropped.
+func (s *Server) decisionUpdateDroppedArtifactsNotice(ctx context.Context, res *store.DecisionPromptResult, kept []artifacts.MessageRef) string {
+	if res == nil || !s.artifactRefsActive() {
+		return ""
+	}
+	st := s.ArtifactStore()
+	if st == nil {
+		return ""
+	}
+	var oldMsgIDs []string
+	seenMsg := make(map[string]bool)
+	for _, d := range res.Decisions {
+		if d.Replaced == nil || d.Replaced.MessageID == "" || seenMsg[d.Replaced.MessageID] {
+			continue
+		}
+		seenMsg[d.Replaced.MessageID] = true
+		oldMsgIDs = append(oldMsgIDs, d.Replaced.MessageID)
+	}
+	if len(oldMsgIDs) == 0 {
+		return ""
+	}
+	recorded, err := st.ListMessageRefs(ctx, oldMsgIDs)
+	if err != nil {
+		s.messageLog.Warn("decisions: failed to check replaced prompt artifact refs", "error", err)
+		return ""
+	}
+	keptIDs := make(map[string]bool, len(kept))
+	for _, r := range kept {
+		keptIDs[r.ArtifactID] = true
+	}
+	var droppedURIs []string
+	seenArt := make(map[string]bool)
+	for _, msgID := range oldMsgIDs {
+		for _, r := range recorded[msgID] {
+			if keptIDs[r.ArtifactID] || seenArt[r.ArtifactID] {
+				continue
+			}
+			seenArt[r.ArtifactID] = true
+			droppedURIs = append(droppedURIs, r.String())
+		}
+	}
+	if len(droppedURIs) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d artifact reference(s) from the replaced decision prompt are not attached to the new prompt (%s); pass --artifact to attach them if unintentional",
+		len(droppedURIs), strings.Join(droppedURIs, ", "))
 }
 
 // DecisionSendResult is one decision in a decision prompt send response.

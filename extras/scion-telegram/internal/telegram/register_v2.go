@@ -33,16 +33,27 @@ import (
 
 // RegistrationHandler manages the hub-verified code-based registration flow.
 type RegistrationHandler struct {
-	store      Store
-	api        *TelegramAPIClient
-	hubURL     string
-	hmacKey    string
-	brokerID   string
-	httpClient *http.Client
-	log        *slog.Logger
+	store           Store
+	api             *TelegramAPIClient
+	hubURL          string
+	registerBaseURL string
+	hmacKey         string
+	brokerID        string
+	httpClient      *http.Client
+	log             *slog.Logger
 
 	mu      sync.Mutex
 	pending map[string]*pendingLinkReg // telegramUserID → pending registration
+
+	// onLinkChange, when set, is called after a user's link mapping is saved
+	// or deleted so the broker can invalidate per-sender caches.
+	onLinkChange func(telegramUserID string)
+}
+
+func (h *RegistrationHandler) notifyLinkChange(telegramUserID string) {
+	if h.onLinkChange != nil {
+		h.onLinkChange(telegramUserID)
+	}
 }
 
 // pendingLinkReg holds state for an in-progress hub-based linking registration.
@@ -81,23 +92,31 @@ const (
 )
 
 // NewRegistrationHandler creates a new RegistrationHandler.
+// hubURL is used for internal Hub API calls; registerBaseURL is used for
+// user-facing registration links (falling back to hubURL when empty).
 // If httpClient is nil, a default client with a 15s timeout is used.
-func NewRegistrationHandler(store Store, api *TelegramAPIClient, hubURL, hmacKey, brokerID string, httpClient *http.Client, log *slog.Logger) *RegistrationHandler {
+func NewRegistrationHandler(store Store, api *TelegramAPIClient, hubURL, registerBaseURL, hmacKey, brokerID string, httpClient *http.Client, log *slog.Logger) *RegistrationHandler {
 	if log == nil {
 		log = slog.Default()
 	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	registerBaseURL = strings.TrimRight(strings.TrimSpace(registerBaseURL), "/")
+	if registerBaseURL == "" {
+		registerBaseURL = hubURL
+	}
 	return &RegistrationHandler{
-		store:      store,
-		api:        api,
-		hubURL:     hubURL,
-		hmacKey:    hmacKey,
-		brokerID:   brokerID,
-		httpClient: httpClient,
-		log:        log,
-		pending:    make(map[string]*pendingLinkReg),
+		store:           store,
+		api:             api,
+		hubURL:          hubURL,
+		registerBaseURL: registerBaseURL,
+		hmacKey:         hmacKey,
+		brokerID:        brokerID,
+		httpClient:      httpClient,
+		log:             log,
+		pending:         make(map[string]*pendingLinkReg),
 	}
 }
 
@@ -169,7 +188,7 @@ func (h *RegistrationHandler) HandleRegister(msg *TGMessage) {
 	h.pending[telegramUserID] = reg
 	h.mu.Unlock()
 
-	hubLink := fmt.Sprintf("%s/profile/telegram?code=%s", strings.TrimRight(h.hubURL, "/"), code)
+	hubLink := fmt.Sprintf("%s/profile/telegram?code=%s", h.registerBaseURL, code)
 
 	text := "To link your Telegram and Scion accounts, tap and hold the button below and choose \"Open in ...\" your authenticated browser.\n\n" +
 		"(Link expires in 15 minutes.)"
@@ -281,6 +300,7 @@ func (h *RegistrationHandler) HandleUnregister(msg *TGMessage) {
 		h.sendReply(chatID, "Failed to unlink your account. Please try again.")
 		return
 	}
+	h.notifyLinkChange(telegramUserID)
 
 	h.sendReply(chatID, "Your Telegram account has been unlinked.")
 	h.log.Info("User unregistered",
@@ -322,6 +342,7 @@ func (h *RegistrationHandler) ImportV1Mappings(ctx context.Context, mappings map
 			}
 			continue
 		}
+		h.notifyLinkChange(telegramUserID)
 		imported++
 	}
 
@@ -399,6 +420,7 @@ func (h *RegistrationHandler) completeRegistration(msg *TGMessage, reg *pendingL
 		h.sendReply(reg.ChatID, "Failed to save registration. Please try again.")
 		return
 	}
+	h.notifyLinkChange(reg.TelegramUserID)
 
 	h.mu.Lock()
 	if reg.pollCancel != nil {
@@ -437,6 +459,7 @@ func (h *RegistrationHandler) completeRegistrationFromPoll(reg *pendingLinkReg, 
 		h.log.Error("Failed to save user mapping from poll", "error", err, "telegram_user_id", reg.TelegramUserID)
 		return
 	}
+	h.notifyLinkChange(reg.TelegramUserID)
 
 	h.mu.Lock()
 	delete(h.pending, reg.TelegramUserID)

@@ -429,7 +429,7 @@ func (s *Server) handleStarPut(w http.ResponseWriter, r *http.Request, call star
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, chatStarBodyLimit)
 	var body starPutRequest
-	if err := readJSONStrict(r, &body); err != nil {
+	if err := readJSONStrict(w, r, &body); err != nil {
 		BadRequest(w, "invalid request body")
 		return
 	}
@@ -441,10 +441,21 @@ func (s *Server) handleStarPut(w http.ResponseWriter, r *http.Request, call star
 	if !ok {
 		return
 	}
+	sel := target.starSelector()
+	msg, msgErr := s.store.GetMessage(ctx, messageID)
+	if msgErr != nil && !errors.Is(msgErr, store.ErrNotFound) && !errors.Is(msgErr, store.ErrInvalidInput) {
+		slog.Error("chat stars: target message lookup failed", "error", msgErr)
+		writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to star message", nil)
+		return
+	}
+	if msgErr == nil && msg != nil && isReactionRowType(msg.Type) && target.containsMessage(msg) {
+		writeError(w, http.StatusBadRequest, "invalid_target", "cannot star a reaction message", nil)
+		return
+	}
 	rec, changed, err := call.stars.AddMessageStar(ctx, call.user.ID(), StarTarget{
 		MessageID: messageID,
 		ProjectID: target.ProjectID,
-		Selector:  target.starSelector(),
+		Selector:  sel,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeStarNotFound(w)
@@ -477,7 +488,7 @@ func (s *Server) handleStarDelete(w http.ResponseWriter, r *http.Request, call s
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to remove star", nil)
 			return
 		}
-		if rec == nil || !s.newSelfScopeCheck(ctx, call.token, permInboxWrite).allows(rec.ProjectID) {
+		if rec == nil || !s.newSelfScopeCheck(ctx, call.token, permInboxWrite).Allows(rec.ProjectID) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -676,7 +687,7 @@ func (s *Server) handleStarState(w http.ResponseWriter, r *http.Request, call st
 			}
 			decisions[ref.ConversationKey] = d
 		}
-		if d.allowed && ref.matches(d.target.starSelector()) {
+		if d.allowed && ref.Matches(d.target.starSelector()) {
 			starred[ref.MessageID] = true
 		}
 	}
@@ -862,18 +873,6 @@ func (s *Server) hydrateStarItems(ctx context.Context, wcs WebChatStore, sc star
 	return out, nil
 }
 
-// Neutral labels of the star routes, for a sender or DM peer whose record
-// has no name or no longer exists. A failed lookup never selects one: it
-// fails the request instead.
-const (
-	starLabelUser         = "User"
-	starLabelDeletedUser  = "Deleted user"
-	starLabelAgent        = "Agent"
-	starLabelDeletedAgent = "Deleted agent"
-	starLabelSomeone      = "Someone"
-	starLabelDM           = "DM"
-)
-
 // starLabels holds the batch-loaded records labels are taken from.
 type starLabels struct {
 	users  map[string]*store.User
@@ -922,18 +921,6 @@ func starKindLabel(kind string) string {
 func canonicalStarID(id string) bool {
 	u, err := uuid.Parse(id)
 	return err == nil && u.String() == id
-}
-
-// starUserLabel labels a looked-up user: its display name, "User" when
-// that is blank, "Deleted user" when it has no record.
-func starUserLabel(u *store.User) string {
-	if u == nil {
-		return starLabelDeletedUser
-	}
-	if name := strings.TrimSpace(u.DisplayName); name != "" {
-		return name
-	}
-	return starLabelUser
 }
 
 // starAgentLabel labels a looked-up agent (soft-deleted included): its
@@ -1020,13 +1007,14 @@ func (s *Server) validateMessageStarStore() {
 }
 
 // markChatMessageDeleted soft-deletes a chat message. With a star-capable
-// store, the message's stars go in the same transaction and their owners
-// are returned; otherwise it is SetMessageDeleted and there are none.
-func markChatMessageDeleted(ctx context.Context, wcs WebChatStore, messageID string, at time.Time) ([]string, error) {
+// store, the message's stars and current reactions go in the same transaction
+// and star owners plus any bumped reaction rev are returned; otherwise it is
+// SetMessageDeleted and neither is returned.
+func markChatMessageDeleted(ctx context.Context, wcs WebChatStore, messageID string, at time.Time) ([]string, int64, error) {
 	if stars := messageStarStoreFrom(wcs); stars != nil {
-		return stars.MarkMessageDeletedAndClearStars(ctx, messageID, at)
+		return stars.MarkMessageDeletedAndClearDependents(ctx, messageID, at)
 	}
-	return nil, wcs.SetMessageDeleted(ctx, messageID, at)
+	return nil, 0, wcs.SetMessageDeleted(ctx, messageID, at)
 }
 
 // publishStarsChangedTo sends the content-free stars invalidation to each

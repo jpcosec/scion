@@ -43,12 +43,20 @@ type TriggerFire struct {
 	Subject string `json:"subject,omitempty"`
 	// ActionType holds the value of the "action_type" field.
 	ActionType string `json:"action_type,omitempty"`
+	// ActionIndex holds the value of the "action_index" field.
+	ActionIndex int `json:"action_index,omitempty"`
 	// Status holds the value of the "status" field.
 	Status string `json:"status,omitempty"`
+	// RateDecision holds the value of the "rate_decision" field.
+	RateDecision string `json:"rate_decision,omitempty"`
+	// CounterFlushed holds the value of the "counter_flushed" field.
+	CounterFlushed bool `json:"counter_flushed,omitempty"`
 	// Error holds the value of the "error" field.
 	Error string `json:"error,omitempty"`
 	// ResultRef holds the value of the "result_ref" field.
 	ResultRef string `json:"result_ref,omitempty"`
+	// DeliveredVia holds the value of the "delivered_via" field.
+	DeliveredVia string `json:"delivered_via,omitempty"`
 	// MatchedThrough holds the value of the "matched_through" field.
 	MatchedThrough string `json:"matched_through,omitempty"`
 	// DecidedDialect holds the value of the "decided_dialect" field.
@@ -73,8 +81,16 @@ type TriggerFire struct {
 	DeferredAt *time.Time `json:"deferred_at,omitempty"`
 	// StartedAt holds the value of the "started_at" field.
 	StartedAt time.Time `json:"started_at,omitempty"`
+	// DeliveryStartedAt holds the value of the "delivery_started_at" field.
+	DeliveryStartedAt *time.Time `json:"delivery_started_at,omitempty"`
 	// FinishedAt holds the value of the "finished_at" field.
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	// HistoryIncluded holds the value of the "history_included" field.
+	HistoryIncluded int `json:"history_included,omitempty"`
+	// HistoryBytes holds the value of the "history_bytes" field.
+	HistoryBytes int `json:"history_bytes,omitempty"`
+	// HistoryTruncated holds the value of the "history_truncated" field.
+	HistoryTruncated bool `json:"history_truncated,omitempty"`
 	// Created holds the value of the "created" field.
 	Created time.Time `json:"created,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
@@ -110,11 +126,13 @@ func (*TriggerFire) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case triggerfire.FieldTargetAgentID:
 			values[i] = &sql.NullScanner{S: new(uuid.UUID)}
-		case triggerfire.FieldAttributionVersion, triggerfire.FieldAuthorizationRevision, triggerfire.FieldAttempts:
+		case triggerfire.FieldCounterFlushed, triggerfire.FieldHistoryTruncated:
+			values[i] = new(sql.NullBool)
+		case triggerfire.FieldAttributionVersion, triggerfire.FieldAuthorizationRevision, triggerfire.FieldActionIndex, triggerfire.FieldAttempts, triggerfire.FieldHistoryIncluded, triggerfire.FieldHistoryBytes:
 			values[i] = new(sql.NullInt64)
-		case triggerfire.FieldInitiatorPrincipalKind, triggerfire.FieldInitiatorPrincipalID, triggerfire.FieldInitiatorCredentialKind, triggerfire.FieldInitiatorCredentialID, triggerfire.FieldInitiatorCredentialSnapshot, triggerfire.FieldSubject, triggerfire.FieldActionType, triggerfire.FieldStatus, triggerfire.FieldError, triggerfire.FieldResultRef, triggerfire.FieldMatchedThrough, triggerfire.FieldDecidedDialect, triggerfire.FieldRuleTrace, triggerfire.FieldExecutorKind, triggerfire.FieldExecutorID:
+		case triggerfire.FieldInitiatorPrincipalKind, triggerfire.FieldInitiatorPrincipalID, triggerfire.FieldInitiatorCredentialKind, triggerfire.FieldInitiatorCredentialID, triggerfire.FieldInitiatorCredentialSnapshot, triggerfire.FieldSubject, triggerfire.FieldActionType, triggerfire.FieldStatus, triggerfire.FieldRateDecision, triggerfire.FieldError, triggerfire.FieldResultRef, triggerfire.FieldDeliveredVia, triggerfire.FieldMatchedThrough, triggerfire.FieldDecidedDialect, triggerfire.FieldRuleTrace, triggerfire.FieldExecutorKind, triggerfire.FieldExecutorID:
 			values[i] = new(sql.NullString)
-		case triggerfire.FieldWaitUntil, triggerfire.FieldLeaseUntil, triggerfire.FieldNotBefore, triggerfire.FieldDeferredAt, triggerfire.FieldStartedAt, triggerfire.FieldFinishedAt, triggerfire.FieldCreated:
+		case triggerfire.FieldWaitUntil, triggerfire.FieldLeaseUntil, triggerfire.FieldNotBefore, triggerfire.FieldDeferredAt, triggerfire.FieldStartedAt, triggerfire.FieldDeliveryStartedAt, triggerfire.FieldFinishedAt, triggerfire.FieldCreated:
 			values[i] = new(sql.NullTime)
 		case triggerfire.FieldID, triggerfire.FieldProjectID, triggerfire.FieldTriggerID, triggerfire.FieldEventID:
 			values[i] = new(uuid.UUID)
@@ -218,11 +236,29 @@ func (_m *TriggerFire) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ActionType = value.String
 			}
+		case triggerfire.FieldActionIndex:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field action_index", values[i])
+			} else if value.Valid {
+				_m.ActionIndex = int(value.Int64)
+			}
 		case triggerfire.FieldStatus:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field status", values[i])
 			} else if value.Valid {
 				_m.Status = value.String
+			}
+		case triggerfire.FieldRateDecision:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field rate_decision", values[i])
+			} else if value.Valid {
+				_m.RateDecision = value.String
+			}
+		case triggerfire.FieldCounterFlushed:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field counter_flushed", values[i])
+			} else if value.Valid {
+				_m.CounterFlushed = value.Bool
 			}
 		case triggerfire.FieldError:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -235,6 +271,12 @@ func (_m *TriggerFire) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field result_ref", values[i])
 			} else if value.Valid {
 				_m.ResultRef = value.String
+			}
+		case triggerfire.FieldDeliveredVia:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field delivered_via", values[i])
+			} else if value.Valid {
+				_m.DeliveredVia = value.String
 			}
 		case triggerfire.FieldMatchedThrough:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -312,12 +354,37 @@ func (_m *TriggerFire) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.StartedAt = value.Time
 			}
+		case triggerfire.FieldDeliveryStartedAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field delivery_started_at", values[i])
+			} else if value.Valid {
+				_m.DeliveryStartedAt = new(time.Time)
+				*_m.DeliveryStartedAt = value.Time
+			}
 		case triggerfire.FieldFinishedAt:
 			if value, ok := values[i].(*sql.NullTime); !ok {
 				return fmt.Errorf("unexpected type %T for field finished_at", values[i])
 			} else if value.Valid {
 				_m.FinishedAt = new(time.Time)
 				*_m.FinishedAt = value.Time
+			}
+		case triggerfire.FieldHistoryIncluded:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field history_included", values[i])
+			} else if value.Valid {
+				_m.HistoryIncluded = int(value.Int64)
+			}
+		case triggerfire.FieldHistoryBytes:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field history_bytes", values[i])
+			} else if value.Valid {
+				_m.HistoryBytes = int(value.Int64)
+			}
+		case triggerfire.FieldHistoryTruncated:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field history_truncated", values[i])
+			} else if value.Valid {
+				_m.HistoryTruncated = value.Bool
 			}
 		case triggerfire.FieldCreated:
 			if value, ok := values[i].(*sql.NullTime); !ok {
@@ -416,14 +483,26 @@ func (_m *TriggerFire) String() string {
 	builder.WriteString("action_type=")
 	builder.WriteString(_m.ActionType)
 	builder.WriteString(", ")
+	builder.WriteString("action_index=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ActionIndex))
+	builder.WriteString(", ")
 	builder.WriteString("status=")
 	builder.WriteString(_m.Status)
+	builder.WriteString(", ")
+	builder.WriteString("rate_decision=")
+	builder.WriteString(_m.RateDecision)
+	builder.WriteString(", ")
+	builder.WriteString("counter_flushed=")
+	builder.WriteString(fmt.Sprintf("%v", _m.CounterFlushed))
 	builder.WriteString(", ")
 	builder.WriteString("error=")
 	builder.WriteString(_m.Error)
 	builder.WriteString(", ")
 	builder.WriteString("result_ref=")
 	builder.WriteString(_m.ResultRef)
+	builder.WriteString(", ")
+	builder.WriteString("delivered_via=")
+	builder.WriteString(_m.DeliveredVia)
 	builder.WriteString(", ")
 	builder.WriteString("matched_through=")
 	builder.WriteString(_m.MatchedThrough)
@@ -469,10 +548,24 @@ func (_m *TriggerFire) String() string {
 	builder.WriteString("started_at=")
 	builder.WriteString(_m.StartedAt.Format(time.ANSIC))
 	builder.WriteString(", ")
+	if v := _m.DeliveryStartedAt; v != nil {
+		builder.WriteString("delivery_started_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
 	if v := _m.FinishedAt; v != nil {
 		builder.WriteString("finished_at=")
 		builder.WriteString(v.Format(time.ANSIC))
 	}
+	builder.WriteString(", ")
+	builder.WriteString("history_included=")
+	builder.WriteString(fmt.Sprintf("%v", _m.HistoryIncluded))
+	builder.WriteString(", ")
+	builder.WriteString("history_bytes=")
+	builder.WriteString(fmt.Sprintf("%v", _m.HistoryBytes))
+	builder.WriteString(", ")
+	builder.WriteString("history_truncated=")
+	builder.WriteString(fmt.Sprintf("%v", _m.HistoryTruncated))
 	builder.WriteString(", ")
 	builder.WriteString("created=")
 	builder.WriteString(_m.Created.Format(time.ANSIC))

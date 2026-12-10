@@ -226,6 +226,11 @@ func TestStartDispatch_ReconcileMidDispatchKeepsReservation(t *testing.T) {
 func TestStartDispatch_FailedDispatchRestoresPhaseAndReleases(t *testing.T) {
 	forEachStartSite(t, func(t *testing.T, site startSiteCase, async bool) {
 		disp := &hookedStartDispatcher{failStart: true}
+		if site.name != "restart" {
+			// Non-restart sites assert definite-failure rollback (unknown
+			// outcomes keep the reservation under ptone/scion#2028 F3).
+			disp.startErr = fmt.Errorf("simulated broker start refusal: %w", errStartRequestNotSent)
+		}
 		srv, s, broker, agentID, run := site.setup(t, disp, async)
 		ctx := context.Background()
 		_ = srv
@@ -293,7 +298,10 @@ func TestStartDispatch_FailedDispatchKeepsReusedReservation(t *testing.T) {
 // written by someone else during the dispatch is kept.
 func TestStartDispatch_RollbackKeepsNewerPhase(t *testing.T) {
 	srv, s := testServer(t)
-	disp := &hookedStartDispatcher{failStart: true}
+	disp := &hookedStartDispatcher{
+		failStart: true,
+		startErr:  fmt.Errorf("simulated broker start refusal: %w", errStartRequestNotSent),
+	}
 	srv.SetDispatcher(disp)
 	setBrokerAgentCeiling(t, s, 2)
 	broker, project := newQuotaTestBrokerAndProject(t, s, "sd-newer")
@@ -526,11 +534,10 @@ func TestStartDispatch_FinalWriteClearsTerminalRemnants(t *testing.T) {
 		disp := &hookedStartDispatcher{}
 		srv, s, broker, agentID, run := site.setup(t, disp, async)
 		ctx := context.Background()
-		row, err := s.GetAgent(ctx, agentID)
-		require.NoError(t, err)
-		row.StalledFromActivity = string(state.ActivityWorking)
-		row.Message = "Agent stopped"
-		require.NoError(t, s.UpdateAgent(ctx, row))
+		require.NoError(t, s.UpdateAgentStatus(ctx, agentID, store.AgentStatusUpdate{
+			Message: "Agent stopped",
+		}))
+		setRawAgentColumn(t, s, agentID, "stalled_from_activity", string(state.ActivityWorking))
 
 		var midPhase string
 		disp.onStart = func(*store.Agent) {
@@ -604,7 +611,7 @@ func TestStartDispatch_StaleSnapshotConflicts(t *testing.T) {
 		got, err := s.GetAgent(context.Background(), a.ID)
 		require.NoError(t, err)
 		assert.Equal(t, string(state.PhaseRunning), got.Phase, "the running row is not overwritten")
-		assert.EqualValues(t, 0, brokerReservationCount(t, s, broker.ID), "the reservation the call created is released")
+		assert.EqualValues(t, 1, brokerReservationCount(t, s, broker.ID), "N1: conditional rollback must not release the reservation on an already-running row")
 		assert.EqualValues(t, 0, disp.startCount.Load(), "nothing dispatched")
 	}
 
@@ -634,8 +641,9 @@ func TestStartDispatch_StaleSnapshotConflicts(t *testing.T) {
 	})
 }
 
-// ptone/scion#2014: the heartbeat guard also holds during a non-start op. A
-// stopped heartbeat that lands mid-stop is not applied over running; the stop
+// ptone/scion#2014 / ptone/scion#2880: the heartbeat guard also holds during a
+// non-start op. The stop handler CASes the row to stopping before dispatch; a
+// stopped heartbeat that lands mid-stop is not applied over stopping; the stop
 // writes stopped itself and releases the slot.
 func TestHeartbeatPhaseGuard_DuringStop(t *testing.T) {
 	srv, s := testServer(t)
@@ -655,7 +663,8 @@ func TestHeartbeatPhaseGuard_DuringStop(t *testing.T) {
 	}
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+a.ID+"/stop", nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	assert.Equal(t, string(state.PhaseRunning), midPhase, "guarded during the stop op")
+	assert.Equal(t, string(state.PhaseStopping), midPhase, "guarded during the stop op (phase remains stopping, not stopped)")
+	assert.NotEqual(t, string(state.PhaseStopped), midPhase, "mid-stop heartbeat must not apply stopped")
 	got, err := s.GetAgent(ctx, a.ID)
 	require.NoError(t, err)
 	assert.Equal(t, string(state.PhaseStopped), got.Phase)
@@ -679,7 +688,10 @@ func claimDeleteInHook(t *testing.T, srv *Server, agentID string) *agentDeletion
 // not the starting the claim captured, with the failed marker set.
 func TestStartDispatch_FailedStartThenFailedDeleteEndsStopped(t *testing.T) {
 	srv, s := testServer(t)
-	disp := &hookedStartDispatcher{failStart: true}
+	disp := &hookedStartDispatcher{
+		failStart: true,
+		startErr:  fmt.Errorf("simulated broker start refusal: %w", errStartRequestNotSent),
+	}
 	disp.deleteErr = errors.New("simulated broker delete failure")
 	srv.SetDispatcher(disp)
 	setBrokerAgentCeiling(t, s, 2)
@@ -989,12 +1001,11 @@ func TestStartDispatch_StartOnRunningAgentKeepsLiveStatus(t *testing.T) {
 	broker, project := newQuotaTestBrokerAndProject(t, s, "sd-run-live")
 	a := newQuotaTestAgent(t, s, broker, project, "sd-run-live", state.PhaseRunning)
 	reserveBrokerSlot(t, s, broker, a.ID)
-	row, err := s.GetAgent(ctx, a.ID)
-	require.NoError(t, err)
-	row.Activity = string(state.ActivityStalled)
-	row.StalledFromActivity = string(state.ActivityWorking)
-	row.Message = "Processing: hello"
-	require.NoError(t, s.UpdateAgent(ctx, row))
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Activity: string(state.ActivityStalled),
+		Message:  "Processing: hello",
+	}))
+	setRawAgentColumn(t, s, a.ID, "stalled_from_activity", string(state.ActivityWorking))
 
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+a.ID+"/start", nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -1236,20 +1247,21 @@ func (d *stopFailingHooked) DispatchAgentStop(ctx context.Context, agent *store.
 	return errors.New("simulated broker stop failure")
 }
 
-// ptone/scion#2014: a create-of-an-existing-agent resume that retries its
-// full-row write after a version conflict carries the cleared message and
-// stalled marker (empty values included) onto the re-read row.
+// ptone/scion#2014 / #9919: mergeDispatchedAgentConfig merges only non-status
+// config fields on a version-conflict retry; runtime status clears are carried
+// by persistDispatchedStatus -> UpdateAgentStatus(ClearTerminalRemnants: true).
 func TestMergeDispatchedAgent_RunningCarriesClearedMessageAndStalled(t *testing.T) {
 	dst := &store.Agent{
 		Phase:               string(state.PhaseStarting),
 		Message:             "Agent crashed with exit code 137",
 		StalledFromActivity: string(state.ActivityWorking),
 	}
-	src := &store.Agent{Phase: string(state.PhaseRunning)}
-	mergeDispatchedAgent(dst, src)
-	assert.Equal(t, string(state.PhaseRunning), dst.Phase)
-	assert.Empty(t, dst.Message)
-	assert.Empty(t, dst.StalledFromActivity)
+	src := &store.Agent{Phase: string(state.PhaseRunning), Image: "img:v2"}
+	mergeDispatchedAgentConfig(dst, src)
+	assert.Equal(t, "img:v2", dst.Image)
+	assert.Equal(t, string(state.PhaseStarting), dst.Phase, "config merge must not mutate runtime status phase")
+	assert.Equal(t, "Agent crashed with exit code 137", dst.Message)
+	assert.Equal(t, string(state.ActivityWorking), dst.StalledFromActivity)
 }
 
 // ptone/scion#2010, ptone/scion#2014, design P3.3-b §4.4: a stopped report
@@ -1309,8 +1321,7 @@ func TestRestart_FinalReassertSkippedWhenDeleteOwnsRow(t *testing.T) {
 				}
 				row, err := s.GetAgent(ctx, a.ID)
 				require.NoError(t, err)
-				row.DeletedAt = time.Now()
-				require.NoError(t, s.UpdateAgent(ctx, row))
+				markAgentSoftDeletedAt(t, ctx, s, row.ID, time.Now())
 			}
 
 			rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+a.ID+"/restart", nil)

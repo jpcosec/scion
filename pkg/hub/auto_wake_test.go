@@ -79,10 +79,25 @@ func awSuspendFor(t *testing.T, s store.Store, agent *store.Agent, reason state.
 // status would, each time a wake has written starting, until the test ends.
 func awReadyOnStart(t *testing.T, s store.Store, agentID string) {
 	t.Helper()
+	awReadyOnStartUntil(t, s, agentID)
+}
+
+// awReadyOnStartUntil is like awReadyOnStart, returning a stop function that
+// cancels the background goroutine and waits for it to exit. Calling stop more
+// than once is safe, and t.Cleanup also calls stop.
+func awReadyOnStartUntil(t *testing.T, s store.Store, agentID string) (stop func()) {
+	t.Helper()
 	done := make(chan struct{})
 	var wg sync.WaitGroup
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			close(done)
+			wg.Wait()
+		})
+	}
 	wg.Add(1)
-	t.Cleanup(func() { close(done); wg.Wait() })
+	t.Cleanup(stop)
 	go func() {
 		defer wg.Done()
 		for {
@@ -99,6 +114,7 @@ func awReadyOnStart(t *testing.T, s store.Store, agentID string) {
 			}
 		}
 	}()
+	return stop
 }
 
 // autoWakeFixture is createWakeDMFixtures with the experiment on, the
@@ -220,12 +236,14 @@ func TestAutoWake_AgentDM(t *testing.T) {
 		})
 	}
 
-	t.Run("user-suspended is refused as today", func(t *testing.T) {
+	t.Run("user-suspended queues for resume without waking", func(t *testing.T) {
 		srv, _, sender, target, disp := autoWakeFixture(t, state.SuspendReasonUser)
-		_, dmErr := srv.ExecuteAgentDM(context.Background(), awAgentDMInput(sender, target, "x"))
-		require.NotNil(t, dmErr)
-		assert.Equal(t, ErrCodeAgentNotRunning, dmErr.Code)
+		res, dmErr := srv.ExecuteAgentDM(context.Background(), awAgentDMInput(sender, target, "x"))
+		require.Nil(t, dmErr)
+		require.NotNil(t, res)
+		assert.True(t, res.Held)
 		assert.Empty(t, disp.getStartCalls())
+		assert.Empty(t, disp.getMessageCalls())
 	})
 
 	t.Run("an explicit wake to a user-suspended agent still needs lifecycle", func(t *testing.T) {
@@ -238,13 +256,15 @@ func TestAutoWake_AgentDM(t *testing.T) {
 		assert.Empty(t, disp.getStartCalls())
 	})
 
-	t.Run("experiment off is refused as today", func(t *testing.T) {
+	t.Run("experiment off queues for resume without waking", func(t *testing.T) {
 		srv, _, sender, target, disp := autoWakeFixture(t, state.SuspendReasonIdle)
 		setIdleSuspendExperiment(t, srv, false)
-		_, dmErr := srv.ExecuteAgentDM(context.Background(), awAgentDMInput(sender, target, "x"))
-		require.NotNil(t, dmErr)
-		assert.Equal(t, ErrCodeAgentNotRunning, dmErr.Code)
+		res, dmErr := srv.ExecuteAgentDM(context.Background(), awAgentDMInput(sender, target, "x"))
+		require.Nil(t, dmErr)
+		require.NotNil(t, res)
+		assert.True(t, res.Held)
 		assert.Empty(t, disp.getStartCalls())
+		assert.Empty(t, disp.getMessageCalls())
 	})
 
 	t.Run("a held agent is never woken", func(t *testing.T) {
@@ -431,7 +451,7 @@ func TestAutoWake_AsyncRunSkipsErrorMemoryRow(t *testing.T) {
 	require.Equal(t, autoWakeNone, srv.autoWakeModeOf(row))
 	awReadyOnStart(t, s, target.ID)
 
-	_, dmErr := srv.autoWakeAgent(ctx, target) // the enqueuer's copy is idle-suspended
+	_, _, dmErr := srv.autoWakeAgent(ctx, target) // the enqueuer's copy is idle-suspended
 	require.NotNil(t, dmErr, "the run refuses the error row")
 	assert.Empty(t, disp.getStartCalls(), "it is not resumed again")
 }
@@ -688,14 +708,15 @@ func TestAutoWake_Mention(t *testing.T) {
 		}
 	})
 
-	t.Run("user-suspended takes today's buffered dispatch, no wake", func(t *testing.T) {
+	t.Run("user-suspended queues mention for resume, no wake", func(t *testing.T) {
 		srv, _, sender, target, disp := autoWakeFixture(t, state.SuspendReasonUser)
 		res, dmErr := srv.ExecuteAgentDM(context.Background(), awMentionInput(sender, target, "@target"))
 		require.Nil(t, dmErr)
 		assert.Equal(t, AgentDMAccepted, res.Outcome)
+		assert.True(t, res.Held)
 		srv.waitAutoWakeIdle()
 		assert.Empty(t, disp.getStartCalls())
-		assert.Len(t, disp.getMessageCalls(), 1)
+		assert.Empty(t, disp.getMessageCalls())
 	})
 
 	t.Run("a held agent keeps the mention deferred, no wake", func(t *testing.T) {
@@ -820,20 +841,22 @@ func TestAutoWake_UserDM(t *testing.T) {
 		assert.Equal(t, "hello", disp.getMessageCalls()[0].Message)
 	})
 
-	t.Run("user-suspended answers 409 as today", func(t *testing.T) {
+	t.Run("user-suspended queues for resume without waking", func(t *testing.T) {
 		srv, s, _, target, disp := autoWakeFixture(t, state.SuspendReasonUser)
 		u := wakeLifecycleUser(t, s, "aw-user-409", target.ProjectID, "agent.message", "agent.read")
-		require.Equal(t, http.StatusConflict, send(t, srv, u, target))
+		require.Equal(t, http.StatusOK, send(t, srv, u, target))
 		assert.Empty(t, disp.getStartCalls())
-		assert.Zero(t, storedMessagesFor(t, s, target.ID))
+		assert.Empty(t, disp.getMessageCalls())
+		assert.Equal(t, 1, storedMessagesFor(t, s, target.ID))
 	})
 
-	t.Run("experiment off answers 409 as today", func(t *testing.T) {
+	t.Run("experiment off queues for resume without waking", func(t *testing.T) {
 		srv, s, _, target, disp := autoWakeFixture(t, state.SuspendReasonIdle)
 		setIdleSuspendExperiment(t, srv, false)
 		u := wakeLifecycleUser(t, s, "aw-user-off", target.ProjectID, "agent.message", "agent.read")
-		require.Equal(t, http.StatusConflict, send(t, srv, u, target))
+		require.Equal(t, http.StatusOK, send(t, srv, u, target))
 		assert.Empty(t, disp.getStartCalls())
+		assert.Empty(t, disp.getMessageCalls())
 	})
 
 	t.Run("a held agent is refused, never woken", func(t *testing.T) {
@@ -952,9 +975,14 @@ func TestAutoWake_Notification(t *testing.T) {
 		assert.Len(t, disp.getMessageCalls(), 2, "both notifications are delivered")
 	})
 
-	t.Run("a failed wake leaves it parked and the next sweep retries", func(t *testing.T) {
+	t.Run("a failed wake leaves it parked and the next sweep retries after backoff", func(t *testing.T) {
 		srv, s, sender, target, disp := autoWakeFixture(t, state.SuspendReasonIdle)
 		sub, id := notificationAutoWakeFixture(t, srv, s, sender, target)
+		now := time.Now().UTC().Truncate(time.Second)
+		var clockMu sync.Mutex
+		srv.autoWakes.now = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now }
+		advance := func(d time.Duration) { clockMu.Lock(); now = now.Add(d); clockMu.Unlock() }
+
 		// A start the broker never received: its claim is released at once
 		// (an unconfirmed start would hold it until the start's hold ends).
 		disp.mu2.Lock()
@@ -977,10 +1005,18 @@ func TestAutoWake_Notification(t *testing.T) {
 		disp.startReturnErr = nil
 		disp.mu2.Unlock()
 		awReadyOnStart(t, s, target.ID)
+
+		// An immediate sweep before the first backoff window elapses skips the retry.
+		srv.notificationDispatchSweepHandler()(context.Background())
+		srv.waitAutoWakeIdle()
+		assert.Len(t, disp.getStartCalls(), 1, "sweep must respect backoff before retrying")
+
+		// Advancing past the first backoff interval allows the sweep to retry and deliver.
+		advance(store.NotificationRetryBackoffBase)
 		srv.notificationDispatchSweepHandler()(context.Background())
 		srv.waitAutoWakeIdle()
 
-		assert.Len(t, disp.getStartCalls(), 2, "the sweep wakes it again")
+		assert.Len(t, disp.getStartCalls(), 2, "the sweep wakes it again once backoff elapses")
 		require.Len(t, disp.getMessageCalls(), 1)
 		assert.True(t, awNotification(t, s, id).Dispatched)
 	})
@@ -1017,6 +1053,349 @@ func TestAutoWake_Notification(t *testing.T) {
 	})
 }
 
+type awCapturedRecord struct {
+	level slog.Level
+	msg   string
+	attrs map[string]any
+}
+
+type awLogCaptureHandler struct {
+	mu      sync.Mutex
+	records []awCapturedRecord
+}
+
+func (h *awLogCaptureHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+func (h *awLogCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	attrs := make(map[string]any)
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	h.records = append(h.records, awCapturedRecord{level: r.Level, msg: r.Message, attrs: attrs})
+	h.mu.Unlock()
+	return nil
+}
+func (h *awLogCaptureHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *awLogCaptureHandler) WithGroup(_ string) slog.Handler      { return h }
+
+func (h *awLogCaptureHandler) warnRecords() []awCapturedRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []awCapturedRecord
+	for _, r := range h.records {
+		if r.level == slog.LevelWarn {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestAutoWake_NotificationSweepBackoffAndSurfacing(t *testing.T) {
+	t.Run("exponential backoff up to cap and stops at expiry", func(t *testing.T) {
+		srv, s, sender, target, disp := autoWakeFixture(t, state.SuspendReasonIdle)
+		_, notifID := notificationAutoWakeFixture(t, srv, s, sender, target)
+		disp.mu2.Lock()
+		disp.startReturnErr = errStartBrokerNotConnected
+		disp.mu2.Unlock()
+
+		now := time.Now().UTC().Truncate(time.Second)
+		var clockMu sync.Mutex
+		srv.autoWakes.now = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now }
+		advance := func(d time.Duration) { clockMu.Lock(); now = now.Add(d); clockMu.Unlock() }
+
+		sweep := func() {
+			srv.notificationDispatchSweepHandler()(context.Background())
+			srv.waitAutoWakeIdle()
+		}
+
+		// First sweep triggers failure #1 (backoff = 5m).
+		sweep()
+		require.Len(t, disp.getStartCalls(), 1)
+
+		// Expected backoff intervals after failures 1..6: 5m, 10m, 20m, 40m, 1h, 1h.
+		expectedDelays := []time.Duration{
+			5 * time.Minute,
+			10 * time.Minute,
+			20 * time.Minute,
+			40 * time.Minute,
+			time.Hour,
+			time.Hour,
+		}
+		for i, delay := range expectedDelays {
+			wantBefore := i + 1
+			// Just before the backoff window elapses, the sweep must NOT retry.
+			advance(delay - time.Second)
+			sweep()
+			require.Len(t, disp.getStartCalls(), wantBefore,
+				"step %d: sweep before %v backoff elapsed must not retry", i+1, delay)
+
+			// Once the window elapses, the sweep retries exactly once.
+			advance(time.Second)
+			sweep()
+			require.Len(t, disp.getStartCalls(), wantBefore+1,
+				"step %d: sweep at %v backoff boundary must retry", i+1, delay)
+		}
+
+		// Advance past notificationRetryMaxAge (24h): notification expires and sweep stops retrying.
+		callsBeforeExpiry := len(disp.getStartCalls())
+		advance(notificationRetryMaxAge + time.Minute)
+		sweep()
+		assert.Len(t, disp.getStartCalls(), callsBeforeExpiry, "expired notification must not trigger another wake")
+
+		n := awNotification(t, s, notifID)
+		assert.True(t, n.Dispatched)
+		assert.Equal(t, store.NotificationOutcomeFailed, n.DispatchOutcome)
+		assert.Equal(t, store.NotificationReasonExpired, n.DispatchReason)
+
+		// Backoff state for the expired subscriber is pruned.
+		srv.autoWakes.mu.Lock()
+		_, stillTracked := srv.autoWakes.notifBackoff[target.ID]
+		srv.autoWakes.mu.Unlock()
+		assert.False(t, stillTracked, "backoff entry should be pruned once no parked notifications remain")
+	})
+
+	t.Run("repeated failures surfaced once per threshold via WARN log and user creator notice", func(t *testing.T) {
+		srv, s, sender, target, disp := autoWakeFixture(t, state.SuspendReasonIdle)
+
+		// Use the fixture's standing owner user as creator for a suspended subscriber.
+		creatorID := target.Ancestry[0]
+		ownedTarget := &store.Agent{
+			ID:              api.NewUUID(),
+			Slug:            "owned-subscriber-" + api.NewUUID()[:8],
+			Name:            "Owned Subscriber",
+			ProjectID:       target.ProjectID,
+			RuntimeBrokerID: target.RuntimeBrokerID,
+			Phase:           string(state.PhaseSuspended),
+			SuspendReason:   string(state.SuspendReasonIdle),
+			CreatedBy:       creatorID,
+			Ancestry:        []string{creatorID},
+		}
+		require.NoError(t, s.CreateAgent(context.Background(), ownedTarget))
+		_, _ = notificationAutoWakeFixture(t, srv, s, sender, ownedTarget)
+
+		logCap := &awLogCaptureHandler{}
+		srv.agentLifecycleLog = slog.New(logCap)
+
+		disp.mu2.Lock()
+		disp.startReturnErr = errStartBrokerNotConnected
+		disp.mu2.Unlock()
+
+		startTime := time.Now().UTC().Truncate(time.Second)
+		now := startTime
+		var clockMu sync.Mutex
+		srv.autoWakes.now = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now }
+		advance := func(d time.Duration) { clockMu.Lock(); now = now.Add(d); clockMu.Unlock() }
+
+		sweep := func() {
+			srv.notificationDispatchSweepHandler()(context.Background())
+			srv.waitAutoWakeIdle()
+		}
+
+		// Failure #1: below threshold -> no WARN, no creator notice.
+		sweep()
+		require.Len(t, disp.getStartCalls(), 1)
+		assert.Empty(t, logCap.warnRecords())
+		notifs, err := s.GetNotifications(context.Background(), store.SubscriberTypeUser, creatorID, false)
+		require.NoError(t, err)
+		assert.Empty(t, notifs)
+
+		// Failure #2 (after 5m): still below threshold -> no WARN, no creator notice.
+		advance(5 * time.Minute)
+		sweep()
+		require.Len(t, disp.getStartCalls(), 2)
+		assert.Empty(t, logCap.warnRecords())
+		notifs, err = s.GetNotifications(context.Background(), store.SubscriberTypeUser, creatorID, false)
+		require.NoError(t, err)
+		assert.Empty(t, notifs)
+
+		// Failure #3 (after 10m): crosses threshold -> exactly 1 WARN log and 1 creator notice.
+		advance(10 * time.Minute)
+		sweep()
+		require.Len(t, disp.getStartCalls(), 3)
+		warns := logCap.warnRecords()
+		require.Len(t, warns, 1, "repeated failure must log WARN once at threshold")
+		assert.Equal(t, ownedTarget.ID, warns[0].attrs["agent_id"])
+		assert.Equal(t, ownedTarget.Slug, warns[0].attrs["agent_slug"])
+		assert.Equal(t, int64(notifAutoWakeFailureThreshold), warns[0].attrs["consecutive_failures"])
+		assert.Equal(t, startTime.Format(time.RFC3339), warns[0].attrs["first_failed_at"])
+
+		notifs, err = s.GetNotifications(context.Background(), store.SubscriberTypeUser, creatorID, false)
+		require.NoError(t, err)
+		require.Len(t, notifs, 1, "user creator must receive one notice at threshold")
+		assert.Equal(t, "DELIVERY_FAILED", notifs[0].Status)
+		assert.Equal(t, store.CreatorFallbackSubscriptionID, notifs[0].SubscriptionID)
+		assert.Equal(t, ownedTarget.ID, notifs[0].AgentID)
+		assert.Contains(t, notifs[0].Message, ownedTarget.Slug)
+		assert.Contains(t, notifs[0].Message, "3 consecutive auto-wake failures since "+startTime.Format(time.RFC3339))
+
+		// Failures #4 (after 20m) and #5 (after 40m): must NOT re-log WARN or re-notify creator.
+		advance(20 * time.Minute)
+		sweep()
+		require.Len(t, disp.getStartCalls(), 4)
+		advance(40 * time.Minute)
+		sweep()
+		require.Len(t, disp.getStartCalls(), 5)
+
+		assert.Len(t, logCap.warnRecords(), 1, "WARN log must not flood on subsequent failures")
+		notifs, err = s.GetNotifications(context.Background(), store.SubscriberTypeUser, creatorID, false)
+		require.NoError(t, err)
+		assert.Len(t, notifs, 1, "creator notice must not repeat on subsequent failures in the same streak")
+	})
+
+	t.Run("repeated failures surfaced once to live agent creator", func(t *testing.T) {
+		srv, s, sender, target, disp := autoWakeFixture(t, state.SuspendReasonIdle)
+
+		// Create a suspended subscriber whose CreatedBy is sender (a live running agent in the same project).
+		childTarget := &store.Agent{
+			ID:              api.NewUUID(),
+			Slug:            "child-subscriber-" + api.NewUUID()[:8],
+			Name:            "Child Subscriber",
+			ProjectID:       target.ProjectID,
+			RuntimeBrokerID: target.RuntimeBrokerID,
+			Phase:           string(state.PhaseSuspended),
+			SuspendReason:   string(state.SuspendReasonIdle),
+			CreatedBy:       sender.ID,
+			Ancestry:        append(append([]string{}, sender.Ancestry...), sender.ID),
+		}
+		require.NoError(t, s.CreateAgent(context.Background(), childTarget))
+		_, _ = notificationAutoWakeFixture(t, srv, s, sender, childTarget)
+
+		disp.mu2.Lock()
+		disp.startReturnErr = errStartBrokerNotConnected
+		disp.mu2.Unlock()
+
+		startTime := time.Now().UTC().Truncate(time.Second)
+		now := startTime
+		var clockMu sync.Mutex
+		srv.autoWakes.now = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now }
+		advance := func(d time.Duration) { clockMu.Lock(); now = now.Add(d); clockMu.Unlock() }
+
+		sweep := func() {
+			srv.notificationDispatchSweepHandler()(context.Background())
+			srv.waitAutoWakeIdle()
+		}
+
+		sweep()
+		advance(5 * time.Minute)
+		sweep()
+		advance(10 * time.Minute)
+		sweep()
+		require.Len(t, disp.getStartCalls(), 3)
+
+		notifs, err := s.GetNotifications(context.Background(), store.SubscriberTypeAgent, sender.Slug, false)
+		require.NoError(t, err)
+		require.Len(t, notifs, 1, "live agent creator must receive one DELIVERY_FAILED notice")
+		assert.Equal(t, "DELIVERY_FAILED", notifs[0].Status)
+		assert.Contains(t, notifs[0].Message, childTarget.Slug)
+		assert.Contains(t, notifs[0].Message, "3 consecutive auto-wake failures since "+startTime.Format(time.RFC3339))
+	})
+
+	t.Run("mixed success after failures resets backoff and surfacing", func(t *testing.T) {
+		srv, s, sender, target, disp := autoWakeFixture(t, state.SuspendReasonIdle)
+		_, id1 := notificationAutoWakeFixture(t, srv, s, sender, target)
+
+		logCap := &awLogCaptureHandler{}
+		srv.agentLifecycleLog = slog.New(logCap)
+
+		disp.mu2.Lock()
+		disp.startReturnErr = errStartBrokerNotConnected
+		disp.mu2.Unlock()
+
+		now := time.Now().UTC().Truncate(time.Second)
+		var clockMu sync.Mutex
+		srv.autoWakes.now = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now }
+		advance := func(d time.Duration) { clockMu.Lock(); now = now.Add(d); clockMu.Unlock() }
+
+		sweep := func() {
+			srv.notificationDispatchSweepHandler()(context.Background())
+			srv.waitAutoWakeIdle()
+		}
+
+		// Fail 3 times -> crosses threshold and surfaces once.
+		sweep()
+		advance(5 * time.Minute)
+		sweep()
+		advance(10 * time.Minute)
+		sweep()
+		require.Len(t, disp.getStartCalls(), 3)
+		require.Len(t, logCap.warnRecords(), 1)
+
+		// Broker recovers; after 20m backoff, sweep wakes target and delivers id1.
+		disp.mu2.Lock()
+		disp.startReturnErr = nil
+		disp.mu2.Unlock()
+		stopReady := awReadyOnStartUntil(t, s, target.ID)
+
+		advance(20 * time.Minute)
+		sweep()
+		stopReady()
+		require.Len(t, disp.getStartCalls(), 4)
+		assert.True(t, awNotification(t, s, id1).Dispatched)
+
+		// Backoff state must be cleared after successful wake.
+		srv.autoWakes.mu.Lock()
+		_, tracked := srv.autoWakes.notifBackoff[target.ID]
+		srv.autoWakes.mu.Unlock()
+		assert.False(t, tracked)
+
+		// Re-suspend target and park a new notification while broker fails again.
+		awSuspendFor(t, s, target, state.SuspendReasonIdle)
+		notif2 := &store.Notification{
+			ID:             api.NewUUID(),
+			SubscriptionID: store.CreatorFallbackSubscriptionID,
+			AgentID:        sender.ID,
+			ProjectID:      target.ProjectID,
+			SubscriberType: store.SubscriberTypeAgent,
+			SubscriberID:   target.Slug,
+			Status:         "COMPLETED",
+			Message:        "child completed again",
+			CreatedAt:      now.Add(-2 * time.Minute),
+		}
+		require.NoError(t, s.CreateNotification(context.Background(), notif2))
+		disp.mu2.Lock()
+		disp.startReturnErr = errStartBrokerNotConnected
+		disp.mu2.Unlock()
+
+		// Failure #1 of new streak: backoff starts back at 5m (not 40m!).
+		sweep()
+		require.Len(t, disp.getStartCalls(), 5)
+		assert.Len(t, logCap.warnRecords(), 1, "new streak failure #1 must not surface yet")
+
+		advance(5 * time.Minute)
+		sweep()
+		require.Len(t, disp.getStartCalls(), 6, "reset backoff must retry after 5m")
+		assert.Len(t, logCap.warnRecords(), 1, "new streak failure #2 must not surface yet")
+
+		advance(10 * time.Minute)
+		sweep()
+		require.Len(t, disp.getStartCalls(), 7)
+		assert.Len(t, logCap.warnRecords(), 2, "new streak failure #3 must surface again")
+	})
+
+	t.Run("bounded backoff map evicts oldest entry at cap", func(t *testing.T) {
+		srv, _ := testServer(t)
+		now := time.Date(2026, 12, 9, 7, 0, 0, 0, time.UTC)
+		srv.autoWakes.now = func() time.Time { return now }
+
+		for i := range maxNotifAutoWakeBackoffEntries {
+			now = now.Add(time.Second)
+			srv.recordNotifAutoWakeFailure("agent-" + string(rune(i/1000+'0')) + "-" + api.NewUUID())
+		}
+		srv.autoWakes.mu.Lock()
+		assert.Len(t, srv.autoWakes.notifBackoff, maxNotifAutoWakeBackoffEntries)
+		srv.autoWakes.mu.Unlock()
+
+		now = now.Add(time.Second)
+		srv.recordNotifAutoWakeFailure("agent-overflow")
+		srv.autoWakes.mu.Lock()
+		assert.Len(t, srv.autoWakes.notifBackoff, maxNotifAutoWakeBackoffEntries)
+		_, hasNew := srv.autoWakes.notifBackoff["agent-overflow"]
+		srv.autoWakes.mu.Unlock()
+		assert.True(t, hasNew)
+	})
+}
+
 // A hub that is shutting down starts no background wake: the item is left
 // to the caller's non-wake handling.
 func TestAutoWake_RefusedAfterShutdown(t *testing.T) {
@@ -1024,7 +1403,7 @@ func TestAutoWake_RefusedAfterShutdown(t *testing.T) {
 	srv.stopAutoWakes(context.Background())
 	ran := false
 	ok := srv.queueAutoWake(target, autoWakeItem{
-		deliver: func(context.Context, *store.Agent) { ran = true },
+		deliver: func(context.Context, *store.Agent, bool) { ran = true },
 		fail:    func(context.Context, *AgentDMError) { ran = true },
 	})
 	assert.False(t, ok)
@@ -1054,11 +1433,11 @@ func TestAutoWake_ChatPrimary(t *testing.T) {
 		assert.Len(t, f.disp.getMessageCalls(), 1)
 	})
 
-	t.Run("user-suspended primary keeps today's failed row", func(t *testing.T) {
+	t.Run("user-suspended primary queues for resume, never woken", func(t *testing.T) {
 		f := setup(t, state.SuspendReasonUser)
 		rec := doRequest(t, f.srv, http.MethodPost, f.path(), map[string]any{"content": "hello"})
 		require.Equal(t, http.StatusCreated, rec.Code, "body=%s", rec.Body.String())
-		assert.Equal(t, "failed", decodeWakeResp(t, rec)["dispatchState"])
+		assert.Equal(t, store.MessageDispatchAwaitingSession, decodeWakeResp(t, rec)["dispatchState"])
 		assert.Empty(t, f.disp.getStartCalls())
 	})
 
@@ -1089,7 +1468,7 @@ func TestAutoWake_ChatSecondary(t *testing.T) {
 	}
 	mentionRow := func(t *testing.T, f *chatWakeFixture, agentID string) *store.Message {
 		t.Helper()
-		res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ThreadID: f.topic}, store.ListOptions{Limit: 100})
+		res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ConversationID: testConvIDForKey(t, f.s, f.proj.ID, f.topic)}, store.ListOptions{Limit: 100})
 		require.NoError(t, err)
 		for i := range res.Items {
 			if res.Items[i].RecipientID == agentID && res.Items[i].Type == messages.TypeMention {
@@ -1158,7 +1537,7 @@ func TestAutoWake_ChatSecondary(t *testing.T) {
 		assert.Contains(t, *row.DispatchFailureReason, "auto-wake failed")
 	})
 
-	t.Run("user-suspended secondary takes today's buffered dispatch, no wake", func(t *testing.T) {
+	t.Run("user-suspended secondary queues for resume, no wake", func(t *testing.T) {
 		f, second := setup(t, state.SuspendReasonUser)
 		rec := doRequest(t, f.srv, http.MethodPost, f.path(), map[string]any{"content": "hi @aw-chat-second"})
 		require.Equal(t, http.StatusCreated, rec.Code, "body=%s", rec.Body.String())
@@ -1170,7 +1549,10 @@ func TestAutoWake_ChatSecondary(t *testing.T) {
 				toSecond++
 			}
 		}
-		assert.Equal(t, 1, toSecond)
+		assert.Equal(t, 0, toSecond, "user-suspended secondary must be durably queued rather than live-dispatched")
+		row := mentionRow(t, f, second.ID)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, row.DispatchState)
+		assert.Equal(t, store.MessageHoldKindSuspended, row.HoldKind)
 	})
 }
 
@@ -1265,9 +1647,9 @@ func TestSuspend_ShutdownReportsKeepSuspendedAndAutoWakeable(t *testing.T) {
 	// Stalled from completed so suspend retains activity=completed.
 	target, err = s.GetAgent(ctx, target.ID)
 	require.NoError(t, err)
-	target.StalledFromActivity = string(state.ActivityCompleted)
 	target.MessageMode = store.MessageModeProject
 	require.NoError(t, s.UpdateAgent(ctx, target))
+	setRawAgentColumn(t, s, target.ID, "stalled_from_activity", string(state.ActivityCompleted))
 
 	sender := &store.Agent{
 		ID:              tid("sender-susp-race"),
@@ -1421,11 +1803,13 @@ func TestAutoWake_MentionStalledSuspendedWithExperimentOffMatchesBase(t *testing
 	require.Nil(t, dmErr)
 	require.NotNil(t, res)
 	assert.Equal(t, AgentDMAccepted, res.Outcome)
+	assert.True(t, res.Held)
 	assert.Empty(t, disp.getStartCalls())
-	require.Len(t, disp.getMessageCalls(), 1)
+	assert.Empty(t, disp.getMessageCalls())
 
 	msgs, err := s.ListMessages(ctx, store.MessageFilter{RecipientID: target.ID}, store.ListOptions{Limit: 10})
 	require.NoError(t, err)
 	require.Len(t, msgs.Items, 1)
-	assert.Equal(t, store.MessageDispatchDispatched, msgs.Items[0].DispatchState)
+	assert.Equal(t, store.MessageDispatchAwaitingSession, msgs.Items[0].DispatchState)
+	assert.Equal(t, store.MessageHoldKindSuspended, msgs.Items[0].HoldKind)
 }

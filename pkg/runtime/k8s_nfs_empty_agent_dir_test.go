@@ -15,6 +15,7 @@
 package runtime
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -102,9 +103,11 @@ func TestBuildPod_NFSEmptyAgentDir_SharedDirs(t *testing.T) {
 	cfg.SharedDirStorage = sharedDirsOnClaim("nfs", cfg.NFSPVClaimName, "projects/proj-123", "scratchpad")
 	pod, err := newNFSTestK8sRuntime().buildPod("default", cfg)
 	require.NoError(t, err)
+	assertNoDuplicatePodClaims(t, pod)
 	ic := pod.Spec.InitContainers[0]
-	sd := findVolumeMount(&corev1.Container{VolumeMounts: ic.VolumeMounts}, "shared-dir-0")
+	sd := findVolumeMountByPath(&corev1.Container{VolumeMounts: ic.VolumeMounts}, "/scion-volumes/scratchpad")
 	require.NotNil(t, sd)
+	assert.Equal(t, "workspace", sd.Name)
 	assert.Equal(t, "projects/proj-123/shared-dirs/scratchpad", sd.SubPath)
 	assert.Equal(t, "projects/proj-123/agents/agent-1", ic.VolumeMounts[0].SubPath)
 }
@@ -119,5 +122,26 @@ func TestBuildPod_NFSEmptyAgentDir_FlagAloneIgnored(t *testing.T) {
 	base, err := newNFSTestK8sRuntime().buildPod("default", nfsBaseConfig("epa-flag"))
 	require.NoError(t, err)
 	assert.Equal(t, base.Spec.Containers[0].VolumeMounts, pod.Spec.Containers[0].VolumeMounts)
-	assert.Equal(t, base.Spec.InitContainers[0].Env, pod.Spec.InitContainers[0].Env)
+	if !reflect.DeepEqual(base.Spec.InitContainers[0].Env, pod.Spec.InitContainers[0].Env) {
+		t.Errorf("init container env differs: %s", diffK8sEnvVars(base.Spec.InitContainers[0].Env, pod.Spec.InitContainers[0].Env))
+	}
+}
+
+// When nfsBackend.Resolve already resolved NFSSubPath to the agent's own
+// workspace (projects/<pid>/agents/<slug>/workspace), buildPod mounts that
+// exact workspace for the agent container and its parent agent directory for
+// the init container.
+func TestBuildPod_NFSEmptyAgentDir_ResolvedAgentSubPath(t *testing.T) {
+	cfg := nfsEmptyAgentDirConfig("epa-resolved")
+	cfg.NFSSubPath = "projects/proj-123/agents/agent-1/workspace"
+	pod, err := newNFSTestK8sRuntime().buildPod("default", cfg)
+	require.NoError(t, err)
+
+	assert.Equal(t, []corev1.VolumeMount{
+		{Name: "workspace", MountPath: "/workspace", SubPath: "projects/proj-123/agents/agent-1/workspace"},
+	}, pod.Spec.Containers[0].VolumeMounts)
+	require.Len(t, pod.Spec.InitContainers, 1)
+	assert.Equal(t, []corev1.VolumeMount{
+		{Name: "workspace", MountPath: "/workspace", SubPath: "projects/proj-123/agents/agent-1"},
+	}, pod.Spec.InitContainers[0].VolumeMounts)
 }

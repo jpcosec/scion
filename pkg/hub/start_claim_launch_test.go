@@ -71,7 +71,7 @@ func TestCreateUnderClaim_SendFailureAfterBeginLaunchKeepsClaimUnconfirmed(t *te
 		return nil, nil, sendErr
 	}
 
-	_, err := srv.createUnderClaim(context.Background(), a, func(ctx context.Context) (*CreateDispatchResult, error) {
+	_, err := srv.createUnderClaim(context.Background(), a, createClaimOpts{}, func(ctx context.Context) (*CreateDispatchResult, error) {
 		return srv.GetDispatcher().DispatchAgentCreate(ctx, a)
 	})
 	require.ErrorIs(t, err, sendErr)
@@ -105,7 +105,7 @@ func TestCreateUnderClaim_SendTimeoutAfterBeginLaunchHandsClaimToLaunch(t *testi
 		return nil, nil, fmt.Errorf("failed to send request: %w", context.DeadlineExceeded)
 	}
 
-	created, err := srv.createUnderClaim(context.Background(), a, func(ctx context.Context) (*CreateDispatchResult, error) {
+	created, err := srv.createUnderClaim(context.Background(), a, createClaimOpts{}, func(ctx context.Context) (*CreateDispatchResult, error) {
 		return srv.GetDispatcher().DispatchAgentCreate(ctx, a)
 	})
 	require.NoError(t, err)
@@ -140,7 +140,7 @@ func TestCreateUnderClaim_SyncAnswerOutlivingRenewIsNotLost(t *testing.T) {
 	const ttl = 600 * time.Millisecond
 	fastClaims(srv, ttl)
 
-	created, err := srv.createUnderClaim(context.Background(), a, func(ctx context.Context) (*CreateDispatchResult, error) {
+	created, err := srv.createUnderClaim(context.Background(), a, createClaimOpts{}, func(ctx context.Context) (*CreateDispatchResult, error) {
 		res, err := srv.GetDispatcher().DispatchAgentCreate(ctx, a)
 		if err != nil {
 			return res, err
@@ -402,7 +402,6 @@ func TestDispatchSend_CrossNodeNothingStartedReleasesStartClaimForImmediateRetry
 			ownerDisp := &ownerErrDispatcher{finalizeErr: tc.ownerErr}
 			owner.SetDispatcher(ownerDisp)
 			owner.execDispatch = owner.executeDispatch
-			owner.deliverMsg = owner.deliverMessage
 
 			requester := NewHTTPAgentDispatcherWithClient(s, &deferredDataOpTestClient{localBroker: "local-only"}, false, slog.Default())
 			requester.SetTokenGenerator(staticTokenGenerator{token: "test-token"})
@@ -455,7 +454,6 @@ func TestDispatchSend_CrossNodeNothingStartedReleasesStartClaimForImmediateRetry
 			}
 			owner.SetDispatcher(ownerDisp)
 			owner.execDispatch = owner.executeDispatch
-			owner.deliverMsg = owner.deliverMessage
 
 			requester := NewHTTPAgentDispatcherWithClient(s, &deferredTestClient{localBroker: "local-only"}, false, slog.Default())
 			requester.SetTokenGenerator(staticTokenGenerator{token: "test-token"})

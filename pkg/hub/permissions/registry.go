@@ -63,6 +63,9 @@ const (
 	// ResourceGitHubTrigger covers project-scoped GitHub App trigger
 	// actions and source settings (ptone/scion#836, ptone/scion#8090).
 	ResourceGitHubTrigger = "github_trigger"
+	// ResourceRule covers cross-consumer rule authoring capabilities
+	// shared across triggers and message policies (ptone/scion#10464).
+	ResourceRule = "rule"
 
 	// ResourceInbox and ResourceUserSkillInjection are self-scoped resource
 	// types: their records belong to one user and carry no project or hub
@@ -74,38 +77,43 @@ const (
 	// (POST /api/v1/auth/federation-token).
 	ResourceFederationToken = "federation_token"
 
-	ActionCreate         = "create"
-	ActionRead           = "read"
-	ActionUpdate         = "update"
-	ActionDelete         = "delete"
-	ActionList           = "list"
-	ActionManage         = "manage"
-	ActionAdmin          = "admin"          // access_constraint.admin: administer access constraints
-	ActionSteward        = "steward"        // artifact.steward: share and retire an agent's artifact within bounds (design D25)
-	ActionRequestReview  = "request_review" // artifact.request_review: ask users to review an artifact (ptone/scion#9296)
-	ActionAttach         = "attach"
-	ActionPortAccess     = "port_access"
-	ActionRegister       = "register"
-	ActionAddMember      = "addMember"
-	ActionRemoveMember   = "removeMember"
-	ActionDispatch       = "dispatch"
-	ActionStopAll        = "stop_all"
-	ActionVerify         = "verify"
-	ActionMint           = "mint"
-	ActionAssign         = "assign"
-	ActionInvite         = "invite"
-	ActionSuspend        = "suspend"
-	ActionPromote        = "promote"
-	ActionClone          = "clone"
-	ActionExecute        = "execute"
-	ActionMessage        = "message"
-	ActionSend           = "send"
-	ActionSetMessageMode = "set_message_mode"
-	ActionLifecycle      = "lifecycle"
-	ActionCreateGlobal   = "create_global"
-	ActionUpdateGlobal   = "update_global"
-	ActionDeleteGlobal   = "delete_global"
-	ActionAutoProvide    = "auto_provide"
+	ActionCreate                = "create"
+	ActionRead                  = "read"
+	ActionUpdate                = "update"
+	ActionDelete                = "delete"
+	ActionList                  = "list"
+	ActionManage                = "manage"
+	ActionAdmin                 = "admin"          // access_constraint.admin: administer access constraints
+	ActionSteward               = "steward"        // artifact.steward: share and retire an agent's artifact within bounds (design D25)
+	ActionRequestReview         = "request_review" // artifact.request_review: ask users to review an artifact (ptone/scion#9296)
+	ActionAttach                = "attach"
+	ActionPortAccess            = "port_access"
+	ActionRegister              = "register"
+	ActionAddMember             = "addMember"
+	ActionRemoveMember          = "removeMember"
+	ActionDispatch              = "dispatch"
+	ActionStopAll               = "stop_all"
+	ActionVerify                = "verify"
+	ActionMint                  = "mint"
+	ActionAssign                = "assign"
+	ActionInvite                = "invite"
+	ActionSuspend               = "suspend"
+	ActionPromote               = "promote"
+	ActionClone                 = "clone"
+	ActionExport                = "export"
+	ActionImport                = "import"
+	ActionExecute               = "execute"
+	ActionEvaluate              = "evaluate"
+	ActionMessage               = "message"
+	ActionSend                  = "send"
+	ActionSetMessageMode        = "set_message_mode"
+	ActionTrajectoryRead        = "trajectory_read"         // project.trajectory.read: list and download Track 2 raw trajectory segments (ptone/scion#9250)
+	ActionTrajectoryForceDelete = "trajectory_force_delete" // project.trajectory.force_delete: force-delete an agent under trajectory capture custody hold (ptone/scion#9254)
+	ActionLifecycle             = "lifecycle"
+	ActionCreateGlobal          = "create_global"
+	ActionUpdateGlobal          = "update_global"
+	ActionDeleteGlobal          = "delete_global"
+	ActionAutoProvide           = "auto_provide"
 	// ActionDeliver and ActionUse distinguish launch-time material delivery
 	// from an agent's own runtime retrieval or token-mint request over the
 	// same or a related resource (ptone/scion#2129). Neither is a read-only
@@ -141,6 +149,11 @@ const (
 	// (ptone/scion#836, ptone/scion#8090).
 	ActionComment   = "comment"
 	ActionConfigure = "configure"
+	// ActionAuthorDirect permits an agent principal to author rules
+	// (triggers and message policies) directly without creating a
+	// rule_proposal (ptone/scion#10464). Grantable via custom roles only;
+	// never included in any default role ladder.
+	ActionAuthorDirect = "author_direct"
 
 	// PermissionGCPServiceAccountUse is the gcp_service_account.use
 	// permission ID. Named so pkg/hub/authz.go's agent-scope handling for
@@ -158,6 +171,7 @@ const (
 	UATScopeTemplateManage      = "template:manage"
 	UATScopeHarnessConfigManage = "harness_config:manage"
 	UATScopeGroupManage         = "group:manage"
+	UATScopeProjectSecretRead   = "project:secret_read"
 )
 
 // UATManageAliases maps each manage-alias scope to its resource type.
@@ -226,18 +240,18 @@ type Permission struct {
 // tests can fail when a public scope has no corresponding use. A row nothing
 // consumes yet carries Reserved instead.
 var Registry = []Permission{
-	{ID: "agent.create", Resource: ResourceAgent, Action: ActionCreate, CapabilityKind: CapabilityScope, UATScope: "agent:create", AgentScopes: []string{"project:agent:create"}, Description: "Create agents", Enforcement: []string{"pkg/hub/authorize.go:authorizeAgentCreate", "pkg/hub/handlers_agents_core.go"}},
-	{ID: "agent.read", Resource: ResourceAgent, Action: ActionRead, CapabilityKind: CapabilityResource, UATScope: "agent:read", Description: "Read agent status and metadata", Enforcement: []string{"pkg/hub/handlers_agents_core.go", "pkg/hub/authz.go"}},
-	{ID: "agent.list", Resource: ResourceAgent, Action: ActionList, CapabilityKind: CapabilityScope, UATScope: "agent:list", Description: "List agents in the project", Enforcement: []string{"pkg/hub/handlers_agents_core.go", "pkg/hub/authz.go"}},
+	{ID: "agent.create", Resource: ResourceAgent, Action: ActionCreate, CapabilityKind: CapabilityScope, UATScope: "agent:create", AgentScopes: []string{"project:agent:create"}, Description: "Create agents", Enforcement: []string{"pkg/hub/internal/authorize/authorize.go:AuthorizeAgentCreate", "pkg/hub/handlers_agents_core.go"}},
+	{ID: "agent.read", Resource: ResourceAgent, Action: ActionRead, CapabilityKind: CapabilityResource, UATScope: "agent:read", Description: "Read agent status and metadata", Enforcement: []string{"pkg/hub/handlers_agents_core.go", "pkg/hub/internal/authz/authz.go"}},
+	{ID: "agent.list", Resource: ResourceAgent, Action: ActionList, CapabilityKind: CapabilityScope, UATScope: "agent:list", Description: "List agents in the project", Enforcement: []string{"pkg/hub/handlers_agents_core.go", "pkg/hub/internal/authz/authz.go"}},
 	{ID: "agent.update", Resource: ResourceAgent, Action: ActionUpdate, CapabilityKind: CapabilityResource, UATScope: "agent:update", Description: "Update agents (metadata, configuration, status, workspace sync)", Enforcement: []string{"pkg/hub/handlers_agents_core.go", "pkg/hub/handlers_agent_lifecycle.go:updateAgentStatus", "pkg/hub/workspace_handlers.go"}, ExcludeFromManageAlias: true},
 	{ID: "agent.delete", Resource: ResourceAgent, Action: ActionDelete, CapabilityKind: CapabilityResource, UATScope: "agent:delete", AgentScopes: []string{"project:agent:lifecycle"}, Description: "Delete agents", Enforcement: []string{"pkg/hub/handlers_agents_core.go", "pkg/hub/handlers_agent_delete_authz_test.go"}},
-	{ID: "agent.attach", Resource: ResourceAgent, Action: ActionAttach, CapabilityKind: CapabilityResource, UATScope: "agent:attach", AgentScopes: []string{"project:agent:lifecycle"}, Description: "Attach to agent sessions (terminal, exec, env, reset-auth)", Enforcement: []string{"pkg/hub/authorize.go:authorizeAgentLifecycle", "pkg/hub/pty_handlers.go", "pkg/hub/authorize_agentkeys.go:authorizeAgentKeys"}, ExcludeFromManageAlias: true},
-	{ID: "agent.lifecycle", Resource: ResourceAgent, Action: ActionLifecycle, CapabilityKind: CapabilityResource, UATScope: "agent:lifecycle", AgentScopes: []string{"project:agent:lifecycle"}, Description: "Start, stop, suspend, restart, restore, and reincarnate agents", Enforcement: []string{"pkg/hub/authorize.go:authorizeAgentLifecycle", "pkg/hub/handlers_agents_core.go:handleAgentAction", "pkg/hub/handlers_agent_reincarnate.go:authorizeAgentReincarnate"}},
+	{ID: "agent.attach", Resource: ResourceAgent, Action: ActionAttach, CapabilityKind: CapabilityResource, UATScope: "agent:attach", AgentScopes: []string{"project:agent:lifecycle"}, Description: "Attach to agent sessions (terminal, exec, env, reset-auth)", Enforcement: []string{"pkg/hub/internal/authorize/authorize.go:AuthorizeAgentLifecycle", "pkg/hub/pty_handlers.go", "pkg/hub/internal/authorize/authorize_agentkeys.go:AuthorizeAgentKeys"}, ExcludeFromManageAlias: true},
+	{ID: "agent.lifecycle", Resource: ResourceAgent, Action: ActionLifecycle, CapabilityKind: CapabilityResource, UATScope: "agent:lifecycle", AgentScopes: []string{"project:agent:lifecycle"}, Description: "Start, stop, suspend, restart, restore, and reincarnate agents", Enforcement: []string{"pkg/hub/internal/authorize/authorize.go:AuthorizeAgentLifecycle", "pkg/hub/handlers_agents_core.go:handleAgentAction", "pkg/hub/handlers_agent_reincarnate.go:authorizeAgentReincarnate"}},
 	{ID: "agent.port_access", Resource: ResourceAgent, Action: ActionPortAccess, CapabilityKind: CapabilityResource, UATScope: "agent:port_access", Description: "Access agent forwarded ports", Enforcement: []string{"pkg/hub/port_forward_handlers.go"}, ExcludeFromManageAlias: true},
 	{ID: "agent.stop_all", Resource: ResourceAgent, Action: ActionStopAll, CapabilityKind: CapabilityScope, UATScope: "agent:stop_all", Description: "Stop all agents", Enforcement: []string{"pkg/hub/handlers_agent_lifecycle.go:handleStopAllAgents"}, ExcludeFromManageAlias: true},
-	{ID: "agent.message", Resource: ResourceAgent, Action: ActionMessage, CapabilityKind: CapabilityScope, UATScope: "agent:message", Description: "Send messages to agents", NonRouteUse: []string{"Phase 2: pkg/hub/authorize.go:authorizeAgentMessage"}},
+	{ID: "agent.message", Resource: ResourceAgent, Action: ActionMessage, CapabilityKind: CapabilityScope, UATScope: "agent:message", Description: "Send messages to agents", NonRouteUse: []string{"Phase 2: pkg/hub/internal/authorize/authorize_message.go:AuthorizeAgentMessage"}},
 	{ID: "agent.set_message_mode", Resource: ResourceAgent, Action: ActionSetMessageMode, CapabilityKind: CapabilityResource, UATScope: "agent:set_message_mode", AgentScopes: []string{"project:agent:set_message_mode"}, Description: "Change agent message mode", Enforcement: []string{"pkg/hub/handlers_agent_message_mode.go:handleSetMessageMode"}, ExcludeFromManageAlias: true},
-	{ID: "agent.grant_hub_mode", Resource: ResourceAgent, Action: "grant_hub_mode", CapabilityKind: CapabilityResource, Description: "Grant hub message mode (requires full role + hub mode for agent callers)", Enforcement: []string{"pkg/hub/authorize_message_mode_grant.go"}},
+	{ID: "agent.grant_hub_mode", Resource: ResourceAgent, Action: "grant_hub_mode", CapabilityKind: CapabilityResource, Description: "Grant hub message mode (requires full role + hub mode for agent callers)", Enforcement: []string{"pkg/hub/internal/authorize/authorize_message_mode_grant.go"}},
 	{ID: "agent.delegation.create", Resource: ResourceAgent, Action: ActionDelegationCreate, Description: "Issue an agent delegation grant to an agent the issuer controls", Enforcement: []string{"pkg/hub/handlers_agent_delegation.go:handleCreateAgentDelegation"}},
 	{ID: "agent.delegation.exchange", Resource: ResourceAgent, Action: ActionDelegationExchange, Description: "Exchange an agent delegation grant for a delegated credential (the bound agent, with its own agent token; no role binding is consulted)", Enforcement: []string{"pkg/hub/handlers_agent_delegation.go:handleExchangeAgentDelegation"}},
 	{ID: "agent.delegation.revoke", Resource: ResourceAgent, Action: ActionDelegationRevoke, Description: "Revoke an agent delegation grant: on the hub for any grant, on a project for grants bounded to that project", Enforcement: []string{"pkg/hub/handlers_agent_delegation_manage.go:agentDelegationControlAllowed"}},
@@ -247,8 +261,8 @@ var Registry = []Permission{
 	{ID: "agent.delegation.revoke_all", Resource: ResourceAgent, Action: ActionDelegationRevokeAll, Description: "Revoke every agent delegation grant of an agent in one call: on the hub for any grant, on a project for grants bounded to that project. The issuer and the agent's current owner need no permission for their own grants", Enforcement: []string{"pkg/hub/handlers_agent_delegation_manage.go:agentDelegationControlAllowed"}},
 
 	{ID: "project.create", Resource: ResourceProject, Action: ActionCreate, CapabilityKind: CapabilityScope, UATScope: "project:create", Description: "Create projects: project create, project register, and the new project of a clone", Enforcement: []string{"pkg/hub/handlers_projects_core.go:createProject", "pkg/hub/handlers_projects_core.go:handleProjectRegister", "pkg/hub/project_clone.go:authorizeProjectClone"}},
-	{ID: "project.read", Resource: ResourceProject, Action: ActionRead, CapabilityKind: CapabilityResource, UATScope: "project:read", AgentScopes: []string{"project:read"}, Description: "Read project metadata", Enforcement: []string{"pkg/hub/handlers_projects_core.go", "pkg/hub/authz.go", "pkg/hub/handlers_admin_effective_permissions.go"}},
-	{ID: "project.update", Resource: ResourceProject, Action: ActionUpdate, CapabilityKind: CapabilityResource, UATScope: "project:update", Description: "Update projects", Enforcement: []string{"pkg/hub/handlers_projects_core.go", "pkg/hub/authz.go"}},
+	{ID: "project.read", Resource: ResourceProject, Action: ActionRead, CapabilityKind: CapabilityResource, UATScope: "project:read", AgentScopes: []string{"project:read"}, Description: "Read project metadata", Enforcement: []string{"pkg/hub/handlers_projects_core.go", "pkg/hub/internal/authz/authz.go", "pkg/hub/handlers_admin_effective_permissions.go"}},
+	{ID: "project.update", Resource: ResourceProject, Action: ActionUpdate, CapabilityKind: CapabilityResource, UATScope: "project:update", Description: "Update projects", Enforcement: []string{"pkg/hub/handlers_projects_core.go", "pkg/hub/internal/authz/authz.go"}},
 	{ID: "project.delete", Resource: ResourceProject, Action: ActionDelete, CapabilityKind: CapabilityResource, Description: "Delete projects", Enforcement: []string{"pkg/hub/handlers_projects_core.go"}},
 	{ID: "project.manage", Resource: ResourceProject, Action: ActionManage, CapabilityKind: CapabilityResource, UATScope: "project:manage", Description: "Manage project administration (RS1 membership operations). Not a read/write alias: it does not include project:read or project:list", Enforcement: []string{"pkg/hub/handlers_projects_core.go", "pkg/hub/artifacts_host.go:func (h *artifactHost) AdministersScope"}},
 	{ID: "project.register", Resource: ResourceProject, Action: ActionRegister, CapabilityKind: CapabilityResource, Description: "Register projects", Reserved: "no route checks project.register; project register checks project.create"},
@@ -256,6 +270,7 @@ var Registry = []Permission{
 	{ID: "project.manage_message_policies", Resource: ResourceProject, Action: "manage_message_policies", CapabilityKind: CapabilityResource, UATScope: "project:manage_message_policies", Description: "Create, update, delete, test, and inspect decisions for a project's message policies (project owner/admin or hub admin)", Enforcement: []string{"pkg/hub/handlers_message_policies.go"}},
 	{ID: "project.read_message_policies", Resource: ResourceProject, Action: "read_message_policies", CapabilityKind: CapabilityResource, UATScope: "project:read_message_policies", Description: "List and read a project's message policies and surface coverage", Enforcement: []string{"pkg/hub/handlers_message_policies.go"}},
 	{ID: "project.manage_system_one_instances", Resource: ResourceProject, Action: "manage_system_one_instances", CapabilityKind: CapabilityResource, UATScope: "project:manage_system_one_instances", Description: "Manage a project's System One provider instance allowlist (project owner/admin or hub admin)", Enforcement: []string{"pkg/hub/handlers_project_system_one_instances.go"}},
+	{ID: "system_one.evaluate", Resource: ResourceProject, Action: ActionEvaluate, CapabilityKind: CapabilityResource, UATScope: "system_one:evaluate", AgentScopes: []string{"system_one:evaluate"}, Description: "Run standalone System One evaluations against an opted-in project's hub-credentialed instances", Enforcement: []string{"pkg/hub/handlers_system_one_evaluate.go"}},
 	{ID: "project.manage_visitors", Resource: ResourceProject, Action: "manage_visitors", CapabilityKind: CapabilityResource, Description: "Grant and revoke project visitor access for federated accounts (project owner/admin, hub admin)", Enforcement: []string{"pkg/hub/handlers_project_visitors.go"}},
 	// project.manage_pre_start_hooks gates writing a project's pre-start
 	// hooks. A hook runs inside every agent of the project, with each
@@ -275,6 +290,16 @@ var Registry = []Permission{
 	// by token needs inbox:write, and project.chat_post is decided on the
 	// token holder's account (chatPostIdentity).
 	{ID: "project.chat_post", Resource: ResourceProject, Action: "chat_post", CapabilityKind: CapabilityResource, UATScope: "project:chat_post", Description: "Keep project.chat_post on the token so it can grant roles that include it, such as project-member. It does not post: a token posts in a project's chat threads with inbox:write, and project.chat_post is checked on the account (project owner/admin/member, hub admin)", Enforcement: []string{"pkg/hub/chat_access.go:func (s *Server) chatUserAccess"}},
+	// project.trajectory.read governs Track 2 raw trajectory segment and
+	// converted ATIF listing and signed downloads (ptone/scion#9250, #9954).
+	// Never bundled into agent.read or member/viewer roles; downloads write
+	// a mandatory read-audit row.
+	{ID: "project.trajectory.read", Resource: ResourceProject, Action: ActionTrajectoryRead, CapabilityKind: CapabilityResource, UATScope: "project_trajectory:read", Description: "List and download unredacted Track 2 agent trajectory segments and converted ATIF sessions for a project (audit-logged; project owner/admin or hub admin)", Enforcement: []string{"pkg/hub/handlers_trajectory_read.go", "pkg/hub/handlers_trajectory_atif.go"}},
+	// project.trajectory.force_delete governs overriding a Tokenomics P6.2
+	// trajectory capture custody hold via DELETE ?force=true (ptone/scion#9254).
+	// Writes a mandatory MutationAudit row and a terminal trajectory_harvests
+	// capture_gap row before dispatch.
+	{ID: "project.trajectory.force_delete", Resource: ResourceProject, Action: ActionTrajectoryForceDelete, CapabilityKind: CapabilityResource, Description: "Force-delete an agent when trajectory capture custody hold applies, recording audit and capture-gap harvest rows (project owner/admin or hub admin)", Enforcement: []string{"pkg/hub/agent_delete_hold.go"}},
 
 	{ID: "artifact.read", Resource: ResourceArtifact, Action: ActionRead, CapabilityKind: CapabilityResource, UATScope: "artifact:read", AgentScopes: []string{"project:artifact:read"}, Description: "Read artifacts", Enforcement: []string{"pkg/hub/artifacts_host.go:func (h *artifactHost) Authorize", "pkg/artifacts/read.go:PermissionRead"}},
 	{ID: "artifact.create", Resource: ResourceArtifact, Action: ActionCreate, CapabilityKind: CapabilityScope, UATScope: "artifact:create", AgentScopes: []string{"project:artifact:write"}, Description: "Publish artifacts", Enforcement: []string{"pkg/hub/artifacts_host.go:func (h *artifactHost) Authorize", "pkg/artifacts/publish.go:PermissionCreate", "pkg/artifacts/versions.go:PermissionCreate"}},
@@ -282,7 +307,7 @@ var Registry = []Permission{
 	{ID: "artifact.delete", Resource: ResourceArtifact, Action: ActionDelete, CapabilityKind: CapabilityResource, UATScope: "artifact:delete", Description: "Delete artifacts", Reserved: "no artifact route checks artifact.delete; DELETE on an artifact is gated by artifact.manage (ptone/scion#4529)"},
 	{ID: "artifact.manage", Resource: ResourceArtifact, Action: ActionManage, CapabilityKind: CapabilityResource, UATScope: "artifact:manage", Description: "Manage artifact grants and share links", Enforcement: []string{"pkg/hub/artifacts_host.go:func (h *artifactHost) Authorize", "pkg/artifacts/links.go:func (s *Service) canAdministerWith", "pkg/artifacts/links.go:func (s *Service) stewardAuthority", "pkg/artifacts/retire.go:func (s *Service) retireAuthority"}},
 	{ID: "artifact.steward", Resource: ResourceArtifact, Action: ActionSteward, CapabilityKind: CapabilityResource, UATScope: "artifact:steward", Description: "Share and delete artifacts owned by agents in the project (no admin grants, no moves)", Enforcement: []string{"pkg/hub/artifacts_host.go:func (h *artifactHost) StewardClause", "pkg/artifacts/links.go:func (s *Service) stewardAuthority"}},
-	{ID: "artifact.request_review", Resource: ResourceArtifact, Action: ActionRequestReview, CapabilityKind: CapabilityScope, UATScope: "artifact:request_review", Description: "Request reviews on artifacts", Enforcement: []string{"pkg/hub/artifacts_host.go:func (h *artifactHost) Permits", "pkg/artifacts/review_requests.go:PermissionRequestReview"}},
+	{ID: "artifact.request_review", Resource: ResourceArtifact, Action: ActionRequestReview, CapabilityKind: CapabilityScope, UATScope: "artifact:request_review", AgentScopes: []string{"project:artifact:request_review"}, Description: "Request reviews on artifacts", Enforcement: []string{"pkg/hub/artifacts_host.go:func (h *artifactHost) Permits", "pkg/artifacts/review_requests.go:PermissionRequestReview"}},
 
 	{ID: "skill.create", Resource: ResourceSkill, Action: ActionCreate, CapabilityKind: CapabilityScope, UATScope: "skill:create", AgentScopes: []string{"project:skill:write"}, Description: "Create skills", Enforcement: []string{"pkg/hub/skill_handlers.go"}},
 	{ID: "skill.create_global", Resource: ResourceSkill, Action: ActionCreateGlobal, CapabilityKind: CapabilityScope, UATScope: "skill:create_global", ExcludeFromManageAlias: true, Description: "Create skills in the global (hub) catalog", Enforcement: []string{"pkg/hub/skill_handlers.go"}},
@@ -348,12 +373,12 @@ var Registry = []Permission{
 	{ID: "broker.manage", Resource: ResourceBroker, Action: ActionManage, CapabilityKind: CapabilityScope, Description: "Register and approve admin-managed brokers", Enforcement: []string{"pkg/hub/broker_policy.go:authorizeBrokerRegistrationPolicy", "pkg/hub/broker_policy.go:authorizeBrokerManage"}},
 	{ID: "broker.dispatch", Resource: ResourceBroker, Action: ActionDispatch, CapabilityKind: CapabilityResource, Description: "Dispatch through brokers", Enforcement: []string{"pkg/hub/handlers_brokers.go"}},
 
-	{ID: "gcp_service_account.create", Resource: ResourceGCPServiceAccount, Action: ActionCreate, CapabilityKind: CapabilityScope, Description: "Create GCP service accounts", Enforcement: []string{"pkg/hub/handlers_gcp_identity.go"}},
-	{ID: "gcp_service_account.read", Resource: ResourceGCPServiceAccount, Action: ActionRead, CapabilityKind: CapabilityResource, UATScope: "gcp_service_account:read", Description: "Read GCP service accounts", Enforcement: []string{"pkg/hub/handlers_gcp_identity.go"}},
-	{ID: "gcp_service_account.delete", Resource: ResourceGCPServiceAccount, Action: ActionDelete, CapabilityKind: CapabilityResource, Description: "Delete GCP service accounts", Enforcement: []string{"pkg/hub/handlers_gcp_identity.go"}},
-	{ID: "gcp_service_account.list", Resource: ResourceGCPServiceAccount, Action: ActionList, CapabilityKind: CapabilityScope, UATScope: "gcp_service_account:list", Description: "List GCP service accounts", Enforcement: []string{"pkg/hub/handlers_gcp_identity.go"}},
-	{ID: "gcp_service_account.verify", Resource: ResourceGCPServiceAccount, Action: ActionVerify, CapabilityKind: CapabilityResource, UATScope: "gcp_service_account:verify", Description: "Verify GCP service accounts", Enforcement: []string{"pkg/hub/handlers_gcp_identity.go"}},
-	{ID: "gcp_service_account.mint", Resource: ResourceGCPServiceAccount, Action: ActionMint, CapabilityKind: CapabilityScope, Description: "Create Hub-minted GCP service accounts", Enforcement: []string{"pkg/hub/handlers_gcp_identity.go"}},
+	{ID: "gcp_service_account.create", Resource: ResourceGCPServiceAccount, Action: ActionCreate, CapabilityKind: CapabilityScope, Description: "Create GCP service accounts", Enforcement: []string{"pkg/hub/gcp/handlers_gcp_identity.go"}},
+	{ID: "gcp_service_account.read", Resource: ResourceGCPServiceAccount, Action: ActionRead, CapabilityKind: CapabilityResource, UATScope: "gcp_service_account:read", Description: "Read GCP service accounts", Enforcement: []string{"pkg/hub/gcp/handlers_gcp_identity.go"}},
+	{ID: "gcp_service_account.delete", Resource: ResourceGCPServiceAccount, Action: ActionDelete, CapabilityKind: CapabilityResource, Description: "Delete GCP service accounts", Enforcement: []string{"pkg/hub/gcp/handlers_gcp_identity.go"}},
+	{ID: "gcp_service_account.list", Resource: ResourceGCPServiceAccount, Action: ActionList, CapabilityKind: CapabilityScope, UATScope: "gcp_service_account:list", Description: "List GCP service accounts", Enforcement: []string{"pkg/hub/gcp/handlers_gcp_identity.go"}},
+	{ID: "gcp_service_account.verify", Resource: ResourceGCPServiceAccount, Action: ActionVerify, CapabilityKind: CapabilityResource, UATScope: "gcp_service_account:verify", Description: "Verify GCP service accounts", Enforcement: []string{"pkg/hub/gcp/handlers_gcp_identity.go"}},
+	{ID: "gcp_service_account.mint", Resource: ResourceGCPServiceAccount, Action: ActionMint, CapabilityKind: CapabilityScope, Description: "Create Hub-minted GCP service accounts", Enforcement: []string{"pkg/hub/gcp/handlers_gcp_identity.go"}},
 	// AgentScopes names project:agent:sa_assign only, its own agent scope
 	// distinct from project:agent:create (ptone/scion#2339): a ceiling that
 	// covers agent.create does not thereby cover this permission, and vice
@@ -361,7 +386,7 @@ var Registry = []Permission{
 	// a verified agent JWT signed before the split that holds
 	// project:agent:create, so such a token keeps authorizing this
 	// permission.
-	{ID: "gcp_service_account.assign", Resource: ResourceGCPServiceAccount, Action: ActionAssign, CapabilityKind: CapabilityResource, UATScope: "gcp_service_account:assign", AgentScopes: []string{"project:agent:sa_assign"}, Description: "Assign GCP service accounts to agents", Enforcement: []string{"pkg/hub/handlers_gcp_identity.go", "pkg/hub/authz.go"}},
+	{ID: "gcp_service_account.assign", Resource: ResourceGCPServiceAccount, Action: ActionAssign, CapabilityKind: CapabilityResource, UATScope: "gcp_service_account:assign", AgentScopes: []string{"project:agent:sa_assign"}, Description: "Assign GCP service accounts to agents", Enforcement: []string{"pkg/hub/gcp/handlers_gcp_identity.go", "pkg/hub/internal/authz/authz.go"}},
 
 	// Hub resource type — hub-level administrative operations (Phase 2 D4 resolution)
 	{ID: "hub.settings.read", Resource: ResourceHub, Action: ActionRead, CapabilityKind: CapabilityScope, Description: "Read hub settings", NonRouteUse: []string{"Phase 2 D4 route guard conversion"}},
@@ -394,6 +419,10 @@ var Registry = []Permission{
 	{ID: "hub.validate.execute", Resource: ResourceHub, Action: ActionExecute, CapabilityKind: CapabilityScope, UATScope: "hub_validate:execute", Description: "Validate resources", Enforcement: []string{"pkg/hub/route_metadata.go:admin.validateResources"}},
 	{ID: "hub.github_app.read", Resource: ResourceHub, Action: ActionRead, CapabilityKind: CapabilityScope, UATScope: "hub_github_app:read", Description: "Read GitHub app configuration", Enforcement: []string{"pkg/hub/route_metadata.go:githubApp.config.read", "pkg/hub/route_metadata.go:githubApp.installations.list", "pkg/hub/route_metadata.go:githubApp.installations.read", "pkg/hub/route_metadata.go:githubApp.repoRouting.list"}},
 	{ID: "hub.github_app.update", Resource: ResourceHub, Action: ActionUpdate, CapabilityKind: CapabilityScope, UATScope: "hub_github_app:update", Description: "Manage GitHub App installations, discover, sync permissions and manage trigger repository routing (configuration updates need an interactive session)", Enforcement: []string{"pkg/hub/route_metadata.go:githubApp.installations.create", "pkg/hub/route_metadata.go:githubApp.installations.update", "pkg/hub/route_metadata.go:githubApp.installations.delete", "pkg/hub/route_metadata.go:githubApp.installations.discover", "pkg/hub/route_metadata.go:githubApp.syncPermissions", "pkg/hub/route_metadata.go:githubApp.repoRouting.set", "pkg/hub/route_metadata.go:githubApp.repoRouting.delete"}},
+	{ID: "hub.jira.read", Resource: ResourceHub, Action: ActionRead, CapabilityKind: CapabilityScope, UATScope: "hub_jira:read", Description: "Read Jira Cloud site configuration, readiness, and Atlassian service account pool", Enforcement: []string{"pkg/hub/route_metadata.go:jira.config.read", "pkg/hub/route_metadata.go:jira.serviceAccounts.list"}},
+	{ID: "hub.jira.update", Resource: ResourceHub, Action: ActionUpdate, CapabilityKind: CapabilityScope, Description: "Update Jira Cloud site configuration, rotate webhook secret, and manage Atlassian service account pool (interactive session only)", Enforcement: []string{"pkg/hub/route_metadata.go:jira.config.update", "pkg/hub/route_metadata.go:jira.webhookSecret.rotate", "pkg/hub/route_metadata.go:jira.serviceAccounts.create", "pkg/hub/route_metadata.go:jira.serviceAccounts.update", "pkg/hub/route_metadata.go:jira.serviceAccounts.delete", "pkg/hub/route_metadata.go:jira.serviceAccounts.verify"}},
+	{ID: "hub.scim.read", Resource: ResourceHub, Action: ActionRead, CapabilityKind: CapabilityScope, UATScope: "hub_scim:read", Description: "Read SCIM 2.0 provisioning configuration and bearer token metadata (super-admin only)", Enforcement: []string{"pkg/hub/route_metadata.go:admin.scim.config.read", "pkg/hub/route_metadata.go:admin.scim.tokens.list"}},
+	{ID: "hub.scim.update", Resource: ResourceHub, Action: ActionUpdate, CapabilityKind: CapabilityScope, Description: "Update SCIM 2.0 provisioning configuration and manage bearer tokens (super-admin, interactive session only)", Enforcement: []string{"pkg/hub/route_metadata.go:admin.scim.config.update", "pkg/hub/route_metadata.go:admin.scim.tokens.create", "pkg/hub/route_metadata.go:admin.scim.tokens.revoke", "pkg/hub/route_metadata.go:admin.scim.tokens.delete"}},
 	{ID: "hub.metrics.read", Resource: ResourceHub, Action: ActionRead, CapabilityKind: CapabilityScope, UATScope: "hub_metrics:read", Description: "Read metrics dashboard", Enforcement: []string{"pkg/hub/route_metadata.go:admin.metricsDashboard", "pkg/hub/route_metadata.go:admin.metricsDashboard.legacy"}},
 	{ID: "hub.env_vars.read", Resource: ResourceHub, Action: ActionRead, CapabilityKind: CapabilityScope, Description: "List hub-level environment variables (read only; excludes secrets)", Enforcement: []string{"pkg/hub/handlers_env_secrets.go:listEnvVars"}},
 	{ID: "hub.audit.read", Resource: ResourceHub, Action: ActionRead, CapabilityKind: CapabilityNone, UATScope: "hub_audit:read", Description: "Explain authorization decisions for other principals (super-admin only)", NonRouteUse: []string{"audit_authz.go explain-for-other-principal gate"}},
@@ -428,11 +457,11 @@ var Registry = []Permission{
 	{ID: "access_constraint.read", Resource: ResourceAccessConstraint, Action: ActionRead, CapabilityKind: CapabilityScope, UATScope: "access_constraint:read", Description: "Read access constraints", Enforcement: []string{"pkg/hub/handlers_access_constraints.go", "pkg/hub/handlers_admin_effective_permissions.go"}},
 
 	// Scheduled event / recurring schedule permissions (project-scoped)
-	{ID: "scheduled_event.read", Resource: ResourceScheduledEvent, Action: ActionRead, CapabilityKind: CapabilityResource, UATScope: "scheduled_event:read", Description: "Read a scheduled event", Enforcement: []string{"pkg/hub/handlers_scheduled_events.go", "pkg/hub/handlers_schedules.go"}},
-	{ID: "scheduled_event.list", Resource: ResourceScheduledEvent, Action: ActionList, CapabilityKind: CapabilityScope, UATScope: "scheduled_event:list", Description: "List scheduled events", Enforcement: []string{"pkg/hub/handlers_scheduled_events.go", "pkg/hub/handlers_schedules.go"}},
-	{ID: "scheduled_event.create", Resource: ResourceScheduledEvent, Action: ActionCreate, CapabilityKind: CapabilityScope, UATScope: "scheduled_event:create", Description: "Create a scheduled event", Enforcement: []string{"pkg/hub/handlers_scheduled_events.go", "pkg/hub/handlers_schedules.go"}},
-	{ID: "scheduled_event.delete", Resource: ResourceScheduledEvent, Action: ActionDelete, CapabilityKind: CapabilityResource, UATScope: "scheduled_event:delete", Description: "Cancel a scheduled event or delete a schedule", Enforcement: []string{"pkg/hub/handlers_scheduled_events.go", "pkg/hub/handlers_schedules.go"}},
-	{ID: "scheduled_event.update", Resource: ResourceScheduledEvent, Action: ActionUpdate, CapabilityKind: CapabilityResource, UATScope: "scheduled_event:update", Description: "Update, pause or resume a recurring schedule", Enforcement: []string{"pkg/hub/handlers_schedules.go"}},
+	{ID: "scheduled_event.read", Resource: ResourceScheduledEvent, Action: ActionRead, CapabilityKind: CapabilityResource, UATScope: "scheduled_event:read", Description: "Read a scheduled event", Enforcement: []string{"pkg/hub/scheduler/handlers_scheduled_events.go", "pkg/hub/scheduler/handlers_schedules.go"}},
+	{ID: "scheduled_event.list", Resource: ResourceScheduledEvent, Action: ActionList, CapabilityKind: CapabilityScope, UATScope: "scheduled_event:list", Description: "List scheduled events", Enforcement: []string{"pkg/hub/scheduler/handlers_scheduled_events.go", "pkg/hub/scheduler/handlers_schedules.go"}},
+	{ID: "scheduled_event.create", Resource: ResourceScheduledEvent, Action: ActionCreate, CapabilityKind: CapabilityScope, UATScope: "scheduled_event:create", Description: "Create a scheduled event", Enforcement: []string{"pkg/hub/scheduler/handlers_scheduled_events.go", "pkg/hub/scheduler/handlers_schedules.go"}},
+	{ID: "scheduled_event.delete", Resource: ResourceScheduledEvent, Action: ActionDelete, CapabilityKind: CapabilityResource, UATScope: "scheduled_event:delete", Description: "Cancel a scheduled event or delete a schedule", Enforcement: []string{"pkg/hub/scheduler/handlers_scheduled_events.go", "pkg/hub/scheduler/handlers_schedules.go"}},
+	{ID: "scheduled_event.update", Resource: ResourceScheduledEvent, Action: ActionUpdate, CapabilityKind: CapabilityResource, UATScope: "scheduled_event:update", Description: "Update, pause or resume a recurring schedule", Enforcement: []string{"pkg/hub/scheduler/handlers_schedules.go"}},
 
 	{ID: "github_trigger.comment", Resource: ResourceGitHubTrigger, Action: ActionComment, CapabilityKind: CapabilityScope, UATScope: "github_trigger:comment", Description: "Post comments on GitHub as the GitHub App through project triggers", NonRouteUse: []string{"Stage 3 github.comment trigger action author and execution check (ptone/scion#836)"}},
 	{ID: "github_trigger.configure", Resource: ResourceGitHubTrigger, Action: ActionConfigure, CapabilityKind: CapabilityResource, UATScope: "github_trigger:configure", Description: "Configure GitHub trigger source settings for a project", Enforcement: []string{"pkg/hub/handlers_github_trigger_settings.go:handlePutProjectGitHubTriggerSettings"}},
@@ -450,6 +479,13 @@ var Registry = []Permission{
 	{ID: "webhook_endpoint.send", Resource: ResourceWebhookEndpoint, Action: ActionSend, CapabilityKind: CapabilityResource, UATScope: "webhook_endpoint:send", Description: "Send an authenticated webhook event to a hub_token endpoint", Enforcement: []string{"pkg/hub/handlers_hooks_ingress.go", "pkg/hub/trigger_authz.go"}},
 	{ID: "webhook_endpoint.delete", Resource: ResourceWebhookEndpoint, Action: ActionDelete, CapabilityKind: CapabilityResource, UATScope: "webhook_endpoint:delete", Description: "Delete a webhook endpoint", Enforcement: []string{"pkg/hub/handlers_webhook_endpoints.go"}},
 
+	// Cross-consumer direct rule authoring permission for agent principals
+	// (ptone/scion#10464). Grantable via custom roles only; never in any
+	// default built-in project/hub role (other than super-admin's full set)
+	// or default agent role ladder. Inert until direct-authoring enforcement
+	// lands in follow-up slices.
+	{ID: "rule.author_direct", Resource: ResourceRule, Action: ActionAuthorDirect, CapabilityKind: CapabilityScope, Description: "Author triggers and message policies directly as an agent without submitting a rule proposal (custom roles only)", NonRouteUse: []string{"Direct rule authoring permission for agent principals across triggers and message policies (ptone/scion#10464)"}},
+
 	// Extensions to existing resource types (Phase 2 D4 resolution)
 	{ID: "user.invite", Resource: ResourceUser, Action: ActionInvite, CapabilityKind: CapabilityScope, UATScope: "user:invite", Description: "Invite users", Enforcement: []string{"pkg/hub/route_metadata.go:admin.users.invite", "pkg/hub/route_metadata.go:admin.users.invite.bulk", "pkg/hub/route_metadata.go:admin.invites", "pkg/hub/route_metadata.go:admin.invites.byId", "pkg/hub/handlers_users_provision.go:handleProvisionUser"}},
 	{ID: "user.suspend", Resource: ResourceUser, Action: ActionSuspend, CapabilityKind: CapabilityResource, UATScope: "user:suspend", Description: "Suspend users", Enforcement: []string{"pkg/hub/handlers_users_core.go"}},
@@ -457,12 +493,14 @@ var Registry = []Permission{
 	{ID: "user.delete", Resource: ResourceUser, Action: ActionDelete, CapabilityKind: CapabilityResource, UATScope: "user:delete", Description: "Delete users", Enforcement: []string{"pkg/hub/handlers_users_core.go"}},
 	{ID: "user.list", Resource: ResourceUser, Action: ActionList, CapabilityKind: CapabilityScope, UATScope: "user:list", Description: "List users", Enforcement: []string{"pkg/hub/handlers_users_core.go:listUsers"}},
 	{ID: "project.clone", Resource: ResourceProject, Action: ActionClone, CapabilityKind: CapabilityResource, UATScope: "project:clone", Description: "Clone projects", NonRouteUse: []string{"Phase 2 D4 route guard conversion"}},
-	{ID: "project.list", Resource: ResourceProject, Action: ActionList, CapabilityKind: CapabilityScope, UATScope: "project:list", Description: "List projects", Enforcement: []string{"pkg/hub/handlers_projects_core.go:listProjects", "pkg/hub/skill_handlers.go:listSkills", "pkg/hub/authz_list.go"}},
+	{ID: "project.export", Resource: ResourceProject, Action: ActionExport, CapabilityKind: CapabilityResource, UATScope: "project:export", Description: "Export projects as portable template bundles", NonRouteUse: []string{"Scoped-token ceiling selector checked in authorizeProjectExport"}},
+	{ID: "project.import", Resource: ResourceProject, Action: ActionImport, CapabilityKind: CapabilityResource, UATScope: "project:import", Description: "Import portable project template bundles", NonRouteUse: []string{"Scoped-token ceiling selector checked in authorizeProjectBundleImport"}},
+	{ID: "project.list", Resource: ResourceProject, Action: ActionList, CapabilityKind: CapabilityScope, UATScope: "project:list", Description: "List projects", Enforcement: []string{"pkg/hub/handlers_projects_core.go:listProjects", "pkg/hub/skill_handlers.go:listSkills", "pkg/hub/internal/authz/authz_list.go"}},
 	{ID: "skill.register", Resource: ResourceSkill, Action: ActionRegister, CapabilityKind: CapabilityScope, UATScope: "skill:register", Description: "Register skills in registries", NonRouteUse: []string{"Phase 2 D4 route guard conversion"}},
 
 	{ID: "agent.status_update", Resource: ResourceAgent, Action: "status_update", AgentScopes: []string{"agent:status:update"}, Description: "Update own agent status", NonRouteUse: []string{"agent token self-status endpoint"}},
 	{ID: "agent.log_append", Resource: ResourceAgent, Action: "log_append", Description: "Append own agent logs", Reserved: "no handler checks agent.log_append; the agent:log:append agent scope maps to no permission while it is reserved"},
-	{ID: "project.secret_read", Resource: ResourceProject, Action: "secret_read", AgentScopes: []string{"project:secret:read"}, Description: "Read project secrets", NonRouteUse: []string{"agent secret/env resolution"}},
+	{ID: "project.secret_read", Resource: ResourceProject, Action: "secret_read", UATScope: "project:secret_read", AgentScopes: []string{"project:secret:read"}, Description: "Read project secret values through agents at runtime; required for the full agent role", NonRouteUse: []string{"agent secret/env resolution"}},
 	{ID: "agent.notify", Resource: ResourceAgent, Action: "notify", AgentScopes: []string{"project:agent:notify"}, Description: "Manage own notification subscriptions", NonRouteUse: []string{"agent notification endpoints"}},
 	{ID: "agent.token_refresh", Resource: ResourceAgent, Action: "token_refresh", AgentScopes: []string{"agent:token:refresh"}, Description: "Refresh own agent token", NonRouteUse: []string{"agent token refresh endpoint"}},
 	{ID: "agent.port_forward", Resource: ResourceAgent, Action: "port_forward", AgentScopes: []string{"agent:port:forward"}, Description: "Register and hold forwarded ports", NonRouteUse: []string{"agent port tunnel endpoints"}},
@@ -492,10 +530,10 @@ var Registry = []Permission{
 	// access token needs the exact selector, and the target checks in
 	// Server.authorizeSelfScoped apply. Mint eligibility is "the issuer is
 	// an active user"; see permissions.IsSelfPermission.
-	{ID: "inbox.read", Resource: ResourceInbox, Action: ActionRead, UATScope: "inbox:read", Description: "Read your own inbox, notifications and direct messages", Enforcement: []string{"pkg/hub/authorize.go:authorizeSelfScoped", "pkg/hub/handlers_messages.go", "pkg/hub/handlers_conversations.go", "pkg/hub/handlers_conversation_resolve.go", "pkg/hub/handlers_notifications.go"}},
-	{ID: "inbox.write", Resource: ResourceInbox, Action: ActionWrite, UATScope: "inbox:write", Description: "Send, change and remove your own inbox items and direct messages", Enforcement: []string{"pkg/hub/authorize.go:authorizeSelfScoped", "pkg/hub/handlers_messages.go", "pkg/hub/handlers_conversations.go", "pkg/hub/handlers_notifications.go"}},
-	{ID: "user_skill_injection.update", Resource: ResourceUserSkillInjection, Action: ActionUpdate, UATScope: "user_skill_injection:update", Description: "Change the skills injected into your own agents", Enforcement: []string{"pkg/hub/authorize.go:authorizeSelfScoped", "pkg/hub/handlers_skills_injection.go"}},
-	{ID: "federation_token.mint", Resource: ResourceFederationToken, Action: ActionMint, UATScope: "federation_token:mint", Description: "Obtain a short-lived user access credential for yourself to present to a peer hub", Enforcement: []string{"pkg/hub/authorize.go:selfScopedDecision", "pkg/hub/handlers_federation_token.go:handleFederationToken"}},
+	{ID: "inbox.read", Resource: ResourceInbox, Action: ActionRead, UATScope: "inbox:read", Description: "Read your own inbox, notifications and direct messages", Enforcement: []string{"pkg/hub/internal/authorize/authorize.go:AuthorizeSelfScoped", "pkg/hub/handlers_messages.go", "pkg/hub/handlers_conversations.go", "pkg/hub/handlers_conversation_resolve.go", "pkg/hub/handlers_notifications.go"}},
+	{ID: "inbox.write", Resource: ResourceInbox, Action: ActionWrite, UATScope: "inbox:write", Description: "Send, change and remove your own inbox items and direct messages", Enforcement: []string{"pkg/hub/internal/authorize/authorize.go:AuthorizeSelfScoped", "pkg/hub/handlers_messages.go", "pkg/hub/handlers_conversations.go", "pkg/hub/handlers_notifications.go"}},
+	{ID: "user_skill_injection.update", Resource: ResourceUserSkillInjection, Action: ActionUpdate, UATScope: "user_skill_injection:update", Description: "Change the skills injected into your own agents", Enforcement: []string{"pkg/hub/internal/authorize/authorize.go:AuthorizeSelfScoped", "pkg/hub/handlers_skills_injection.go"}},
+	{ID: "federation_token.mint", Resource: ResourceFederationToken, Action: ActionMint, UATScope: "federation_token:mint", Description: "Obtain a short-lived user access credential for yourself to present to a peer hub", Enforcement: []string{"pkg/hub/internal/authorize/authorize.go:SelfScopedDecisionWith", "pkg/hub/handlers_federation_token.go:handleFederationToken"}},
 }
 
 // IsReserved reports whether p is a reserved row (see Permission.Reserved).

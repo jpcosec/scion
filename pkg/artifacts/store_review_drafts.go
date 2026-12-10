@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"strconv"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 )
 
 // ReviewDraft is one reviewer's saved draft review of an artifact
@@ -50,6 +52,19 @@ type ReviewDraftKey struct {
 	ArtifactID    string
 	PrincipalKind string
 	PrincipalRef  string
+}
+
+// ReviewDraftMeta is the metadata-only view of one saved review draft row
+// returned by Store.ListReviewDraftsByPrincipal. It never carries the draft
+// body, carried body, or note.
+type ReviewDraftMeta struct {
+	ArtifactID string
+	Rev        int
+	BaseSeq    int
+	EntryPath  string
+	HasCarried bool
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
 }
 
 // ErrDraftConflict is wrapped by *DraftConflictError when a conditional write
@@ -171,11 +186,15 @@ func (s *sqlStore) PutReviewDraft(ctx context.Context, d ReviewDraft, expectRev 
 		carriedBody = *d.CarriedBody
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return ReviewDraft{}, false, fmt.Errorf("artifacts: begin review draft write: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if err := s.lockLiveArtifact(ctx, tx, d.ArtifactID); err != nil {
+		return ReviewDraft{}, false, err
+	}
 
 	if expectRev == 0 {
 		if s.dialect == dialectPostgres {
@@ -372,7 +391,7 @@ func (s *sqlStore) DeleteReviewDraft(ctx context.Context, artifactID, kind, ref 
 		return n > 0, nil
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return false, fmt.Errorf("artifacts: begin delete review draft: %w", err)
 	}
@@ -431,13 +450,12 @@ func (s *sqlStore) ReapReviewDrafts(ctx context.Context, cutoff time.Time, limit
 	if limit <= 0 {
 		return nil, nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("artifacts: begin reap review drafts: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, s.rebind(`SELECT artifact_id, principal_kind, principal_ref
+	// Select candidate keys outside the write transaction so SQLite does not
+	// acquire a SHARED lock inside a DEFERRED transaction and fail immediately
+	// with SQLITE_BUSY (bypassing busy_timeout) when upgrading to a write lock
+	// on the subsequent DELETE. Each DELETE re-checks updated_at < cutoff under
+	// the write lock so concurrently refreshed drafts are spared.
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT artifact_id, principal_kind, principal_ref
 		FROM artifact_review_draft
 		WHERE updated_at < ? ORDER BY updated_at LIMIT `+strconv.Itoa(limit)),
 		s.timeArg(cutoff))
@@ -461,6 +479,12 @@ func (s *sqlStore) ReapReviewDrafts(ctx context.Context, cutoff time.Time, limit
 	if len(keys) == 0 {
 		return nil, nil
 	}
+
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: begin reap review drafts: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	var deleted []ReviewDraftKey
 	for _, k := range keys {
 		res, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_review_draft
@@ -520,6 +544,65 @@ func (s *sqlStore) ListReviewDraftKeys(ctx context.Context, after *ReviewDraftKe
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("artifacts: list review draft keys: %w", err)
+	}
+	return out, nil
+}
+
+// ListReviewDraftPrincipals implements Store: returns the (artifact_id,
+// principal_kind, principal_ref) keys of all saved review drafts on
+// artifactID without reading draft bodies or notes.
+func (s *sqlStore) ListReviewDraftPrincipals(ctx context.Context, artifactID string) ([]ReviewDraftKey, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT artifact_id, principal_kind, principal_ref
+		FROM artifact_review_draft
+		WHERE artifact_id = ?
+		ORDER BY principal_kind, principal_ref`), artifactID)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: list review draft principals: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ReviewDraftKey
+	for rows.Next() {
+		var k ReviewDraftKey
+		if err := rows.Scan(&k.ArtifactID, &k.PrincipalKind, &k.PrincipalRef); err != nil {
+			return nil, fmt.Errorf("artifacts: scan review draft principal: %w", err)
+		}
+		out = append(out, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("artifacts: list review draft principals: %w", err)
+	}
+	return out, nil
+}
+
+// ListReviewDraftsByPrincipal implements Store: returns metadata for all saved
+// review drafts held by (kind, ref), newest save first, without reading draft
+// bodies, carried bodies, or notes.
+func (s *sqlStore) ListReviewDraftsByPrincipal(ctx context.Context, kind, ref string) ([]ReviewDraftMeta, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT artifact_id, rev, base_seq, entry_path,
+		carried_base_seq IS NOT NULL, created_at, updated_at
+		FROM artifact_review_draft
+		WHERE principal_kind = ? AND principal_ref = ?
+		ORDER BY updated_at DESC, artifact_id ASC`), kind, ref)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: list review drafts by principal: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ReviewDraftMeta
+	for rows.Next() {
+		var (
+			m       ReviewDraftMeta
+			created dbTime
+			updated dbTime
+		)
+		if err := rows.Scan(&m.ArtifactID, &m.Rev, &m.BaseSeq, &m.EntryPath, &m.HasCarried, &created, &updated); err != nil {
+			return nil, fmt.Errorf("artifacts: scan review draft metadata: %w", err)
+		}
+		m.CreatedAt = created.Time
+		m.UpdatedAt = updated.Time
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("artifacts: list review drafts by principal: %w", err)
 	}
 	return out, nil
 }

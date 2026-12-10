@@ -88,8 +88,17 @@ type TelemetryHandler struct {
 	// closed to not_reported instead of falling back to an empty in-memory map.
 	MuseTurnUsageStatePath     string
 	MuseTurnUsageStateRequired bool
-	turnUsageMu                sync.Mutex
-	turnUsageMem               *museTurnUsageState
+	// MuseVersionCheckStatePath, if set, overrides the cross-process marker
+	// file path for the Muse CLI version probe. When empty and
+	// MuseTurnUsageStatePath is set, the marker defaults to
+	// `muse-version-check.json` alongside MuseTurnUsageStatePath.
+	MuseVersionCheckStatePath string
+	turnUsageMu               sync.Mutex
+	turnUsageMem              *museTurnUsageState
+	museVersionCheckOnce      sync.Once
+	// museVersionProbe overrides `muse --version` detection in tests.
+	// When nil, detectLocalMuseVersion is used.
+	museVersionProbe func(context.Context) string
 
 	// Metric instruments
 	usageTokens  metric.Int64Counter // scion.usage.tokens{token_type} (design §3.5; replaces scion.hook.tokens.*)
@@ -318,6 +327,11 @@ func toolStatusLabel(outcome telemetry.ToolOutcome) string {
 // a failed call (described by its error string, or "failed" when it has
 // none), Ok when the harness reported success, and unset otherwise,
 // including for an interrupted call.
+//
+// Interrupted calls keep the "interrupted" boolean attribute (and any raw
+// "error" text the harness sent) on both the paired span and the correlated
+// log record, while leaving the span status unset and labeling the
+// agent.tool.calls metric status="interrupted" rather than "error".
 func setEndSpanStatus(span trace.Span, event *hooks.Event) {
 	switch toolOutcome(event) {
 	case telemetry.ToolFailed:
@@ -607,7 +621,7 @@ func apiCallsAttrs(model, status string) []attribute.KeyValue {
 // unaffected by this gate (D4, narrow).
 func usageHookRecordingEnabled() bool {
 	v := os.Getenv("SCION_USAGE_SOURCE")
-	if v == "hooks" {
+	if v == telemetrycontract.UsageSourceHooks || v == telemetrycontract.UsageSourceSQLiteNative {
 		return true
 	}
 	// "native" is the expected value that intentionally suppresses hook usage
@@ -616,7 +630,7 @@ func usageHookRecordingEnabled() bool {
 	// The safe D10 default (no usage) still applies either way; this only
 	// makes an unrecognized value visible for debugging.
 	if v != "" && v != telemetry.UsageSourceNative {
-		log.Debug("SCION_USAGE_SOURCE=%q is not a recognized usage source (want \"hooks\" or \"native\"); hook usage stays suppressed", v)
+		log.Debug("SCION_USAGE_SOURCE=%q is not a recognized usage source (want \"hooks\", \"sqlite_native\", or \"native\"); hook usage stays suppressed", v)
 	}
 	return false
 }

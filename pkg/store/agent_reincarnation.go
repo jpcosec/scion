@@ -57,6 +57,19 @@ func IsAgentReincarnationStateNonTerminal(state string) bool {
 	return false
 }
 
+// MoveRestore carries optional source-broker placement fields to restore when
+// a cross-broker move fails and rolls back, on both live and soft-deleted
+// agent rows (ptone/scion#10732).
+type MoveRestore struct {
+	RuntimeBrokerID    string
+	Runtime            *string
+	WorkspacePlacement string
+	// RestoreRunID, when non-empty, is reverted by the hub inside the same
+	// transaction via RevertAgentRunID (preserving the closed set of ent
+	// SetRunID writers). FailSoftDeletedAgentReincarnation does not write it.
+	RestoreRunID string
+}
+
 // AgentReincarnation is one row of `scion reincarnate` history: the durable
 // record of a single migration attempt (design
 // /scion-volumes/scratchpad/projects/agent-migrate/design.md §3.2,
@@ -227,15 +240,27 @@ type AgentReincarnationStore interface {
 
 	// UpdateAgentReincarnationSnapshots rewrites only the
 	// PreviousAppliedConfig and NewAppliedConfig columns of the record with
-	// ID r.ID, and only if that record's CURRENT State equals expectState --
-	// the same single conditional UPDATE as TryAdvanceAgentReincarnation. A
-	// nil snapshot on r leaves that column unchanged. UpdatedAt is left as
-	// stored: a maintenance rewrite is not a lifecycle step. Returns
-	// (false, nil) if no row matched.
+	// ID r.ID, and only if that record's CURRENT State equals expectState and
+	// its UpdatedAt has not changed concurrently between the read and the
+	// conditional UPDATE (so a maintenance rewrite can never rewind UpdatedAt
+	// or overwrite snapshots after a concurrent lifecycle advance). A nil
+	// snapshot on r leaves that column unchanged. UpdatedAt is left as stored:
+	// a maintenance rewrite is not a lifecycle step. Returns (false, nil) if
+	// no row matched (including when State or UpdatedAt changed concurrently).
 	UpdateAgentReincarnationSnapshots(ctx context.Context, r *AgentReincarnation, expectState string) (bool, error)
 
 	// SetAgentReincarnationSourceCleanup records the outcome of a move's
 	// source-broker cleanup on the record with ID id (a narrow
 	// single-column write). Returns ErrNotFound if no row matched.
 	SetAgentReincarnationSourceCleanup(ctx context.Context, id, outcome string) error
+
+	// LatestCompletedAgentReincarnationAt returns CompletedAt of the agent's most
+	// recent reincarnation in state "completed", or (nil, nil) when it has none.
+	LatestCompletedAgentReincarnationAt(ctx context.Context, agentID string) (*time.Time, error)
+
+	// LatestCompletedAgentReincarnationsAt returns a map from agentID to the
+	// newest CompletedAt among "completed" reincarnation rows for each agentID
+	// in agentIDs that has one. Agents with no completed reincarnation are
+	// omitted from the returned map.
+	LatestCompletedAgentReincarnationsAt(ctx context.Context, agentIDs []string) (map[string]time.Time, error)
 }

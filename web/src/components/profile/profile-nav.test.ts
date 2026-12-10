@@ -251,10 +251,16 @@ describe('scion-profile-nav — GitHub Application link (ptone/scion#5311)', () 
     expect(githubLink(element)).toBeNull();
   });
 
-  it('a match on the first page shows the link after one bounded request', async () => {
+  it('a match on the first page shows the link under Integrations after one bounded request', async () => {
     element = await mount({ configured: true, installation_url: INSTALL_URL }, [page(100, 5)]);
     expect(projectRequests).toEqual(['/api/v1/projects?mine=true&limit=100']);
-    expect(githubLink(element)?.getAttribute('href')).toBe(INSTALL_URL);
+    const link = githubLink(element);
+    expect(link?.getAttribute('href')).toBe(INSTALL_URL);
+    const sectionTitle = link
+      ?.closest('.nav-section')
+      ?.querySelector('.nav-section-title')
+      ?.textContent?.trim();
+    expect(sectionTitle).toBe('Integrations');
   });
 
   it('a match on a later page is found by following the cursor, then stops', async () => {
@@ -1151,6 +1157,8 @@ describe('scion-profile-nav — Inbox navigation & child routes (ptone/scion#929
   async function mountInboxNav(options: {
     inboxEnabled: boolean;
     decisionsEnabled?: boolean;
+    agentSecretsEnabled?: boolean;
+    commandRequestsEnabled?: boolean;
     currentPath?: string;
     waitingOnYou?: number;
   }): Promise<HTMLElement & { updateComplete: Promise<boolean>; currentPath: string }> {
@@ -1167,6 +1175,12 @@ describe('scion-profile-nav — Inbox navigation & child routes (ptone/scion#929
     }
     if (options.decisionsEnabled ?? true) {
       flags.setFeatureFlag(flags.DECISIONS_FLAG, true);
+    }
+    if (options.agentSecretsEnabled) {
+      flags.setFeatureFlag(flags.AGENT_SECRETS_FLAG, true);
+    }
+    if (options.commandRequestsEnabled) {
+      flags.setFeatureFlag(flags.COMMAND_REQUESTS_FLAG, true);
     }
 
     vi.stubGlobal(
@@ -1246,6 +1260,14 @@ describe('scion-profile-nav — Inbox navigation & child routes (ptone/scion#929
     await nav.updateComplete;
     expect(inboxLink()?.classList.contains('active')).toBe(true);
 
+    nav.currentPath = '/profile/agent-secrets';
+    await nav.updateComplete;
+    expect(inboxLink()?.classList.contains('active')).toBe(true);
+
+    nav.currentPath = '/profile/agent-executions';
+    await nav.updateComplete;
+    expect(inboxLink()?.classList.contains('active')).toBe(true);
+
     nav.currentPath = '/profile/secrets';
     await nav.updateComplete;
     expect(inboxLink()?.classList.contains('active')).toBe(false);
@@ -1273,5 +1295,124 @@ describe('scion-profile-nav — Inbox navigation & child routes (ptone/scion#929
     expect(nav.shadowRoot?.querySelector('[data-decisions-nav-badge]')?.textContent?.trim()).toBe(
       '5'
     );
+  });
+
+  it('shows standalone Agent Secrets nav item when Inbox is off and hub.agent_secrets is on', async () => {
+    const nav = await mountInboxNav({
+      inboxEnabled: false,
+      decisionsEnabled: false,
+      agentSecretsEnabled: true,
+      currentPath: '/profile/agent-secrets',
+    });
+    element = nav;
+
+    expect(nav.shadowRoot?.querySelector('[data-inbox-nav-section]')).toBeNull();
+    const agentSecretsLink = nav.shadowRoot?.querySelector<HTMLAnchorElement>(
+      '[data-agent-secrets-nav-link]'
+    );
+    expect(agentSecretsLink).not.toBeNull();
+    expect(agentSecretsLink?.getAttribute('href')).toBe('/profile/agent-secrets');
+    expect(agentSecretsLink?.classList.contains('active')).toBe(true);
+  });
+
+  it('shows standalone Agent Executions nav item when Inbox is off and hub.command_requests is on (AC-14)', async () => {
+    const nav = await mountInboxNav({
+      inboxEnabled: false,
+      decisionsEnabled: false,
+      commandRequestsEnabled: true,
+      currentPath: '/profile/agent-executions',
+    });
+    element = nav;
+
+    expect(nav.shadowRoot?.querySelector('[data-inbox-nav-section]')).toBeNull();
+    const execLink = nav.shadowRoot?.querySelector<HTMLAnchorElement>(
+      '[data-agent-executions-nav-link]'
+    );
+    expect(execLink).not.toBeNull();
+    expect(execLink?.getAttribute('href')).toBe('/profile/agent-executions');
+    expect(execLink?.classList.contains('active')).toBe(true);
+  });
+});
+
+describe('scion-profile-nav — Skills icon', () => {
+  let element: HTMLElement | null = null;
+
+  beforeAll(async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(jsonResponse({})))
+    );
+    await import('./profile-nav.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('uses the book icon for the Skills nav item', async () => {
+    element = await createNav(user('member'));
+
+    const skillsLink = element.shadowRoot?.querySelector<HTMLAnchorElement>(
+      'a[href="/profile/skills"]'
+    );
+    expect(skillsLink).not.toBeNull();
+    const icon = skillsLink?.querySelector('sl-icon');
+    expect(icon?.getAttribute('name')).toBe('book');
+  });
+});
+
+describe('scion-profile-nav — Settings nav item (ptone/scion#11393)', () => {
+  let element: HTMLElement | null = null;
+
+  beforeAll(async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(jsonResponse({})))
+    );
+    await import('./profile-nav.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders Settings with a gear icon as the first section above Configuration and removes Notifications', async () => {
+    element = await createNav(user('member'));
+
+    const sections = Array.from(element.shadowRoot?.querySelectorAll('.nav-section') ?? []);
+    const sectionTitles = sections.map(
+      (s) => s.querySelector('.nav-section-title')?.textContent?.trim() ?? ''
+    );
+    expect(sectionTitles).toEqual(['Settings', 'Configuration', 'Integrations']);
+    expect(sectionTitles).not.toContain('Notifications');
+
+    const firstSection = sections[0];
+    const settingsLink = firstSection?.querySelector<HTMLAnchorElement>(
+      'a[href="/profile/settings"]'
+    );
+    expect(settingsLink).not.toBeNull();
+    expect(settingsLink?.textContent?.trim()).toBe('Settings');
+    expect(settingsLink?.querySelector('sl-icon')?.getAttribute('name')).toBe('gear');
+  });
+
+  it('marks the /profile/settings link active when currentPath is /profile/settings', async () => {
+    element = await createNav(user('member'));
+    const nav = element as HTMLElement & {
+      currentPath: string;
+      updateComplete: Promise<boolean>;
+    };
+    nav.currentPath = '/profile/settings';
+    await nav.updateComplete;
+
+    const settingsLink = element.shadowRoot?.querySelector<HTMLAnchorElement>(
+      'a[href="/profile/settings"]'
+    );
+    expect(settingsLink?.classList.contains('active')).toBe(true);
   });
 });

@@ -16,18 +16,34 @@ package hub
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 )
 
+// AgentKubernetesIdentityView carries the broker-reported Kubernetes pod
+// identity from store.AgentEffectiveConfig for the single-agent GET response.
+// Populated server-side for privileged viewers only (callers holding
+// project.update on the agent's project: super-admin, hub-admin,
+// project-owner, project-admin). Omitted for all other callers.
+type AgentKubernetesIdentityView struct {
+	Namespace          string `json:"namespace,omitempty"`
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+	GCPServiceAccount  string `json:"gcpServiceAccount,omitempty"`
+	MetadataMode       string `json:"metadataMode,omitempty"`
+}
+
 // AgentEffectiveConfigView carries the broker-reported effective run limits
-// from store.AgentEffectiveConfig for the single-agent GET response.
+// (and, for privileged viewers of Kubernetes agents, the resolved Kubernetes
+// pod identity) from store.AgentEffectiveConfig for the single-agent GET response.
 type AgentEffectiveConfigView struct {
-	MaxTurns        int      `json:"maxTurns,omitempty"`
-	MaxModelCalls   int      `json:"maxModelCalls,omitempty"`
-	MaxDuration     string   `json:"maxDuration,omitempty"`
-	LimitsClampedBy []string `json:"limitsClampedBy,omitempty"`
+	MaxTurns           int                          `json:"maxTurns,omitempty"`
+	MaxModelCalls      int                          `json:"maxModelCalls,omitempty"`
+	MaxDuration        string                       `json:"maxDuration,omitempty"`
+	LimitsClampedBy    []string                     `json:"limitsClampedBy,omitempty"`
+	KubernetesIdentity *AgentKubernetesIdentityView `json:"kubernetesIdentity,omitempty"`
 }
 
 // AgentWithCapabilities wraps a store.Agent with capability annotations.
@@ -65,11 +81,30 @@ type AgentWithCapabilities struct {
 	// Pointers, so "" still reaches the wire while unset means omitted.
 	ResolvedTimezone *string `json:"resolvedTimezone,omitempty"`
 	TimezoneSource   *string `json:"timezoneSource,omitempty"`
-	// Authority is the agent's authority state (agent_authority_state.go):
+	// Authority is the agent's authority state (authz_agent_authority_state.go):
 	// set on the single-agent GET, and on full-view list items when the
 	// request carries include=authority; never for a request made with an
 	// agent delegated credential.
 	Authority *api.AgentAuthority `json:"authority,omitempty"`
+	// WithheldScopes lists ceiling-optional role scopes that the agent's role
+	// grants but its delegation chain ceiling currently withholds from minted
+	// tokens. Read-only, set on the single-agent GET only (omitted when empty
+	// or for a request made with an agent delegated credential).
+	WithheldScopes []string `json:"withheldScopes,omitempty"`
+	// ActivitySince is when the agent's current activity began while running
+	// (nil when not running or unset). Set on the single-agent GET only.
+	ActivitySince *time.Time `json:"activitySince,omitempty"`
+	// IdleSuspendAt is the hub-computed earliest instant the agent becomes due
+	// for idle auto-suspend, or nil when ineligible/blocked/disabled. Set on
+	// the single-agent GET only.
+	IdleSuspendAt *time.Time `json:"idleSuspendAt,omitempty"`
+	// LastReincarnatedAt is when the agent's most recent reincarnation
+	// completed (nil if never). Set on single-agent GET and full-view list responses.
+	LastReincarnatedAt *time.Time `json:"lastReincarnatedAt,omitempty"`
+	// TrajectoryCapture reports the effective Track 2 capture policy for the
+	// agent's project and whether the Hub opt-out lock enforces it. Set on the
+	// single-agent GET only when experiment tokenomics.trajectory_capture is on.
+	TrajectoryCapture *telemetrycontract.TrajectoryCapturePolicyStatus `json:"trajectory_capture,omitempty"`
 }
 
 // MarshalJSON implements custom marshaling to avoid shadowing of fields by the embedded store.Agent.
@@ -77,20 +112,25 @@ func (a AgentWithCapabilities) MarshalJSON() ([]byte, error) {
 	type AgentAlias store.Agent
 	return json.Marshal(&struct {
 		AgentAlias
-		Cap                 *Capabilities                    `json:"_capabilities,omitempty"`
-		Messageability      interface{}                      `json:"_messageability,omitempty"`
-		ResolvedHarness     string                           `json:"resolvedHarness,omitempty"`
-		HarnessCapabilities *api.HarnessAdvancedCapabilities `json:"harnessCapabilities,omitempty"`
-		CloudLogging        bool                             `json:"cloudLogging,omitempty"`
-		HarnessVendor       string                           `json:"harnessVendor,omitempty"`
-		ModelSize           string                           `json:"modelSize,omitempty"`
-		Editability         *AgentEditability                `json:"editability,omitempty"`
-		EffectiveNextRun    *store.AgentAppliedConfig        `json:"effectiveNextRun,omitempty"`
-		EffectiveConfig     *AgentEffectiveConfigView        `json:"effectiveConfig,omitempty"`
-		SSHHostKey          string                           `json:"sshHostKey,omitempty"`
-		ResolvedTimezone    *string                          `json:"resolvedTimezone,omitempty"`
-		TimezoneSource      *string                          `json:"timezoneSource,omitempty"`
-		Authority           *api.AgentAuthority              `json:"authority,omitempty"`
+		Cap                 *Capabilities                                    `json:"_capabilities,omitempty"`
+		Messageability      interface{}                                      `json:"_messageability,omitempty"`
+		ResolvedHarness     string                                           `json:"resolvedHarness,omitempty"`
+		HarnessCapabilities *api.HarnessAdvancedCapabilities                 `json:"harnessCapabilities,omitempty"`
+		CloudLogging        bool                                             `json:"cloudLogging,omitempty"`
+		HarnessVendor       string                                           `json:"harnessVendor,omitempty"`
+		ModelSize           string                                           `json:"modelSize,omitempty"`
+		Editability         *AgentEditability                                `json:"editability,omitempty"`
+		EffectiveNextRun    *store.AgentAppliedConfig                        `json:"effectiveNextRun,omitempty"`
+		EffectiveConfig     *AgentEffectiveConfigView                        `json:"effectiveConfig,omitempty"`
+		SSHHostKey          string                                           `json:"sshHostKey,omitempty"`
+		ResolvedTimezone    *string                                          `json:"resolvedTimezone,omitempty"`
+		TimezoneSource      *string                                          `json:"timezoneSource,omitempty"`
+		Authority           *api.AgentAuthority                              `json:"authority,omitempty"`
+		WithheldScopes      []string                                         `json:"withheldScopes,omitempty"`
+		ActivitySince       *time.Time                                       `json:"activitySince,omitempty"`
+		IdleSuspendAt       *time.Time                                       `json:"idleSuspendAt,omitempty"`
+		LastReincarnatedAt  *time.Time                                       `json:"lastReincarnatedAt,omitempty"`
+		TrajectoryCapture   *telemetrycontract.TrajectoryCapturePolicyStatus `json:"trajectory_capture,omitempty"`
 	}{
 		AgentAlias:          AgentAlias(a.Agent),
 		Cap:                 a.Cap,
@@ -107,6 +147,11 @@ func (a AgentWithCapabilities) MarshalJSON() ([]byte, error) {
 		ResolvedTimezone:    a.ResolvedTimezone,
 		TimezoneSource:      a.TimezoneSource,
 		Authority:           a.Authority,
+		WithheldScopes:      a.WithheldScopes,
+		ActivitySince:       a.ActivitySince,
+		IdleSuspendAt:       a.IdleSuspendAt,
+		LastReincarnatedAt:  a.LastReincarnatedAt,
+		TrajectoryCapture:   a.TrajectoryCapture,
 	})
 }
 
@@ -116,20 +161,25 @@ func (a *AgentWithCapabilities) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	type WrapperFields struct {
-		Cap                 *Capabilities                    `json:"_capabilities,omitempty"`
-		Messageability      *AgentMessageabilityDetail       `json:"_messageability,omitempty"`
-		ResolvedHarness     string                           `json:"resolvedHarness,omitempty"`
-		HarnessCapabilities *api.HarnessAdvancedCapabilities `json:"harnessCapabilities,omitempty"`
-		CloudLogging        bool                             `json:"cloudLogging,omitempty"`
-		HarnessVendor       string                           `json:"harnessVendor,omitempty"`
-		ModelSize           string                           `json:"modelSize,omitempty"`
-		Editability         *AgentEditability                `json:"editability,omitempty"`
-		EffectiveNextRun    *store.AgentAppliedConfig        `json:"effectiveNextRun,omitempty"`
-		EffectiveConfig     *AgentEffectiveConfigView        `json:"effectiveConfig,omitempty"`
-		SSHHostKey          string                           `json:"sshHostKey,omitempty"`
-		ResolvedTimezone    *string                          `json:"resolvedTimezone,omitempty"`
-		TimezoneSource      *string                          `json:"timezoneSource,omitempty"`
-		Authority           *api.AgentAuthority              `json:"authority,omitempty"`
+		Cap                 *Capabilities                                    `json:"_capabilities,omitempty"`
+		Messageability      *AgentMessageabilityDetail                       `json:"_messageability,omitempty"`
+		ResolvedHarness     string                                           `json:"resolvedHarness,omitempty"`
+		HarnessCapabilities *api.HarnessAdvancedCapabilities                 `json:"harnessCapabilities,omitempty"`
+		CloudLogging        bool                                             `json:"cloudLogging,omitempty"`
+		HarnessVendor       string                                           `json:"harnessVendor,omitempty"`
+		ModelSize           string                                           `json:"modelSize,omitempty"`
+		Editability         *AgentEditability                                `json:"editability,omitempty"`
+		EffectiveNextRun    *store.AgentAppliedConfig                        `json:"effectiveNextRun,omitempty"`
+		EffectiveConfig     *AgentEffectiveConfigView                        `json:"effectiveConfig,omitempty"`
+		SSHHostKey          string                                           `json:"sshHostKey,omitempty"`
+		ResolvedTimezone    *string                                          `json:"resolvedTimezone,omitempty"`
+		TimezoneSource      *string                                          `json:"timezoneSource,omitempty"`
+		Authority           *api.AgentAuthority                              `json:"authority,omitempty"`
+		WithheldScopes      []string                                         `json:"withheldScopes,omitempty"`
+		ActivitySince       *time.Time                                       `json:"activitySince,omitempty"`
+		IdleSuspendAt       *time.Time                                       `json:"idleSuspendAt,omitempty"`
+		LastReincarnatedAt  *time.Time                                       `json:"lastReincarnatedAt,omitempty"`
+		TrajectoryCapture   *telemetrycontract.TrajectoryCapturePolicyStatus `json:"trajectory_capture,omitempty"`
 	}
 	var wrapper WrapperFields
 	if err := json.Unmarshal(data, &wrapper); err != nil {
@@ -149,6 +199,11 @@ func (a *AgentWithCapabilities) UnmarshalJSON(data []byte) error {
 	a.ResolvedTimezone = wrapper.ResolvedTimezone
 	a.TimezoneSource = wrapper.TimezoneSource
 	a.Authority = wrapper.Authority
+	a.WithheldScopes = wrapper.WithheldScopes
+	a.ActivitySince = wrapper.ActivitySince
+	a.IdleSuspendAt = wrapper.IdleSuspendAt
+	a.LastReincarnatedAt = wrapper.LastReincarnatedAt
+	a.TrajectoryCapture = wrapper.TrajectoryCapture
 	return nil
 }
 
@@ -238,7 +293,11 @@ func (t *TemplateWithCapabilities) UnmarshalJSON(data []byte) error {
 // GroupWithCapabilities wraps a store.Group with capability annotations.
 type GroupWithCapabilities struct {
 	store.Group
-	Cap *Capabilities `json:"_capabilities,omitempty"`
+	// SCIMManaged is projected onto API responses only when SCIM provisioning
+	// is enabled on the Hub and the underlying store.Group is SCIM-managed.
+	// store.Group.SCIMExternalID remains json:"-" and is never exposed.
+	SCIMManaged bool          `json:"scimManaged,omitempty"`
+	Cap         *Capabilities `json:"_capabilities,omitempty"`
 }
 
 // MarshalJSON implements custom marshaling to avoid shadowing of fields by the embedded store.Group.
@@ -246,10 +305,12 @@ func (g GroupWithCapabilities) MarshalJSON() ([]byte, error) {
 	type GroupAlias store.Group
 	return json.Marshal(&struct {
 		GroupAlias
-		Cap *Capabilities `json:"_capabilities,omitempty"`
+		SCIMManaged bool          `json:"scimManaged,omitempty"`
+		Cap         *Capabilities `json:"_capabilities,omitempty"`
 	}{
-		GroupAlias: GroupAlias(g.Group),
-		Cap:        g.Cap,
+		GroupAlias:  GroupAlias(g.Group),
+		SCIMManaged: g.SCIMManaged,
+		Cap:         g.Cap,
 	})
 }
 
@@ -258,13 +319,15 @@ func (g *GroupWithCapabilities) UnmarshalJSON(data []byte) error {
 	type GroupAlias store.Group
 	aux := &struct {
 		*GroupAlias
-		Cap *Capabilities `json:"_capabilities,omitempty"`
+		SCIMManaged bool          `json:"scimManaged,omitempty"`
+		Cap         *Capabilities `json:"_capabilities,omitempty"`
 	}{
 		GroupAlias: (*GroupAlias)(&g.Group),
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
+	g.SCIMManaged = aux.SCIMManaged
 	g.Cap = aux.Cap
 	return nil
 }
@@ -272,7 +335,16 @@ func (g *GroupWithCapabilities) UnmarshalJSON(data []byte) error {
 // UserWithCapabilities wraps a store.User with capability annotations.
 type UserWithCapabilities struct {
 	store.User
-	Cap *Capabilities `json:"_capabilities,omitempty"`
+	// SCIMManaged is projected onto API responses only when SCIM provisioning
+	// is enabled on the Hub and the underlying store.User is SCIM-managed.
+	// store.User.SCIMExternalID remains json:"-" and is never exposed.
+	SCIMManaged bool `json:"scimManaged,omitempty"`
+	// SCIMReactivateBlocked is true when SCIM provisioning is enabled, the user
+	// is SCIM-managed and suspended, and local reactivation via PATCH
+	// /api/v1/users/{id} would be rejected with 409 scim_managed (i.e. the user
+	// is not privileged under isSCIMPrivilegedUser). Omitted when false.
+	SCIMReactivateBlocked bool          `json:"scimReactivateBlocked,omitempty"`
+	Cap                   *Capabilities `json:"_capabilities,omitempty"`
 }
 
 // MarshalJSON implements custom marshaling to avoid shadowing of fields by the embedded store.User.
@@ -280,10 +352,14 @@ func (u UserWithCapabilities) MarshalJSON() ([]byte, error) {
 	type UserAlias store.User
 	return json.Marshal(&struct {
 		UserAlias
-		Cap *Capabilities `json:"_capabilities,omitempty"`
+		SCIMManaged           bool          `json:"scimManaged,omitempty"`
+		SCIMReactivateBlocked bool          `json:"scimReactivateBlocked,omitempty"`
+		Cap                   *Capabilities `json:"_capabilities,omitempty"`
 	}{
-		UserAlias: UserAlias(u.User),
-		Cap:       u.Cap,
+		UserAlias:             UserAlias(u.User),
+		SCIMManaged:           u.SCIMManaged,
+		SCIMReactivateBlocked: u.SCIMReactivateBlocked,
+		Cap:                   u.Cap,
 	})
 }
 
@@ -292,13 +368,17 @@ func (u *UserWithCapabilities) UnmarshalJSON(data []byte) error {
 	type UserAlias store.User
 	aux := &struct {
 		*UserAlias
-		Cap *Capabilities `json:"_capabilities,omitempty"`
+		SCIMManaged           bool          `json:"scimManaged,omitempty"`
+		SCIMReactivateBlocked bool          `json:"scimReactivateBlocked,omitempty"`
+		Cap                   *Capabilities `json:"_capabilities,omitempty"`
 	}{
 		UserAlias: (*UserAlias)(&u.User),
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
+	u.SCIMManaged = aux.SCIMManaged
+	u.SCIMReactivateBlocked = aux.SCIMReactivateBlocked
 	u.Cap = aux.Cap
 	return nil
 }

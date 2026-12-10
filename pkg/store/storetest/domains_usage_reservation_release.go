@@ -156,6 +156,96 @@ func ReservationReleaseConformance(t *testing.T, factory Factory) {
 			assert.True(t, released)
 		})
 
+		t.Run("expected claim ID: matches only the named claim", func(t *testing.T) {
+			s := factory(t)
+			f := newReleaseFixture(t, ctx, s, "created", "", "run-1")
+
+			// With no claim on the row, an ExpectedClaimID condition refuses.
+			released, err := s.ReleaseReservationIfAgent(ctx, f.def, f.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:   "run-1",
+				ExpectedClaimID: "claim-missing",
+			})
+			require.NoError(t, err)
+			assert.False(t, released)
+			assert.True(t, f.active(t, ctx))
+
+			// Acquire a create claim.
+			claim, err := s.ClaimAgentStart(ctx, f.agent.ID, "owner", store.StartClaimCreate, "", time.Minute)
+			require.NoError(t, err)
+			require.NotEmpty(t, claim.ID)
+
+			// A mismatched claim ID refuses to release.
+			released, err = s.ReleaseReservationIfAgent(ctx, f.def, f.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:   "run-1",
+				ExpectedClaimID: "claim-other",
+			})
+			require.NoError(t, err)
+			assert.False(t, released)
+			assert.True(t, f.active(t, ctx))
+
+			// The matching claim ID releases even while the claim is held.
+			released, err = s.ReleaseReservationIfAgent(ctx, f.def, f.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:   "run-1",
+				ExpectedClaimID: claim.ID,
+			})
+			require.NoError(t, err)
+			assert.True(t, released)
+			assert.False(t, f.active(t, ctx))
+		})
+
+		t.Run("expected claim ID with NotCountedPhase: checks locked row phase while ignoring held claim", func(t *testing.T) {
+			s := factory(t)
+
+			// Running row with matching claim: NotCountedPhase refuses.
+			running := newReleaseFixture(t, ctx, s, "running", "", "run-1")
+			claimRun, err := s.ClaimAgentStart(ctx, running.agent.ID, "owner", store.StartClaimUser, "", time.Minute)
+			require.NoError(t, err)
+			released, err := s.ReleaseReservationIfAgent(ctx, running.def, running.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:   "run-1",
+				ExpectedClaimID: claimRun.ID,
+				NotCountedPhase: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "NotCountedPhase must refuse PhaseRunning even with matching ExpectedClaimID")
+			assert.True(t, running.active(t, ctx))
+
+			// Queued-stop row with matching claim: NotCountedPhase refuses.
+			queued := newReleaseFixture(t, ctx, s, "stopped", store.ContainerStatusStopQueued, "run-1")
+			claimQueued, err := s.ClaimAgentStart(ctx, queued.agent.ID, "owner", store.StartClaimUser, "", time.Minute)
+			require.NoError(t, err)
+			released, err = s.ReleaseReservationIfAgent(ctx, queued.def, queued.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:   "run-1",
+				ExpectedClaimID: claimQueued.ID,
+				NotCountedPhase: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "NotCountedPhase must refuse ContainerStatusStopQueued")
+			assert.True(t, queued.active(t, ctx))
+
+			// Stopped row with mismatched claim: ExpectedClaimID refuses.
+			stopped := newReleaseFixture(t, ctx, s, "stopped", "", "run-1")
+			claimStopped, err := s.ClaimAgentStart(ctx, stopped.agent.ID, "owner", store.StartClaimUser, "", time.Minute)
+			require.NoError(t, err)
+			released, err = s.ReleaseReservationIfAgent(ctx, stopped.def, stopped.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:   "run-1",
+				ExpectedClaimID: "claim-other",
+				NotCountedPhase: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "mismatched ExpectedClaimID must refuse even when NotCountedPhase holds")
+			assert.True(t, stopped.active(t, ctx))
+
+			// Stopped row with matching claim: releases immediately while claim is held.
+			released, err = s.ReleaseReservationIfAgent(ctx, stopped.def, stopped.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:   "run-1",
+				ExpectedClaimID: claimStopped.ID,
+				NotCountedPhase: true,
+			})
+			require.NoError(t, err)
+			assert.True(t, released, "ExpectedClaimID + NotCountedPhase must release stopped row under held claim")
+			assert.False(t, stopped.active(t, ctx))
+		})
+
 		t.Run("queued stop intent", func(t *testing.T) {
 			s := factory(t)
 			f := newReleaseFixture(t, ctx, s, "stopped", store.ContainerStatusStopQueued, "run-1")
@@ -215,12 +305,110 @@ func ReservationReleaseConformance(t *testing.T, factory Factory) {
 			require.NoError(t, err)
 			assert.False(t, released, "a queued stop holds capacity")
 
-			for _, phase := range []string{"stopped", "suspended", "error"} {
+			for _, phase := range []string{"created", "provisioning", "stopped", "suspended", "error"} {
 				f := newReleaseFixture(t, ctx, s, phase, "", "run-1")
 				released, err = s.ReleaseReservationIfAgent(ctx, f.def, f.agent.ID, store.AgentReleaseCond{ExpectedRunID: "run-1", NotCounted: true})
 				require.NoError(t, err)
 				assert.True(t, released, phase)
 			}
+		})
+
+		t.Run("not counted respects CountPreDispatch, LegacyRunningGrace, and start claims", func(t *testing.T) {
+			s := factory(t)
+
+			// CountPreDispatch keeps created/provisioning during mixed-version rolling upgrades.
+			for _, phase := range []string{"created", "provisioning"} {
+				f := newReleaseFixture(t, ctx, s, phase, "", "run-1")
+				released, err := s.ReleaseReservationIfAgent(ctx, f.def, f.agent.ID, store.AgentReleaseCond{
+					ExpectedRunID:    "run-1",
+					NotCounted:       true,
+					CountPreDispatch: true,
+				})
+				require.NoError(t, err)
+				assert.False(t, released, "CountPreDispatch=true must keep %s", phase)
+				assert.True(t, f.active(t, ctx))
+
+				// In-claim NotCountedPhase also honors CountPreDispatch.
+				claim, err := s.ClaimAgentStart(ctx, f.agent.ID, "owner", store.StartClaimCreate, "", time.Minute)
+				require.NoError(t, err)
+				released, err = s.ReleaseReservationIfAgent(ctx, f.def, f.agent.ID, store.AgentReleaseCond{
+					ExpectedRunID:    "run-1",
+					ExpectedClaimID:  claim.ID,
+					NotCountedPhase:  true,
+					CountPreDispatch: true,
+				})
+				require.NoError(t, err)
+				assert.False(t, released, "NotCountedPhase+CountPreDispatch=true must keep %s", phase)
+
+				// Without CountPreDispatch, NotCountedPhase releases pre-dispatch under held claim.
+				released, err = s.ReleaseReservationIfAgent(ctx, f.def, f.agent.ID, store.AgentReleaseCond{
+					ExpectedRunID:   "run-1",
+					ExpectedClaimID: claim.ID,
+					NotCountedPhase: true,
+				})
+				require.NoError(t, err)
+				assert.True(t, released, "NotCountedPhase without CountPreDispatch must release %s", phase)
+			}
+
+			// Non-stop start claim blocks NotCounted even without NoStartKindClaim.
+			claimed := newReleaseFixture(t, ctx, s, "stopped", "", "run-1")
+			_, err := s.ClaimAgentStart(ctx, claimed.agent.ID, "owner", store.StartClaimUser, "", time.Minute)
+			require.NoError(t, err)
+			released, err := s.ReleaseReservationIfAgent(ctx, claimed.def, claimed.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID: "run-1",
+				NotCounted:    true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "NotCounted must keep non-stop start claim")
+			assert.True(t, claimed.active(t, ctx))
+
+			// Legacy running+created+zero LastSeen respects LegacyRunningGrace via Now and entTxStoreNow.
+			legacy := newReleaseFixture(t, ctx, s, "running", "created", "run-1")
+			legacy.reload(t, ctx)
+			const grace = 30 * time.Minute
+
+			released, err = s.ReleaseReservationIfAgent(ctx, legacy.def, legacy.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:      "run-1",
+				NotCounted:         true,
+				LegacyRunningGrace: grace,
+				Now:                legacy.agent.Created.Add(grace - time.Second),
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "legacy row at 29m59s must stay held")
+
+			// With Now zero, entTxStoreNow is read inside tx (row was just created, so < 30m -> kept).
+			released, err = s.ReleaseReservationIfAgent(ctx, legacy.def, legacy.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:      "run-1",
+				NotCounted:         true,
+				LegacyRunningGrace: grace,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "fresh legacy row via entTxStoreNow must stay held")
+
+			// At exactly 30m00s, legacy row is released.
+			released, err = s.ReleaseReservationIfAgent(ctx, legacy.def, legacy.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:      "run-1",
+				NotCounted:         true,
+				LegacyRunningGrace: grace,
+				Now:                legacy.agent.Created.Add(grace),
+			})
+			require.NoError(t, err)
+			assert.True(t, released, "legacy row at exactly 30m00s must release")
+			assert.False(t, legacy.active(t, ctx))
+
+			// L2: With Now zero and a row older than LegacyRunningGrace,
+			// ReleaseReservationIfAgent must read entTxStoreNow inside the tx
+			// and release (kills the mutant that skips entTxStoreNow).
+			legacyExpiredTx := newReleaseFixture(t, ctx, s, "running", "created", "run-1")
+			time.Sleep(15 * time.Millisecond)
+			released, err = s.ReleaseReservationIfAgent(ctx, legacyExpiredTx.def, legacyExpiredTx.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:      "run-1",
+				NotCounted:         true,
+				LegacyRunningGrace: time.Millisecond,
+			})
+			require.NoError(t, err)
+			assert.True(t, released, "expired legacy row with zero Now must release via entTxStoreNow")
+			assert.False(t, legacyExpiredTx.active(t, ctx))
 		})
 
 		t.Run("reservation ID limits the release to that row", func(t *testing.T) {
@@ -235,6 +423,205 @@ func ReservationReleaseConformance(t *testing.T, factory Factory) {
 			released, err := s.ReleaseReservationIfAgent(ctx, f.def, f.agent.ID, store.AgentReleaseCond{ExpectedRunID: "run-1", ReservationID: f.res.ID})
 			require.NoError(t, err)
 			assert.True(t, released)
+		})
+
+		t.Run("only if delete held", func(t *testing.T) {
+			s := factory(t)
+
+			// Live deleting lease releases when Now is zero (reads entTxStoreNow inside tx).
+			liveDel := newReleaseFixture(t, ctx, s, "stopping", "", "run-1")
+			deleting := store.DeletionStateDeleting
+			now := time.Now()
+			futureLease := now.Add(time.Minute)
+			n, err := s.UpdateAgentDeletion(ctx, liveDel.agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+				State:     &deleting,
+				BumpClaim: true,
+				LeaseAt:   &futureLease,
+				StartedAt: &now,
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			released, err := s.ReleaseReservationIfAgent(ctx, liveDel.def, liveDel.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:    "run-1",
+				OnlyIfDeleteHeld: true,
+			})
+			require.NoError(t, err)
+			assert.True(t, released, "live deleting lease with zero Now must release via entTxStoreNow")
+			assert.False(t, liveDel.active(t, ctx))
+
+			// Expired deleting lease refuses when Now is zero (reads entTxStoreNow inside tx).
+			expDel := newReleaseFixture(t, ctx, s, "stopping", "", "run-1")
+			pastLease := now.Add(-time.Minute)
+			n, err = s.UpdateAgentDeletion(ctx, expDel.agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+				State:     &deleting,
+				BumpClaim: true,
+				LeaseAt:   &pastLease,
+				StartedAt: &now,
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			released, err = s.ReleaseReservationIfAgent(ctx, expDel.def, expDel.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:    "run-1",
+				OnlyIfDeleteHeld: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "expired deleting lease with zero Now must not release")
+			assert.True(t, expDel.active(t, ctx))
+
+			// Failed/rolled-back delete on running row refuses.
+			rolledBack := newReleaseFixture(t, ctx, s, "running", "", "run-1")
+			failed := store.DeletionStateFailed
+			code := "broker_teardown_failed"
+			n, err = s.UpdateAgentDeletion(ctx, rolledBack.agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+				State:    &failed,
+				FailedAt: &now,
+				Code:     &code,
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			released, err = s.ReleaseReservationIfAgent(ctx, rolledBack.def, rolledBack.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:    "run-1",
+				OnlyIfDeleteHeld: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "failed delete on running row must not release")
+			assert.True(t, rolledBack.active(t, ctx))
+
+			// Finalizing row releases even with expired lease.
+			fin := newReleaseFixture(t, ctx, s, "stopping", "", "run-1")
+			finalizing := store.DeletionStateFinalizing
+			n, err = s.UpdateAgentDeletion(ctx, fin.agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+				State:     &finalizing,
+				BumpClaim: true,
+				LeaseAt:   &pastLease,
+				StartedAt: &now,
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			released, err = s.ReleaseReservationIfAgent(ctx, fin.def, fin.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:    "run-1",
+				OnlyIfDeleteHeld: true,
+			})
+			require.NoError(t, err)
+			assert.True(t, released, "finalizing row must release")
+			assert.False(t, fin.active(t, ctx))
+
+			// Capture-held row releases even on running phase with expired lease.
+			heldDel := newReleaseFixture(t, ctx, s, "running", "", "run-1")
+			held := store.DeletionStateHeld
+			captureCode := store.DeletionCodeCapturePending
+			n, err = s.UpdateAgentDeletion(ctx, heldDel.agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+				State:     &held,
+				Code:      &captureCode,
+				LeaseAt:   &pastLease,
+				StartedAt: &now,
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			released, err = s.ReleaseReservationIfAgent(ctx, heldDel.def, heldDel.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:    "run-1",
+				OnlyIfDeleteHeld: true,
+			})
+			require.NoError(t, err)
+			assert.True(t, released, "capture-held row must release")
+			assert.False(t, heldDel.active(t, ctx))
+
+			// Soft-deleted row releases.
+			softDel := newReleaseFixture(t, ctx, s, "stopping", "", "run-1")
+			n, err = s.UpdateAgentDeletion(ctx, softDel.agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+				DeletedAt: &now,
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			released, err = s.ReleaseReservationIfAgent(ctx, softDel.def, softDel.agent.ID, store.AgentReleaseCond{
+				ExpectedRunID:    "run-1",
+				OnlyIfDeleteHeld: true,
+			})
+			require.NoError(t, err)
+			assert.True(t, released, "soft-deleted row must release")
+			assert.False(t, softDel.active(t, ctx))
+		})
+
+		t.Run("only if agent absent", func(t *testing.T) {
+			s := factory(t)
+
+			// Absent agent row (never present / hard-deleted) releases once, and retry is idempotent.
+			absentDef := seedReservationLimit(t, ctx, s)
+			absentID := uuid.NewString()
+			_, err := s.CreateUsageReservation(ctx, newBrokerReservation(absentDef, uuid.NewString(), absentID))
+			require.NoError(t, err)
+			released, err := s.ReleaseReservationIfAgent(ctx, absentDef, absentID, store.AgentReleaseCond{
+				OnlyIfAgentAbsent: true,
+			})
+			require.NoError(t, err)
+			assert.True(t, released, "absent agent row must release")
+			_, err = s.GetActiveReservation(ctx, absentDef, absentID)
+			assert.ErrorIs(t, err, store.ErrNotFound)
+
+			released, err = s.ReleaseReservationIfAgent(ctx, absentDef, absentID, store.AgentReleaseCond{
+				OnlyIfAgentAbsent: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "retry on already-released absent agent must be idempotent")
+
+			// Live running agent refuses.
+			running := newReleaseFixture(t, ctx, s, "running", "", "run-1")
+			released, err = s.ReleaseReservationIfAgent(ctx, running.def, running.agent.ID, store.AgentReleaseCond{
+				OnlyIfAgentAbsent: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "running agent must keep its reservation")
+			assert.True(t, running.active(t, ctx))
+
+			// Idle stopped agent still present in DB refuses.
+			stopped := newReleaseFixture(t, ctx, s, "stopped", "", "run-1")
+			released, err = s.ReleaseReservationIfAgent(ctx, stopped.def, stopped.agent.ID, store.AgentReleaseCond{
+				OnlyIfAgentAbsent: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "existing stopped row must keep its reservation")
+			assert.True(t, stopped.active(t, ctx))
+
+			// Delete-held agent refuses.
+			delHeld := newReleaseFixture(t, ctx, s, "stopping", "", "run-1")
+			deleting := store.DeletionStateDeleting
+			now := time.Now()
+			futureLease := now.Add(time.Minute)
+			n, err := s.UpdateAgentDeletion(ctx, delHeld.agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+				State:     &deleting,
+				BumpClaim: true,
+				LeaseAt:   &futureLease,
+				StartedAt: &now,
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			released, err = s.ReleaseReservationIfAgent(ctx, delHeld.def, delHeld.agent.ID, store.AgentReleaseCond{
+				OnlyIfAgentAbsent: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "delete-held row must keep its reservation")
+			assert.True(t, delHeld.active(t, ctx))
+
+			// Soft-deleted agent refuses.
+			softDel := newReleaseFixture(t, ctx, s, "stopped", "", "run-1")
+			n, err = s.UpdateAgentDeletion(ctx, softDel.agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+				DeletedAt: &now,
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			released, err = s.ReleaseReservationIfAgent(ctx, softDel.def, softDel.agent.ID, store.AgentReleaseCond{
+				OnlyIfAgentAbsent: true,
+			})
+			require.NoError(t, err)
+			assert.False(t, released, "soft-deleted row must keep its reservation")
+			assert.True(t, softDel.active(t, ctx))
+
+			// Malformed agent ID fails closed with ErrNotFound.
+			released, err = s.ReleaseReservationIfAgent(ctx, absentDef, "not-a-uuid", store.AgentReleaseCond{
+				OnlyIfAgentAbsent: true,
+			})
+			assert.ErrorIs(t, err, store.ErrNotFound)
+			assert.False(t, released)
 		})
 	})
 

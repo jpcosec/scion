@@ -26,24 +26,26 @@ import (
 
 // ---------- MessageKind ----------
 
-// MessageKind distinguishes text from lifecycle events.
+// MessageKind distinguishes text, lifecycle events, and chat reactions.
 type MessageKind string
 
 const (
-	KindText  MessageKind = "text"
-	KindEvent MessageKind = "event"
+	KindText     MessageKind = "text"
+	KindEvent    MessageKind = "event"
+	KindReaction MessageKind = "reaction"
 )
 
 // validMessageKinds enumerates all accepted MessageKind values.
 var validMessageKinds = map[MessageKind]bool{
-	KindText:  true,
-	KindEvent: true,
+	KindText:     true,
+	KindEvent:    true,
+	KindReaction: true,
 }
 
 // ValidateMessageKind returns an error if k is not a recognised kind.
 func ValidateMessageKind(k MessageKind) error {
 	if !validMessageKinds[k] {
-		return fmt.Errorf("invalid message kind %q: must be one of: text, event", k)
+		return fmt.Errorf("invalid message kind %q: must be one of: text, event, reaction", k)
 	}
 	return nil
 }
@@ -80,32 +82,34 @@ func ValidateTextIntent(i TextIntent) error {
 type EventType string
 
 const (
-	EventAgentStateChanged EventType = "agent.state-changed"
-	EventAgentInputNeeded  EventType = "agent.input-needed"
-	EventDeliveryFailed    EventType = "delivery.failed"
-	EventScheduleFired     EventType = "schedule.fired"
-	EventPortExposed       EventType = "port.exposed"
-	EventArtifactReview    EventType = "artifact.review"
-	EventWebhookReceived   EventType = "webhook.received"
-	EventTriggerFired      EventType = "trigger.fired"
+	EventAgentStateChanged            EventType = "agent.state-changed"
+	EventAgentInputNeeded             EventType = "agent.input-needed"
+	EventDeliveryFailed               EventType = "delivery.failed"
+	EventScheduleFired                EventType = "schedule.fired"
+	EventPortExposed                  EventType = "port.exposed"
+	EventArtifactReview               EventType = "artifact.review"
+	EventArtifactOwnershipTransferred EventType = "artifact.ownership-transferred"
+	EventWebhookReceived              EventType = "webhook.received"
+	EventTriggerFired                 EventType = "trigger.fired"
 )
 
 // validEventTypes enumerates all accepted EventType values.
 var validEventTypes = map[EventType]bool{
-	EventAgentStateChanged: true,
-	EventAgentInputNeeded:  true,
-	EventDeliveryFailed:    true,
-	EventScheduleFired:     true,
-	EventPortExposed:       true,
-	EventArtifactReview:    true,
-	EventWebhookReceived:   true,
-	EventTriggerFired:      true,
+	EventAgentStateChanged:            true,
+	EventAgentInputNeeded:             true,
+	EventDeliveryFailed:               true,
+	EventScheduleFired:                true,
+	EventPortExposed:                  true,
+	EventArtifactReview:               true,
+	EventArtifactOwnershipTransferred: true,
+	EventWebhookReceived:              true,
+	EventTriggerFired:                 true,
 }
 
 // ValidateEventType returns an error if t is not a recognised event type.
 func ValidateEventType(t EventType) error {
 	if !validEventTypes[t] {
-		return fmt.Errorf("invalid event type %q: must be one of: agent.state-changed, agent.input-needed, delivery.failed, schedule.fired, port.exposed, artifact.review, webhook.received, trigger.fired", t)
+		return fmt.Errorf("invalid event type %q: must be one of: agent.state-changed, agent.input-needed, delivery.failed, schedule.fired, port.exposed, artifact.review, artifact.ownership-transferred, webhook.received, trigger.fired", t)
 	}
 	return nil
 }
@@ -250,6 +254,15 @@ type EventScheduleRef struct {
 	FireAt  string `json:"fire_at,omitempty"`
 }
 
+// EventReplyTo identifies the originating chat conversation, optional thread,
+// and message projected from a chat trigger event's stored facts snapshot so
+// the recipient agent can reply through normal messaging (T1, #10796).
+type EventReplyTo struct {
+	ConversationID string `json:"conversation_id"`
+	ThreadID       string `json:"thread_id,omitempty"`
+	MessageID      string `json:"message_id"`
+}
+
 // Canonical integrity-verification labels for ExternalPayload.Verified (§8.1a, §8.3; Stage 3 §4.3).
 const (
 	ExternalVerifiedScionV1                   = "scion-v1"
@@ -258,16 +271,30 @@ const (
 	ExternalVerifiedStripeV1                  = "stripe-v1"
 	ExternalVerifiedHMACSHA256Body            = "hmac-sha256-body"
 	ExternalVerifiedGitHubHMACSHA256Projected = "github-hmac-sha256+projected"
+	ExternalVerifiedJiraHMACSHA256            = "jira-hmac-sha256"
 	ExternalVerifiedUnverified                = "unverified"
 )
 
+// ChatHistoryEntry is one preceding conversation message carried in
+// ExternalPayload.History for chat-source triggers (ptone/scion#10794, H1).
+// Carries trigger_chat-scope fields only: no message_id and no principal IDs.
+type ChatHistoryEntry struct {
+	SenderKind  string   `json:"sender_kind"`
+	SenderSlug  string   `json:"sender_slug"`
+	CreatedAt   string   `json:"created_at"`
+	Body        string   `json:"body"`
+	Attachments []string `json:"attachments,omitempty"`
+}
+
 // ExternalPayload carries integrity-verified external data inside an EventBody (§8.3).
 type ExternalPayload struct {
-	Verified  string          `json:"verified"`
-	Truncated bool            `json:"truncated,omitempty"`
-	Bytes     int             `json:"bytes"`
-	JSON      json.RawMessage `json:"json,omitempty"`
-	Text      string          `json:"text,omitempty"`
+	Verified            string              `json:"verified"`
+	Truncated           bool                `json:"truncated,omitempty"`
+	Bytes               int                 `json:"bytes"`
+	JSON                json.RawMessage     `json:"json,omitempty"`
+	Text                string              `json:"text,omitempty"`
+	History             *[]ChatHistoryEntry `json:"history,omitempty"`
+	HistoryOmittedCount int                 `json:"history_omitted_count,omitempty"`
 }
 
 // NewExternalPayload constructs an ExternalPayload capped at
@@ -361,6 +388,8 @@ type EventBody struct {
 	Lists         map[string][]string `json:"lists,omitempty"`
 	TemplatedVars []string            `json:"templated_vars,omitempty"`
 	External      *ExternalPayload    `json:"external_payload,omitempty"`
+	Facts         json.RawMessage     `json:"facts,omitempty"`
+	ReplyTo       *EventReplyTo       `json:"reply_to,omitempty"`
 }
 
 // Validate checks that the EventBody has a valid Type.
@@ -435,6 +464,13 @@ func (m *Message) validateStructural() error {
 		}
 		if m.Intent != nil {
 			return fmt.Errorf("event message must not have intent")
+		}
+	case KindReaction:
+		if m.Intent != nil {
+			return fmt.Errorf("reaction message must not have intent")
+		}
+		if m.Event != nil {
+			return fmt.Errorf("reaction message must not have event body")
 		}
 	}
 

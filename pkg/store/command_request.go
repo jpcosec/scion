@@ -33,6 +33,12 @@ const (
 	CommandRequestStatusExpired   = string(msgaction.ClassExpired)
 )
 
+// Command request withdrawn_by values (design §4.12).
+const (
+	CommandRequestWithdrawnByAgent  = "agent"
+	CommandRequestWithdrawnBySystem = "system"
+)
+
 // Command run lifecycle status constants.
 const (
 	CommandRunStatusQueued      = "queued"
@@ -133,6 +139,7 @@ type CommandRun struct {
 	CreatedAt          time.Time
 	DispatchedAt       *time.Time
 	FinishedAt         *time.Time
+	OutcomeClaimedAt   *time.Time
 	OutcomeDeliveredAt *time.Time
 	OutcomeMessageID   string
 }
@@ -154,9 +161,10 @@ type CommandRequestPromptInput struct {
 
 // CommandRequestPromptResult is returned by CreateCommandRequestPrompt.
 type CommandRequestPromptResult struct {
-	Message  *Message
-	Request  *CommandRequest
-	Replaced *CommandRequest
+	Message         *Message
+	Request         *CommandRequest
+	Replaced        *CommandRequest
+	ReplacedExpired bool // true when this call transitioned Replaced from pending to expired
 }
 
 // CommandRequestKeyPendingError is returned when a non-update send names a key
@@ -172,6 +180,77 @@ type CommandRequestKeyPendingError struct {
 func (e *CommandRequestKeyPendingError) Error() string {
 	return fmt.Sprintf("command request already pending for %s v%d (row %s); pass --update to replace it",
 		e.Key, e.Version, e.RowID)
+}
+
+// CommandRequestLimitError is returned when an agent already has the maximum
+// number of pending command requests (429 command_request_limit, design §4.5).
+type CommandRequestLimitError struct {
+	AgentID string
+	Limit   int
+	Current int
+}
+
+func (e *CommandRequestLimitError) Error() string {
+	return fmt.Sprintf("agent has %d pending command requests (limit %d); withdraw or wait for existing requests before sending another",
+		e.Current, e.Limit)
+}
+
+// DismissCommandRequestInput is the input to DismissCommandRequest.
+type DismissCommandRequestInput struct {
+	RequestID      string
+	UserID         string
+	UserName       string
+	UserEmail      string
+	Reason         string
+	Surface        string
+	IdempotencyKey string
+	Now            time.Time
+}
+
+// DismissCommandRequestResult is returned by DismissCommandRequest.
+type DismissCommandRequestResult struct {
+	Request          *CommandRequest
+	AlreadyDismissed bool
+	Replayed         bool
+	Conflict         *CommandRequest
+	ConflictCode     string
+}
+
+// WithdrawCommandRequestInput is the input to WithdrawCommandRequest.
+type WithdrawCommandRequestInput struct {
+	AgentID string
+	Key     string
+	Reason  string
+	Now     time.Time
+}
+
+// WithdrawCommandRequestResult is returned by WithdrawCommandRequest.
+type WithdrawCommandRequestResult struct {
+	Request          *CommandRequest
+	AlreadyWithdrawn bool
+	Conflict         *CommandRequest
+	ConflictCode     string
+}
+
+type withdrawnCommandRequestsCollectorKey struct{}
+
+// WithWithdrawnCommandRequestsCollector attaches a slice pointer to ctx so
+// WithdrawAgentCommandRequestsOnDelete records every row it transitions inside
+// a hard-delete or retention-purge transaction. Callers inspect the slice
+// strictly after commit to publish live updates and emit audit events without
+// a pre-transaction listing race.
+func WithWithdrawnCommandRequestsCollector(ctx context.Context, out *[]*CommandRequest) context.Context {
+	return context.WithValue(ctx, withdrawnCommandRequestsCollectorKey{}, out)
+}
+
+// RecordWithdrawnCommandRequests appends rows to any collector attached to ctx.
+func RecordWithdrawnCommandRequests(ctx context.Context, rows []*CommandRequest) {
+	if len(rows) == 0 {
+		return
+	}
+	if out, ok := ctx.Value(withdrawnCommandRequestsCollectorKey{}).(*[]*CommandRequest); ok && out != nil {
+		*out = append(*out, rows...)
+	}
 }
 
 // ApproveCommandRequestInput is the input to ApproveCommandRequest.
@@ -190,14 +269,40 @@ type ApproveCommandRequestInput struct {
 	Now            time.Time
 }
 
-// ApproveCommandRequestResult is returned by ApproveCommandRequest.
+// ApproveCommandRequestResult is returned by ApproveCommandRequest and
+// CreateAndApproveMarkdownCommandRequest.
 type ApproveCommandRequestResult struct {
 	Request  *CommandRequest
 	Run      *CommandRun
 	Replayed bool
-	// Conflict is non-nil when the CAS failed due to status, expiry, or hash mismatch.
+	// Conflict is non-nil when the CAS failed due to status, expiry, or hash mismatch,
+	// or when an insert-only Markdown Execute hits an existing v1 row.
 	Conflict     *CommandRequest
+	ConflictRun  *CommandRun
 	ConflictCode string
+}
+
+// CreateMarkdownCommandRequestInput is the input to
+// CreateAndApproveMarkdownCommandRequest (§4.14 step 5).
+type CreateMarkdownCommandRequestInput struct {
+	ProjectID      string
+	AgentID        string
+	AgentName      string
+	MessageID      string
+	ConversationID string
+	ChatKey        string
+	Script         string
+	CommandSHA256  string
+	UserID         string
+	UserName       string
+	UserEmail      string
+	IdempotencyKey string
+	ExecAgentID    string
+	ExecProjectID  string
+	ShareOutput    bool
+	LeaseUntil     time.Time
+	Now            time.Time
+	TTL            time.Duration
 }
 
 // CommandRunDispatchInput is the input to TransitionCommandRunToDispatching.
@@ -243,6 +348,16 @@ type ListAgentCommandRequestsResult struct {
 	NextCursor string
 }
 
+// CommandRequestHistoryQuery configures ListResolvedCommandRequests.
+type CommandRequestHistoryQuery struct {
+	ViewerID        string
+	FilterProjectID string
+	FilterAgentID   string
+	CursorTime      *time.Time
+	CursorID        string
+	Limit           int
+}
+
 // CommandRequestStore defines persistence operations for human-approved command
 // requests and their single-execution command_runs rows (ptone/scion#9278).
 type CommandRequestStore interface {
@@ -263,6 +378,21 @@ type CommandRequestStore interface {
 	// rows keyed by request ID.
 	ListAgentCommandRequests(ctx context.Context, opts *ListAgentCommandRequestsOptions) (*ListAgentCommandRequestsResult, error)
 
+	// ListOpenCommandRequests returns pending, unexpired, non-markdown command
+	// requests with a non-nil message_id whose approver_user_id equals viewerID,
+	// ordered (created_at DESC, id DESC), up to limit rows.
+	ListOpenCommandRequests(ctx context.Context, viewerID string, now time.Time, limit int) ([]*CommandRequest, error)
+
+	// ListResolvedCommandRequests returns resolved (approved, dismissed,
+	// withdrawn, expired) non-markdown command requests with non-nil
+	// resolved_at and message_id whose approver_user_id equals q.ViewerID,
+	// ordered (resolved_at DESC, id DESC), strictly after the keyset cursor.
+	ListResolvedCommandRequests(ctx context.Context, q CommandRequestHistoryQuery) ([]*CommandRequest, error)
+
+	// GetCommandRequestsByIDs batch-loads command_requests rows by ID.
+	// Missing or malformed IDs are omitted from the returned map.
+	GetCommandRequestsByIDs(ctx context.Context, ids []string) (map[string]*CommandRequest, error)
+
 	// ApproveCommandRequest atomically transitions a pending, non-expired
 	// command_requests row matching CommandSHA256 from pending -> approved and
 	// inserts the single queued command_runs row in the same transaction.
@@ -270,6 +400,35 @@ type CommandRequestStore interface {
 	// approved row, it returns Replayed=true with the existing request and run.
 	// On a CAS miss it returns Conflict and ConflictCode without mutating rows.
 	ApproveCommandRequest(ctx context.Context, in *ApproveCommandRequestInput) (*ApproveCommandRequestResult, error)
+
+	// CreateAndApproveMarkdownCommandRequest atomically inserts a version-1
+	// command_requests row directly in status=approved (surface=markdown_block,
+	// key="md-<message_id>-<sha256[:16]>") and its single queued command_runs
+	// row in one transaction (§4.14 step 5). Insert-only: a second call for the
+	// same (agent_id, message_id, script) returns ConflictCode=already_resolved
+	// with the existing row and run (or Replayed=true if same user + same
+	// IdempotencyKey).
+	CreateAndApproveMarkdownCommandRequest(ctx context.Context, in *CreateMarkdownCommandRequestInput) (*ApproveCommandRequestResult, error)
+
+	// DismissCommandRequest atomically transitions a pending, non-expired
+	// command_requests row from pending -> dismissed. Repeating dismiss on an
+	// already-dismissed row returns AlreadyDismissed=true. On a CAS miss against
+	// another non-pending state (e.g. approved, replaced, withdrawn, expired),
+	// it returns Conflict and ConflictCode without mutating rows.
+	DismissCommandRequest(ctx context.Context, in *DismissCommandRequestInput) (*DismissCommandRequestResult, error)
+
+	// WithdrawCommandRequest atomically transitions the calling agent's latest
+	// version of Key from pending -> withdrawn (withdrawn_by="agent"). Repeating
+	// withdraw on an already-withdrawn head returns AlreadyWithdrawn=true. On a
+	// non-pending state (approved, dismissed, expired), it returns Conflict and
+	// ConflictCode without mutating rows.
+	WithdrawCommandRequest(ctx context.Context, in *WithdrawCommandRequestInput) (*WithdrawCommandRequestResult, error)
+
+	// WithdrawAgentCommandRequestsOnDelete transitions all pending
+	// command_requests for agentID to withdrawn (withdrawn_by="system",
+	// withdrawn_reason="agent deleted") inside the caller's hard-delete
+	// transaction. Approved rows and command_runs are left untouched (§4.12).
+	WithdrawAgentCommandRequestsOnDelete(ctx context.Context, agentID string, now time.Time) ([]*CommandRequest, error)
 
 	// ExpireCommandRequests transitions pending rows with expires_at <= now to
 	// expired and returns the transitioned rows.
@@ -281,6 +440,10 @@ type CommandRequestStore interface {
 	// GetCommandRunByRequestID returns the command_runs row for requestID, or
 	// ErrNotFound if the request has no run.
 	GetCommandRunByRequestID(ctx context.Context, requestID string) (*CommandRun, error)
+
+	// GetCommandRunByOutcomeMessageID returns the command_runs row whose
+	// outcome_message_id matches messageID, or ErrNotFound.
+	GetCommandRunByOutcomeMessageID(ctx context.Context, messageID string) (*CommandRun, error)
 
 	// GetCommandRunsByRequestIDs returns existing command_runs keyed by request ID.
 	GetCommandRunsByRequestIDs(ctx context.Context, requestIDs []string) (map[string]*CommandRun, error)
@@ -305,19 +468,29 @@ type CommandRequestStore interface {
 	// owner_kind='action_run' in the same transaction.
 	FinishCommandRun(ctx context.Context, in *FinishCommandRunInput) (bool, error)
 
-	// ClaimCommandRunOutcomeDelivery atomically sets outcome_delivered_at on a
-	// finished run where outcome_delivered_at IS NULL so outbound delivery of
-	// the command-response message is claimed once.
-	ClaimCommandRunOutcomeDelivery(ctx context.Context, runID string, deliveredAt time.Time) (bool, error)
+	// ClaimCommandRunOutcomeDelivery atomically sets outcome_claimed_at on a
+	// finished run where outcome_delivered_at IS NULL and either
+	// outcome_claimed_at IS NULL or (when staleClaimBefore is non-zero)
+	// outcome_claimed_at <= staleClaimBefore, so outbound delivery of the
+	// command-response message is claimed at-least-once across crashes.
+	ClaimCommandRunOutcomeDelivery(ctx context.Context, runID string, claimedAt, staleClaimBefore time.Time) (bool, error)
 
-	// ClearCommandRunOutcomeDelivery clears outcome_delivered_at when the exact
-	// claimed timestamp matches and no outcome_message_id was recorded, allowing
-	// a retry after a transient send failure.
+	// ClearCommandRunOutcomeDelivery clears outcome_claimed_at when
+	// outcome_delivered_at IS NULL and the exact claimed timestamp matches,
+	// allowing an immediate retry after a transient send or dispatch failure
+	// while preserving any recorded outcome_message_id.
 	ClearCommandRunOutcomeDelivery(ctx context.Context, runID string, claimedAt time.Time) (bool, error)
 
-	// RecordCommandRunOutcomeMessage records outcome_message_id on a run after
-	// the command-response message is sent.
-	RecordCommandRunOutcomeMessage(ctx context.Context, runID, messageID string) error
+	// CompleteCommandRunOutcomeDelivery atomically sets outcome_delivered_at
+	// and clears outcome_claimed_at when outcome_delivered_at IS NULL and the
+	// exact claimed timestamp matches.
+	CompleteCommandRunOutcomeDelivery(ctx context.Context, runID string, claimedAt, deliveredAt time.Time) (bool, error)
+
+	// RecordCommandRunOutcomeMessage atomically records outcome_message_id on a
+	// run fenced by outcome_delivered_at IS NULL, outcome_claimed_at == claimedAt,
+	// and outcome_message_id IS NULL. Returns true when this call recorded the
+	// message ID, or false if the claim was lost or already recorded.
+	RecordCommandRunOutcomeMessage(ctx context.Context, runID, messageID string, claimedAt time.Time) (bool, error)
 
 	// ListExpiredCommandRuns returns up to limit unfinished runs
 	// (finished_at IS NULL) whose lease_until < now, oldest lease first.
@@ -330,6 +503,30 @@ type CommandRequestStore interface {
 	// rows so multiple replicas divide recovery polling cleanly (design §4.12).
 	ClaimCommandRunsForPoll(ctx context.Context, now time.Time, claimTTL time.Duration, limit int, excludeRunIDs []string) ([]*CommandRun, error)
 
+	// ListCommandRunsPendingOutcomeDelivery returns up to limit finished runs
+	// whose finished_at >= finishedSince, outcome_delivered_at IS NULL, and
+	// either outcome_claimed_at IS NULL or (when staleClaimBefore is non-zero)
+	// outcome_claimed_at <= staleClaimBefore, oldest finished_at first (§4.9).
+	ListCommandRunsPendingOutcomeDelivery(ctx context.Context, finishedSince, staleClaimBefore time.Time, limit int) ([]*CommandRun, error)
+
 	// UpdateCommandRunLastPolled updates last_polled_at on an unfinished run.
 	UpdateCommandRunLastPolled(ctx context.Context, runID string, polledAt time.Time) error
+
+	// GetActionRunOutput returns the captured output bytes for a command run
+	// from exec_run_outputs, hard-filtered to owner_kind='action_run', or
+	// ErrNotFound when no output row exists. Callers in pkg/hub are constrained
+	// by the TestExecOutputReaders allow-list.
+	GetActionRunOutput(ctx context.Context, runID string) ([]byte, error)
+
+	// HasActionRunOutput reports whether an exec_run_outputs row with
+	// owner_kind='action_run' exists for runID without reading its content.
+	HasActionRunOutput(ctx context.Context, runID string) (bool, error)
+
+	// HasActionRunOutputs reports which runIDs have an exec_run_outputs row
+	// with owner_kind='action_run' without reading output content.
+	HasActionRunOutputs(ctx context.Context, runIDs []string) (map[string]bool, error)
+
+	// PurgeOldActionRunOutputs deletes exec_run_outputs rows with
+	// owner_kind='action_run' whose created_at is older than olderThan.
+	PurgeOldActionRunOutputs(ctx context.Context, olderThan time.Time) (int, error)
 }

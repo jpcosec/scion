@@ -21,8 +21,10 @@
  */
 
 import { LitElement, html, css, nothing } from 'lit';
+import { syncSingleSelectMenuChecked, type SlCheckboxMenuItem } from '../../utils/menu-checkbox.js';
 import type { TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 
 import type {
   PageData,
@@ -46,9 +48,16 @@ import {
   lifecycleActionRequestInit,
 } from '../../shared/types.js';
 import { agentStatusBadge } from '../../shared/agent-state-display.js';
+import {
+  isNeverSuspendActive,
+  neverSuspendBadge,
+  neverSuspendBadgeStyles,
+  resolveSuspendAction,
+  showSuspendAction,
+} from '../../shared/never-suspend.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
 import { loadAdminStatus } from '../../client/admin-status.js';
-import type { AdminStatus } from '../../lib/admin-permissions.js';
+import { hasAnyPermission, type AdminStatus } from '../../lib/admin-permissions.js';
 import { current, projectsRoot } from '../../client/crumbs.js';
 import { projectDisplayName } from '../../client/project-label.js';
 import { showPendingSecretsStartHint } from '../../client/pending-secrets.js';
@@ -116,8 +125,11 @@ import { terminalHref } from '../../client/open-terminal.js';
 import { formatInstantWithZone, formatRelative } from '../../utils/time.js';
 import { formatNumber } from '../../utils/format-number.js';
 import { replaceSearch } from '../../client/navigation.js';
+import { fetchProjectGitHub, setProjectGitHubVisibility } from '../../client/project-github.js';
+import { seedProjectNavContext } from '../../client/project-nav-context.js';
 import '../shared/filter-box/filter-box.js';
 import type { FilterCommitDetail, FilterInputDetail } from '../shared/filter-box/filter-box.js';
+import { formatAgentWindowFilterCount } from './agent-filter-count.js';
 import {
   buildAgentValueSuggestions,
   canLiveAddAgent,
@@ -146,6 +158,7 @@ import {
   collectMissingAncestorIds,
   expandGraphMatchesWithAncestors,
   fetchMissingGraphAncestors,
+  isEmptyGraphQuery,
   type GraphFilterResult,
 } from './agent-graph-filter.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
@@ -157,15 +170,64 @@ import {
 } from '../../client/project-leave.js';
 import '../shared/project-leave-dialog.js';
 import type { ProjectLeftDetail, ScionProjectLeaveDialog } from '../shared/project-leave-dialog.js';
+import '../shared/workspace-migration-dialog.js';
+import type { ScionWorkspaceMigrationDialog } from '../shared/workspace-migration-dialog.js';
+import {
+  canMigrateProjectWorkspace,
+  describeWorkspaceMigrationError,
+  getLatestWorkspaceMigration,
+  isWorkspaceMigrationActiveState,
+  reincarnateWorkspaceMigration,
+  resolveWorkspaceMigration,
+  type ProjectWorkspaceMigration,
+  type WorkspaceMigrationResolveAction,
+} from '../../client/workspace-migration.js';
 import {
   AGENT_BADGES_FLAG,
   FEATURE_FLAGS_CHANGED_EVENT,
-  decisionsEnabled,
+  agentsColumnPickerEnabled,
   isFeatureEnabled,
-  triggersEnabled,
+  tokenBudgetsEnabled,
+  tokenomicsPricingEnabled,
+  usageLedgerEnabled,
+  workspaceMigrationEnabled,
 } from '../../utils/feature-flags.js';
-import { fetchProjectDecisionCounts } from '../../client/project-decisions.js';
+import {
+  BUDGET_UNIT_USD_MICROS,
+  budgetStateDisplay,
+  formatBudgetAmount,
+  isOverrideActive,
+  isUsdBudget,
+  type UsageBudgetEntry,
+  type UsageBudgetsResponse,
+} from '../../shared/usage-budgets.js';
+import {
+  PROJECT_AGENT_COLUMNS,
+  defaultVisibleProjectAgentColumns,
+  loadVisibleProjectAgentColumns,
+  saveVisibleProjectAgentColumns,
+  toggleProjectAgentColumn,
+  type ProjectAgentColumnDef,
+  type ProjectAgentColumnId,
+} from '../../shared/agent-columns.js';
+import { renderColumnPicker } from '../shared/column-picker.js';
 import { agentBadges } from '../shared/agent-badges.js';
+import '../shared/measurement-status-badge.js';
+import type {
+  DashboardMeasurement,
+  DashboardTokenTotals,
+  ScopedUsageResponse,
+} from '../../shared/types.js';
+import {
+  formatCompactUsageToken,
+  formatUsageCostDisplay,
+  formatUsageCostWindowLabel,
+  formatUsageWindowLabel,
+  hasPartialDashboardTotals,
+  hasUsageCostFields,
+  isMeasurementPartial,
+  summableUnknownEvents,
+} from '../../utils/usage-format.js';
 import { ARTIFACTS_FLAG } from '../../client/artifacts.js';
 import '../shared/artifact-list.js';
 
@@ -183,6 +245,7 @@ interface SortedAgentsResponse {
   agents: Agent[];
   nextCursor?: string;
   totalCount: number;
+  totalCountApproximate?: boolean;
   complete?: boolean;
   sort?: string;
   dir?: string;
@@ -198,6 +261,10 @@ function listViewOf(mode: ViewMode): AgentListView {
 // User-level (not per-project) sticky preference for the agents section height.
 const AGENTS_EXPANDED_STORAGE_KEY = 'scion-project-agents-expanded';
 const PAGER_PAGE_SIZE_STORAGE_KEY = 'scion-pagesize-project-agents';
+
+const ALL_PROJECT_AGENT_COLUMN_IDS: ReadonlySet<ProjectAgentColumnId> = new Set(
+  PROJECT_AGENT_COLUMNS.map((col) => col.id)
+);
 
 /**
  * The server-prefetched project in `pageData.data`, when it is the project
@@ -222,15 +289,24 @@ function isProjectShaped(value: unknown): value is { id: string; name: string } 
 
 /** Project metrics from GET /api/v1/projects/{id}/metrics-summary. */
 interface ProjectMetricsSummary {
-  sessionsCount24h: number;
+  source?: string;
+  granularity?: string;
+  sessionsCount24h: number | null;
   apiCalls24h: number;
   tokenUsage24h: number;
   activeAgents24h: number;
   periodLabel: string;
+  tokens?: DashboardTokenTotals;
+  cacheHitRate?: number | null;
+  cacheHitRatePartial?: boolean;
+  measurement?: DashboardMeasurement;
+  partialFailure?: boolean;
+  partialErrors?: string[];
 }
 
 @customElement('scion-page-project-detail')
 export class ScionPageProjectDetail extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   /** Re-renders absolute times when the display timezone changes. */
   readonly _zone = new DisplayZoneController(this);
 
@@ -418,6 +494,12 @@ export class ScionPageProjectDetail extends LitElement {
   private serverQBeforeCommit = '';
   private filterQueryBeforeCommit: FilterQuery | null = null;
   private hasClientOnlyBeforeCommit = false;
+  /** True iff `this.agents` holds the complete unfiltered set for this project. */
+  private agentsIsUnfiltered = false;
+  @state()
+  private pendingFilterFetch = false;
+  @state()
+  private filterCommitSeq = 0;
 
   private get filterContext(): AgentFilterContext {
     return {
@@ -477,6 +559,12 @@ export class ScionPageProjectDetail extends LitElement {
    */
   @state()
   private pagerPageSize: AgentPagerPageSize = 25;
+
+  /** Visible columns for the project agents table, lazily loaded under `scion-columns-project-agents` when enabled. */
+  @state()
+  private visibleColumns: Set<ProjectAgentColumnId> = defaultVisibleProjectAgentColumns();
+
+  private visibleColumnsLoaded = false;
 
   /** Forces a re-render when `agentWindow` changes outside of a `@state` setter (pagination, live updates, resync). */
   @state()
@@ -546,55 +634,59 @@ export class ScionPageProjectDetail extends LitElement {
   };
 
   @state()
-  private decisionsEnabled = false;
+  private usageLedgerEnabled = false;
 
   @state()
-  private triggersEnabled = false;
+  private tokenBudgetsFlagEnabled = false;
 
   @state()
-  private waitingOnYouDecisionsCount = 0;
+  private pricingFlagEnabled = false;
 
-  private decisionsCountAbort: AbortController | null = null;
-  private decisionsCountTimer: ReturnType<typeof setTimeout> | null = null;
+  @state()
+  private workspaceMigrationFlagEnabled = false;
+
+  @state()
+  private latestWorkspaceMigration: ProjectWorkspaceMigration | null = null;
+
+  @state()
+  private migrationResolveLoading = false;
+
+  @state()
+  private migrationReincarnateLoading = false;
+
+  @state()
+  private projectBudgets: UsageBudgetEntry[] = [];
 
   private boundOnFeatureFlagsChanged = (): void => {
-    this.triggersEnabled = triggersEnabled();
-    const next = decisionsEnabled();
-    if (next === this.decisionsEnabled) return;
-    this.decisionsEnabled = next;
-    if (!next) {
-      this.cancelDecisionsCountLoad();
-      this.waitingOnYouDecisionsCount = 0;
-      return;
+    this.pricingFlagEnabled = tokenomicsPricingEnabled();
+    const nextWorkspaceMigration = workspaceMigrationEnabled();
+    if (nextWorkspaceMigration !== this.workspaceMigrationFlagEnabled) {
+      this.workspaceMigrationFlagEnabled = nextWorkspaceMigration;
+      if (!nextWorkspaceMigration) {
+        this.latestWorkspaceMigration = null;
+      } else if (this.project && can(this.project._capabilities, 'update')) {
+        void this.loadLatestWorkspaceMigration();
+      }
     }
-    if (this.project && this.projectId) {
-      void this.loadDecisionsCount();
+    this.requestUpdate();
+    const nextUsage = usageLedgerEnabled();
+    if (nextUsage !== this.usageLedgerEnabled) {
+      this.usageLedgerEnabled = nextUsage;
+      if (!nextUsage) {
+        this.projectUsage = null;
+      } else if (this.projectId) {
+        void this.loadProjectUsage();
+      }
     }
-  };
-
-  private boundOnDecisionUpdated = (e: Event): void => {
-    if (!this.decisionsEnabled || !this.projectId) return;
-    const raw = (e as CustomEvent).detail as {
-      data?: { projectId?: string };
-      projectId?: string;
-    } | null;
-    const data = raw?.data ?? raw;
-    if (data?.projectId && data.projectId !== this.projectId) return;
-    this.scheduleDecisionsCountRefresh();
-  };
-
-  private boundOnChatMessageReceived = (e: Event): void => {
-    if (!this.decisionsEnabled || !this.projectId) return;
-    const raw = (e as CustomEvent).detail as {
-      data?: { projectId?: string; type?: string; decisions?: unknown };
-      projectId?: string;
-      type?: string;
-      decisions?: unknown;
-    } | null;
-    const data = raw?.data ?? raw;
-    if (data?.projectId && data.projectId !== this.projectId) return;
-    if (data?.type !== 'decision-prompt' && !Array.isArray(data?.decisions)) return;
-    this.scheduleDecisionsCountRefresh();
+    const nextBudgets = tokenBudgetsEnabled();
+    if (nextBudgets !== this.tokenBudgetsFlagEnabled) {
+      this.tokenBudgetsFlagEnabled = nextBudgets;
+      if (!nextBudgets) {
+        this.projectBudgets = [];
+      } else if (this.projectId) {
+        void this.loadProjectBudgets();
+      }
+    }
   };
 
   /**
@@ -647,6 +739,13 @@ export class ScionPageProjectDetail extends LitElement {
    */
   @state()
   private sessionMetricsSummary: ProjectSessionMetricsSummary | null = null;
+
+  /**
+   * Track 1 canonical project token usage summary (loaded only when
+   * tokenomics.usage_ledger is enabled).
+   */
+  @state()
+  private projectUsage: ScopedUsageResponse | null = null;
 
   /**
    * Whether the messages section is expanded (lazy-load trigger)
@@ -711,621 +810,680 @@ export class ScionPageProjectDetail extends LitElement {
   @state()
   private templateError = '';
 
-  static override styles = css`
-    :host {
-      display: block;
-    }
+  static override styles = [
+    keyboardSafeDialogStyles,
+    neverSuspendBadgeStyles,
+    css`
+      :host {
+        display: block;
+      }
 
-    /* The linked-project marker beside the name. */
-    .linked-badge {
-      color: var(--scion-primary, #3b82f6);
-      font-size: 0.875rem;
-      opacity: 0.7;
-    }
+      /* The linked-project marker beside the name. */
+      .linked-badge {
+        color: var(--scion-primary, #3b82f6);
+        font-size: 0.875rem;
+        opacity: 0.7;
+      }
 
-    .header-path {
-      font-family: var(--scion-font-mono, monospace);
-      font-size: 0.875rem;
-      color: var(--scion-text-muted, #64748b);
-      margin-top: 0.25rem;
-      word-break: break-all;
-    }
+      .header-path {
+        font-family: var(--scion-font-mono, monospace);
+        font-size: 0.875rem;
+        color: var(--scion-text-muted, #64748b);
+        margin-top: 0.25rem;
+        word-break: break-all;
+      }
 
-    .stats-row {
-      display: flex;
-      gap: 2rem;
-      margin-bottom: 2rem;
-      padding: 1.25rem;
-      background: var(--scion-surface, #ffffff);
-      border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: var(--scion-radius-lg, 0.75rem);
-    }
+      .stats-row {
+        display: flex;
+        gap: 2rem;
+        margin-bottom: 2rem;
+        padding: 1.25rem;
+        background: var(--scion-surface, #ffffff);
+        border: 1px solid var(--scion-border, #e2e8f0);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+      }
 
-    .stat {
-      display: flex;
-      flex-direction: column;
-    }
+      .stat {
+        display: flex;
+        flex-direction: column;
+      }
 
-    .stat-label {
-      font-size: 0.75rem;
-      color: var(--scion-text-muted, #64748b);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      margin-bottom: 0.25rem;
-    }
+      .stat-label {
+        font-size: 0.75rem;
+        color: var(--scion-text-muted, #64748b);
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-bottom: 0.25rem;
+      }
 
-    .stat-value {
-      font-size: 1.5rem;
-      font-weight: 700;
-      color: var(--scion-text, #1e293b);
-    }
+      .stat-value {
+        font-size: 1.5rem;
+        font-weight: 700;
+        color: var(--scion-text, #1e293b);
+      }
 
-    .stat-incomplete {
-      display: block;
-      font-size: 0.75rem;
-      font-weight: 400;
-      color: var(--scion-text-muted, #64748b);
-    }
+      .stat-incomplete {
+        display: block;
+        font-size: 0.75rem;
+        font-weight: 400;
+        color: var(--scion-text-muted, #64748b);
+      }
 
-    .section-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 1rem;
-    }
+      .section-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 1rem;
+      }
 
-    .section-header h2 {
-      font-size: 1.125rem;
-      font-weight: 600;
-      color: var(--scion-text, #1e293b);
-      margin: 0;
-    }
+      .section-header h2 {
+        font-size: 1.125rem;
+        font-weight: 600;
+        color: var(--scion-text, #1e293b);
+        margin: 0;
+      }
 
-    /* Matches the shared .resource-grid in resource-styles.ts. When expanded
+      /* Matches the shared .resource-grid in resource-styles.ts. When expanded
        the section flows at full height; when collapsed (the default) it is
        capped by .agents-collapsed below. */
-    .agent-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-      gap: 1.5rem;
-    }
+      .agent-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+        gap: 1.5rem;
+      }
 
-    /* Collapsed agents section: fixed max-height with a slim, themed
+      /* Collapsed agents section: fixed max-height with a slim, themed
        scrollbar. The expand toggle in the section header removes the cap. */
-    .agent-grid.agents-collapsed,
-    .agent-table-container.agents-collapsed {
-      max-height: 26rem;
-      overflow-y: auto;
-      scrollbar-width: thin;
-      scrollbar-color: var(--scion-border, #cbd5e1) transparent;
-    }
+      .agent-grid.agents-collapsed,
+      .agent-table-container.agents-collapsed {
+        max-height: 26rem;
+        overflow-y: auto;
+        scrollbar-width: thin;
+        scrollbar-color: var(--scion-border, #cbd5e1) transparent;
+      }
 
-    /* Keep column headers visible while the collapsed table scrolls. With
+      /* Keep column headers visible while the collapsed table scrolls. With
        border-collapse the th border-bottom does not stick, so draw the
        divider with an inset shadow instead. */
-    .agent-table-container.agents-collapsed th {
-      position: sticky;
-      top: 0;
-      z-index: 1;
-      box-shadow: inset 0 -1px 0 var(--scion-border, #e2e8f0);
-    }
+      .agent-table-container.agents-collapsed th {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        box-shadow: inset 0 -1px 0 var(--scion-border, #e2e8f0);
+      }
 
-    .agent-grid.agents-collapsed {
-      /* Room so card hover shadows/borders are not clipped by the scroller. */
-      padding: 2px 0.5rem 2px 2px;
-    }
+      .agent-grid.agents-collapsed {
+        /* Room so card hover shadows/borders are not clipped by the scroller. */
+        padding: 2px 0.5rem 2px 2px;
+      }
 
-    .agents-collapsed::-webkit-scrollbar {
-      width: 8px;
-      height: 8px;
-    }
+      .agents-collapsed::-webkit-scrollbar {
+        width: 8px;
+        height: 8px;
+      }
 
-    .agents-collapsed::-webkit-scrollbar-track {
-      background: transparent;
-    }
+      .agents-collapsed::-webkit-scrollbar-track {
+        background: transparent;
+      }
 
-    .agents-collapsed::-webkit-scrollbar-thumb {
-      background: var(--scion-border, #cbd5e1);
-      border-radius: 9999px;
-    }
+      .agents-collapsed::-webkit-scrollbar-thumb {
+        background: var(--scion-border, #cbd5e1);
+        border-radius: 9999px;
+      }
 
-    .agents-collapsed::-webkit-scrollbar-thumb:hover {
-      background: var(--scion-text-muted, #94a3b8);
-    }
+      .agents-collapsed::-webkit-scrollbar-thumb:hover {
+        background: var(--scion-text-muted, #94a3b8);
+      }
 
-    .agents-expand-toggle {
-      font-size: 1rem;
-      color: var(--scion-text-muted, #64748b);
-    }
+      .agents-expand-toggle {
+        appearance: none;
+        background: transparent;
+        border: none;
+        padding: 0.375rem;
+        margin: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 1rem;
+        color: var(--scion-text-muted, #64748b);
+        border-radius: var(--scion-radius-sm, 0.25rem);
+        cursor: pointer;
+        transition: color var(--scion-transition-fast, 150ms ease);
+      }
 
-    .agent-card scion-deletion-banner {
-      margin-top: 0.75rem;
-    }
+      .agents-expand-toggle:hover {
+        color: var(--scion-primary, #3b82f6);
+      }
 
-    td scion-deletion-banner {
-      margin-top: 0.25rem;
-    }
+      .agents-expand-toggle:focus-visible {
+        outline: var(--sl-focus-ring, 2px solid var(--scion-primary, #3b82f6));
+        outline-offset: var(--sl-focus-ring-offset, 1px);
+      }
 
-    .agent-card {
-      background: var(--scion-surface, #ffffff);
-      border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: var(--scion-radius-lg, 0.75rem);
-      padding: 1.5rem;
-      transition: all var(--scion-transition-fast, 150ms ease);
-      text-decoration: none;
-      color: inherit;
-      display: block;
-    }
+      .agent-card scion-deletion-banner {
+        margin-top: 0.75rem;
+      }
 
-    .agent-card:hover {
-      border-color: var(--scion-primary, #3b82f6);
-      box-shadow: var(--scion-shadow-md, 0 4px 6px -1px rgba(0, 0, 0, 0.1));
-    }
+      td scion-deletion-banner {
+        margin-top: 0.25rem;
+      }
 
-    .agent-header {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      margin-bottom: 0.75rem;
-      gap: 0.5rem;
-      flex-wrap: wrap;
-    }
+      .agent-card {
+        background: var(--scion-surface, #ffffff);
+        border: 1px solid var(--scion-border, #e2e8f0);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+        padding: 1.5rem;
+        transition: all var(--scion-transition-fast, 150ms ease);
+        text-decoration: none;
+        color: inherit;
+        display: block;
+      }
 
-    /* Let the name column shrink so .agent-name can wrap; without this a
+      .agent-card:hover {
+        border-color: var(--scion-primary, #3b82f6);
+        box-shadow: var(--scion-shadow-md, 0 4px 6px -1px rgba(0, 0, 0, 0.1));
+      }
+
+      .agent-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        margin-bottom: 0.5rem;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+      }
+
+      /* Let the name column shrink so .agent-name can wrap; without this a
        flex item's min-width:auto holds the header open at the full name. */
-    .agent-header > div {
-      /* Full-width basis so the badge always wraps to its own row. A wide
+      .agent-header > div {
+        /* Full-width basis so the badge always wraps to its own row. A wide
          status label like "waiting on parent" would otherwise crush the name
          to a few characters, the same failure the agents grid had — it is the
          badge's width that matters, not how many there are. */
-      flex: 1 1 100%;
-      min-width: 0;
-    }
+        flex: 1 1 100%;
+        min-width: 0;
+      }
 
-    .agent-header > scion-status-badge {
-      flex-shrink: 0;
-    }
+      .agent-header > scion-status-badge,
+      .agent-header > .never-suspend-badge {
+        flex-shrink: 0;
+      }
 
-    .agent-name {
-      font-size: 1.125rem;
-      font-weight: 600;
-      color: var(--scion-text, #1e293b);
-      margin: 0;
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-      min-width: 0;
-    }
+      .agent-name {
+        font-size: 1.125rem;
+        font-weight: 600;
+        color: var(--scion-text, #1e293b);
+        margin: 0;
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        min-width: 0;
+      }
 
-    .agent-name sl-icon {
-      color: var(--scion-primary, #3b82f6);
-      flex-shrink: 0;
-    }
+      .agent-name sl-icon {
+        color: var(--scion-primary, #3b82f6);
+        flex-shrink: 0;
+      }
 
-    /* Wrapping has to land on the anchor that holds the text; the flex parent
+      /* Wrapping has to land on the anchor that holds the text; the flex parent
        only bounds it. overflow-wrap:anywhere covers the hard case — a long
        name with no spaces or hyphens, which has nowhere else to break. */
-    .agent-name > a {
-      min-width: 0;
-      overflow-wrap: anywhere;
-    }
+      .agent-name > a {
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
 
-    .agent-meta {
-      font-size: 0.813rem;
-      color: var(--scion-text-muted, #64748b);
-      margin-top: 0.25rem;
-    }
+      .agent-meta {
+        font-size: 0.813rem;
+        color: var(--scion-text-muted, #64748b);
+        margin-top: 0;
+      }
 
-    .agent-meta sl-icon {
-      font-size: 0.875rem;
-      vertical-align: -0.125em;
-      opacity: 0.7;
-    }
+      .agent-meta sl-icon {
+        font-size: 0.875rem;
+        vertical-align: -0.125em;
+        opacity: 0.7;
+      }
 
-    .broker-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.25rem;
-      color: var(--scion-text-muted, #64748b);
-      text-decoration: none;
-    }
+      .broker-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+        color: var(--scion-text-muted, #64748b);
+        text-decoration: none;
+      }
 
-    .broker-link:hover {
-      color: var(--scion-primary, #3b82f6);
-    }
+      .broker-link:hover {
+        color: var(--scion-primary, #3b82f6);
+      }
 
-    .agent-task {
-      font-size: 0.875rem;
-      color: var(--scion-text, #1e293b);
-      margin-top: 0.75rem;
-      padding: 0.75rem;
-      background: var(--scion-bg-subtle, #f1f5f9);
-      border-radius: var(--scion-radius, 0.5rem);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
+      .reincarnated-meta {
+        font-size: 0.75rem;
+        color: var(--scion-text-muted);
+        margin-top: 0.125rem;
+      }
 
-    .agent-actions {
-      display: flex;
-      gap: 0.5rem;
-      margin-top: 1rem;
-      padding-top: 1rem;
-      border-top: 1px solid var(--scion-border, #e2e8f0);
-    }
+      .agent-task {
+        font-size: 0.875rem;
+        color: var(--scion-text, #1e293b);
+        margin-top: 0.75rem;
+        padding: 0.75rem;
+        background: var(--scion-bg-subtle, #f1f5f9);
+        border-radius: var(--scion-radius, 0.5rem);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
 
-    /* overflow-x: auto keeps the rounded corners clipping the table while
+      .agent-actions {
+        display: flex;
+        gap: 0.5rem;
+        margin-top: 1rem;
+        padding-top: 1rem;
+        border-top: 1px solid var(--scion-border, #e2e8f0);
+      }
+
+      /* overflow-x: auto keeps the rounded corners clipping the table while
        allowing horizontal scrolling on smaller screens. The collapsed height
        cap is shared with the grid via .agents-collapsed. */
-    .agent-table-container {
-      background: var(--scion-surface, #ffffff);
-      border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: var(--scion-radius-lg, 0.75rem);
-      overflow-x: auto;
-    }
-
-    .agent-table-container table {
-      width: 100%;
-      border-collapse: collapse;
-    }
-
-    .agent-table-container th {
-      text-align: left;
-      padding: 0.75rem 1rem;
-      font-size: 0.75rem;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--scion-text-muted, #64748b);
-      background: var(--scion-bg-subtle, #f1f5f9);
-      border-bottom: 1px solid var(--scion-border, #e2e8f0);
-    }
-
-    .agent-table-container td {
-      padding: 0.75rem 1rem;
-      font-size: 0.875rem;
-      color: var(--scion-text, #1e293b);
-      border-bottom: 1px solid var(--scion-border, #e2e8f0);
-      vertical-align: middle;
-    }
-
-    .agent-table-container tr:last-child td {
-      border-bottom: none;
-    }
-
-    .agent-table-container tr:hover td {
-      background: var(--scion-bg-subtle, #f1f5f9);
-    }
-
-    .agent-table-container .name-cell {
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-      font-weight: 500;
-    }
-
-    .agent-table-container .name-cell sl-icon {
-      color: var(--scion-primary, #3b82f6);
-      flex-shrink: 0;
-    }
-
-    .agent-table-container .name-cell a {
-      color: inherit;
-      text-decoration: none;
-    }
-
-    .agent-table-container .name-cell a:hover {
-      text-decoration: underline;
-    }
-
-    .agent-table-container .status-col {
-      min-width: 11rem;
-    }
-
-    .agent-table-container .task-cell {
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
-      max-width: 250px;
-      white-space: normal;
-      color: var(--scion-text-muted, #64748b);
-      font-size: 0.8125rem;
-    }
-
-    .agent-table-container .actions-cell {
-      text-align: right;
-      white-space: nowrap;
-    }
-
-    .table-actions {
-      display: flex;
-      gap: 0.375rem;
-      justify-content: flex-end;
-    }
-
-    .empty-state {
-      text-align: center;
-      padding: 4rem 2rem;
-      background: var(--scion-surface, #ffffff);
-      border: 1px dashed var(--scion-border, #e2e8f0);
-      border-radius: var(--scion-radius-lg, 0.75rem);
-    }
-
-    .empty-state > sl-icon {
-      font-size: 4rem;
-      color: var(--scion-text-muted, #64748b);
-      opacity: 0.5;
-      margin-bottom: 1rem;
-    }
-
-    .empty-state h2 {
-      font-size: 1.25rem;
-      font-weight: 600;
-      color: var(--scion-text, #1e293b);
-      margin: 0 0 0.5rem 0;
-    }
-
-    .empty-state p {
-      color: var(--scion-text-muted, #64748b);
-      margin: 0 0 1.5rem 0;
-    }
-
-    .loading-state {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 4rem 2rem;
-      color: var(--scion-text-muted, #64748b);
-    }
-
-    .loading-state sl-spinner {
-      font-size: 2rem;
-      margin-bottom: 1rem;
-    }
-
-    .leave-blocked-reason {
-      max-width: 18rem;
-      white-space: normal;
-      font-size: var(--sl-font-size-x-small, 0.75rem);
-      color: var(--sl-color-neutral-600, #4b5563);
-    }
-
-    .error-state {
-      text-align: center;
-      padding: 3rem 2rem;
-      background: var(--scion-surface, #ffffff);
-      border: 1px solid var(--sl-color-danger-200, #fecaca);
-      border-radius: var(--scion-radius-lg, 0.75rem);
-    }
-
-    .error-state sl-icon {
-      font-size: 3rem;
-      color: var(--sl-color-danger-500, #ef4444);
-      margin-bottom: 1rem;
-    }
-
-    .error-state h2 {
-      font-size: 1.25rem;
-      font-weight: 600;
-      color: var(--scion-text, #1e293b);
-      margin: 0 0 0.5rem 0;
-    }
-
-    .error-state p {
-      color: var(--scion-text-muted, #64748b);
-      margin: 0 0 1rem 0;
-    }
-
-    .error-details {
-      font-family: var(--scion-font-mono, monospace);
-      font-size: 0.875rem;
-      background: var(--scion-bg-subtle, #f1f5f9);
-      padding: 0.75rem 1rem;
-      border-radius: var(--scion-radius, 0.5rem);
-      color: var(--sl-color-danger-700, #b91c1c);
-      margin-bottom: 1rem;
-    }
-
-    .clone-summary {
-      font-size: 0.875rem;
-      color: var(--scion-text-muted, #64748b);
-      margin-top: 1rem;
-      line-height: 1.5;
-    }
-
-    .clone-summary strong {
-      color: var(--scion-text, #1e293b);
-    }
-
-    .clone-slug-preview {
-      font-family: var(--scion-font-mono, monospace);
-      font-size: 0.8125rem;
-      color: var(--scion-text-muted, #64748b);
-      margin-top: 0.5rem;
-    }
-
-    .clone-error {
-      color: var(--sl-color-danger-700, #b91c1c);
-      font-size: 0.875rem;
-      margin-top: 0.75rem;
-    }
-
-    .header-path a {
-      color: inherit;
-      text-decoration: none;
-    }
-
-    .header-path a:hover {
-      color: var(--scion-primary, #3b82f6);
-    }
-
-    .workspace-section {
-      margin-top: 2rem;
-      margin-bottom: 2rem;
-    }
-
-    .workspace-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 1rem;
-    }
-
-    .workspace-header-left {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-    }
-
-    .workspace-header h2 {
-      font-size: 1.125rem;
-      font-weight: 600;
-      color: var(--scion-text, #1e293b);
-      margin: 0;
-    }
-
-    .files-tab-group {
-      margin-bottom: 0;
-    }
-
-    .files-tab-group::part(base) {
-      border-bottom: 1px solid var(--scion-border, #e2e8f0);
-    }
-
-    .files-tab-group::part(body) {
-      padding: 0;
-    }
-
-    .editor-back-row {
-      margin-bottom: 0.5rem;
-    }
-
-    .tab-label-truncated {
-      max-width: 10rem;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      display: inline-block;
-      vertical-align: bottom;
-    }
-
-    .pull-commits {
-      margin-top: 0.375rem;
-      max-height: 8rem;
-      overflow-y: auto;
-      font-family: var(--sl-font-mono, monospace);
-      line-height: 1.5;
-      color: var(--scion-text, #1e293b);
-    }
-
-    .pull-commits .commit-hash {
-      color: var(--sl-color-primary-600, #2563eb);
-      margin-right: 0.375rem;
-    }
-
-    .filter-bar {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      margin-bottom: 1rem;
-      flex-wrap: wrap;
-    }
-
-    .filter-bar .label {
-      font-size: 0.8125rem;
-      color: var(--scion-text-muted, #64748b);
-      font-weight: 500;
-    }
-
-    .scope-toggle {
-      display: inline-flex;
-      border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: var(--scion-radius, 0.5rem);
-      overflow: hidden;
-    }
-
-    .scope-toggle button {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.25rem;
-      height: 2rem;
-      border: none;
-      background: var(--scion-surface, #ffffff);
-      color: var(--scion-text-muted, #64748b);
-      cursor: pointer;
-      padding: 0 0.625rem;
-      font-size: 0.8125rem;
-      font-family: inherit;
-      transition: all 150ms ease;
-      white-space: nowrap;
-    }
-
-    .scope-toggle button:not(:last-child) {
-      border-right: 1px solid var(--scion-border, #e2e8f0);
-    }
-
-    .scope-toggle button:hover:not(.active) {
-      background: var(--scion-bg-subtle, #f1f5f9);
-    }
-
-    .scope-toggle button.active {
-      background: var(--scion-primary, #3b82f6);
-      color: var(--scion-primary-text, #ffffff);
-    }
-
-    th.sortable {
-      cursor: pointer;
-      user-select: none;
-    }
-
-    th.sortable:hover {
-      color: var(--scion-text, #1e293b);
-    }
-
-    .sort-indicator {
-      display: inline-block;
-      margin-left: 0.25rem;
-      font-size: 0.625rem;
-      vertical-align: middle;
-      opacity: 0.4;
-    }
-
-    th.sorted .sort-indicator {
-      opacity: 1;
-    }
-
-    .empty-filter-state {
-      text-align: center;
-      padding: 3rem 2rem;
-      color: var(--scion-text-muted, #64748b);
-    }
-
-    .agent-window-banner {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      padding: 0.5rem 0;
-      color: var(--scion-text-muted, #64748b);
-      font-size: 0.875rem;
-    }
-
-    .agent-window-banner sl-tag {
-      cursor: pointer;
-    }
-
-    .decisions-btn sl-badge::part(base) {
-      font-size: 0.65rem;
-      margin-left: 0.35rem;
-    }
-
-    @media (max-width: 768px) {
-      .hide-mobile {
-        display: none;
+      .agent-table-container {
+        background: var(--scion-surface, #ffffff);
+        border: 1px solid var(--scion-border, #e2e8f0);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+        overflow-x: auto;
       }
-    }
-  `;
+
+      .agent-table-container table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+
+      .agent-table-container th {
+        text-align: left;
+        padding: 0.75rem 1rem;
+        font-size: 0.75rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--scion-text-muted, #64748b);
+        background: var(--scion-bg-subtle, #f1f5f9);
+        border-bottom: 1px solid var(--scion-border, #e2e8f0);
+      }
+
+      .agent-table-container td {
+        padding: 0.75rem 1rem;
+        font-size: 0.875rem;
+        color: var(--scion-text, #1e293b);
+        border-bottom: 1px solid var(--scion-border, #e2e8f0);
+        vertical-align: middle;
+      }
+
+      .agent-table-container tr:last-child td {
+        border-bottom: none;
+      }
+
+      .agent-table-container tr:hover td {
+        background: var(--scion-bg-subtle, #f1f5f9);
+      }
+
+      .agent-table-container .name-cell {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        font-weight: 500;
+      }
+
+      .agent-table-container .name-cell sl-icon {
+        color: var(--scion-primary, #3b82f6);
+        flex-shrink: 0;
+      }
+
+      .agent-table-container .name-cell a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .agent-table-container .name-cell a:hover {
+        text-decoration: underline;
+      }
+
+      .agent-table-container .status-col {
+        min-width: 11rem;
+      }
+
+      .agent-table-container .task-cell {
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        max-width: 250px;
+        white-space: normal;
+        color: var(--scion-text-muted, #64748b);
+        font-size: 0.8125rem;
+      }
+
+      .agent-table-container .actions-cell {
+        text-align: right;
+        white-space: nowrap;
+      }
+
+      .table-actions {
+        display: flex;
+        gap: 0.375rem;
+        justify-content: flex-end;
+      }
+
+      .empty-state {
+        text-align: center;
+        padding: 4rem 2rem;
+        background: var(--scion-surface, #ffffff);
+        border: 1px dashed var(--scion-border, #e2e8f0);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+      }
+
+      .empty-state > sl-icon {
+        font-size: 4rem;
+        color: var(--scion-text-muted, #64748b);
+        opacity: 0.5;
+        margin-bottom: 1rem;
+      }
+
+      .empty-state h2 {
+        font-size: 1.25rem;
+        font-weight: 600;
+        color: var(--scion-text, #1e293b);
+        margin: 0 0 0.5rem 0;
+      }
+
+      .empty-state p {
+        color: var(--scion-text-muted, #64748b);
+        margin: 0 0 1.5rem 0;
+      }
+
+      .loading-state {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 4rem 2rem;
+        color: var(--scion-text-muted, #64748b);
+      }
+
+      .loading-state sl-spinner {
+        font-size: 2rem;
+        margin-bottom: 1rem;
+      }
+
+      .leave-blocked-reason {
+        max-width: 18rem;
+        white-space: normal;
+        font-size: var(--sl-font-size-x-small, 0.75rem);
+        color: var(--sl-color-neutral-600, #4b5563);
+      }
+
+      .error-state {
+        text-align: center;
+        padding: 3rem 2rem;
+        background: var(--scion-surface, #ffffff);
+        border: 1px solid var(--sl-color-danger-200, #fecaca);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+      }
+
+      .error-state sl-icon {
+        font-size: 3rem;
+        color: var(--sl-color-danger-500, #ef4444);
+        margin-bottom: 1rem;
+      }
+
+      .error-state h2 {
+        font-size: 1.25rem;
+        font-weight: 600;
+        color: var(--scion-text, #1e293b);
+        margin: 0 0 0.5rem 0;
+      }
+
+      .error-state p {
+        color: var(--scion-text-muted, #64748b);
+        margin: 0 0 1rem 0;
+      }
+
+      .error-details {
+        font-family: var(--scion-font-mono, monospace);
+        font-size: 0.875rem;
+        background: var(--scion-bg-subtle, #f1f5f9);
+        padding: 0.75rem 1rem;
+        border-radius: var(--scion-radius, 0.5rem);
+        color: var(--sl-color-danger-700, #b91c1c);
+        margin-bottom: 1rem;
+      }
+
+      .clone-summary {
+        font-size: 0.875rem;
+        color: var(--scion-text-muted, #64748b);
+        margin-top: 1rem;
+        line-height: 1.5;
+      }
+
+      .clone-summary strong {
+        color: var(--scion-text, #1e293b);
+      }
+
+      .clone-slug-preview {
+        font-family: var(--scion-font-mono, monospace);
+        font-size: 0.8125rem;
+        color: var(--scion-text-muted, #64748b);
+        margin-top: 0.5rem;
+      }
+
+      .clone-error {
+        color: var(--sl-color-danger-700, #b91c1c);
+        font-size: 0.875rem;
+        margin-top: 0.75rem;
+      }
+
+      .header-path a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .header-path a:hover {
+        color: var(--scion-primary, #3b82f6);
+      }
+
+      .workspace-section {
+        margin-top: 2rem;
+        margin-bottom: 2rem;
+      }
+
+      .workspace-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 1rem;
+      }
+
+      .workspace-header-left {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+      }
+
+      .workspace-header h2 {
+        font-size: 1.125rem;
+        font-weight: 600;
+        color: var(--scion-text, #1e293b);
+        margin: 0;
+      }
+
+      .files-tab-group {
+        margin-bottom: 0;
+      }
+
+      .files-tab-group::part(base) {
+        border-bottom: 1px solid var(--scion-border, #e2e8f0);
+      }
+
+      .files-tab-group::part(body) {
+        padding: 0;
+      }
+
+      .editor-back-row {
+        margin-bottom: 0.5rem;
+      }
+
+      .tab-label-truncated {
+        max-width: 10rem;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        display: inline-block;
+        vertical-align: bottom;
+      }
+
+      .pull-commits {
+        margin-top: 0.375rem;
+        max-height: 8rem;
+        overflow-y: auto;
+        font-family: var(--sl-font-mono, monospace);
+        line-height: 1.5;
+        color: var(--scion-text, #1e293b);
+      }
+
+      .pull-commits .commit-hash {
+        color: var(--sl-color-primary-600, #2563eb);
+        margin-right: 0.375rem;
+      }
+
+      .migration-banner-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+      }
+
+      .migration-banner-text {
+        display: flex;
+        flex-direction: column;
+        gap: 0.25rem;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .migration-banner-detail {
+        font-size: 0.8125rem;
+        font-family: var(--scion-font-mono);
+        word-break: break-word;
+      }
+
+      .migration-banner-actions {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        flex-shrink: 0;
+      }
+
+      .migration-banner-alert {
+        margin-bottom: 1rem;
+      }
+
+      .filter-bar {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        margin-bottom: 1rem;
+        flex-wrap: wrap;
+      }
+
+      .filter-bar .label {
+        font-size: 0.8125rem;
+        color: var(--scion-text-muted, #64748b);
+        font-weight: 500;
+      }
+
+      .scope-toggle {
+        display: inline-flex;
+        border: 1px solid var(--scion-border, #e2e8f0);
+        border-radius: var(--scion-radius, 0.5rem);
+        overflow: hidden;
+      }
+
+      .scope-toggle button {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+        height: 2rem;
+        border: none;
+        background: var(--scion-surface, #ffffff);
+        color: var(--scion-text-muted, #64748b);
+        cursor: pointer;
+        padding: 0 0.625rem;
+        font-size: 0.8125rem;
+        font-family: inherit;
+        transition: all 150ms ease;
+        white-space: nowrap;
+      }
+
+      .scope-toggle button:not(:last-child) {
+        border-right: 1px solid var(--scion-border, #e2e8f0);
+      }
+
+      .scope-toggle button:hover:not(.active) {
+        background: var(--scion-bg-subtle, #f1f5f9);
+      }
+
+      .scope-toggle button.active {
+        background: var(--scion-primary, #3b82f6);
+        color: var(--scion-primary-text, #ffffff);
+      }
+
+      th.sortable {
+        cursor: pointer;
+        user-select: none;
+      }
+
+      th.sortable:hover {
+        color: var(--scion-text, #1e293b);
+      }
+
+      .sort-indicator {
+        display: inline-block;
+        margin-left: 0.25rem;
+        font-size: 0.625rem;
+        vertical-align: middle;
+        opacity: 0.4;
+      }
+
+      th.sorted .sort-indicator {
+        opacity: 1;
+      }
+
+      .empty-filter-state {
+        text-align: center;
+        padding: 3rem 2rem;
+        color: var(--scion-text-muted, #64748b);
+      }
+
+      .agent-window-banner {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        padding: 0.5rem 0;
+        color: var(--scion-text-muted, #64748b);
+        font-size: 0.875rem;
+      }
+
+      .agent-window-banner sl-tag {
+        cursor: pointer;
+      }
+
+      @media (max-width: 768px) {
+        .hide-mobile {
+          display: none;
+        }
+      }
+    `,
+  ];
 
   @state()
   private adminStatus: AdminStatus | null = null;
@@ -1431,8 +1589,10 @@ export class ScionPageProjectDetail extends LitElement {
       serverQuery: this.committedServerQ,
     });
 
-    this.decisionsEnabled = decisionsEnabled();
-    this.triggersEnabled = triggersEnabled();
+    this.usageLedgerEnabled = usageLedgerEnabled();
+    this.tokenBudgetsFlagEnabled = tokenBudgetsEnabled();
+    this.pricingFlagEnabled = tokenomicsPricingEnabled();
+    this.workspaceMigrationFlagEnabled = workspaceMigrationEnabled();
 
     // Set SSE scope to this project (receives all agent events within
     // project) before the first load: a drain belongs to the scope
@@ -1451,8 +1611,6 @@ export class ScionPageProjectDetail extends LitElement {
     stateManager.addEventListener('projects-updated', this.boundOnProjectsUpdated);
     stateManager.addEventListener('agents-changed', this.boundOnAgentsChanged);
     stateManager.addEventListener('agents-resync', this.boundOnAgentsResync);
-    stateManager.addEventListener('decision-updated', this.boundOnDecisionUpdated);
-    stateManager.addEventListener('chat-message-received', this.boundOnChatMessageReceived);
     this.agentWindow.addEventListener('change', this.boundOnWindowChange);
     this.removeLeaveGuard?.();
     this.removeLeaveGuard = addLeaveGuard(
@@ -1468,12 +1626,9 @@ export class ScionPageProjectDetail extends LitElement {
     stateManager.removeEventListener('projects-updated', this.boundOnProjectsUpdated);
     stateManager.removeEventListener('agents-changed', this.boundOnAgentsChanged);
     stateManager.removeEventListener('agents-resync', this.boundOnAgentsResync);
-    stateManager.removeEventListener('decision-updated', this.boundOnDecisionUpdated);
-    stateManager.removeEventListener('chat-message-received', this.boundOnChatMessageReceived);
     this.agentWindow.removeEventListener('change', this.boundOnWindowChange);
     this.cancelAgentsLoad();
     this.cancelGraphAncestorsFetch();
-    this.cancelDecisionsCountLoad();
     this.filesSectionObserver?.disconnect();
     this.filesSectionObserver = null;
     this.observedFilesPlaceholder = null;
@@ -1501,6 +1656,10 @@ export class ScionPageProjectDetail extends LitElement {
     if (changed.has('project') || changed.has('editingFilePath')) {
       this.normalizeActiveFileTab();
     }
+    if (agentsColumnPickerEnabled() && !this.visibleColumnsLoaded) {
+      this.visibleColumnsLoaded = true;
+      this.visibleColumns = loadVisibleProjectAgentColumns();
+    }
   }
 
   override updated(changed: Map<string, unknown>): void {
@@ -1509,6 +1668,7 @@ export class ScionPageProjectDetail extends LitElement {
       void this.loadAdminStatusForUser();
     }
     if (changed.has('projectId')) {
+      this.agentsIsUnfiltered = false;
       this.cancelGraphAncestorsFetch();
       this.attemptedGraphAncestorIds.clear();
     }
@@ -1815,6 +1975,7 @@ export class ScionPageProjectDetail extends LitElement {
     dispatchPageTitle(this, this.project.name || this.projectId, 'Projects');
 
     stateManager.seedProjects([this.project]);
+    seedProjectNavContext(this.project);
 
     // Pre-create data sources for file tabs (the component loads files on connect)
     if (this.hasProjectWorkspace()) {
@@ -1830,8 +1991,14 @@ export class ScionPageProjectDetail extends LitElement {
     // Fetch metrics summary (non-blocking, gracefully degrades)
     void this.loadMetricsSummary();
     void this.loadSessionMetricsSummary();
-    if (this.decisionsEnabled) {
-      void this.loadDecisionsCount();
+    if (this.usageLedgerEnabled) {
+      void this.loadProjectUsage();
+    }
+    if (this.tokenBudgetsFlagEnabled) {
+      void this.loadProjectBudgets();
+    }
+    if (this.workspaceMigrationFlagEnabled && can(this.project._capabilities, 'update')) {
+      void this.loadLatestWorkspaceMigration();
     }
 
     // Auto-discover GitHub App installation if project has a GitHub remote but no installation
@@ -1842,6 +2009,316 @@ export class ScionPageProjectDetail extends LitElement {
     ) {
       void this.autoDiscoverGitHubApp();
     }
+
+    if (this.project.gitRemote) {
+      void fetchProjectGitHub(this.projectId);
+    } else {
+      setProjectGitHubVisibility(this.projectId, false);
+    }
+  }
+
+  private async loadLatestWorkspaceMigration(): Promise<void> {
+    const projectId = this.projectId;
+    if (!projectId) return;
+    try {
+      const latest = await getLatestWorkspaceMigration(projectId);
+      if (!this.isConnected || this.projectId !== projectId) return;
+      this.latestWorkspaceMigration = latest;
+    } catch {
+      // Non-blocking: ignore errors (e.g. experiment disabled on server)
+    }
+  }
+
+  private openWorkspaceMigrationDialog(existing?: ProjectWorkspaceMigration | null): void {
+    const dialog = this.shadowRoot?.querySelector(
+      'scion-workspace-migration-dialog'
+    ) as ScionWorkspaceMigrationDialog | null;
+    dialog?.show(existing);
+  }
+
+  private async handleResolveWorkspaceMigration(
+    action: WorkspaceMigrationResolveAction
+  ): Promise<void> {
+    const mig = this.latestWorkspaceMigration;
+    if (!mig || !this.projectId || this.migrationResolveLoading) return;
+    this.migrationResolveLoading = true;
+    try {
+      const updated = await resolveWorkspaceMigration(this.projectId, mig.id, action);
+      this.latestWorkspaceMigration = updated;
+      if (action === 'abandon') {
+        showToast('Workspace migration abandoned.', 'primary');
+      } else if (isWorkspaceMigrationActiveState(updated.state)) {
+        this.openWorkspaceMigrationDialog(updated);
+      } else if (updated.state === 'completed') {
+        showToast('Workspace migration completed.', 'success');
+        void this.loadData();
+      } else if (updated.state === 'completed_with_warnings') {
+        showToast('Workspace migration completed with warnings.', 'warning');
+        void this.loadData();
+      } else if (updated.state === 'failed') {
+        showToast('Workspace migration rolled back to the original workspace.', 'primary');
+      } else if (updated.state === 'needs_attention') {
+        showToast('Workspace migration still needs administrator attention.', 'danger');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : `Failed to ${action} workspace migration`,
+        'danger'
+      );
+    } finally {
+      this.migrationResolveLoading = false;
+    }
+  }
+
+  private async handleReincarnateStaleAgents(scope: 'running' | 'all' = 'running'): Promise<void> {
+    const mig = this.latestWorkspaceMigration;
+    if (!mig || !this.projectId || this.migrationReincarnateLoading) return;
+    this.migrationReincarnateLoading = true;
+    try {
+      const updated = await reincarnateWorkspaceMigration(this.projectId, mig.id, scope);
+      this.latestWorkspaceMigration = updated;
+      if (
+        isWorkspaceMigrationActiveState(updated.state) ||
+        updated.state === 'completed_with_warnings'
+      ) {
+        this.openWorkspaceMigrationDialog(updated);
+      } else {
+        showToast('Agents reincarnated onto the new workspace.', 'success');
+        void this.loadData();
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to reincarnate agents', 'danger');
+    } finally {
+      this.migrationReincarnateLoading = false;
+    }
+  }
+
+  private renderWorkspaceMigrationBanners() {
+    if (!this.workspaceMigrationFlagEnabled || !this.latestWorkspaceMigration) return nothing;
+    const mig = this.latestWorkspaceMigration;
+
+    if (mig.state === 'needs_attention') {
+      const canResolve = hasAnyPermission(this.adminStatus, ['hub.maintenance.execute']);
+      if (!canResolve && !can(this.project?._capabilities, 'update')) return nothing;
+      return html`
+        <sl-alert
+          variant="danger"
+          open
+          class="migration-banner-alert"
+          data-migration-needs-attention-banner
+        >
+          <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+          <div class="migration-banner-row">
+            <div class="migration-banner-text">
+              <strong>Workspace migration needs administrator attention</strong>
+              <span>${describeWorkspaceMigrationError(mig.errorCode)}</span>
+              ${mig.errorDetail
+                ? html`<span class="migration-banner-detail">${mig.errorDetail}</span>`
+                : nothing}
+              ${!canResolve
+                ? html`
+                    <span>
+                      Contact a hub operator with maintenance permissions to resolve this migration.
+                    </span>
+                  `
+                : nothing}
+            </div>
+            ${canResolve
+              ? html`
+                  <div class="migration-banner-actions">
+                    <sl-button
+                      size="small"
+                      variant="primary"
+                      ?loading=${this.migrationResolveLoading}
+                      ?disabled=${this.migrationResolveLoading}
+                      data-migration-resolve-retry
+                      @click=${() => void this.handleResolveWorkspaceMigration('retry')}
+                    >
+                      Retry
+                    </sl-button>
+                    <sl-button
+                      size="small"
+                      variant="danger"
+                      outline
+                      ?loading=${this.migrationResolveLoading}
+                      ?disabled=${this.migrationResolveLoading}
+                      data-migration-resolve-abandon
+                      @click=${() => void this.handleResolveWorkspaceMigration('abandon')}
+                    >
+                      Abandon
+                    </sl-button>
+                  </div>
+                `
+              : nothing}
+          </div>
+        </sl-alert>
+      `;
+    }
+
+    if (
+      can(this.project?._capabilities, 'update') &&
+      mig.state === 'completed_with_warnings' &&
+      mig.errorCode === 'reincarnate_requires_user'
+    ) {
+      const targetScope = mig.reincarnateScope === 'all' ? 'all' : 'running';
+      const staleCount = mig.staleAgentCount ?? 0;
+      return html`
+        <sl-alert
+          variant="warning"
+          open
+          class="migration-banner-alert"
+          data-migration-reincarnate-requires-user-banner
+        >
+          <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+          <div class="migration-banner-row">
+            <div class="migration-banner-text">
+              <strong
+                >Workspace migration completed; batch reincarnation needs your confirmation</strong
+              >
+              <span>
+                ${describeWorkspaceMigrationError(mig.errorCode)}${staleCount > 0
+                  ? ` ${staleCount} running agent${staleCount === 1 ? '' : 's'} still on the old workspace.`
+                  : ''}
+              </span>
+              ${mig.errorDetail
+                ? html`<span class="migration-banner-detail">${mig.errorDetail}</span>`
+                : nothing}
+            </div>
+            <div class="migration-banner-actions">
+              <sl-button
+                size="small"
+                variant="warning"
+                ?loading=${this.migrationReincarnateLoading}
+                ?disabled=${this.migrationReincarnateLoading}
+                data-reincarnate-requires-user-btn
+                @click=${() => void this.handleReincarnateStaleAgents(targetScope)}
+              >
+                Reincarnate
+              </sl-button>
+            </div>
+          </div>
+        </sl-alert>
+      `;
+    }
+
+    if (
+      can(this.project?._capabilities, 'update') &&
+      (mig.state === 'completed' || mig.state === 'completed_with_warnings') &&
+      (mig.staleAgentCount ?? 0) > 0
+    ) {
+      const count = mig.staleAgentCount ?? 0;
+      return html`
+        <sl-alert
+          variant="warning"
+          open
+          class="migration-banner-alert"
+          data-migration-stale-agents-banner
+        >
+          <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+          <div class="migration-banner-row">
+            <div class="migration-banner-text">
+              <strong>
+                Reincarnate ${count} agent${count === 1 ? '' : 's'} still on the old workspace
+              </strong>
+              <span>
+                These running agents started before the migration and still use the old workspace
+                mount.
+              </span>
+            </div>
+            <div class="migration-banner-actions">
+              <sl-button
+                size="small"
+                variant="warning"
+                ?loading=${this.migrationReincarnateLoading}
+                ?disabled=${this.migrationReincarnateLoading}
+                data-reincarnate-stale-btn
+                @click=${() => void this.handleReincarnateStaleAgents()}
+              >
+                Reincarnate
+              </sl-button>
+            </div>
+          </div>
+        </sl-alert>
+      `;
+    }
+
+    if (can(this.project?._capabilities, 'update') && mig.state === 'completed_with_warnings') {
+      const targetScope = mig.reincarnateScope === 'all' ? 'all' : 'running';
+      return html`
+        <sl-alert
+          variant="warning"
+          open
+          class="migration-banner-alert"
+          data-migration-completed-with-warnings-banner
+        >
+          <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+          <div class="migration-banner-row">
+            <div class="migration-banner-text">
+              <strong>Workspace migration completed with warnings</strong>
+              <span>
+                ${mig.errorCode
+                  ? describeWorkspaceMigrationError(mig.errorCode)
+                  : 'Some agents could not be reincarnated onto the new workspace.'}
+              </span>
+              ${mig.errorDetail
+                ? html`<span class="migration-banner-detail">${mig.errorDetail}</span>`
+                : nothing}
+            </div>
+            <div class="migration-banner-actions">
+              <sl-button
+                size="small"
+                variant="default"
+                data-migration-view-warnings-btn
+                @click=${() => this.openWorkspaceMigrationDialog(mig)}
+              >
+                View details
+              </sl-button>
+              <sl-button
+                size="small"
+                variant="warning"
+                ?loading=${this.migrationReincarnateLoading}
+                ?disabled=${this.migrationReincarnateLoading}
+                data-migration-retry-warnings-btn
+                @click=${() => void this.handleReincarnateStaleAgents(targetScope)}
+              >
+                Retry
+              </sl-button>
+            </div>
+          </div>
+        </sl-alert>
+      `;
+    }
+
+    if (can(this.project?._capabilities, 'update') && isWorkspaceMigrationActiveState(mig.state)) {
+      return html`
+        <sl-alert
+          variant="primary"
+          open
+          class="migration-banner-alert"
+          data-migration-active-banner
+        >
+          <sl-icon slot="icon" name="info-circle"></sl-icon>
+          <div class="migration-banner-row">
+            <div class="migration-banner-text">
+              <strong>Workspace migration in progress</strong>
+              <span>Current stage: ${mig.state}</span>
+            </div>
+            <div class="migration-banner-actions">
+              <sl-button
+                size="small"
+                variant="primary"
+                outline
+                @click=${() => this.openWorkspaceMigrationDialog(mig)}
+              >
+                View progress
+              </sl-button>
+            </div>
+          </div>
+        </sl-alert>
+      `;
+    }
+
+    return nothing;
   }
 
   private async loadMetricsSummary(): Promise<void> {
@@ -1860,49 +2337,12 @@ export class ScionPageProjectDetail extends LitElement {
         this.metricsSummary = null;
         return;
       }
+      if (data?.partialFailure && data.partialErrors?.length) {
+        console.warn('[project-detail] metrics-summary partial failure:', data.partialErrors);
+      }
       this.metricsSummary = data;
     } catch {
       this.metricsSummary = null;
-    }
-  }
-
-  private cancelDecisionsCountLoad(): void {
-    if (this.decisionsCountTimer !== null) {
-      clearTimeout(this.decisionsCountTimer);
-      this.decisionsCountTimer = null;
-    }
-    this.decisionsCountAbort?.abort();
-    this.decisionsCountAbort = null;
-  }
-
-  private scheduleDecisionsCountRefresh(): void {
-    if (this.decisionsCountTimer !== null) {
-      clearTimeout(this.decisionsCountTimer);
-    }
-    this.decisionsCountTimer = setTimeout(() => {
-      this.decisionsCountTimer = null;
-      if (this.isConnected && this.decisionsEnabled && this.projectId) {
-        void this.loadDecisionsCount();
-      }
-    }, 100);
-  }
-
-  private async loadDecisionsCount(): Promise<void> {
-    if (!this.decisionsEnabled || !this.projectId) return;
-    this.decisionsCountAbort?.abort();
-    const ac = new AbortController();
-    this.decisionsCountAbort = ac;
-    try {
-      const counts = await fetchProjectDecisionCounts(this.projectId, ac.signal);
-      if (ac.signal.aborted || !this.isConnected || !this.decisionsEnabled) return;
-      this.waitingOnYouDecisionsCount = counts.waitingOnYou;
-    } catch {
-      if (ac.signal.aborted) return;
-      // Non-blocking badge fetch: leave previous/0 count if unavailable.
-    } finally {
-      if (this.decisionsCountAbort === ac) {
-        this.decisionsCountAbort = null;
-      }
     }
   }
 
@@ -1916,6 +2356,51 @@ export class ScionPageProjectDetail extends LitElement {
       }
     } catch {
       this.sessionMetricsSummary = null;
+    }
+  }
+
+  private async loadProjectUsage(): Promise<void> {
+    if (!this.usageLedgerEnabled || !this.projectId) return;
+    const projectId = this.projectId;
+    try {
+      const res = await apiFetch(`/api/v1/projects/${encodeURIComponent(projectId)}/usage`, {
+        suppressAccessDeniedToast: true,
+      });
+      if (!this.isConnected || this.projectId !== projectId || !this.usageLedgerEnabled) return;
+      if (res.ok) {
+        this.projectUsage = (await res.json()) as ScopedUsageResponse;
+      } else {
+        this.projectUsage = null;
+      }
+    } catch {
+      if (this.projectId === projectId) {
+        this.projectUsage = null;
+      }
+    }
+  }
+
+  private async loadProjectBudgets(): Promise<void> {
+    if (!this.tokenBudgetsFlagEnabled || !this.projectId) return;
+    const projectId = this.projectId;
+    try {
+      const res = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/usage/budgets`,
+        {
+          suppressAccessDeniedToast: true,
+        }
+      );
+      if (!this.isConnected || this.projectId !== projectId || !this.tokenBudgetsFlagEnabled)
+        return;
+      if (res.ok) {
+        const data = (await res.json()) as UsageBudgetsResponse;
+        this.projectBudgets = data.budgets ?? [];
+      } else {
+        this.projectBudgets = [];
+      }
+    } catch {
+      if (this.projectId === projectId) {
+        this.projectBudgets = [];
+      }
     }
   }
 
@@ -1990,6 +2475,7 @@ export class ScionPageProjectDetail extends LitElement {
     if (trigger === 'page-load') {
       this.hasAgentsResult = false;
       this.agents = [];
+      this.agentsIsUnfiltered = false;
       this.agentScopeCapabilities = undefined;
       this.agentWindow.setSmall();
     }
@@ -2037,6 +2523,9 @@ export class ScionPageProjectDetail extends LitElement {
     }
     const viewEpoch = this.viewEpoch;
     let adopted: boolean;
+    if (trigger === 'label-commit') {
+      this.pendingFilterFetch = true;
+    }
     this.beginLoadingIndicator();
     try {
       adopted =
@@ -2045,6 +2534,9 @@ export class ScionPageProjectDetail extends LitElement {
           : await this.drainProjectAgents(trigger);
     } finally {
       this.endLoadingIndicator();
+      if (trigger === 'label-commit') {
+        this.pendingFilterFetch = false;
+      }
     }
     if (adopted) {
       this.hasAgentsResult = true;
@@ -2148,14 +2640,13 @@ export class ScionPageProjectDetail extends LitElement {
     // page's own copies (`this.agents`, the window).
     if (data.complete) {
       // The complete set: the response plus live creates it predates.
-      this.loadedServerQ = refusalKeyForQuery(
-        this.committedFilterQuery,
-        PROJECT_AGENTS_FILTER_SCHEMA
-      );
+      const loadedQ = refusalKeyForQuery(this.committedFilterQuery, PROJECT_AGENTS_FILTER_SCHEMA);
+      this.loadedServerQ = loadedQ;
       this.agents = epoch.seed(data.agents || [], {
         partial: false,
         isMember: (agent) => this.isProjectMember(agent),
       }).agents;
+      this.agentsIsUnfiltered = serverQ === '' || (loadedQ === '' && data.stats !== undefined);
       if (!this.agentScopeCapabilities) {
         this.agentScopeCapabilities = this.agents.find((a) => a._capabilities)?._capabilities;
       }
@@ -2164,6 +2655,7 @@ export class ScionPageProjectDetail extends LitElement {
       // Paged: `this.agents` stays empty; stats and Stop-all read the
       // member index through `agentStats` instead.
       this.agents = [];
+      this.agentsIsUnfiltered = false;
       this.agentWindow.setPaged(this.seedPage(epoch, data), ticket.key);
     }
     return true;
@@ -2214,6 +2706,7 @@ export class ScionPageProjectDetail extends LitElement {
 
     this.loadedServerQ = drainQ;
     this.agents = result.agents;
+    this.agentsIsUnfiltered = drainQ === '';
     this.agentScopeCapabilities =
       result.capabilities ?? this.agents.find((a) => a._capabilities)?._capabilities;
     this.agentWindow.adoptDrain(result);
@@ -2365,6 +2858,7 @@ export class ScionPageProjectDetail extends LitElement {
       agents: seeded.agents,
       nextCursor: data.nextCursor,
       totalCount: data.totalCount,
+      totalCountApproximate: data.totalCountApproximate,
       stats: this.freshStats(data.stats),
       liveChanged: epoch.changedIds,
       liveUnknown: epoch.unknownChanges,
@@ -2526,21 +3020,25 @@ export class ScionPageProjectDetail extends LitElement {
   }
 
   /**
-   * Failure banner with Retry and Force. Cards get the full form; table
-   * rows the compact one, which fits the status cell.
+   * Failure or custody-hold banner with Retry / Force. Cards get the full form;
+   * table rows the compact one, which fits the status cell.
    */
   private renderDeletionBanner(agent: Agent, compact: boolean): TemplateResult | typeof nothing {
     const view = this.deletionLease.view(agent);
-    if (view?.state !== 'failed') return nothing;
+    if (view?.state !== 'failed' && view?.state !== 'held') return nothing;
+    const canForceDelete =
+      view.canForceDelete === true || can(this.project?._capabilities, 'trajectory_force_delete');
     return html`<scion-deletion-banner
       class="deletion-banner"
       .deletion=${view}
       agent-name=${agent.name}
       ?can-delete=${can(agent._capabilities, 'delete')}
+      ?can-force-delete=${canForceDelete}
       ?busy=${this.actionLoading[agent.id] || false}
       ?compact=${compact}
       @deletion-retry=${(): void => void this.deleteAgent(agent.id, { confirm: false })}
-      @deletion-force=${(): void => void this.deleteAgent(agent.id, { force: true })}
+      @deletion-force=${(): void =>
+        void this.deleteAgent(agent.id, { force: true, held: view.state === 'held' })}
     ></scion-deletion-banner>`;
   }
 
@@ -2549,6 +3047,13 @@ export class ScionPageProjectDetail extends LitElement {
     action: AgentLifecycleAction,
     event?: MouseEvent
   ): Promise<void> {
+    const shown = this.findShownAgent(agentId);
+    if (action === 'suspend' && shown) {
+      const resolved = await resolveSuspendAction(shown);
+      if (!resolved) return;
+      action = resolved;
+    }
+
     if (action === 'force-resume') {
       if (
         !(await showConfirm(RESUME_BEST_EFFORT_CONFIRM_MESSAGE, {
@@ -2571,10 +3076,10 @@ export class ScionPageProjectDetail extends LitElement {
       start: 'starting',
       stop: 'stopping',
       suspend: 'stopping',
+      'force-suspend': 'stopping',
       resume: 'starting',
       'force-resume': 'starting',
     };
-    const shown = this.findShownAgent(agentId);
     if (shown) {
       this.applyOptimisticAgents([{ ...shown, phase: optimisticPhase[action] as Agent['phase'] }]);
     }
@@ -2583,6 +3088,7 @@ export class ScionPageProjectDetail extends LitElement {
       start: `/api/v1/agents/${agentId}/start`,
       stop: `/api/v1/agents/${agentId}/stop`,
       suspend: `/api/v1/agents/${agentId}/suspend`,
+      'force-suspend': `/api/v1/agents/${agentId}/suspend`,
       resume: `/api/v1/agents/${agentId}/start`,
       'force-resume': `/api/v1/agents/${agentId}/start`,
     };
@@ -2673,24 +3179,14 @@ export class ScionPageProjectDetail extends LitElement {
   private handleFilterInput(e: CustomEvent<FilterInputDetail>): void {
     this.filterNotice = '';
     this.filterQueryText = e.detail.value;
-    this.filterQuery = e.detail.query;
-    const fq = e.detail.query;
-    const ctx = this.filterContext;
-    this.agentWindow.setViewState({
-      filterPredicate: (a: Agent) => matchAgentQuery(fq, a, ctx),
-      previewDiffersFromCommitted: true,
-    });
   }
 
   private handleFilterCommit(e: CustomEvent<FilterCommitDetail>): void {
     this.filterNotice = '';
-    // Do not overwrite `this.filterQueryText` or the URL when a deferred commit
-    // fires after the user has moved on to a newer (e.g. in-progress invalid) edit.
-    const isCurrentText = e.detail.value === this.filterQueryText;
+    this.filterQueryText = e.detail.value;
     this.filterQuery = e.detail.query;
-    if (isCurrentText) {
-      this.syncQueryToUrl(e.detail.value);
-    }
+    this.filterCommitSeq++;
+    this.syncQueryToUrl(e.detail.value);
     const fq = e.detail.query;
     const nextQ = e.detail.serverQ;
     const nextHasClientOnly = hasClientOnlyKeys(fq, PROJECT_AGENTS_FILTER_SCHEMA);
@@ -2706,7 +3202,7 @@ export class ScionPageProjectDetail extends LitElement {
     const pred = (a: Agent) => matchAgentQuery(fq, a, ctx);
     this.agentWindow.setViewState({
       filterPredicate: pred,
-      previewDiffersFromCommitted: !isCurrentText,
+      previewDiffersFromCommitted: false,
       committedFilterPredicate: pred,
       committedNonPhasePredicate: nonPhasePredicateForQuery(fq, ctx),
       committedPhasePredicate: phasePredicateForQuery(fq),
@@ -2732,6 +3228,7 @@ export class ScionPageProjectDetail extends LitElement {
     this.filterNotice = edit.notice ?? '';
     if (next === this.filterQueryText) return;
     this.filterQueryText = next;
+    this.filterCommitSeq++;
     this.syncQueryToUrl(next);
     const parsed = parseFilterQuery(next, knownKeysFor(PROJECT_AGENTS_FILTER_SCHEMA));
     if (!parsed.error && parsed.query) {
@@ -2784,6 +3281,50 @@ export class ScionPageProjectDetail extends LitElement {
 
   private get hasActiveDialectFilter(): boolean {
     return this.filterQueryText.trim() !== '' || this.committedServerQ !== '';
+  }
+
+  private get hasCommittedFilter(): boolean {
+    return (
+      this.committedServerQ !== '' ||
+      (this.committedFilterQuery !== null && !isEmptyGraphQuery(this.committedFilterQuery))
+    );
+  }
+
+  private getFilterResultCount(): string {
+    if (
+      !this.hasCommittedFilter ||
+      !this.hasAgentsResult ||
+      Boolean(this.agentsLoadError) ||
+      this.pendingFilterFetch
+    ) {
+      return '';
+    }
+    return formatAgentWindowFilterCount({
+      window: this.agentWindow,
+      agentsLength: this.agents.length,
+      holdsCompleteUnfilteredSet: this.agentsIsUnfiltered,
+    });
+  }
+
+  private onToggleColumn(id: ProjectAgentColumnId): void {
+    this.visibleColumnsLoaded = true;
+    this.visibleColumns = toggleProjectAgentColumn(this.visibleColumns, id);
+    saveVisibleProjectAgentColumns(this.visibleColumns);
+  }
+
+  private resetVisibleColumns(): void {
+    this.visibleColumnsLoaded = true;
+    this.visibleColumns = defaultVisibleProjectAgentColumns();
+    saveVisibleProjectAgentColumns(this.visibleColumns);
+  }
+
+  private renderColumnPicker(): TemplateResult {
+    return renderColumnPicker({
+      columns: PROJECT_AGENT_COLUMNS,
+      visible: this.visibleColumns,
+      onToggle: (id) => this.onToggleColumn(id),
+      onReset: () => this.resetVisibleColumns(),
+    });
   }
 
   private renderFilterBar() {
@@ -2839,6 +3380,11 @@ export class ScionPageProjectDetail extends LitElement {
           .value=${this.filterQueryText}
           .notice=${this.filterNotice}
           .valueSuggestions=${this.agentValueSuggestions}
+          .resultCount=${this.getFilterResultCount()}
+          .resultCountCommit=${this.filterCommitSeq}
+          .resultCountLoading=${this.agentsLoading ||
+          this.agentWindow.loading ||
+          this.pendingFilterFetch}
           placeholder="Filter agents… (try phase:running,error -label:tmp)"
           @filter-input=${this.handleFilterInput}
           @filter-commit=${this.handleFilterCommit}
@@ -2854,24 +3400,39 @@ export class ScionPageProjectDetail extends LitElement {
                   Sort: ${this.sortField}
                 </sl-button>
                 <sl-menu
-                  @sl-select=${(e: CustomEvent<{ item: { value: string } }>) =>
-                    this.toggleSort(e.detail.item.value as AgentSortField)}
+                  @sl-select=${(e: CustomEvent<{ item: SlCheckboxMenuItem }>) => {
+                    const value = e.detail.item.value as AgentSortField;
+                    this.toggleSort(value);
+                    syncSingleSelectMenuChecked(e.detail.item, this.sortField === value);
+                  }}
                 >
-                  <sl-menu-item value="name" ?checked=${this.sortField === 'name'}
+                  <sl-menu-item type="checkbox" value="name" ?checked=${this.sortField === 'name'}
                     >Name</sl-menu-item
                   >
-                  <sl-menu-item value="status" ?checked=${this.sortField === 'status'}
+                  <sl-menu-item
+                    type="checkbox"
+                    value="status"
+                    ?checked=${this.sortField === 'status'}
                     >Status</sl-menu-item
                   >
-                  <sl-menu-item value="created" ?checked=${this.sortField === 'created'}
+                  <sl-menu-item
+                    type="checkbox"
+                    value="created"
+                    ?checked=${this.sortField === 'created'}
                     >Created</sl-menu-item
                   >
-                  <sl-menu-item value="updated" ?checked=${this.sortField === 'updated'}
+                  <sl-menu-item
+                    type="checkbox"
+                    value="updated"
+                    ?checked=${this.sortField === 'updated'}
                     >Updated</sl-menu-item
                   >
                 </sl-menu>
               </sl-dropdown>
             `
+          : nothing}
+        ${this.viewMode === 'list' && agentsColumnPickerEnabled()
+          ? this.renderColumnPicker()
           : nothing}
       </div>
     `;
@@ -3178,82 +3739,62 @@ export class ScionPageProjectDetail extends LitElement {
                 </sl-button>
               `
             : nothing}
-          ${can(this.project?._capabilities, 'update') && can(this.hubProjectCapabilities, 'create')
-            ? this.adminStatus?.isAdmin === true
-              ? html`
-                  <sl-dropdown>
-                    <sl-button slot="trigger" size="small" caret>
-                      <sl-icon slot="prefix" name="copy"></sl-icon>
-                      Clone
-                    </sl-button>
-                    <sl-menu>
-                      <sl-menu-item @click=${() => this.openCloneDialog()}>
-                        <sl-icon slot="prefix" name="copy"></sl-icon>
-                        Clone Project
-                      </sl-menu-item>
-                      <sl-menu-item @click=${() => this.openTemplateDialog()}>
-                        <sl-icon slot="prefix" name="file-earmark-plus"></sl-icon>
-                        Create Template
-                      </sl-menu-item>
-                    </sl-menu>
-                  </sl-dropdown>
-                `
-              : html`
-                  <sl-button size="small" @click=${() => this.openCloneDialog()}>
-                    <sl-icon slot="prefix" name="copy"></sl-icon>
-                    Clone
-                  </sl-button>
-                `
-            : nothing}
-          ${this.decisionsEnabled
-            ? html`
-                <a
-                  href="/projects/${encodeURIComponent(this.projectId)}/decisions"
-                  style="text-decoration: none;"
-                  data-decisions-link
-                >
-                  <sl-button size="small" class="decisions-btn" data-decisions-button>
-                    <sl-icon slot="prefix" name="signpost-split"></sl-icon>
-                    Decisions
-                    ${this.waitingOnYouDecisionsCount > 0
-                      ? html`<sl-badge variant="primary" pill class="decisions-badge"
-                          >${this.waitingOnYouDecisionsCount}</sl-badge
-                        >`
-                      : nothing}
-                  </sl-button>
-                </a>
-              `
-            : nothing}
-          ${this.triggersEnabled
-            ? html`
-                <a
-                  href="/projects/${encodeURIComponent(this.projectId)}/triggers"
-                  style="text-decoration: none;"
-                  data-triggers-link
-                >
-                  <sl-button size="small" data-triggers-button>
-                    <sl-icon slot="prefix" name="lightning-charge"></sl-icon>
-                    Triggers
-                  </sl-button>
-                </a>
-              `
-            : nothing}
-          <a href="/projects/${this.projectId}/metrics" style="text-decoration: none;">
-            <sl-button size="small">
-              <sl-icon slot="prefix" name="graph-up"></sl-icon>
-              Metrics
-            </sl-button>
-          </a>
-          ${canAny(this.project?._capabilities, 'update', 'delete', 'manage')
-            ? html`
-                <a href="/projects/${this.projectId}/settings" style="text-decoration: none;">
-                  <sl-button size="small">
-                    <sl-icon slot="prefix" name="gear"></sl-icon>
-                    Settings
-                  </sl-button>
-                </a>
-              `
-            : nothing}
+          ${(() => {
+            const canClone =
+              can(this.project?._capabilities, 'update') &&
+              can(this.hubProjectCapabilities, 'create');
+            const canCreateTemplate = canClone && this.adminStatus?.isAdmin === true;
+            const canMigrate = canMigrateProjectWorkspace(
+              this.project,
+              this.workspaceMigrationFlagEnabled
+            );
+            if (!canClone && !canMigrate) return nothing;
+            if (canClone && !canCreateTemplate && !canMigrate) {
+              return html`
+                <sl-button size="small" @click=${() => this.openCloneDialog()}>
+                  <sl-icon slot="prefix" name="copy"></sl-icon>
+                  Clone
+                </sl-button>
+              `;
+            }
+            return html`
+              <sl-dropdown data-clone-actions-dropdown>
+                <sl-button slot="trigger" size="small" caret>
+                  <sl-icon slot="prefix" name=${canClone ? 'copy' : 'git'}></sl-icon>
+                  ${canClone ? 'Clone' : 'Migrate'}
+                </sl-button>
+                <sl-menu>
+                  ${canClone
+                    ? html`
+                        <sl-menu-item @click=${() => this.openCloneDialog()}>
+                          <sl-icon slot="prefix" name="copy"></sl-icon>
+                          Clone Project
+                        </sl-menu-item>
+                      `
+                    : nothing}
+                  ${canCreateTemplate
+                    ? html`
+                        <sl-menu-item @click=${() => this.openTemplateDialog()}>
+                          <sl-icon slot="prefix" name="file-earmark-plus"></sl-icon>
+                          Create Template
+                        </sl-menu-item>
+                      `
+                    : nothing}
+                  ${canMigrate
+                    ? html`
+                        <sl-menu-item
+                          data-migrate-workspace-item
+                          @click=${() => this.openWorkspaceMigrationDialog()}
+                        >
+                          <sl-icon slot="prefix" name="git"></sl-icon>
+                          Migrate to Git (clone per agent)…
+                        </sl-menu-item>
+                      `
+                    : nothing}
+                </sl-menu>
+              </sl-dropdown>
+            `;
+          })()}
           ${this.renderHeaderOverflow()}
         </div>
       </scion-detail-header>
@@ -3282,36 +3823,87 @@ export class ScionPageProjectDetail extends LitElement {
       </div>
 
       ${this.metricsSummary
-        ? html`
-            <div class="stats-row" style="margin-top: 0.5rem;">
-              <div class="stat">
-                <span class="stat-label">Sessions (24h)</span>
-                <span class="stat-value">${this.metricsSummary.sessionsCount24h}</span>
+        ? (() => {
+            const ms = this.metricsSummary;
+            const isDailyFallback =
+              this.usageLedgerEnabled &&
+              (ms.granularity === 'day' ||
+                (Boolean(ms.periodLabel) && ms.periodLabel.startsWith('Since ')));
+            const showPeriodLabel =
+              this.usageLedgerEnabled &&
+              Boolean(ms.periodLabel) &&
+              ms.periodLabel !== 'Last 24 hours';
+            const windowSuffix = isDailyFallback ? '' : ' (24h)';
+            const sessionsUnavailable =
+              ms.sessionsCount24h === null || ms.sessionsCount24h === undefined;
+            return html`
+              <div class="stats-row" style="margin-top: 0.5rem;">
+                <div class="stat">
+                  <span class="stat-label" data-testid="project-sessions-24h-label"
+                    >Sessions${windowSuffix}</span
+                  >
+                  <span class="stat-value" data-testid="project-sessions-24h"
+                    >${sessionsUnavailable ? 'Unavailable' : ms.sessionsCount24h}</span
+                  >
+                </div>
+                <div class="stat">
+                  <span class="stat-label">API Calls${windowSuffix}</span>
+                  <span class="stat-value">${ms.apiCalls24h}</span>
+                </div>
+                <div class="stat">
+                  <span class="stat-label" data-testid="project-tokens-24h-label"
+                    >Tokens${windowSuffix}</span
+                  >
+                  <span class="stat-value" data-testid="project-tokens-24h"
+                    >${this.usageLedgerEnabled && ms.tokens
+                      ? formatCompactUsageToken(
+                          ms.tokens.summableTokens,
+                          isMeasurementPartial(ms.measurement) ||
+                            hasPartialDashboardTotals(ms.tokens),
+                          Boolean(ms.tokens.saturated)
+                        )
+                      : this.formatTokenCount(ms.tokenUsage24h)}</span
+                  >
+                  ${this.usageLedgerEnabled && ms.measurement
+                    ? html`<scion-measurement-status-badge
+                        .status=${ms.measurement.status}
+                        .unmeasuredAgents=${ms.measurement.unmeasuredAgents}
+                        .staleAgents=${ms.measurement.staleAgents}
+                        data-testid="project-metrics-24h-measurement"
+                      ></scion-measurement-status-badge>`
+                    : nothing}
+                </div>
+                <div class="stat">
+                  <span class="stat-label">Active Agents${windowSuffix}</span>
+                  <span class="stat-value">${ms.activeAgents24h}</span>
+                </div>
+                ${showPeriodLabel
+                  ? html`<div
+                      style="display: flex; align-items: center; font-size: 0.75rem; color: var(--scion-text-muted);"
+                      data-testid="project-metrics-period-label"
+                    >
+                      ${ms.periodLabel}
+                    </div>`
+                  : nothing}
+                ${this.usageLedgerEnabled && ms.partialFailure
+                  ? html`<div
+                      style="display: flex; align-items: center; font-size: 0.75rem; color: var(--scion-warning-600);"
+                      data-testid="project-metrics-24h-partial-failure"
+                    >
+                      Some data unavailable
+                    </div>`
+                  : nothing}
+                <div style="display: flex; align-items: center; margin-left: auto;">
+                  <a href="/projects/${this.projectId}/metrics" style="text-decoration: none;">
+                    <sl-button size="small" variant="text">
+                      <sl-icon slot="prefix" name="graph-up"></sl-icon>
+                      View Details
+                    </sl-button>
+                  </a>
+                </div>
               </div>
-              <div class="stat">
-                <span class="stat-label">API Calls (24h)</span>
-                <span class="stat-value">${this.metricsSummary.apiCalls24h}</span>
-              </div>
-              <div class="stat">
-                <span class="stat-label">Tokens (24h)</span>
-                <span class="stat-value"
-                  >${this.formatTokenCount(this.metricsSummary.tokenUsage24h)}</span
-                >
-              </div>
-              <div class="stat">
-                <span class="stat-label">Active Agents (24h)</span>
-                <span class="stat-value">${this.metricsSummary.activeAgents24h}</span>
-              </div>
-              <div style="display: flex; align-items: center; margin-left: auto;">
-                <a href="/projects/${this.projectId}/metrics" style="text-decoration: none;">
-                  <sl-button size="small" variant="text">
-                    <sl-icon slot="prefix" name="graph-up"></sl-icon>
-                    View Details
-                  </sl-button>
-                </a>
-              </div>
-            </div>
-          `
+            `;
+          })()
         : nothing}
       ${this.sessionMetricsSummary
         ? html`
@@ -3321,20 +3913,169 @@ export class ScionPageProjectDetail extends LitElement {
                 <span class="stat-value">${this.sessionMetricsSummary.totalSessions}</span>
               </div>
               <div class="stat">
-                <span class="stat-label">Total Tokens</span>
-                <span class="stat-value"
-                  >${this.formatTokenCount(
-                    this.sessionMetricsSummary.totalTokensInput +
-                      this.sessionMetricsSummary.totalTokensOutput
-                  )}</span
+                <span class="stat-label" data-testid="project-total-tokens-label"
+                  >${this.usageLedgerEnabled && this.projectUsage
+                    ? formatUsageWindowLabel(this.projectUsage.window)
+                    : 'Total Tokens'}</span
                 >
+                <span class="stat-value" data-testid="project-total-tokens"
+                  >${this.usageLedgerEnabled && this.projectUsage
+                    ? formatCompactUsageToken(
+                        this.projectUsage.tokens.summable_tokens,
+                        summableUnknownEvents(
+                          this.projectUsage.tokens,
+                          this.projectUsage.null_token_events
+                        ) > 0 ||
+                          (this.projectUsage.tokens.summable_tokens !== null &&
+                            (this.projectUsage.tokens.input === null ||
+                              this.projectUsage.tokens.output === null ||
+                              this.projectUsage.tokens.cache_read === null ||
+                              this.projectUsage.tokens.cache_write === null)) ||
+                          isMeasurementPartial({
+                            status: this.projectUsage.measurement_status,
+                            unmeasuredAgents: this.projectUsage.unmeasured_agents,
+                            staleAgents: this.projectUsage.stale_agents,
+                          }),
+                        Boolean(this.projectUsage.tokens.saturated)
+                      )
+                    : this.formatTokenCount(
+                        this.sessionMetricsSummary.totalTokensInput +
+                          this.sessionMetricsSummary.totalTokensOutput
+                      )}</span
+                >
+                ${this.usageLedgerEnabled && this.projectUsage
+                  ? html`<scion-measurement-status-badge
+                      .status=${this.projectUsage.measurement_status}
+                      .unmeasuredAgents=${this.projectUsage.unmeasured_agents}
+                      .staleAgents=${this.projectUsage.stale_agents}
+                      data-testid="project-total-tokens-measurement"
+                    ></scion-measurement-status-badge>`
+                  : nothing}
               </div>
+              ${(() => {
+                if (
+                  !this.usageLedgerEnabled ||
+                  !this.pricingFlagEnabled ||
+                  !this.projectUsage ||
+                  !hasUsageCostFields(this.projectUsage)
+                ) {
+                  return nothing;
+                }
+                const costDisplay = formatUsageCostDisplay(this.projectUsage, {
+                  saturated: Boolean(this.projectUsage.tokens.saturated),
+                });
+                if (!costDisplay) return nothing;
+                return html`
+                  <div class="stat" data-testid="project-est-cost-stat">
+                    <span class="stat-label" data-testid="project-est-cost-label"
+                      >${formatUsageCostWindowLabel(this.projectUsage.window)}</span
+                    >
+                    <span class="stat-value" data-testid="project-est-cost"
+                      >${costDisplay.value}</span
+                    >
+                    ${costDisplay.detail
+                      ? html`<span
+                          class="stat-detail"
+                          style="font-size: 0.75rem; color: var(--scion-text-muted);"
+                          data-testid="project-est-cost-detail"
+                          >${costDisplay.detail}</span
+                        >`
+                      : nothing}
+                  </div>
+                `;
+              })()}
               <div class="stat">
                 <span class="stat-label">Active Agents</span>
                 <span class="stat-value">${this.sessionMetricsSummary.activeAgents}</span>
               </div>
             </div>
           `
+        : nothing}
+      ${this.tokenBudgetsFlagEnabled && this.projectBudgets.length > 0
+        ? (() => {
+            const visibleBudgets = this.pricingFlagEnabled
+              ? this.projectBudgets
+              : this.projectBudgets.filter((b) => !isUsdBudget(b));
+            if (visibleBudgets.length === 0) return nothing;
+            return html`
+              <div
+                class="stats-row"
+                style="margin-top: 0.5rem; align-items: center;"
+                data-testid="project-budgets-summary"
+              >
+                ${visibleBudgets.map((b) => {
+                  const info = budgetStateDisplay(b.state);
+                  const usd = isUsdBudget(b);
+                  const effectiveUnit = usd ? BUDGET_UNIT_USD_MICROS : b.unit || 'tokens';
+                  const isPartial = usd && b.coverage === 'partial';
+                  const isSaturated = usd && Boolean(b.saturated);
+                  const windowLabel = b.limit_name.endsWith('_day')
+                    ? usd
+                      ? 'Daily Cost Budget (Est.)'
+                      : 'Daily Budget'
+                    : b.limit_name.endsWith('_month')
+                      ? usd
+                        ? 'Monthly Cost Budget (Est.)'
+                        : 'Monthly Budget'
+                      : b.limit_name;
+                  const consumedText = formatBudgetAmount(b.consumed, effectiveUnit, {
+                    saturated: isSaturated,
+                    partial: isPartial,
+                  });
+                  const capText =
+                    b.cap === null || b.cap <= 0
+                      ? 'Unlimited'
+                      : formatBudgetAmount(b.cap, effectiveUnit);
+                  const overrideActive = isOverrideActive(b);
+                  return html`
+                    <div
+                      class="stat"
+                      data-testid="project-budget-badge-item"
+                      data-budget-unit=${effectiveUnit}
+                    >
+                      <span class="stat-label">${windowLabel}</span>
+                      <span
+                        class="stat-value"
+                        style="display: inline-flex; align-items: center; gap: 0.375rem; font-size: 0.9375rem;"
+                      >
+                        <span>${consumedText} / ${capText}</span>
+                        <sl-badge
+                          variant=${info.variant}
+                          data-testid="project-budget-state-badge"
+                          data-state=${b.state}
+                        >
+                          ${info.label}
+                        </sl-badge>
+                        ${isPartial
+                          ? html`<sl-badge
+                              variant="warning"
+                              data-testid="project-budget-partial-badge"
+                            >
+                              Partial
+                            </sl-badge>`
+                          : nothing}
+                        ${overrideActive
+                          ? html`<sl-badge variant="primary">Override</sl-badge>`
+                          : nothing}
+                      </span>
+                    </div>
+                  `;
+                })}
+                <div style="display: flex; align-items: center; margin-left: auto;">
+                  <a
+                    href="/projects/${encodeURIComponent(this.projectId)}/settings?configTab=limits"
+                    data-testid="project-manage-budgets-link"
+                    style="text-decoration: none;"
+                  >
+                    <sl-button size="small" variant="text">
+                      <sl-icon slot="prefix" name="speedometer2"></sl-icon>
+                      Manage Budgets
+                    </sl-button>
+                  </a>
+                </div>
+              </div>
+            `;
+          })()
         : nothing}
       ${this.pullResult
         ? html`
@@ -3369,7 +4110,7 @@ export class ScionPageProjectDetail extends LitElement {
             </sl-alert>
           `
         : nothing}
-
+      ${this.renderWorkspaceMigrationBanners()}
       <div class="section-header">
         <h2>Agents</h2>
         <div style="display: flex; align-items: center; gap: 0.75rem;">
@@ -3396,13 +4137,18 @@ export class ScionPageProjectDetail extends LitElement {
           ${this.agentStats.total > 0 && this.viewMode !== 'graph'
             ? html`
                 <sl-tooltip content=${this.agentsExpanded ? 'Collapse' : 'Expand'}>
-                  <sl-icon-button
+                  <button
+                    type="button"
                     class="agents-expand-toggle"
-                    name=${this.agentsExpanded ? 'arrows-angle-contract' : 'arrows-angle-expand'}
-                    label=${this.agentsExpanded ? 'Collapse agents' : 'Expand agents'}
+                    aria-label=${this.agentsExpanded ? 'Collapse agents' : 'Expand agents'}
                     aria-expanded=${this.agentsExpanded ? 'true' : 'false'}
                     @click=${() => this.toggleAgentsExpanded()}
-                  ></sl-icon-button>
+                  >
+                    <sl-icon
+                      name=${this.agentsExpanded ? 'arrows-angle-contract' : 'arrows-angle-expand'}
+                      aria-hidden="true"
+                    ></sl-icon>
+                  </button>
                 </sl-tooltip>
               `
             : nothing}
@@ -3426,6 +4172,29 @@ export class ScionPageProjectDetail extends LitElement {
           : this.renderFilesSectionPlaceholder()
         : ''}
       ${this.renderCloneDialog()} ${this.renderTemplateDialog()}
+      ${this.workspaceMigrationFlagEnabled
+        ? html`
+            <scion-workspace-migration-dialog
+              .project=${this.project}
+              .runningAgentCount=${this.agentStats.running}
+              .totalAgentCount=${this.agentStats.total}
+              @scion-workspace-migration-completed=${(
+                e: CustomEvent<{ migration: ProjectWorkspaceMigration }>
+              ) => {
+                this.latestWorkspaceMigration = e.detail.migration;
+                void this.loadData();
+              }}
+              @scion-workspace-migration-updated=${(
+                e: CustomEvent<{ migration: ProjectWorkspaceMigration }>
+              ) => {
+                this.latestWorkspaceMigration = e.detail.migration;
+                if (e.detail.migration.state === 'completed_with_warnings') {
+                  void this.loadData();
+                }
+              }}
+            ></scion-workspace-migration-dialog>
+          `
+        : nothing}
     `;
   }
 
@@ -3466,8 +4235,6 @@ export class ScionPageProjectDetail extends LitElement {
               <scion-agent-message-viewer
                 logsUrl=${`/api/v1/projects/${this.projectId}/message-logs`}
                 streamUrl=${`/api/v1/projects/${this.projectId}/message-logs/stream`}
-                broadcastUrl=${`/api/v1/projects/${this.projectId}/broadcast`}
-                ?canSend=${true}
               ></scion-agent-message-viewer>
             `
           : nothing}
@@ -3688,7 +4455,12 @@ export class ScionPageProjectDetail extends LitElement {
    */
   private renderHeaderOverflow(): TemplateResult | typeof nothing {
     const leave = leaveVisibility(this.project?._capabilities);
-    if (leave.kind === 'hidden') return nothing;
+    const canSettings = canAny(this.project?._capabilities, 'update', 'delete', 'manage');
+    if (leave.kind === 'hidden' && !canSettings) return nothing;
+    const leaveReason =
+      leave.kind === 'blocked'
+        ? html`<div class="leave-blocked-reason" data-leave-blocked>${leave.reason}</div>`
+        : nothing;
     return html`
       <sl-dropdown placement="bottom-end" data-header-overflow>
         <sl-icon-button
@@ -3697,30 +4469,47 @@ export class ScionPageProjectDetail extends LitElement {
           label="More project actions"
         ></sl-icon-button>
         <sl-menu>
-          <sl-menu-item
-            data-leave-project
-            ?disabled=${leave.kind === 'blocked'}
-            @click=${() => this.openLeaveDialog()}
-          >
-            <sl-icon slot="prefix" name="box-arrow-right"></sl-icon>
-            Leave project
-            ${leave.kind === 'blocked'
-              ? html`<div class="leave-blocked-reason" data-leave-blocked>${leave.reason}</div>`
-              : nothing}
-          </sl-menu-item>
+          ${canSettings
+            ? html`
+                <sl-menu-item
+                  data-project-settings
+                  @click=${() =>
+                    navigateTo(`/projects/${encodeURIComponent(this.projectId)}/settings`)}
+                >
+                  <sl-icon slot="prefix" name="gear"></sl-icon>
+                  Settings
+                </sl-menu-item>
+              `
+            : nothing}
+          ${leave.kind !== 'hidden'
+            ? html`
+                <sl-menu-item
+                  data-leave-project
+                  ?disabled=${leave.kind === 'blocked'}
+                  @click=${() => this.openLeaveDialog()}
+                >
+                  <sl-icon slot="prefix" name="box-arrow-right"></sl-icon>
+                  Leave project ${leaveReason}
+                </sl-menu-item>
+              `
+            : nothing}
         </sl-menu>
       </sl-dropdown>
-      <scion-project-leave-dialog
-        projectId=${this.projectId}
-        projectName=${this.project?.name ?? ''}
-        ?transferAvailable=${can(this.project?._capabilities, 'manage')}
-        @scion-project-left=${(e: CustomEvent<ProjectLeftDetail>) => {
-          if (e.detail.result.remainingAccess !== 'none') void this.loadData();
-        }}
-        @scion-leave-transfer-ownership=${() => {
-          navigateTo(`/projects/${this.projectId}/settings?transfer=1`);
-        }}
-      ></scion-project-leave-dialog>
+      ${leave.kind !== 'hidden'
+        ? html`
+            <scion-project-leave-dialog
+              projectId=${this.projectId}
+              projectName=${this.project?.name ?? ''}
+              ?transferAvailable=${can(this.project?._capabilities, 'manage')}
+              @scion-project-left=${(e: CustomEvent<ProjectLeftDetail>) => {
+                if (e.detail.result.remainingAccess !== 'none') void this.loadData();
+              }}
+              @scion-leave-transfer-ownership=${() => {
+                navigateTo(`/projects/${this.projectId}/settings?transfer=1`);
+              }}
+            ></scion-project-leave-dialog>
+          `
+        : nothing}
     `;
   }
 
@@ -4009,35 +4798,54 @@ export class ScionPageProjectDetail extends LitElement {
     this.backgroundRefresh('chip');
   }
 
-  private renderAgentTableHead() {
+  private renderAgentTableHead(activeColumns: readonly ProjectAgentColumnDef[]) {
     return html`
       <thead>
         <tr>
+          ${activeColumns.map((col) => this.renderAgentTableHeaderCell(col))}
+        </tr>
+      </thead>
+    `;
+  }
+
+  private renderAgentTableHeaderCell(col: ProjectAgentColumnDef): TemplateResult {
+    switch (col.id) {
+      case 'name':
+        return html`
           <th
             class="sortable ${this.sortField === 'name' ? 'sorted' : ''}"
             @click=${() => this.toggleSort('name')}
           >
             Name <span class="sort-indicator">${this.sortIndicator('name')}</span>
           </th>
-          <th class="hide-mobile">Template</th>
-          <th class="hide-mobile">Broker</th>
+        `;
+      case 'template':
+        return html`<th class="hide-mobile">Template</th>`;
+      case 'broker':
+        return html`<th class="hide-mobile">Broker</th>`;
+      case 'status':
+        return html`
           <th
             class="status-col sortable ${this.sortField === 'status' ? 'sorted' : ''}"
             @click=${() => this.toggleSort('status')}
           >
             Status <span class="sort-indicator">${this.sortIndicator('status')}</span>
           </th>
+        `;
+      case 'updated':
+        return html`
           <th
             class="hide-mobile sortable ${this.sortField === 'updated' ? 'sorted' : ''}"
             @click=${() => this.toggleSort('updated')}
           >
             Updated <span class="sort-indicator">${this.sortIndicator('updated')}</span>
           </th>
-          <th class="hide-mobile">Task</th>
-          <th style="text-align: right">Actions</th>
-        </tr>
-      </thead>
-    `;
+        `;
+      case 'task':
+        return html`<th class="hide-mobile">Task</th>`;
+      case 'actions':
+        return html`<th style="text-align: right">Actions</th>`;
+    }
   }
 
   /** The list view: the window's page `items` and the pager, in every state. */
@@ -4045,15 +4853,20 @@ export class ScionPageProjectDetail extends LitElement {
     const items = this.agentWindow.items;
     // Read once per list render, not per row (web.agent_badges, ptone/scion#5503).
     const badgesOn = isFeatureEnabled(AGENT_BADGES_FLAG);
+    const columnPickerOn = agentsColumnPickerEnabled();
+    const visibleColumns = columnPickerOn ? this.visibleColumns : ALL_PROJECT_AGENT_COLUMN_IDS;
+    const activeColumns = columnPickerOn
+      ? PROJECT_AGENT_COLUMNS.filter((col) => visibleColumns.has(col.id))
+      : PROJECT_AGENT_COLUMNS;
     return html`
       <div class="agent-table-container ${this.agentsExpanded ? '' : 'agents-collapsed'}">
         ${items.length === 0
           ? this.renderNoAgentRows()
           : html`
               <table>
-                ${this.renderAgentTableHead()}
+                ${this.renderAgentTableHead(activeColumns)}
                 <tbody>
-                  ${items.map((agent) => this.renderAgentRow(agent, badgesOn))}
+                  ${items.map((agent) => this.renderAgentRow(agent, badgesOn, visibleColumns))}
                 </tbody>
               </table>
             `}
@@ -4113,7 +4926,11 @@ export class ScionPageProjectDetail extends LitElement {
     this.onAgentViewStateChanged();
   }
 
-  private renderAgentRow(agent: Agent, badgesOn: boolean) {
+  private renderAgentRow(
+    agent: Agent,
+    badgesOn: boolean,
+    visibleColumns: ReadonlySet<ProjectAgentColumnId>
+  ) {
     const isLoading = this.actionLoading[agent.id] || false;
     // While the hub is deleting, hide every lifecycle action and Delete.
     const deleting = this.deletionLease.isDeleting(agent);
@@ -4126,39 +4943,67 @@ export class ScionPageProjectDetail extends LitElement {
             ${badgesOn ? agentBadges(agent) : html`<sl-icon name="cpu"></sl-icon>`}
             <a href="/agents/${agent.id}">${agent.name}</a>
           </span>
+          ${visibleColumns.has('status') ? nothing : this.renderDeletionBanner(agent, true)}
         </td>
-        <td class="hide-mobile">${agent.template}</td>
-        <td class="hide-mobile">
-          ${agent.runtimeBrokerId
-            ? html`<a href="/brokers/${agent.runtimeBrokerId}" class="broker-link">
-                <sl-icon name="hdd-rack"></sl-icon>
-                ${agent.runtimeBrokerName || agent.runtimeBrokerId}
-              </a>`
-            : '\u2014'}
-        </td>
-        <td>
-          ${agentStatusBadge(agent, { size: 'small' })}
-          <scion-deletion-badge
-            .deletion=${this.deletingView(agent)}
-            size="small"
-          ></scion-deletion-badge>
-          <scion-authority-badge .authority=${agent.authority} size="small"></scion-authority-badge>
-          ${this.renderDeletionBanner(agent, true)}
-        </td>
-        <td class="hide-mobile">
-          ${(agent.lastActivityEvent && !agent.lastActivityEvent.startsWith('0001')) ||
-          agent.updated ||
-          agent.updatedAt
-            ? this.formatRelativeTime(
-                (agent.lastActivityEvent && !agent.lastActivityEvent.startsWith('0001')
-                  ? agent.lastActivityEvent
-                  : agent.updated || agent.updatedAt)!
-              )
-            : '\u2014'}
-        </td>
-        <td class="hide-mobile">
-          <span class="task-cell">${agent.taskSummary || '\u2014'}</span>
-        </td>
+        ${visibleColumns.has('template')
+          ? html`<td class="hide-mobile">${agent.template}</td>`
+          : nothing}
+        ${visibleColumns.has('broker')
+          ? html`
+              <td class="hide-mobile">
+                ${agent.runtimeBrokerId
+                  ? html`<a href="/brokers/${agent.runtimeBrokerId}" class="broker-link">
+                      <sl-icon name="hdd-rack"></sl-icon>
+                      ${agent.runtimeBrokerName || agent.runtimeBrokerId}
+                    </a>`
+                  : '\u2014'}
+              </td>
+            `
+          : nothing}
+        ${visibleColumns.has('status')
+          ? html`
+              <td>
+                ${agentStatusBadge(agent, { size: 'small' })}
+                ${neverSuspendBadge(agent, { compact: true })}
+                <scion-deletion-badge
+                  .deletion=${this.deletingView(agent)}
+                  size="small"
+                ></scion-deletion-badge>
+                <scion-authority-badge
+                  .authority=${agent.authority}
+                  size="small"
+                ></scion-authority-badge>
+                ${this.renderDeletionBanner(agent, true)}
+              </td>
+            `
+          : nothing}
+        ${visibleColumns.has('updated')
+          ? html`
+              <td class="hide-mobile">
+                ${(agent.lastActivityEvent && !agent.lastActivityEvent.startsWith('0001')) ||
+                agent.updated ||
+                agent.updatedAt
+                  ? this.formatRelativeTime(
+                      (agent.lastActivityEvent && !agent.lastActivityEvent.startsWith('0001')
+                        ? agent.lastActivityEvent
+                        : agent.updated || agent.updatedAt)!
+                    )
+                  : '\u2014'}
+                ${agent.lastReincarnatedAt && !agent.lastReincarnatedAt.startsWith('0001')
+                  ? html`<div class="reincarnated-meta" data-testid="agent-row-reincarnated">
+                      Reincarnated ${this.formatRelativeTime(agent.lastReincarnatedAt)}
+                    </div>`
+                  : nothing}
+              </td>
+            `
+          : nothing}
+        ${visibleColumns.has('task')
+          ? html`
+              <td class="hide-mobile">
+                <span class="task-cell">${agent.taskSummary || '\u2014'}</span>
+              </td>
+            `
+          : nothing}
         <td class="actions-cell">
           <span class="table-actions">
             ${can(agent._capabilities, 'attach')
@@ -4181,17 +5026,22 @@ export class ScionPageProjectDetail extends LitElement {
             ${isAgentRunning(agent)
               ? lifecycleOk
                 ? html`
-                    ${agent.harnessCapabilities?.resume?.support !== 'no'
+                    ${showSuspendAction(agent)
                       ? html`
-                          <sl-tooltip content="Suspend">
+                          <sl-tooltip
+                            content=${isNeverSuspendActive(agent) ? 'Force suspend' : 'Suspend'}
+                          >
                             <sl-button
                               variant="warning"
                               size="small"
                               outline
+                              data-testid="agent-row-suspend"
                               ?loading=${isLoading}
                               ?disabled=${isLoading}
                               @click=${() => this.handleAgentAction(agent.id, 'suspend')}
-                              aria-label="Suspend"
+                              aria-label=${isNeverSuspendActive(agent)
+                                ? 'Force suspend'
+                                : 'Suspend'}
                             >
                               <sl-icon slot="prefix" name="pause-circle"></sl-icon>
                             </sl-button>
@@ -4303,24 +5153,32 @@ export class ScionPageProjectDetail extends LitElement {
                 ${agent.name}
               </a>
             </h3>
-            <div class="agent-meta">
-              <div><sl-icon name="code-square"></sl-icon> ${agent.template}</div>
-              ${agent.runtimeBrokerId
-                ? html`<div>
-                    <a href="/brokers/${agent.runtimeBrokerId}" class="broker-link">
-                      <sl-icon name="hdd-rack"></sl-icon>
-                      ${agent.runtimeBrokerName || agent.runtimeBrokerId}
-                    </a>
-                  </div>`
-                : ''}
-            </div>
           </div>
           ${agentStatusBadge(agent, { size: 'small' })}
+          ${neverSuspendBadge(agent, { compact: true })}
           <scion-deletion-badge
             .deletion=${this.deletingView(agent)}
             size="small"
           ></scion-deletion-badge>
           <scion-authority-badge .authority=${agent.authority} size="small"></scion-authority-badge>
+        </div>
+
+        <div class="agent-meta">
+          <div><sl-icon name="code-square"></sl-icon> ${agent.template}</div>
+          ${agent.runtimeBrokerId
+            ? html`<div>
+                <a href="/brokers/${agent.runtimeBrokerId}" class="broker-link">
+                  <sl-icon name="hdd-rack"></sl-icon>
+                  ${agent.runtimeBrokerName || agent.runtimeBrokerId}
+                </a>
+              </div>`
+            : ''}
+          ${agent.lastReincarnatedAt && !agent.lastReincarnatedAt.startsWith('0001')
+            ? html`<div data-testid="agent-card-reincarnated">
+                <sl-icon name="arrow-repeat"></sl-icon>
+                Reincarnated ${this.formatRelativeTime(agent.lastReincarnatedAt)}
+              </div>`
+            : nothing}
         </div>
 
         ${this.renderDeletionBanner(agent, false)}
@@ -4347,17 +5205,20 @@ export class ScionPageProjectDetail extends LitElement {
           ${isAgentRunning(agent)
             ? lifecycleOk
               ? html`
-                  ${agent.harnessCapabilities?.resume?.support !== 'no'
+                  ${showSuspendAction(agent)
                     ? html`
-                        <sl-tooltip content="Suspend">
+                        <sl-tooltip
+                          content=${isNeverSuspendActive(agent) ? 'Force suspend' : 'Suspend'}
+                        >
                           <sl-button
                             variant="warning"
                             size="small"
                             outline
+                            data-testid="agent-card-suspend"
                             ?loading=${isLoading}
                             ?disabled=${isLoading}
                             @click=${() => this.handleAgentAction(agent.id, 'suspend')}
-                            aria-label="Suspend"
+                            aria-label=${isNeverSuspendActive(agent) ? 'Force suspend' : 'Suspend'}
                           >
                             <sl-icon slot="prefix" name="pause-circle"></sl-icon>
                           </sl-button>

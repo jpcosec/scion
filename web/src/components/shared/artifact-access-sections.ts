@@ -36,8 +36,9 @@ export interface AccessCapabilities {
 
 /**
  * People and access: "edit" is the full people section (search users and
- * projects, change and remove); "bounded" adds review access and removes
- * any grant (a steward); "remove-only" lists grants with Remove only.
+ * projects, give any level including admin, change and remove); "bounded" is
+ * a steward's people section (give read, review or write, never admin, and
+ * change or remove grants); "remove-only" lists grants with Remove only.
  */
 export type PeopleState = 'edit' | 'bounded' | 'remove-only' | 'hidden';
 
@@ -78,6 +79,23 @@ export function capabilitiesFrom(r: ArtifactResponse | null | undefined): Access
 /** Whether the page offers Manage access: the caller may change access or retention. */
 export function showManageAccess(c: AccessCapabilities): boolean {
   return c.canShare;
+}
+
+/**
+ * Whether the viewer may request reviews on this artifact: the
+ * hub.artifacts_review_requests experiment is on, the caller may publish,
+ * and the artifact has at least one published version.
+ *
+ * Shared by the Request review button and Manage access's post-grant
+ * review-request offer (ptone/scion#11304) so the prompt is never offered
+ * when the request would be refused.
+ */
+export function canRequestArtifactReview(
+  reviewRequestsEnabled: boolean,
+  canPublish: boolean,
+  currentSeq: number | undefined
+): boolean {
+  return reviewRequestsEnabled && canPublish && (currentSeq ?? 0) > 0;
 }
 
 /** Each section's state for a caller with these capabilities. */

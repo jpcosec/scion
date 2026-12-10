@@ -119,6 +119,8 @@ func (c *CompositeStore) newTxStore(tx *ent.Tx) *CompositeStore {
 	txStore := newTxCompositeStore(tx)
 	txStore.lifecycle = c.lifecycle
 	txStore.runAttribution = c.runAttribution
+	txStore.AgentStore.trajectoryCapture = c.AgentStore.trajectoryCapture
+	txStore.UsageLedgerStore.trajectoryCapture = c.AgentStore.trajectoryCapture
 	txStore.entTx = tx
 	return txStore
 }
@@ -378,6 +380,14 @@ func (l *lifecycleTx) InsertLifecycleOutbox(ctx context.Context, rows []store.Li
 	return mapError(err)
 }
 
+// EnqueueDurableItem implements store.LifecycleTx, inserting row into
+// durable_queue_items within the same transaction as the agent write and
+// lifecycle outbox insert.
+func (l *lifecycleTx) EnqueueDurableItem(ctx context.Context, row store.DurableQueueRow) (int64, error) {
+	dq := &DurableQueueStore{client: l.client, inTx: true}
+	return dq.EnqueueDurableItem(ctx, dq, row)
+}
+
 // AfterCommit implements store.LifecycleTx: f runs after the writer's
 // transaction commits, and never if it rolls back. Every observed writer
 // passes its transaction; with none (a store copy built without one) f
@@ -434,15 +444,23 @@ func entOutboxToStore(r *ent.AgentLifecycleOutbox) store.LifecycleOutboxRow {
 // ClaimLifecycleOutbox implements store.LifecycleOutboxStore: in one
 // transaction it selects up to limit due, unleased rows in seq order
 // (FOR UPDATE SKIP LOCKED on PostgreSQL; SQLite has one writer) and leases
-// them to owner.
-func (c *CompositeStore) ClaimLifecycleOutbox(ctx context.Context, owner string, now, leaseUntil time.Time, limit int) ([]store.LifecycleOutboxRow, error) {
+// them to owner. When maxPermanent > 0, rows with permanent_failures >=
+// maxPermanent are excluded.
+func (c *CompositeStore) ClaimLifecycleOutbox(ctx context.Context, owner string, now, leaseUntil time.Time, limit, maxPermanent int) ([]store.LifecycleOutboxRow, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	var out []store.LifecycleOutboxRow
 	err := runInEntTx(ctx, c.client, c.inTx, func(client *ent.Client) error {
+		selectPreds := []predicate.AgentLifecycleOutbox{
+			outboxUnleased(now),
+			agentlifecycleoutbox.NextAttemptAtLTE(now),
+		}
+		if maxPermanent > 0 {
+			selectPreds = append(selectPreds, agentlifecycleoutbox.PermanentFailuresLT(maxPermanent))
+		}
 		q := client.AgentLifecycleOutbox.Query().
-			Where(outboxUnleased(now), agentlifecycleoutbox.NextAttemptAtLTE(now)).
+			Where(selectPreds...).
 			Order(ent.Asc(agentlifecycleoutbox.FieldID)).
 			Limit(limit)
 		if client.Driver().Dialect() == dialect.Postgres {
@@ -452,8 +470,15 @@ func (c *CompositeStore) ClaimLifecycleOutbox(ctx context.Context, owner string,
 		if err != nil || len(ids) == 0 {
 			return err
 		}
+		updatePreds := []predicate.AgentLifecycleOutbox{
+			agentlifecycleoutbox.IDIn(ids...),
+			outboxUnleased(now),
+		}
+		if maxPermanent > 0 {
+			updatePreds = append(updatePreds, agentlifecycleoutbox.PermanentFailuresLT(maxPermanent))
+		}
 		if _, err := client.AgentLifecycleOutbox.Update().
-			Where(agentlifecycleoutbox.IDIn(ids...), outboxUnleased(now)).
+			Where(updatePreds...).
 			SetLeaseOwner(owner).
 			SetLeaseUntil(leaseUntil).
 			Save(ctx); err != nil {

@@ -116,9 +116,24 @@ func ActionType(v string) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldEQ(FieldActionType, v))
 }
 
+// ActionIndex applies equality check predicate on the "action_index" field. It's identical to ActionIndexEQ.
+func ActionIndex(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldActionIndex, v))
+}
+
 // Status applies equality check predicate on the "status" field. It's identical to StatusEQ.
 func Status(v string) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldEQ(FieldStatus, v))
+}
+
+// RateDecision applies equality check predicate on the "rate_decision" field. It's identical to RateDecisionEQ.
+func RateDecision(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldRateDecision, v))
+}
+
+// CounterFlushed applies equality check predicate on the "counter_flushed" field. It's identical to CounterFlushedEQ.
+func CounterFlushed(v bool) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldCounterFlushed, v))
 }
 
 // Error applies equality check predicate on the "error" field. It's identical to ErrorEQ.
@@ -129,6 +144,11 @@ func Error(v string) predicate.TriggerFire {
 // ResultRef applies equality check predicate on the "result_ref" field. It's identical to ResultRefEQ.
 func ResultRef(v string) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldEQ(FieldResultRef, v))
+}
+
+// DeliveredVia applies equality check predicate on the "delivered_via" field. It's identical to DeliveredViaEQ.
+func DeliveredVia(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldDeliveredVia, v))
 }
 
 // MatchedThrough applies equality check predicate on the "matched_through" field. It's identical to MatchedThroughEQ.
@@ -191,9 +211,29 @@ func StartedAt(v time.Time) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldEQ(FieldStartedAt, v))
 }
 
+// DeliveryStartedAt applies equality check predicate on the "delivery_started_at" field. It's identical to DeliveryStartedAtEQ.
+func DeliveryStartedAt(v time.Time) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldDeliveryStartedAt, v))
+}
+
 // FinishedAt applies equality check predicate on the "finished_at" field. It's identical to FinishedAtEQ.
 func FinishedAt(v time.Time) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldEQ(FieldFinishedAt, v))
+}
+
+// HistoryIncluded applies equality check predicate on the "history_included" field. It's identical to HistoryIncludedEQ.
+func HistoryIncluded(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldHistoryIncluded, v))
+}
+
+// HistoryBytes applies equality check predicate on the "history_bytes" field. It's identical to HistoryBytesEQ.
+func HistoryBytes(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldHistoryBytes, v))
+}
+
+// HistoryTruncated applies equality check predicate on the "history_truncated" field. It's identical to HistoryTruncatedEQ.
+func HistoryTruncated(v bool) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldHistoryTruncated, v))
 }
 
 // Created applies equality check predicate on the "created" field. It's identical to CreatedEQ.
@@ -926,6 +966,46 @@ func ActionTypeContainsFold(v string) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldContainsFold(FieldActionType, v))
 }
 
+// ActionIndexEQ applies the EQ predicate on the "action_index" field.
+func ActionIndexEQ(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldActionIndex, v))
+}
+
+// ActionIndexNEQ applies the NEQ predicate on the "action_index" field.
+func ActionIndexNEQ(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNEQ(FieldActionIndex, v))
+}
+
+// ActionIndexIn applies the In predicate on the "action_index" field.
+func ActionIndexIn(vs ...int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIn(FieldActionIndex, vs...))
+}
+
+// ActionIndexNotIn applies the NotIn predicate on the "action_index" field.
+func ActionIndexNotIn(vs ...int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotIn(FieldActionIndex, vs...))
+}
+
+// ActionIndexGT applies the GT predicate on the "action_index" field.
+func ActionIndexGT(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGT(FieldActionIndex, v))
+}
+
+// ActionIndexGTE applies the GTE predicate on the "action_index" field.
+func ActionIndexGTE(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGTE(FieldActionIndex, v))
+}
+
+// ActionIndexLT applies the LT predicate on the "action_index" field.
+func ActionIndexLT(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLT(FieldActionIndex, v))
+}
+
+// ActionIndexLTE applies the LTE predicate on the "action_index" field.
+func ActionIndexLTE(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLTE(FieldActionIndex, v))
+}
+
 // StatusEQ applies the EQ predicate on the "status" field.
 func StatusEQ(v string) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldEQ(FieldStatus, v))
@@ -989,6 +1069,81 @@ func StatusEqualFold(v string) predicate.TriggerFire {
 // StatusContainsFold applies the ContainsFold predicate on the "status" field.
 func StatusContainsFold(v string) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldContainsFold(FieldStatus, v))
+}
+
+// RateDecisionEQ applies the EQ predicate on the "rate_decision" field.
+func RateDecisionEQ(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldRateDecision, v))
+}
+
+// RateDecisionNEQ applies the NEQ predicate on the "rate_decision" field.
+func RateDecisionNEQ(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNEQ(FieldRateDecision, v))
+}
+
+// RateDecisionIn applies the In predicate on the "rate_decision" field.
+func RateDecisionIn(vs ...string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIn(FieldRateDecision, vs...))
+}
+
+// RateDecisionNotIn applies the NotIn predicate on the "rate_decision" field.
+func RateDecisionNotIn(vs ...string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotIn(FieldRateDecision, vs...))
+}
+
+// RateDecisionGT applies the GT predicate on the "rate_decision" field.
+func RateDecisionGT(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGT(FieldRateDecision, v))
+}
+
+// RateDecisionGTE applies the GTE predicate on the "rate_decision" field.
+func RateDecisionGTE(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGTE(FieldRateDecision, v))
+}
+
+// RateDecisionLT applies the LT predicate on the "rate_decision" field.
+func RateDecisionLT(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLT(FieldRateDecision, v))
+}
+
+// RateDecisionLTE applies the LTE predicate on the "rate_decision" field.
+func RateDecisionLTE(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLTE(FieldRateDecision, v))
+}
+
+// RateDecisionContains applies the Contains predicate on the "rate_decision" field.
+func RateDecisionContains(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldContains(FieldRateDecision, v))
+}
+
+// RateDecisionHasPrefix applies the HasPrefix predicate on the "rate_decision" field.
+func RateDecisionHasPrefix(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldHasPrefix(FieldRateDecision, v))
+}
+
+// RateDecisionHasSuffix applies the HasSuffix predicate on the "rate_decision" field.
+func RateDecisionHasSuffix(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldHasSuffix(FieldRateDecision, v))
+}
+
+// RateDecisionEqualFold applies the EqualFold predicate on the "rate_decision" field.
+func RateDecisionEqualFold(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEqualFold(FieldRateDecision, v))
+}
+
+// RateDecisionContainsFold applies the ContainsFold predicate on the "rate_decision" field.
+func RateDecisionContainsFold(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldContainsFold(FieldRateDecision, v))
+}
+
+// CounterFlushedEQ applies the EQ predicate on the "counter_flushed" field.
+func CounterFlushedEQ(v bool) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldCounterFlushed, v))
+}
+
+// CounterFlushedNEQ applies the NEQ predicate on the "counter_flushed" field.
+func CounterFlushedNEQ(v bool) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNEQ(FieldCounterFlushed, v))
 }
 
 // ErrorEQ applies the EQ predicate on the "error" field.
@@ -1139,6 +1294,81 @@ func ResultRefEqualFold(v string) predicate.TriggerFire {
 // ResultRefContainsFold applies the ContainsFold predicate on the "result_ref" field.
 func ResultRefContainsFold(v string) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldContainsFold(FieldResultRef, v))
+}
+
+// DeliveredViaEQ applies the EQ predicate on the "delivered_via" field.
+func DeliveredViaEQ(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldDeliveredVia, v))
+}
+
+// DeliveredViaNEQ applies the NEQ predicate on the "delivered_via" field.
+func DeliveredViaNEQ(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNEQ(FieldDeliveredVia, v))
+}
+
+// DeliveredViaIn applies the In predicate on the "delivered_via" field.
+func DeliveredViaIn(vs ...string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIn(FieldDeliveredVia, vs...))
+}
+
+// DeliveredViaNotIn applies the NotIn predicate on the "delivered_via" field.
+func DeliveredViaNotIn(vs ...string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotIn(FieldDeliveredVia, vs...))
+}
+
+// DeliveredViaGT applies the GT predicate on the "delivered_via" field.
+func DeliveredViaGT(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGT(FieldDeliveredVia, v))
+}
+
+// DeliveredViaGTE applies the GTE predicate on the "delivered_via" field.
+func DeliveredViaGTE(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGTE(FieldDeliveredVia, v))
+}
+
+// DeliveredViaLT applies the LT predicate on the "delivered_via" field.
+func DeliveredViaLT(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLT(FieldDeliveredVia, v))
+}
+
+// DeliveredViaLTE applies the LTE predicate on the "delivered_via" field.
+func DeliveredViaLTE(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLTE(FieldDeliveredVia, v))
+}
+
+// DeliveredViaContains applies the Contains predicate on the "delivered_via" field.
+func DeliveredViaContains(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldContains(FieldDeliveredVia, v))
+}
+
+// DeliveredViaHasPrefix applies the HasPrefix predicate on the "delivered_via" field.
+func DeliveredViaHasPrefix(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldHasPrefix(FieldDeliveredVia, v))
+}
+
+// DeliveredViaHasSuffix applies the HasSuffix predicate on the "delivered_via" field.
+func DeliveredViaHasSuffix(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldHasSuffix(FieldDeliveredVia, v))
+}
+
+// DeliveredViaIsNil applies the IsNil predicate on the "delivered_via" field.
+func DeliveredViaIsNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIsNull(FieldDeliveredVia))
+}
+
+// DeliveredViaNotNil applies the NotNil predicate on the "delivered_via" field.
+func DeliveredViaNotNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotNull(FieldDeliveredVia))
+}
+
+// DeliveredViaEqualFold applies the EqualFold predicate on the "delivered_via" field.
+func DeliveredViaEqualFold(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEqualFold(FieldDeliveredVia, v))
+}
+
+// DeliveredViaContainsFold applies the ContainsFold predicate on the "delivered_via" field.
+func DeliveredViaContainsFold(v string) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldContainsFold(FieldDeliveredVia, v))
 }
 
 // MatchedThroughEQ applies the EQ predicate on the "matched_through" field.
@@ -1816,6 +2046,56 @@ func StartedAtLTE(v time.Time) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldLTE(FieldStartedAt, v))
 }
 
+// DeliveryStartedAtEQ applies the EQ predicate on the "delivery_started_at" field.
+func DeliveryStartedAtEQ(v time.Time) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldDeliveryStartedAt, v))
+}
+
+// DeliveryStartedAtNEQ applies the NEQ predicate on the "delivery_started_at" field.
+func DeliveryStartedAtNEQ(v time.Time) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNEQ(FieldDeliveryStartedAt, v))
+}
+
+// DeliveryStartedAtIn applies the In predicate on the "delivery_started_at" field.
+func DeliveryStartedAtIn(vs ...time.Time) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIn(FieldDeliveryStartedAt, vs...))
+}
+
+// DeliveryStartedAtNotIn applies the NotIn predicate on the "delivery_started_at" field.
+func DeliveryStartedAtNotIn(vs ...time.Time) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotIn(FieldDeliveryStartedAt, vs...))
+}
+
+// DeliveryStartedAtGT applies the GT predicate on the "delivery_started_at" field.
+func DeliveryStartedAtGT(v time.Time) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGT(FieldDeliveryStartedAt, v))
+}
+
+// DeliveryStartedAtGTE applies the GTE predicate on the "delivery_started_at" field.
+func DeliveryStartedAtGTE(v time.Time) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGTE(FieldDeliveryStartedAt, v))
+}
+
+// DeliveryStartedAtLT applies the LT predicate on the "delivery_started_at" field.
+func DeliveryStartedAtLT(v time.Time) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLT(FieldDeliveryStartedAt, v))
+}
+
+// DeliveryStartedAtLTE applies the LTE predicate on the "delivery_started_at" field.
+func DeliveryStartedAtLTE(v time.Time) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLTE(FieldDeliveryStartedAt, v))
+}
+
+// DeliveryStartedAtIsNil applies the IsNil predicate on the "delivery_started_at" field.
+func DeliveryStartedAtIsNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIsNull(FieldDeliveryStartedAt))
+}
+
+// DeliveryStartedAtNotNil applies the NotNil predicate on the "delivery_started_at" field.
+func DeliveryStartedAtNotNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotNull(FieldDeliveryStartedAt))
+}
+
 // FinishedAtEQ applies the EQ predicate on the "finished_at" field.
 func FinishedAtEQ(v time.Time) predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldEQ(FieldFinishedAt, v))
@@ -1864,6 +2144,126 @@ func FinishedAtIsNil() predicate.TriggerFire {
 // FinishedAtNotNil applies the NotNil predicate on the "finished_at" field.
 func FinishedAtNotNil() predicate.TriggerFire {
 	return predicate.TriggerFire(sql.FieldNotNull(FieldFinishedAt))
+}
+
+// HistoryIncludedEQ applies the EQ predicate on the "history_included" field.
+func HistoryIncludedEQ(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldHistoryIncluded, v))
+}
+
+// HistoryIncludedNEQ applies the NEQ predicate on the "history_included" field.
+func HistoryIncludedNEQ(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNEQ(FieldHistoryIncluded, v))
+}
+
+// HistoryIncludedIn applies the In predicate on the "history_included" field.
+func HistoryIncludedIn(vs ...int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIn(FieldHistoryIncluded, vs...))
+}
+
+// HistoryIncludedNotIn applies the NotIn predicate on the "history_included" field.
+func HistoryIncludedNotIn(vs ...int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotIn(FieldHistoryIncluded, vs...))
+}
+
+// HistoryIncludedGT applies the GT predicate on the "history_included" field.
+func HistoryIncludedGT(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGT(FieldHistoryIncluded, v))
+}
+
+// HistoryIncludedGTE applies the GTE predicate on the "history_included" field.
+func HistoryIncludedGTE(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGTE(FieldHistoryIncluded, v))
+}
+
+// HistoryIncludedLT applies the LT predicate on the "history_included" field.
+func HistoryIncludedLT(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLT(FieldHistoryIncluded, v))
+}
+
+// HistoryIncludedLTE applies the LTE predicate on the "history_included" field.
+func HistoryIncludedLTE(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLTE(FieldHistoryIncluded, v))
+}
+
+// HistoryIncludedIsNil applies the IsNil predicate on the "history_included" field.
+func HistoryIncludedIsNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIsNull(FieldHistoryIncluded))
+}
+
+// HistoryIncludedNotNil applies the NotNil predicate on the "history_included" field.
+func HistoryIncludedNotNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotNull(FieldHistoryIncluded))
+}
+
+// HistoryBytesEQ applies the EQ predicate on the "history_bytes" field.
+func HistoryBytesEQ(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldHistoryBytes, v))
+}
+
+// HistoryBytesNEQ applies the NEQ predicate on the "history_bytes" field.
+func HistoryBytesNEQ(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNEQ(FieldHistoryBytes, v))
+}
+
+// HistoryBytesIn applies the In predicate on the "history_bytes" field.
+func HistoryBytesIn(vs ...int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIn(FieldHistoryBytes, vs...))
+}
+
+// HistoryBytesNotIn applies the NotIn predicate on the "history_bytes" field.
+func HistoryBytesNotIn(vs ...int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotIn(FieldHistoryBytes, vs...))
+}
+
+// HistoryBytesGT applies the GT predicate on the "history_bytes" field.
+func HistoryBytesGT(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGT(FieldHistoryBytes, v))
+}
+
+// HistoryBytesGTE applies the GTE predicate on the "history_bytes" field.
+func HistoryBytesGTE(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldGTE(FieldHistoryBytes, v))
+}
+
+// HistoryBytesLT applies the LT predicate on the "history_bytes" field.
+func HistoryBytesLT(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLT(FieldHistoryBytes, v))
+}
+
+// HistoryBytesLTE applies the LTE predicate on the "history_bytes" field.
+func HistoryBytesLTE(v int) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldLTE(FieldHistoryBytes, v))
+}
+
+// HistoryBytesIsNil applies the IsNil predicate on the "history_bytes" field.
+func HistoryBytesIsNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIsNull(FieldHistoryBytes))
+}
+
+// HistoryBytesNotNil applies the NotNil predicate on the "history_bytes" field.
+func HistoryBytesNotNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotNull(FieldHistoryBytes))
+}
+
+// HistoryTruncatedEQ applies the EQ predicate on the "history_truncated" field.
+func HistoryTruncatedEQ(v bool) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldEQ(FieldHistoryTruncated, v))
+}
+
+// HistoryTruncatedNEQ applies the NEQ predicate on the "history_truncated" field.
+func HistoryTruncatedNEQ(v bool) predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNEQ(FieldHistoryTruncated, v))
+}
+
+// HistoryTruncatedIsNil applies the IsNil predicate on the "history_truncated" field.
+func HistoryTruncatedIsNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldIsNull(FieldHistoryTruncated))
+}
+
+// HistoryTruncatedNotNil applies the NotNil predicate on the "history_truncated" field.
+func HistoryTruncatedNotNil() predicate.TriggerFire {
+	return predicate.TriggerFire(sql.FieldNotNull(FieldHistoryTruncated))
 }
 
 // CreatedEQ applies the EQ predicate on the "created" field.

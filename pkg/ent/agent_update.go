@@ -1550,6 +1550,47 @@ func (_u *AgentUpdate) ClearDeletionRequest() *AgentUpdate {
 	return _u
 }
 
+// SetDeletionRetryCount sets the "deletion_retry_count" field.
+func (_u *AgentUpdate) SetDeletionRetryCount(v int) *AgentUpdate {
+	_u.mutation.ResetDeletionRetryCount()
+	_u.mutation.SetDeletionRetryCount(v)
+	return _u
+}
+
+// SetNillableDeletionRetryCount sets the "deletion_retry_count" field if the given value is not nil.
+func (_u *AgentUpdate) SetNillableDeletionRetryCount(v *int) *AgentUpdate {
+	if v != nil {
+		_u.SetDeletionRetryCount(*v)
+	}
+	return _u
+}
+
+// AddDeletionRetryCount adds value to the "deletion_retry_count" field.
+func (_u *AgentUpdate) AddDeletionRetryCount(v int) *AgentUpdate {
+	_u.mutation.AddDeletionRetryCount(v)
+	return _u
+}
+
+// SetDeletionNextRetryAt sets the "deletion_next_retry_at" field.
+func (_u *AgentUpdate) SetDeletionNextRetryAt(v time.Time) *AgentUpdate {
+	_u.mutation.SetDeletionNextRetryAt(v)
+	return _u
+}
+
+// SetNillableDeletionNextRetryAt sets the "deletion_next_retry_at" field if the given value is not nil.
+func (_u *AgentUpdate) SetNillableDeletionNextRetryAt(v *time.Time) *AgentUpdate {
+	if v != nil {
+		_u.SetDeletionNextRetryAt(*v)
+	}
+	return _u
+}
+
+// ClearDeletionNextRetryAt clears the value of the "deletion_next_retry_at" field.
+func (_u *AgentUpdate) ClearDeletionNextRetryAt() *AgentUpdate {
+	_u.mutation.ClearDeletionNextRetryAt()
+	return _u
+}
+
 // SetRunIntent sets the "run_intent" field.
 func (_u *AgentUpdate) SetRunIntent(v string) *AgentUpdate {
 	_u.mutation.SetRunIntent(v)
@@ -1870,6 +1911,26 @@ func (_u *AgentUpdate) ClearLastDeliveryAt() *AgentUpdate {
 	return _u
 }
 
+// SetLastAttachedAt sets the "last_attached_at" field.
+func (_u *AgentUpdate) SetLastAttachedAt(v time.Time) *AgentUpdate {
+	_u.mutation.SetLastAttachedAt(v)
+	return _u
+}
+
+// SetNillableLastAttachedAt sets the "last_attached_at" field if the given value is not nil.
+func (_u *AgentUpdate) SetNillableLastAttachedAt(v *time.Time) *AgentUpdate {
+	if v != nil {
+		_u.SetLastAttachedAt(*v)
+	}
+	return _u
+}
+
+// ClearLastAttachedAt clears the value of the "last_attached_at" field.
+func (_u *AgentUpdate) ClearLastAttachedAt() *AgentUpdate {
+	_u.mutation.ClearLastAttachedAt()
+	return _u
+}
+
 // SetIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field.
 func (_u *AgentUpdate) SetIdleSuspendClaimUntil(v time.Time) *AgentUpdate {
 	_u.mutation.SetIdleSuspendClaimUntil(v)
@@ -1887,6 +1948,26 @@ func (_u *AgentUpdate) SetNillableIdleSuspendClaimUntil(v *time.Time) *AgentUpda
 // ClearIdleSuspendClaimUntil clears the value of the "idle_suspend_claim_until" field.
 func (_u *AgentUpdate) ClearIdleSuspendClaimUntil() *AgentUpdate {
 	_u.mutation.ClearIdleSuspendClaimUntil()
+	return _u
+}
+
+// SetAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field.
+func (_u *AgentUpdate) SetAutoSuspendClaimReason(v string) *AgentUpdate {
+	_u.mutation.SetAutoSuspendClaimReason(v)
+	return _u
+}
+
+// SetNillableAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field if the given value is not nil.
+func (_u *AgentUpdate) SetNillableAutoSuspendClaimReason(v *string) *AgentUpdate {
+	if v != nil {
+		_u.SetAutoSuspendClaimReason(*v)
+	}
+	return _u
+}
+
+// ClearAutoSuspendClaimReason clears the value of the "auto_suspend_claim_reason" field.
+func (_u *AgentUpdate) ClearAutoSuspendClaimReason() *AgentUpdate {
+	_u.mutation.ClearAutoSuspendClaimReason()
 	return _u
 }
 
@@ -2622,6 +2703,18 @@ func (_u *AgentUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.DeletionRequestCleared() {
 		_spec.ClearField(agent.FieldDeletionRequest, field.TypeString)
 	}
+	if value, ok := _u.mutation.DeletionRetryCount(); ok {
+		_spec.SetField(agent.FieldDeletionRetryCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedDeletionRetryCount(); ok {
+		_spec.AddField(agent.FieldDeletionRetryCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.DeletionNextRetryAt(); ok {
+		_spec.SetField(agent.FieldDeletionNextRetryAt, field.TypeTime, value)
+	}
+	if _u.mutation.DeletionNextRetryAtCleared() {
+		_spec.ClearField(agent.FieldDeletionNextRetryAt, field.TypeTime)
+	}
 	if value, ok := _u.mutation.RunIntent(); ok {
 		_spec.SetField(agent.FieldRunIntent, field.TypeString, value)
 	}
@@ -2718,11 +2811,23 @@ func (_u *AgentUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.LastDeliveryAtCleared() {
 		_spec.ClearField(agent.FieldLastDeliveryAt, field.TypeTime)
 	}
+	if value, ok := _u.mutation.LastAttachedAt(); ok {
+		_spec.SetField(agent.FieldLastAttachedAt, field.TypeTime, value)
+	}
+	if _u.mutation.LastAttachedAtCleared() {
+		_spec.ClearField(agent.FieldLastAttachedAt, field.TypeTime)
+	}
 	if value, ok := _u.mutation.IdleSuspendClaimUntil(); ok {
 		_spec.SetField(agent.FieldIdleSuspendClaimUntil, field.TypeTime, value)
 	}
 	if _u.mutation.IdleSuspendClaimUntilCleared() {
 		_spec.ClearField(agent.FieldIdleSuspendClaimUntil, field.TypeTime)
+	}
+	if value, ok := _u.mutation.AutoSuspendClaimReason(); ok {
+		_spec.SetField(agent.FieldAutoSuspendClaimReason, field.TypeString, value)
+	}
+	if _u.mutation.AutoSuspendClaimReasonCleared() {
+		_spec.ClearField(agent.FieldAutoSuspendClaimReason, field.TypeString)
 	}
 	if _u.mutation.ProjectCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -4495,6 +4600,47 @@ func (_u *AgentUpdateOne) ClearDeletionRequest() *AgentUpdateOne {
 	return _u
 }
 
+// SetDeletionRetryCount sets the "deletion_retry_count" field.
+func (_u *AgentUpdateOne) SetDeletionRetryCount(v int) *AgentUpdateOne {
+	_u.mutation.ResetDeletionRetryCount()
+	_u.mutation.SetDeletionRetryCount(v)
+	return _u
+}
+
+// SetNillableDeletionRetryCount sets the "deletion_retry_count" field if the given value is not nil.
+func (_u *AgentUpdateOne) SetNillableDeletionRetryCount(v *int) *AgentUpdateOne {
+	if v != nil {
+		_u.SetDeletionRetryCount(*v)
+	}
+	return _u
+}
+
+// AddDeletionRetryCount adds value to the "deletion_retry_count" field.
+func (_u *AgentUpdateOne) AddDeletionRetryCount(v int) *AgentUpdateOne {
+	_u.mutation.AddDeletionRetryCount(v)
+	return _u
+}
+
+// SetDeletionNextRetryAt sets the "deletion_next_retry_at" field.
+func (_u *AgentUpdateOne) SetDeletionNextRetryAt(v time.Time) *AgentUpdateOne {
+	_u.mutation.SetDeletionNextRetryAt(v)
+	return _u
+}
+
+// SetNillableDeletionNextRetryAt sets the "deletion_next_retry_at" field if the given value is not nil.
+func (_u *AgentUpdateOne) SetNillableDeletionNextRetryAt(v *time.Time) *AgentUpdateOne {
+	if v != nil {
+		_u.SetDeletionNextRetryAt(*v)
+	}
+	return _u
+}
+
+// ClearDeletionNextRetryAt clears the value of the "deletion_next_retry_at" field.
+func (_u *AgentUpdateOne) ClearDeletionNextRetryAt() *AgentUpdateOne {
+	_u.mutation.ClearDeletionNextRetryAt()
+	return _u
+}
+
 // SetRunIntent sets the "run_intent" field.
 func (_u *AgentUpdateOne) SetRunIntent(v string) *AgentUpdateOne {
 	_u.mutation.SetRunIntent(v)
@@ -4815,6 +4961,26 @@ func (_u *AgentUpdateOne) ClearLastDeliveryAt() *AgentUpdateOne {
 	return _u
 }
 
+// SetLastAttachedAt sets the "last_attached_at" field.
+func (_u *AgentUpdateOne) SetLastAttachedAt(v time.Time) *AgentUpdateOne {
+	_u.mutation.SetLastAttachedAt(v)
+	return _u
+}
+
+// SetNillableLastAttachedAt sets the "last_attached_at" field if the given value is not nil.
+func (_u *AgentUpdateOne) SetNillableLastAttachedAt(v *time.Time) *AgentUpdateOne {
+	if v != nil {
+		_u.SetLastAttachedAt(*v)
+	}
+	return _u
+}
+
+// ClearLastAttachedAt clears the value of the "last_attached_at" field.
+func (_u *AgentUpdateOne) ClearLastAttachedAt() *AgentUpdateOne {
+	_u.mutation.ClearLastAttachedAt()
+	return _u
+}
+
 // SetIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field.
 func (_u *AgentUpdateOne) SetIdleSuspendClaimUntil(v time.Time) *AgentUpdateOne {
 	_u.mutation.SetIdleSuspendClaimUntil(v)
@@ -4832,6 +4998,26 @@ func (_u *AgentUpdateOne) SetNillableIdleSuspendClaimUntil(v *time.Time) *AgentU
 // ClearIdleSuspendClaimUntil clears the value of the "idle_suspend_claim_until" field.
 func (_u *AgentUpdateOne) ClearIdleSuspendClaimUntil() *AgentUpdateOne {
 	_u.mutation.ClearIdleSuspendClaimUntil()
+	return _u
+}
+
+// SetAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field.
+func (_u *AgentUpdateOne) SetAutoSuspendClaimReason(v string) *AgentUpdateOne {
+	_u.mutation.SetAutoSuspendClaimReason(v)
+	return _u
+}
+
+// SetNillableAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field if the given value is not nil.
+func (_u *AgentUpdateOne) SetNillableAutoSuspendClaimReason(v *string) *AgentUpdateOne {
+	if v != nil {
+		_u.SetAutoSuspendClaimReason(*v)
+	}
+	return _u
+}
+
+// ClearAutoSuspendClaimReason clears the value of the "auto_suspend_claim_reason" field.
+func (_u *AgentUpdateOne) ClearAutoSuspendClaimReason() *AgentUpdateOne {
+	_u.mutation.ClearAutoSuspendClaimReason()
 	return _u
 }
 
@@ -5597,6 +5783,18 @@ func (_u *AgentUpdateOne) sqlSave(ctx context.Context) (_node *Agent, err error)
 	if _u.mutation.DeletionRequestCleared() {
 		_spec.ClearField(agent.FieldDeletionRequest, field.TypeString)
 	}
+	if value, ok := _u.mutation.DeletionRetryCount(); ok {
+		_spec.SetField(agent.FieldDeletionRetryCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedDeletionRetryCount(); ok {
+		_spec.AddField(agent.FieldDeletionRetryCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.DeletionNextRetryAt(); ok {
+		_spec.SetField(agent.FieldDeletionNextRetryAt, field.TypeTime, value)
+	}
+	if _u.mutation.DeletionNextRetryAtCleared() {
+		_spec.ClearField(agent.FieldDeletionNextRetryAt, field.TypeTime)
+	}
 	if value, ok := _u.mutation.RunIntent(); ok {
 		_spec.SetField(agent.FieldRunIntent, field.TypeString, value)
 	}
@@ -5693,11 +5891,23 @@ func (_u *AgentUpdateOne) sqlSave(ctx context.Context) (_node *Agent, err error)
 	if _u.mutation.LastDeliveryAtCleared() {
 		_spec.ClearField(agent.FieldLastDeliveryAt, field.TypeTime)
 	}
+	if value, ok := _u.mutation.LastAttachedAt(); ok {
+		_spec.SetField(agent.FieldLastAttachedAt, field.TypeTime, value)
+	}
+	if _u.mutation.LastAttachedAtCleared() {
+		_spec.ClearField(agent.FieldLastAttachedAt, field.TypeTime)
+	}
 	if value, ok := _u.mutation.IdleSuspendClaimUntil(); ok {
 		_spec.SetField(agent.FieldIdleSuspendClaimUntil, field.TypeTime, value)
 	}
 	if _u.mutation.IdleSuspendClaimUntilCleared() {
 		_spec.ClearField(agent.FieldIdleSuspendClaimUntil, field.TypeTime)
+	}
+	if value, ok := _u.mutation.AutoSuspendClaimReason(); ok {
+		_spec.SetField(agent.FieldAutoSuspendClaimReason, field.TypeString, value)
+	}
+	if _u.mutation.AutoSuspendClaimReasonCleared() {
+		_spec.ClearField(agent.FieldAutoSuspendClaimReason, field.TypeString)
 	}
 	if _u.mutation.ProjectCleared() {
 		edge := &sqlgraph.EdgeSpec{

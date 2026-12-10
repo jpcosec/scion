@@ -574,7 +574,7 @@ func TestCPMAcceptance_AC3_MessageLength_ExceedsStructured(t *testing.T) {
 	rr := accPostMessage(t, f,
 		accAgentIdentity(f.hubAgentA.ID, f.projectA, f.hubAgentA.Ancestry),
 		f.projectAgentA, longMsg, false)
-	// The structured message path validates via ValidateLegacyMessage.
+	// The structured message path validates via ValidateStructured.
 	assert.NotEqual(t, http.StatusOK, rr.Code, "overlength message via structured path should be denied")
 }
 
@@ -925,7 +925,7 @@ func TestCPMAcceptance_Wake_ErrorAgent_Denied(t *testing.T) {
 }
 
 func TestCPMAcceptance_NoWake_SuspendedAgent_Denied(t *testing.T) {
-	// Message without wake to a suspended agent should return conflict.
+	// Message without wake to a suspended agent queues for resume (ptone/scion#8363).
 	f := acceptanceSetup(t)
 	ctx := context.Background()
 
@@ -936,7 +936,14 @@ func TestCPMAcceptance_NoWake_SuspendedAgent_Denied(t *testing.T) {
 	rr := accPostMessage(t, f,
 		NewAuthenticatedUser(f.ownerB.ID, f.ownerB.Email, f.ownerB.DisplayName, "member", "cli"),
 		f.hubAgentB, "no-wake-suspended", false)
-	assert.Equal(t, http.StatusConflict, rr.Code, "message to suspended agent without wake: %s", rr.Body.String())
+	require.Equal(t, http.StatusOK, rr.Code, "message to suspended agent without wake: %s", rr.Body.String())
+	var resp MessageDeliveryResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+	assert.True(t, resp.Held)
+	stored, err := f.store.GetMessage(ctx, resp.MessageID)
+	require.NoError(t, err)
+	assert.Equal(t, store.MessageDispatchAwaitingSession, stored.DispatchState)
+	assert.Equal(t, store.MessageHoldKindSuspended, stored.HoldKind)
 }
 
 // =============================================================================
@@ -1084,10 +1091,10 @@ func TestCPMAcceptance_InvalidDMKey_Denied(t *testing.T) {
 	// A malformed DM key in thread_id should be rejected.
 	f := acceptanceSetup(t)
 
-	body, _ := json.Marshal(OutboundMessageRequest{
-		Recipient: "user:" + f.ownerA.Email,
-		Msg:       "bad dm key",
-		ThreadID:  "dm:invalid-format",
+	body, _ := json.Marshal(map[string]any{
+		"recipient": "user:" + f.ownerA.Email,
+		"msg":       "bad dm key",
+		"thread_id": "dm:invalid-format",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+f.hubAgentA.ID+"/outbound-message", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

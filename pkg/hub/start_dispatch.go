@@ -89,7 +89,7 @@ var errStartingWrite = errors.New("record starting phase before dispatch")
 //     (ReconcileStaleBrokerQuotaReservations) sees a counted phase for as
 //     long as the dispatch runs and does not release the slot, whatever the
 //     reservation's age. The write does not go through
-//     reconcileBrokerQuotaOnPhaseChange, which would reserve a second time.
+//     reconcileBrokerQuotaAfterPhaseWrite, which would reserve a second time.
 //     An agent already in a counted phase is left as it is. If the write
 //     fails, including when the stored phase has moved on from the caller's
 //     stale copy (store.ErrPhaseMismatch), a reservation this call created is
@@ -143,9 +143,17 @@ var errStartingWrite = errors.New("record starting phase before dispatch")
 //     restore is dropped by the store's delete guard; the claim moved the
 //     row to stopping, and the delete engine's rollback restores stopped for
 //     a prior of starting with no start in flight.
-//   - rollback releases the reservation by agent ID when this call created
-//     it, which also drops it for a concurrent start of the same agent that
-//     reused it (pre-existing behaviour of rollbackBrokerQuota).
+//   - rollback releases the reservation conditionally when this call created
+//     it: for pre-claim callers (claimID == ""), guarded on ExpectedRunID +
+//     NoStartKindClaim + NotCounted when phase restoration succeeded; for
+//     in-claim callers (claimID != ""), guarded on ExpectedRunID +
+//     ExpectedClaimID + NotCountedPhase when d.marked and phase restoration
+//     succeeded (evaluating the fresh locked DB row's phase while still
+//     releasing immediately if the local fence was lost), or ExpectedRunID +
+//     ExpectedClaimID + OnlyIfDeleteHeld (evaluated atomically on the locked
+//     row) for delete-held PhaseStopping rows. Unmarked (!d.marked) or
+//     non-delete-held unrestored (!phaseRestored) in-claim rollbacks never
+//     release in-claim.
 //
 // The caller must hold a lifecycle op (beginLifecycleOp) for agent from
 // before this call until its final status write, or until rollback.
@@ -155,15 +163,43 @@ var errStartingWrite = errors.New("record starting phase before dispatch")
 // best-effort hint on this replica only: the age gate in the reconcile
 // (reconcileMinReservationAge) is the backstop.
 func (s *Server) beginStartDispatch(ctx context.Context, agent *store.Agent) (*startDispatch, error) {
+	needsStarting := !isBrokerQuotaCountedPhase(agent.Phase) ||
+		(agent.Phase == string(state.PhaseRunning) && agent.ContainerStatus == "created" && agent.LastSeen.IsZero())
 	reserved, err := s.checkAndReserveBrokerQuota(ctx, agent)
 	if err != nil {
 		return nil, err
 	}
 	projectReserved, err := s.checkAndReserveProjectQuota(ctx, agent)
 	if err != nil {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startDispatchRollbackTimeout)
-		s.rollbackBrokerQuota(rctx, agent, reserved)
-		cancel()
+		// Uniform locked-row rule (ptone/scion#2028 R2/R4): never decide quota
+		// release from a stale in-memory snapshot. Pre-claim callers use
+		// NoStartKindClaim+NotCounted; in-claim callers use ExpectedClaimID +
+		// NotCountedPhase so the store evaluates the fresh locked DB row's
+		// phase (protecting against racing PhaseRunning heartbeats while still
+		// releasing immediately if the local fence was lost and run.finish()
+		// skips ReleaseAgentStart).
+		if reserved {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startDispatchRollbackTimeout)
+			countPreDispatch := !s.launchCommitQuotaAllowed(rctx)
+			cond := store.AgentReleaseCond{
+				ExpectedRunID:      agent.RunID,
+				NoStartKindClaim:   true,
+				NotCounted:         true,
+				LegacyRunningGrace: legacyRunningCreatedGrace,
+				CountPreDispatch:   countPreDispatch,
+			}
+			if claimID := startClaimIDFromContext(ctx); claimID != "" {
+				cond = store.AgentReleaseCond{
+					ExpectedRunID:      agent.RunID,
+					ExpectedClaimID:    claimID,
+					NotCountedPhase:    true,
+					LegacyRunningGrace: legacyRunningCreatedGrace,
+					CountPreDispatch:   countPreDispatch,
+				}
+			}
+			_, _ = s.releaseBrokerQuotaIf(rctx, agent, cond)
+			cancel()
+		}
 		return nil, err
 	}
 	d := &startDispatch{
@@ -175,18 +211,74 @@ func (s *Server) beginStartDispatch(ctx context.Context, agent *store.Agent) (*s
 		reserved:          reserved,
 		projectReserved:   projectReserved,
 	}
-	if !isBrokerQuotaCountedPhase(agent.Phase) {
+	if needsStarting {
 		if err := s.store.UpdateAgentStatus(ctx, agent.ID, store.AgentStatusUpdate{
-			Phase:   string(state.PhaseStarting),
-			IfPhase: agent.Phase,
+			Phase:            string(state.PhaseStarting),
+			IfPhase:          agent.Phase,
+			PreserveLastSeen: true,
 		}); err != nil {
-			// ctx may be done (the caller's start abandoned, a client gone):
-			// release on a detached, bounded context, as rollback does.
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startDispatchRollbackTimeout)
-			s.rollbackBrokerQuota(rctx, agent, reserved)
-			s.rollbackProjectQuota(rctx, agent, projectReserved)
-			cancel()
-			if errors.Is(err, store.ErrPhaseMismatch) && s.deleteHoldsRow(ctx, agent.ID) {
+			// Uniform locked-row rule (ptone/scion#2028 R2/R4, ptone/scion#11358):
+			// when running under a held start claim (claimID != ""):
+			//  - Delete-held PhaseStopping rows (deleteHeld || ErrDeleteInProgress)
+			//    release via ExpectedClaimID + OnlyIfDeleteHeld so the store
+			//    re-verifies on the locked row that a delete still holds (or
+			//    soft-deleted) the row before releasing without NotCountedPhase.
+			//  - Non-delete ErrPhaseMismatch (#4853) skips in-claim release and
+			//    leaves StartClaimUnconfirmed for the reaper.
+			//  - All other errors (lost fence context.Canceled, transient DB
+			//    errors) release via ExpectedClaimID + NotCountedPhase so the
+			//    store checks the fresh locked DB row's phase (keeping slots if
+			//    a PhaseRunning heartbeat landed while still freeing slots
+			//    immediately when r.isLost() skips ReleaseAgentStart).
+			deleteHeld := errors.Is(err, store.ErrPhaseMismatch) && s.deleteHoldsRow(ctx, agent.ID)
+			claimID := startClaimIDFromContext(ctx)
+			canRelease := true
+			cond := store.AgentReleaseCond{
+				ExpectedRunID:    agent.RunID,
+				NoStartKindClaim: true,
+				NotCounted:       true,
+			}
+			if claimID != "" {
+				if deleteHeld || errors.Is(err, store.ErrDeleteInProgress) {
+					cond = store.AgentReleaseCond{
+						ExpectedRunID:    agent.RunID,
+						ExpectedClaimID:  claimID,
+						OnlyIfDeleteHeld: true,
+					}
+				} else if errors.Is(err, store.ErrPhaseMismatch) {
+					canRelease = false
+				} else {
+					cond = store.AgentReleaseCond{
+						ExpectedRunID:   agent.RunID,
+						ExpectedClaimID: claimID,
+						NotCountedPhase: true,
+					}
+				}
+			} else if deleteHeld || errors.Is(err, store.ErrDeleteInProgress) {
+				// Pre-claim caller (e.g. beginStartDispatch / POST /restart)
+				// hitting a delete-claimed PhaseStopping row: replace NotCounted
+				// with OnlyIfDeleteHeld so the newly created slot is released
+				// immediately only if a delete still holds (or soft-deleted) the
+				// locked row, while ExpectedRunID + NoStartKindClaim still guard
+				// against racing starts.
+				cond.NotCounted = false
+				cond.OnlyIfDeleteHeld = true
+			}
+			if canRelease && (reserved || projectReserved) {
+				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startDispatchRollbackTimeout)
+				if cond.NotCounted || cond.NotCountedPhase {
+					cond.LegacyRunningGrace = legacyRunningCreatedGrace
+					cond.CountPreDispatch = !s.launchCommitQuotaAllowed(rctx)
+				}
+				if reserved {
+					_, _ = s.releaseBrokerQuotaIf(rctx, agent, cond)
+				}
+				if projectReserved {
+					_, _ = s.releaseProjectQuotaIf(rctx, agent, cond)
+				}
+				cancel()
+			}
+			if deleteHeld {
 				// A delete claimed the row after it moved on from the
 				// caller's copy (a claim on an active row moves it to
 				// stopping): answer as #2415's running-intent refusal does
@@ -198,7 +290,69 @@ func (s *Server) beginStartDispatch(ctx context.Context, agent *store.Agent) (*s
 		}
 		d.marked = true
 	}
+	// §4 start double-check: after PhaseStarting is persisted, check whether
+	// an active workspace migration claim holds the project. If so, roll back
+	// PhaseStarting and the quota reservations so the start aborts cleanly.
+	// Wrapping in errStartingWrite ensures reserveStartCapacity passes the
+	// error through (instead of wrapping it as a quota error) so HTTP handlers
+	// answer 409 workspace_migration_in_progress.
+	if err := s.checkWorkspaceMigrationClaim(ctx, agent.ProjectID); err != nil {
+		d.rollback(ctx)
+		return nil, fmt.Errorf("%w: %w", errStartingWrite, err)
+	}
+	if err := s.refreshAgentWorkspaceForDispatch(ctx, agent); err != nil {
+		d.rollback(ctx)
+		return nil, fmt.Errorf("%w: %w", errStartingWrite, err)
+	}
 	return d, nil
+}
+
+// refreshAgentWorkspaceForDispatch re-reads the stored agent row after the
+// start/create claim or PhaseStarting write has fenced out new workspace
+// migrations and checkWorkspaceMigrationClaim has passed. If the stored
+// state_version advanced since the caller loaded agent (for example because
+// CommitProjectWorkspaceMigration committed and released its claim in between),
+// it refreshes agent.AppliedConfig.{Workspace, Branch, GitClone} from the
+// stored row so broker dispatch never combines a post-migration project mode
+// with pre-migration workspace fields.
+func (s *Server) refreshAgentWorkspaceForDispatch(ctx context.Context, agent *store.Agent) error {
+	if s == nil || s.store == nil || agent == nil || agent.ID == "" {
+		return nil
+	}
+	fresh, err := s.store.GetAgent(ctx, agent.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if fresh.StateVersion == agent.StateVersion {
+		return nil
+	}
+	if fresh.AppliedConfig == nil {
+		if agent.AppliedConfig != nil {
+			agent.AppliedConfig.Workspace = ""
+			agent.AppliedConfig.Branch = ""
+			agent.AppliedConfig.GitClone = nil
+		}
+		return nil
+	}
+	if agent.AppliedConfig == nil {
+		agent.AppliedConfig = &store.AgentAppliedConfig{}
+	}
+	agent.AppliedConfig.Workspace = fresh.AppliedConfig.Workspace
+	agent.AppliedConfig.Branch = fresh.AppliedConfig.Branch
+	if fresh.AppliedConfig.GitClone != nil {
+		gc := *fresh.AppliedConfig.GitClone
+		if fresh.AppliedConfig.GitClone.Depth != nil {
+			d := *fresh.AppliedConfig.GitClone.Depth
+			gc.Depth = &d
+		}
+		agent.AppliedConfig.GitClone = &gc
+	} else {
+		agent.AppliedConfig.GitClone = nil
+	}
+	return nil
 }
 
 // beginStartDispatchHTTP is beginStartDispatch for HTTP handlers. On false
@@ -214,7 +368,7 @@ func (s *Server) beginStartDispatchHTTP(ctx context.Context, w http.ResponseWrit
 		refusal.write(w)
 		return nil, false
 	}
-	if errors.Is(err, errStartingWrite) {
+	if errors.Is(err, errStartingWrite) || errors.Is(err, store.ErrWorkspaceMigrationInProgress) {
 		writeErrorFromErr(w, err, "")
 	} else {
 		writeQuotaReserveError(w, store.LimitMaxAgentsPerBroker, err)
@@ -244,6 +398,9 @@ func (d *startDispatch) rollback(ctx context.Context) {
 	d.settled = true
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startDispatchRollbackTimeout)
 	defer cancel()
+	claimID := startClaimIDFromContext(ctx)
+	phaseRestored := true
+	phaseMismatched := false
 	if d.marked {
 		rctx := ctx
 		if d.unconfirmed {
@@ -253,9 +410,10 @@ func (d *startDispatch) rollback(ctx context.Context) {
 		// may store directly (ptone/scion#4853), and restores any retained
 		// suspend activity that the PhaseStarting write cleared.
 		su := store.AgentStatusUpdate{
-			Phase:   d.priorPhase,
-			IfPhase: string(state.PhaseStarting),
-			Restore: true,
+			Phase:            d.priorPhase,
+			IfPhase:          string(state.PhaseStarting),
+			Restore:          true,
+			PreserveLastSeen: true,
 		}
 		if (d.priorPhase == string(state.PhaseSuspended) && state.Activity(d.priorActivity).IsRetainedOnSuspend()) ||
 			((d.priorPhase == string(state.PhaseStopped) || d.priorPhase == string(state.PhaseHalted)) &&
@@ -263,15 +421,61 @@ func (d *startDispatch) rollback(ctx context.Context) {
 			su.Activity = d.priorActivity
 		}
 		err := d.s.store.UpdateAgentStatus(rctx, d.agent.ID, su)
-		if err != nil && !errors.Is(err, store.ErrPhaseMismatch) {
+		if errors.Is(err, store.ErrPhaseMismatch) {
+			// The row already moved off PhaseStarting (for example, a fast
+			// racing start wrote PhaseRunning): skip quota release unless we
+			// still hold the exclusive start claim and a delete took the row
+			// (ptone/scion#2028 F4).
+			phaseRestored = false
+			phaseMismatched = true
+		} else if err != nil {
+			phaseRestored = false
 			d.s.agentLifecycleLog.Warn("start dispatch: failed to restore prior phase after failed dispatch",
 				"agent_id", d.agent.ID, "prior_phase", d.priorPhase, "error", err)
-		} else if err == nil && !heldMessageTargetPhaseEligible(d.priorPhase) {
+		} else if !heldMessageTargetPhaseEligible(d.priorPhase) {
 			d.s.expireHeldMessagesForAgent(rctx, d.agent.ID, holdFailReasonAgentStopped)
 		}
 	}
-	d.s.rollbackBrokerQuota(ctx, d.agent, d.reserved)
-	d.s.rollbackProjectQuota(ctx, d.agent, d.projectReserved)
+	// Uniform locked-row rule (ptone/scion#2028 R2/R3/R4, ptone/scion#11358):
+	//  - Pre-claim (claimID == ""): release via NoStartKindClaim+NotCounted when
+	//    phaseRestored is true.
+	//  - In-claim (claimID != ""): on ErrPhaseMismatch (inClaimDeleteRelease),
+	//    release via ExpectedClaimID + OnlyIfDeleteHeld so the store atomically
+	//    verifies on the locked row that a delete still holds (or soft-deleted)
+	//    the row without an unlocked GetAgent TOCTOU; on confirmed atomic
+	//    Restore (d.marked && phaseRestored), release via ExpectedClaimID +
+	//    NotCountedPhase so the store checks the fresh locked DB row's phase
+	//    (protecting against a PhaseRunning heartbeat landing after Restore
+	//    while still freeing slots immediately when r.isLost() skips
+	//    ReleaseAgentStart). Unmarked (!d.marked) or non-delete-held unrestored
+	//    (!phaseRestored) in-claim rollbacks never release in-claim.
+	inClaimDeleteRelease := claimID != "" && d.marked && phaseMismatched
+	canRelease := (phaseRestored && (claimID == "" || d.marked)) || inClaimDeleteRelease
+	if canRelease && (d.reserved || d.projectReserved) {
+		cond := store.AgentReleaseCond{
+			ExpectedRunID:    d.agent.RunID,
+			NoStartKindClaim: true,
+			NotCounted:       true,
+		}
+		if claimID != "" {
+			cond = store.AgentReleaseCond{
+				ExpectedRunID:    d.agent.RunID,
+				ExpectedClaimID:  claimID,
+				OnlyIfDeleteHeld: inClaimDeleteRelease,
+				NotCountedPhase:  !inClaimDeleteRelease,
+			}
+		}
+		if cond.NotCounted || cond.NotCountedPhase {
+			cond.LegacyRunningGrace = legacyRunningCreatedGrace
+			cond.CountPreDispatch = !d.s.launchCommitQuotaAllowed(ctx)
+		}
+		if d.reserved {
+			_, _ = d.s.releaseBrokerQuotaIf(ctx, d.agent, cond)
+		}
+		if d.projectReserved {
+			_, _ = d.s.releaseProjectQuotaIf(ctx, d.agent, cond)
+		}
+	}
 }
 
 // reassertReservation re-records the agent's broker and project
@@ -294,10 +498,32 @@ func (d *startDispatch) reassertReservation(ctx context.Context) {
 }
 
 // wroteStarting reports whether beginStartDispatch attempted the
-// PhaseStarting write (the agent's phase was uncounted). The write may have
-// been dropped by the store's delete guard; see the contract, item 2.
+// PhaseStarting write (the agent's phase was uncounted, pre-dispatch, or
+// legacy running+created). The write may have been dropped by the store's
+// delete guard; see the contract, item 2.
 func (d *startDispatch) wroteStarting() bool {
 	return d != nil && d.marked
+}
+
+// isRestingPhase reports whether phase is a resting phase from which an
+// asynchronous start may begin (stopped, suspended, error, halted). Created
+// and provisioning are excluded so a first start of a provisioned agent stays
+// synchronous (ptone/scion#2028 CE-2).
+func isRestingPhase(phase string) bool {
+	switch state.Phase(phase) {
+	case state.PhaseStopped, state.PhaseSuspended, state.PhaseError, state.PhaseHalted:
+		return true
+	default:
+		return false
+	}
+}
+
+// asyncStartEligible reports whether this start began from a resting phase
+// and wrote PhaseStarting (decoupled from wroteStarting so writing
+// PhaseStarting for created/provisioning never opts them into async start,
+// ptone/scion#2028 CE-2).
+func (d *startDispatch) asyncStartEligible() bool {
+	return d != nil && d.marked && isRestingPhase(d.priorPhase)
 }
 
 // restingPhase returns the effective resting phase recorded when the
@@ -320,20 +546,23 @@ func (d *startDispatch) settle() {
 // keepForUnknownOutcome prepares d's rollback for a start whose outcome is
 // unknown (ptone/scion#5143): the rollback then releases nothing, so the
 // broker and project reservations this hold created or re-asserted stay
-// held, and it restores stopped, not the prior phase, when this hold wrote
-// starting (any uncounted prior phase: a restored suspended, halted or error
-// phase would keep the agent from reading running if the start did land, and
-// a suspended one would resume the old session on the next start). The
-// start claim's settlement frees the slots: the reaper's release, then the
-// idle releases. Nil-safe; a no-op once d is settled.
-func (d *startDispatch) keepForUnknownOutcome() {
+// held. When overridePriorToStopped is true (restarts whose stop leg already
+// stopped the previous container) and this hold wrote starting, rollback
+// restores stopped instead of the prior phase (a restored suspended, halted or
+// error phase would keep the agent from reading running if the start did land,
+// and a suspended one would resume the old session on the next start). When
+// overridePriorToStopped is false (non-restart starts), rollback preserves
+// priorPhase and any retained suspend/stop activity. The start claim's
+// settlement frees the slots: the reaper's release, then the idle releases.
+// Nil-safe; a no-op once d is settled.
+func (d *startDispatch) keepForUnknownOutcome(overridePriorToStopped bool) {
 	if d == nil || d.settled {
 		return
 	}
 	d.reserved = false
 	d.projectReserved = false
 	d.unconfirmed = true
-	if d.marked {
+	if overridePriorToStopped && d.marked {
 		d.priorPhase = string(state.PhaseStopped)
 		d.priorActivity = ""
 	}
@@ -348,7 +577,7 @@ func (d *startDispatch) keepForUnknownOutcome() {
 // deferring a stopped report over a stopped or suspended row is harmless.
 // Such a report usually describes the old container a start is replacing;
 // applying it would also release the broker slot mid-dispatch through
-// reconcileBrokerQuotaOnPhaseChange. The caller drops only the phase (and
+// reconcileBrokerQuotaAfterPhaseWrite. The caller drops only the phase (and
 // with it that heartbeat's quota reconcile); exit code, exit reason, message
 // and container status still apply, so a guarded report can leave e.g.
 // "Exited (137)" as the container status until the lifecycle path's final

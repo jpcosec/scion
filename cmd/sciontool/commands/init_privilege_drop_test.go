@@ -195,6 +195,10 @@ func TestNewSubstrateServeServer_PrivilegeDropPreconditionRejectsBootstrap(t *te
 	t.Setenv("SCION_HOST_GID", "")
 	testutil.ScrubHubEnv(t)
 
+	origFixup := bootstrapRootfsFixup
+	t.Cleanup(func() { bootstrapRootfsFixup = origFixup })
+	bootstrapRootfsFixup = func(string) {}
+
 	var initCalled bool
 	stubRunInit := func(argv []string, opts InitRunOptions) int {
 		initCalled = true
@@ -543,10 +547,9 @@ func TestAdjustScionUser_AlreadyCorrect_ShortCircuitsRegardlessOfFlag(t *testing
 	}
 }
 
-// TestAdjustScionUser_ScionUserNotFound covers the first fail-closed case: under
-// RequirePrivilegeDrop, a missing scion user must fail closed; every other
-// runtime (RequirePrivilegeDrop: false) must see the same (uid, gid, false)
-// result, since those runtimes depend on that lenient fallback.
+// TestAdjustScionUser_ScionUserNotFound covers the first fail-closed case: a
+// missing scion user must fail closed under both RequirePrivilegeDrop=true
+// (substrate) and RequirePrivilegeDrop=false (rootful runtimes, ptone/scion#4403).
 func TestAdjustScionUser_ScionUserNotFound(t *testing.T) {
 	withScionUserLookup(t, func(string) (*user.User, error) {
 		return nil, errors.New("user: unknown user scion")
@@ -554,35 +557,30 @@ func TestAdjustScionUser_ScionUserNotFound(t *testing.T) {
 	// Force the direct-edit branch (skip a real usermod/groupmod exec call).
 	t.Setenv("SCION_ALT_USERMOD", "1")
 
-	t.Run("RequirePrivilegeDrop=true fails closed", func(t *testing.T) {
-		var calls int
-		withRunDirectSetUID(t, func(string, string, string, bool) error {
-			calls++
-			return nil
+	for _, requirePrivilegeDrop := range []bool{true, false} {
+		t.Run(fmt.Sprintf("RequirePrivilegeDrop=%v fails closed", requirePrivilegeDrop), func(t *testing.T) {
+			var calls int
+			withRunDirectSetUID(t, func(string, string, string, bool) error {
+				calls++
+				return nil
+			})
+			uid, gid, rootless := adjustScionUser(1000, 1000, "1000", "1000", requirePrivilegeDrop)
+			if uid != 0 || gid != 0 || rootless != false {
+				t.Errorf("adjustScionUser(..., %v) = (%d,%d,%v), want (0,0,false)", requirePrivilegeDrop, uid, gid, rootless)
+			}
+			// runDirectSetUID must never be called once the early return fires:
+			// this pins "never even try the rewrite," not just "the return
+			// value happens to come out right."
+			if calls != 0 {
+				t.Errorf("runDirectSetUID was called %d time(s) after a failed scion user lookup with requirePrivilegeDrop=%v, want 0 — the early return must skip the rewrite attempt entirely, not just fail closed on its result", calls, requirePrivilegeDrop)
+			}
 		})
-		uid, gid, rootless := adjustScionUser(1000, 1000, "1000", "1000", true)
-		if uid != 0 || gid != 0 || rootless != false {
-			t.Errorf("adjustScionUser(..., true) = (%d,%d,%v), want (0,0,false)", uid, gid, rootless)
-		}
-		// runDirectSetUID must never be called once the early return fires:
-		// this pins "never even try the rewrite," not just "the return
-		// value happens to come out right."
-		if calls != 0 {
-			t.Errorf("runDirectSetUID was called %d time(s) after a failed scion user lookup with requirePrivilegeDrop=true, want 0 — the early return must skip the rewrite attempt entirely, not just fail closed on its result", calls)
-		}
-	})
-
-	t.Run("RequirePrivilegeDrop=false is unchanged", func(t *testing.T) {
-		withRunDirectSetUID(t, func(string, string, string, bool) error { return nil })
-		uid, gid, rootless := adjustScionUser(1000, 1000, "1000", "1000", false)
-		if uid != 1000 || gid != 1000 || rootless != false {
-			t.Errorf("adjustScionUser(..., false) = (%d,%d,%v), want (1000,1000,false) — unenforced callers must stay byte-identical", uid, gid, rootless)
-		}
-	})
+	}
 }
 
 // TestAdjustScionUser_DirectSetUIDRewroteNothing covers the second
-// fail-closed case.
+// fail-closed case: under both RequirePrivilegeDrop=true and false, a rewrite
+// that matched no entry in /etc/passwd fails closed (ptone/scion#4403).
 func TestAdjustScionUser_DirectSetUIDRewroteNothing(t *testing.T) {
 	// An existing (but mismatched) scion user, so adjustScionUser proceeds
 	// past the "already correct" shortcut into the rewrite attempt.
@@ -594,19 +592,14 @@ func TestAdjustScionUser_DirectSetUIDRewroteNothing(t *testing.T) {
 	})
 	t.Setenv("SCION_ALT_USERMOD", "1")
 
-	t.Run("RequirePrivilegeDrop=true fails closed", func(t *testing.T) {
-		uid, gid, rootless := adjustScionUser(1000, 1000, "1000", "1000", true)
-		if uid != 0 || gid != 0 || rootless != false {
-			t.Errorf("adjustScionUser(..., true) = (%d,%d,%v), want (0,0,false)", uid, gid, rootless)
-		}
-	})
-
-	t.Run("RequirePrivilegeDrop=false is unchanged", func(t *testing.T) {
-		uid, gid, rootless := adjustScionUser(1000, 1000, "1000", "1000", false)
-		if uid != 1000 || gid != 1000 || rootless != false {
-			t.Errorf("adjustScionUser(..., false) = (%d,%d,%v), want (1000,1000,false) — unenforced callers must stay byte-identical", uid, gid, rootless)
-		}
-	})
+	for _, requirePrivilegeDrop := range []bool{true, false} {
+		t.Run(fmt.Sprintf("RequirePrivilegeDrop=%v fails closed", requirePrivilegeDrop), func(t *testing.T) {
+			uid, gid, rootless := adjustScionUser(1000, 1000, "1000", "1000", requirePrivilegeDrop)
+			if uid != 0 || gid != 0 || rootless != false {
+				t.Errorf("adjustScionUser(..., %v) = (%d,%d,%v), want (0,0,false)", requirePrivilegeDrop, uid, gid, rootless)
+			}
+		})
+	}
 }
 
 // TestAdjustScionUser_DirectSetUIDOtherError_AlwaysFailsClosed proves the
@@ -631,7 +624,9 @@ func TestAdjustScionUser_DirectSetUIDOtherError_AlwaysFailsClosed(t *testing.T) 
 	}
 }
 
-// TestAdjustScionUser_PostAdjustVerifyMismatch covers the third fail-closed case.
+// TestAdjustScionUser_PostAdjustVerifyMismatch covers the third fail-closed
+// case: under both RequirePrivilegeDrop=true and false, a post-adjust lookup
+// that still shows the old UID/GID fails closed (ptone/scion#4403).
 func TestAdjustScionUser_PostAdjustVerifyMismatch(t *testing.T) {
 	var calls int
 	withScionUserLookup(t, func(string) (*user.User, error) {
@@ -647,21 +642,15 @@ func TestAdjustScionUser_PostAdjustVerifyMismatch(t *testing.T) {
 	withRunDirectSetUID(t, func(string, string, string, bool) error { return nil })
 	t.Setenv("SCION_ALT_USERMOD", "1")
 
-	t.Run("RequirePrivilegeDrop=true fails closed", func(t *testing.T) {
-		calls = 0
-		uid, gid, rootless := adjustScionUser(1000, 1000, "1000", "1000", true)
-		if uid != 0 || gid != 0 || rootless != false {
-			t.Errorf("adjustScionUser(..., true) = (%d,%d,%v), want (0,0,false)", uid, gid, rootless)
-		}
-	})
-
-	t.Run("RequirePrivilegeDrop=false is unchanged", func(t *testing.T) {
-		calls = 0
-		uid, gid, rootless := adjustScionUser(1000, 1000, "1000", "1000", false)
-		if uid != 1000 || gid != 1000 || rootless != false {
-			t.Errorf("adjustScionUser(..., false) = (%d,%d,%v), want (1000,1000,false) — unenforced callers must stay byte-identical", uid, gid, rootless)
-		}
-	})
+	for _, requirePrivilegeDrop := range []bool{true, false} {
+		t.Run(fmt.Sprintf("RequirePrivilegeDrop=%v fails closed", requirePrivilegeDrop), func(t *testing.T) {
+			calls = 0
+			uid, gid, rootless := adjustScionUser(1000, 1000, "1000", "1000", requirePrivilegeDrop)
+			if uid != 0 || gid != 0 || rootless != false {
+				t.Errorf("adjustScionUser(..., %v) = (%d,%d,%v), want (0,0,false)", requirePrivilegeDrop, uid, gid, rootless)
+			}
+		})
+	}
 }
 
 // -----------------------------------------------------------------------
@@ -1210,6 +1199,8 @@ func TestSeamDefaultsAreRealFunctions(t *testing.T) {
 		"setupHostUserHasCapSetUID": {setupHostUserHasCapSetUID, hasCapSetUID},
 		"setupHostUserIsUIDMapped":  {setupHostUserIsUIDMapped, isUIDMapped},
 		"setupHostUserGetuid":       {setupHostUserGetuid, os.Getuid},
+		"runInitGeteuid":            {runInitGeteuid, os.Geteuid},
+		"runInitGetegid":            {runInitGetegid, os.Getegid},
 		"postPreStartGeteuid":       {postPreStartGeteuid, os.Geteuid},
 		"runSetupHostUser":          {runSetupHostUser, setupHostUser},
 		"runDirectSetUID":           {runDirectSetUID, directSetUID},
@@ -1246,7 +1237,9 @@ func withRunGitCloneWorkspace(t *testing.T, f func(uid, gid int, agentHome strin
 func withRunPostPreStartOwnershipFixup(t *testing.T, f func(uid, gid int, agentHome string, requirePrivilegeDrop bool)) {
 	t.Helper()
 	orig := runPostPreStartOwnershipFixup
-	runPostPreStartOwnershipFixup = f
+	runPostPreStartOwnershipFixup = func(uid, gid int, agentHome string, requirePrivilegeDrop, _ bool) {
+		f(uid, gid, agentHome, requirePrivilegeDrop)
+	}
 	t.Cleanup(func() { runPostPreStartOwnershipFixup = orig })
 }
 
@@ -1327,6 +1320,14 @@ var scionMetadataAndSecretEnvVars = []string{
 	// Hub fetch, but it is a secret-handling input RunInit reads on this
 	// path.
 	"SCION_STAGED_SECRETS",
+	// Harness-predicate and usage-ingest variables that alter RunInit's
+	// shell-isolation, pane-tail, and usage-reporting behavior.
+	"SCION_HARNESS",
+	"SCION_HARNESS_READY",
+	"SCION_HARNESS_DELIVERY_DISABLED",
+	"SCION_LAUNCH_ID",
+	"SCION_USAGE_HUB_INGEST",
+	"SCION_USAGE_SOURCE",
 }
 
 // setupRunInitAsRootlessScion configures the environment a single RunInit
@@ -1389,6 +1390,12 @@ var setupRunInitAsRootlessScionEnvVarsUnderTest = []string{
 	"SCION_METADATA_INTERCEPTION_SOURCE",
 	"SCION_SECRET_KEYS",
 	"SCION_STAGED_SECRETS",
+	"SCION_HARNESS",
+	"SCION_HARNESS_READY",
+	"SCION_HARNESS_DELIVERY_DISABLED",
+	"SCION_LAUNCH_ID",
+	"SCION_USAGE_HUB_INGEST",
+	"SCION_USAGE_SOURCE",
 }
 
 // TestSetupRunInitAsRootlessScion_DisablesMetadataServerAndTelemetry pins
@@ -1445,9 +1452,10 @@ func TestRunInit_ThreadsRequirePrivilegeDropToEveryGatedCallSite(t *testing.T) {
 
 			var gotSetupHostUser *bool
 			origSetupHostUser := runSetupHostUser
+			stubUID, stubGID := nonRootTestUIDGID()
 			runSetupHostUser = func(rpd bool) (int, int, bool) {
 				gotSetupHostUser = &rpd
-				return os.Getuid(), os.Getgid(), false
+				return stubUID, stubGID, false
 			}
 			t.Cleanup(func() { runSetupHostUser = origSetupHostUser })
 
@@ -1549,7 +1557,7 @@ func TestRunInit_PinsLifecycleManagerAndTokenOwnerCheckCallSites(t *testing.T) {
 			// without CAP_CHOWN) when the target uid already owns the path —
 			// an arbitrary uid would fail loudly there for reasons unrelated
 			// to what this test checks.
-			stubUID, stubGID := os.Getuid(), os.Getgid()
+			stubUID, stubGID := nonRootTestUIDGID()
 			origSetupHostUser := runSetupHostUser
 			runSetupHostUser = func(rpd bool) (int, int, bool) {
 				return stubUID, stubGID, false

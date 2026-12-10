@@ -33,7 +33,7 @@ package hub
 //     or target (precedence runs after authorization). An agent whose
 //     delegation chain fails the admission walk only because of legacy
 //     provenance is admitted by the legacy fallback, with a rate-limited
-//     Warn per item (material_delivery_legacy.go);
+//     Warn per item (authz_material_delivery_legacy.go);
 //  4. fetch: secret values only for authorized items, by recorded metadata
 //     (FetchValues), so no value is read before the credential is minted
 //     and the item admitted;
@@ -77,8 +77,8 @@ type deliverySelector struct {
 
 // logger is the authorization service's logger, or the default logger.
 func (s *deliverySelector) logger() *slog.Logger {
-	if s.authz != nil && s.authz.logger != nil {
-		return s.authz.logger
+	if s.authz != nil && s.authz.Logger() != nil {
+		return s.authz.Logger()
 	}
 	return slog.Default()
 }
@@ -102,35 +102,15 @@ func (s *deliverySelector) mint(ctx context.Context) error {
 	if s.agent == nil || s.agent.ID == "" {
 		return errors.New("material delivery: no target agent")
 	}
-	h, err := s.authz.newLaunchDeliveryIdentity(ctx, s.agent.ID, legacyDeliveryFallbackPurpose(s.purpose))
+	h, err := s.authz.NewLaunchDeliveryIdentity(ctx, s.agent.ID, legacyDeliveryFallbackPurpose(s.purpose))
 	if err != nil {
 		return fmt.Errorf("material delivery: %w", err)
 	}
-	if h.projectID != s.agent.ProjectID {
+	if h.ProjectID() != s.agent.ProjectID {
 		return fmt.Errorf("material delivery: agent %s project changed", s.agent.ID)
 	}
 	s.ident = h
 	return nil
-}
-
-// newLaunchDeliveryIdentity is the ONLY production caller of
-// newHubDeliveryIdentity (TestHubDelivery_ConstructorCallSites pins it). It
-// builds the delivery credential for agentID from the stored agent, with a
-// fresh admission memo, so one selection judges all its items against one
-// admission walk per permission and drops the memo with the credential, and
-// with the legacy fallback when legacyFallback is set. Its callers are
-// deliverySelector.mint and the read-only census (LaunchDeliveryCensus). The
-// credential is an in-memory value only: neither path issues a token from
-// it, persists it or puts it in a request context, and the census reads
-// only the admission outcomes it yields.
-func (a *AuthzService) newLaunchDeliveryIdentity(ctx context.Context, agentID string, legacyFallback bool) (*hubDeliveryIdentity, error) {
-	h, err := a.newHubDeliveryIdentity(ctx, agentID)
-	if err != nil {
-		return nil, err
-	}
-	h.admission = newHubDeliveryAdmissionMemo()
-	h.legacyFallback = legacyFallback
-	return h, nil
 }
 
 // deliveryDecisionTimeout bounds one start or restart delivery decision,
@@ -164,7 +144,7 @@ func (s *deliverySelector) decisionContext(ctx context.Context) (context.Context
 // credential cannot be minted; a denial is (false, nil). The credential and
 // the decision use s.decisionContext(ctx); whether the request has ended
 // (the quiet Warns below) is read from ctx itself.
-func (s *deliverySelector) authorize(ctx context.Context, kind MaterialKind, record materialRecordKind, id, key, scope, scopeID string) (bool, error) {
+func (s *deliverySelector) authorize(ctx context.Context, kind MaterialKind, record MaterialRecordKind, id, key, scope, scopeID string) (bool, error) {
 	grant, ok := grantForDeliveryScope(scope)
 	if !ok {
 		return false, nil
@@ -201,28 +181,28 @@ func (s *deliverySelector) authorize(ctx context.Context, kind MaterialKind, rec
 
 // warnLegacyFallback logs, at Warn and rate-limited per agent, cohort and
 // item (AuthzService.legacyDeliveryLog), an item delivered only through the legacy
-// fallback (material_delivery_legacy.go): names and cohort, never a value.
+// fallback (authz_material_delivery_legacy.go): names and cohort, never a value.
 // The admission memo holds the outcome step 10 used for this permission.
 // The availability probe delivers nothing and stays quiet. Once the request
 // has ended nothing is logged and the rate-limit slot is not used, so a
 // later live delivery of the item is still logged.
 func (s *deliverySelector) warnLegacyFallback(ctx context.Context, kind MaterialKind, key, scope, scopeID string) {
-	if s.purpose == PurposeAvailabilityProbe || s.ident == nil || s.ident.admission == nil || ctx.Err() != nil {
+	if s.purpose == PurposeAvailabilityProbe || s.ident == nil || ctx.Err() != nil {
 		return
 	}
-	o, ok := s.ident.admission.load(deliverPermissionForKind(kind))
-	if !ok || !o.ok || o.legacyCohort == "" {
+	o, ok := s.ident.AdmissionOutcome(deliverPermissionForKind(kind))
+	if !ok || !o.OK() || o.LegacyCohort() == "" {
 		return
 	}
-	dedupKey := s.agent.ID + "\x00" + o.legacyCohort + "\x00" + string(kind) + "\x00" + scope + "\x00" + scopeID + "\x00" + key
-	if dl := s.authz.legacyDeliveryLog; dl != nil && !dl.first(dedupKey, time.Now()) {
+	dedupKey := s.agent.ID + "\x00" + o.LegacyCohort() + "\x00" + string(kind) + "\x00" + scope + "\x00" + scopeID + "\x00" + key
+	if !s.authz.LegacyDeliveryLogFirst(dedupKey, time.Now()) {
 		return
 	}
 	s.logger().WarnContext(ctx, "launch material delivered through the legacy fallback",
-		"agent_id", s.agent.ID, "purpose", string(s.purpose), "cohort", o.legacyCohort,
+		"agent_id", s.agent.ID, "purpose", string(s.purpose), "cohort", o.LegacyCohort(),
 		"exception", "legacy",
 		"kind", string(kind), "key", key, "scope", scope, "scope_id", scopeID,
-		"reason", o.reason)
+		"reason", o.Reason())
 }
 
 // deliveryAuthzRequest is the Decide request for one launch item. Explain
@@ -290,7 +270,7 @@ func (d *HTTPAgentDispatcher) selectDeliveryEnvWith(ctx context.Context, sel *de
 	}
 
 	// The owner material chain rule for the owner's rows not shared with
-	// progeny (start_owner_material_chain.go). Its chain lookups, and the
+	// progeny (authz_owner_material_chain.go). Its chain lookups, and the
 	// dispatch memo they fill, run on the selection's decision context
 	// (sel.decisionContext), as authorize's decisions do: for a start or
 	// restart they complete after the request has ended, and a lookup
@@ -303,7 +283,7 @@ func (d *HTTPAgentDispatcher) selectDeliveryEnvWith(ctx context.Context, sel *de
 	for scopeIdx, filter := range d.envScopesForDispatch(ctx, agent) {
 		vars, err := d.store.ListEnvVars(ctx, filter)
 		if err != nil {
-			return nil, nil, fmt.Errorf("list %s env vars: %w", filter.Scope, err)
+			return nil, nil, &envStorageReadError{Scope: filter.Scope, Err: err}
 		}
 		for _, v := range vars {
 			asNeededKey := ""
@@ -336,7 +316,7 @@ func (d *HTTPAgentDispatcher) selectDeliveryEnvWith(ctx context.Context, sel *de
 					continue
 				}
 			} else {
-				allowed, err := sel.authorize(ctx, envVarDeliveryKind(v), materialRecordEnvVar, v.ID, v.Key, filter.Scope, filter.ScopeID)
+				allowed, err := sel.authorize(ctx, envVarDeliveryKind(v), MaterialRecordEnvVar, v.ID, v.Key, filter.Scope, filter.ScopeID)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -361,7 +341,7 @@ func (d *HTTPAgentDispatcher) selectDeliveryEnvWith(ctx context.Context, sel *de
 	if len(agent.Ancestry) > 1 && !isShellAgent(agent) {
 		progenyVars, err := d.store.ListProgenyEnvVars(ctx, agent.Ancestry)
 		if err != nil {
-			return nil, nil, fmt.Errorf("list progeny env vars: %w", err)
+			return nil, nil, &envStorageReadError{Scope: envSourceProgeny, Err: err}
 		}
 		for _, v := range progenyVars {
 			if secret.IsReservedEnvTarget(v.Key) || v.Key == agentTZEnvKey {
@@ -488,6 +468,8 @@ func (d *HTTPAgentDispatcher) selectDeliverySecretsWith(ctx context.Context, sel
 	// The test-admin scope restriction, evaluated once: the start-time
 	// checks' keep decision and the withholding below use this one result.
 	ta := d.testAdminScopesFor(ctx, agent)
+	restricted, allowedScopes, testAdminRoot := ta.restricted, ta.allowed, ta.root
+	withheld := func(scope string) bool { return restricted && !allowedScopes[scope] }
 
 	// The start-time owner-path and progeny checks resolveSecrets applies
 	// through the backend's Resolve. Nil without an authorization service.
@@ -529,6 +511,33 @@ func (d *HTTPAgentDispatcher) selectDeliverySecretsWith(ctx context.Context, sel
 					continue
 				}
 			}
+			// Hosted-mode reserved non-hub secrets (name scion-telemetry-gcp-credentials
+			// of any type, or file secrets targeting .scion/telemetry-gcp-credentials.json)
+			// must be dropped BEFORE non-deliverable shadow recording and merging so an
+			// existing non-hub row (including on_demand) can neither displace nor shadow
+			// the hub-scoped telemetry credential.
+			if d.hostedMode && secret.IsReservedNonHubSecret(sc.scope, m.Name, m.SecretType, m.Target) {
+				if !noAuth && !withheld(sc.scope) {
+					warn := true
+					if sc.scope == store.ScopeUser {
+						if startOpts != nil && startOpts.UserScopeCheck != nil && !startOpts.UserScopeCheck(m) {
+							warn = false
+						}
+					} else {
+						allowed, err := sel.authorize(ctx, MaterialKindSecret, MaterialRecordSecret, m.ID, m.Name, sc.scope, sc.scopeID)
+						if err != nil {
+							return nil, nil, nil, err
+						}
+						if !allowed {
+							warn = false
+						}
+					}
+					if warn {
+						d.warnReservedTelemetryCredentialSecret(ctx, agent, m.Name, sc.scope)
+					}
+				}
+				continue
+			}
 			// Record non-deliverable, non-internal rows (e.g. on_demand) in
 			// shadowed before the NoAuth candidate filter so an agent-scope
 			// on_demand GITHUB_TOKEN shadows lower-scope tokens on both start
@@ -543,7 +552,7 @@ func (d *HTTPAgentDispatcher) selectDeliverySecretsWith(ctx context.Context, sel
 				continue
 			}
 			if sc.scope != store.ScopeUser {
-				allowed, err := sel.authorize(ctx, MaterialKindSecret, materialRecordSecret, m.ID, m.Name, sc.scope, sc.scopeID)
+				allowed, err := sel.authorize(ctx, MaterialKindSecret, MaterialRecordSecret, m.ID, m.Name, sc.scope, sc.scopeID)
 				if err != nil {
 					return nil, nil, nil, err
 				}
@@ -579,6 +588,12 @@ func (d *HTTPAgentDispatcher) selectDeliverySecretsWith(ctx context.Context, sel
 			if !check(m) {
 				continue
 			}
+			if d.hostedMode && secret.IsReservedNonHubSecret(m.Scope, m.Name, m.SecretType, m.Target) {
+				if !withheld(m.Scope) {
+					d.warnReservedTelemetryCredentialSecret(ctx, agent, m.Name, m.Scope)
+				}
+				continue
+			}
 			kept = append(kept, secretDeliveryCandidate{meta: m, progeny: true})
 		}
 	}
@@ -604,16 +619,13 @@ func (d *HTTPAgentDispatcher) selectDeliverySecretsWith(ctx context.Context, sel
 		return nil, nil, nil, nil
 	}
 
-	// The test-admin scope restriction is decided before the fetch, so no
+	// The test-admin scope restriction was decided before the fetch, so no
 	// value is read for a scope it withholds. A withheld item is still
 	// placed in precedence below, without a value: as when it was fetched
 	// and dropped afterwards, it outranks a lower-scope item of the same
 	// name or target, and the restriction then drops it. The one
 	// difference is fail-closed: a withheld item whose value could not
 	// have been read still outranks that lower-scope item.
-	restricted, allowedScopes, testAdminRoot := ta.restricted, ta.allowed, ta.root
-	withheld := func(scope string) bool { return restricted && !allowedScopes[scope] }
-
 	metas := make([]secret.SecretMeta, 0, len(kept))
 	for _, c := range kept {
 		if withheld(c.meta.Scope) {
@@ -788,7 +800,7 @@ func secretMetaFromStore(s *store.Secret) *secret.SecretMeta {
 // against: the record counts by existence (true), and every item is still
 // authorized at start before any value is read. A credential that cannot
 // be minted for an existing agent is an error.
-func (s *deliverySelector) probe(ctx context.Context, kind MaterialKind, record materialRecordKind, id, key, scope, scopeID string) (bool, error) {
+func (s *deliverySelector) probe(ctx context.Context, kind MaterialKind, record MaterialRecordKind, id, key, scope, scopeID string) (bool, error) {
 	if s == nil {
 		return true, nil
 	}

@@ -156,6 +156,34 @@ describe('scion-review-note-dialog', () => {
     slDialog.dispatchEvent(new CustomEvent('sl-request-close'));
     await expect(pending).resolves.toBeNull();
   });
+
+  it('cancels on Escape from the textarea unless composing', async () => {
+    const el = await mount();
+    const pending = el.ask({ note: 'Draft', number: 1, quote: '', context: '' });
+    await el.updateComplete;
+
+    const slDialog = el.shadowRoot!.querySelector('sl-dialog')!;
+    const textarea = el.shadowRoot!.querySelector('textarea')!;
+
+    // IME composition Escape must not dismiss the dialog.
+    const composingEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      isComposing: true,
+      cancelable: true,
+    });
+    textarea.dispatchEvent(composingEsc);
+    expect(composingEsc.defaultPrevented).toBe(false);
+    await el.updateComplete;
+    expect(slDialog.hasAttribute('open')).toBe(true);
+
+    // Normal Escape cancels and closes.
+    const esc = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+    textarea.dispatchEvent(esc);
+    expect(esc.defaultPrevented).toBe(true);
+    await expect(pending).resolves.toBeNull();
+    await el.updateComplete;
+    expect(slDialog.hasAttribute('open')).toBe(false);
+  });
 });
 
 describe('scion-review-note-dialog: visualViewport mobile keyboard tracking', () => {
@@ -199,8 +227,8 @@ describe('scion-review-note-dialog: visualViewport mobile keyboard tracking', ()
     const pending = el.ask({ note: '', number: 0, quote: 'selected text', context: '' });
     await el.updateComplete;
 
-    expect(el.style.getPropertyValue('--note-dialog-vv-height')).toBe('844px');
-    expect(el.style.getPropertyValue('--note-dialog-vv-top')).toBe('0px');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-height')).toBe('844px');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-top')).toBe('0px');
     expect(vv.listenerCount('resize')).toBe(1);
     expect(vv.listenerCount('scroll')).toBe(1);
 
@@ -215,14 +243,14 @@ describe('scion-review-note-dialog: visualViewport mobile keyboard tracking', ()
     // Keyboard opens (resize with reduced height) and pans (scroll with non-zero offsetTop).
     scrollSpy.mockClear();
     vv.fire('resize', 370, 0);
-    expect(el.style.getPropertyValue('--note-dialog-vv-height')).toBe('370px');
-    expect(el.style.getPropertyValue('--note-dialog-vv-top')).toBe('0px');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-height')).toBe('370px');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-top')).toBe('0px');
     expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
 
     scrollSpy.mockClear();
     vv.fire('scroll', 370, 48);
-    expect(el.style.getPropertyValue('--note-dialog-vv-height')).toBe('370px');
-    expect(el.style.getPropertyValue('--note-dialog-vv-top')).toBe('48px');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-height')).toBe('370px');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-top')).toBe('48px');
     expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
 
     // Closing removes listeners and clears custom properties.
@@ -230,13 +258,13 @@ describe('scion-review-note-dialog: visualViewport mobile keyboard tracking', ()
     slDialog.dispatchEvent(new CustomEvent('sl-request-close'));
     await expect(pending).resolves.toBeNull();
     expect(vv.listenerCount()).toBe(0);
-    expect(el.style.getPropertyValue('--note-dialog-vv-height')).toBe('');
-    expect(el.style.getPropertyValue('--note-dialog-vv-top')).toBe('');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-height')).toBe('');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-top')).toBe('');
 
     // A late sl-after-show after close does not re-seed the properties.
     slDialog.dispatchEvent(new CustomEvent('sl-after-show'));
-    expect(el.style.getPropertyValue('--note-dialog-vv-height')).toBe('');
-    expect(el.style.getPropertyValue('--note-dialog-vv-top')).toBe('');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-height')).toBe('');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-top')).toBe('');
   });
 
   it('cleans up visualViewport listeners on disconnect and resumes on reconnect while open', async () => {
@@ -250,12 +278,12 @@ describe('scion-review-note-dialog: visualViewport mobile keyboard tracking', ()
 
     el.remove();
     expect(vv.listenerCount()).toBe(0);
-    expect(el.style.getPropertyValue('--note-dialog-vv-height')).toBe('');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-height')).toBe('');
 
     document.body.append(el);
     await el.updateComplete;
     expect(vv.listenerCount()).toBe(2);
-    expect(el.style.getPropertyValue('--note-dialog-vv-height')).toBe('844px');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-height')).toBe('844px');
 
     const slDialog = el.shadowRoot!.querySelector('sl-dialog')!;
     slDialog.dispatchEvent(new CustomEvent('sl-request-close'));
@@ -269,7 +297,7 @@ describe('scion-review-note-dialog: visualViewport mobile keyboard tracking', ()
 
     const pending = el.ask({ note: 'ok', number: 0, quote: '', context: '' });
     await el.updateComplete;
-    expect(el.style.getPropertyValue('--note-dialog-vv-height')).toBe('');
+    expect(el.style.getPropertyValue('--scion-dialog-vv-height')).toBe('');
 
     const slDialog = el.shadowRoot!.querySelector('sl-dialog')!;
     slDialog.dispatchEvent(new CustomEvent('sl-request-close'));

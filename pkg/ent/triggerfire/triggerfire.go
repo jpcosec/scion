@@ -39,12 +39,20 @@ const (
 	FieldSubject = "subject"
 	// FieldActionType holds the string denoting the action_type field in the database.
 	FieldActionType = "action_type"
+	// FieldActionIndex holds the string denoting the action_index field in the database.
+	FieldActionIndex = "action_index"
 	// FieldStatus holds the string denoting the status field in the database.
 	FieldStatus = "status"
+	// FieldRateDecision holds the string denoting the rate_decision field in the database.
+	FieldRateDecision = "rate_decision"
+	// FieldCounterFlushed holds the string denoting the counter_flushed field in the database.
+	FieldCounterFlushed = "counter_flushed"
 	// FieldError holds the string denoting the error field in the database.
 	FieldError = "error"
 	// FieldResultRef holds the string denoting the result_ref field in the database.
 	FieldResultRef = "result_ref"
+	// FieldDeliveredVia holds the string denoting the delivered_via field in the database.
+	FieldDeliveredVia = "delivered_via"
 	// FieldMatchedThrough holds the string denoting the matched_through field in the database.
 	FieldMatchedThrough = "matched_through"
 	// FieldDecidedDialect holds the string denoting the decided_dialect field in the database.
@@ -69,8 +77,16 @@ const (
 	FieldDeferredAt = "deferred_at"
 	// FieldStartedAt holds the string denoting the started_at field in the database.
 	FieldStartedAt = "started_at"
+	// FieldDeliveryStartedAt holds the string denoting the delivery_started_at field in the database.
+	FieldDeliveryStartedAt = "delivery_started_at"
 	// FieldFinishedAt holds the string denoting the finished_at field in the database.
 	FieldFinishedAt = "finished_at"
+	// FieldHistoryIncluded holds the string denoting the history_included field in the database.
+	FieldHistoryIncluded = "history_included"
+	// FieldHistoryBytes holds the string denoting the history_bytes field in the database.
+	FieldHistoryBytes = "history_bytes"
+	// FieldHistoryTruncated holds the string denoting the history_truncated field in the database.
+	FieldHistoryTruncated = "history_truncated"
 	// FieldCreated holds the string denoting the created field in the database.
 	FieldCreated = "created"
 	// EdgeExecRun holds the string denoting the exec_run edge name in mutations.
@@ -101,9 +117,13 @@ var Columns = []string{
 	FieldEventID,
 	FieldSubject,
 	FieldActionType,
+	FieldActionIndex,
 	FieldStatus,
+	FieldRateDecision,
+	FieldCounterFlushed,
 	FieldError,
 	FieldResultRef,
+	FieldDeliveredVia,
 	FieldMatchedThrough,
 	FieldDecidedDialect,
 	FieldRuleTrace,
@@ -116,7 +136,11 @@ var Columns = []string{
 	FieldNotBefore,
 	FieldDeferredAt,
 	FieldStartedAt,
+	FieldDeliveryStartedAt,
 	FieldFinishedAt,
+	FieldHistoryIncluded,
+	FieldHistoryBytes,
+	FieldHistoryTruncated,
 	FieldCreated,
 }
 
@@ -135,8 +159,18 @@ var (
 	SubjectValidator func(string) error
 	// ActionTypeValidator is a validator for the "action_type" field. It is called by the builders before save.
 	ActionTypeValidator func(string) error
+	// DefaultActionIndex holds the default value on creation for the "action_index" field.
+	DefaultActionIndex int
 	// DefaultStatus holds the default value on creation for the "status" field.
 	DefaultStatus string
+	// DefaultRateDecision holds the default value on creation for the "rate_decision" field.
+	DefaultRateDecision string
+	// RateDecisionValidator is a validator for the "rate_decision" field. It is called by the builders before save.
+	RateDecisionValidator func(string) error
+	// DefaultCounterFlushed holds the default value on creation for the "counter_flushed" field.
+	DefaultCounterFlushed bool
+	// DeliveredViaValidator is a validator for the "delivered_via" field. It is called by the builders before save.
+	DeliveredViaValidator func(string) error
 	// MatchedThroughValidator is a validator for the "matched_through" field. It is called by the builders before save.
 	MatchedThroughValidator func(string) error
 	// DecidedDialectValidator is a validator for the "decided_dialect" field. It is called by the builders before save.
@@ -149,6 +183,12 @@ var (
 	DefaultExecutorKind string
 	// DefaultExecutorID holds the default value on creation for the "executor_id" field.
 	DefaultExecutorID string
+	// DefaultHistoryIncluded holds the default value on creation for the "history_included" field.
+	DefaultHistoryIncluded int
+	// DefaultHistoryBytes holds the default value on creation for the "history_bytes" field.
+	DefaultHistoryBytes int
+	// DefaultHistoryTruncated holds the default value on creation for the "history_truncated" field.
+	DefaultHistoryTruncated bool
 	// DefaultCreated holds the default value on creation for the "created" field.
 	DefaultCreated func() time.Time
 	// DefaultID holds the default value on creation for the "id" field.
@@ -223,9 +263,24 @@ func ByActionType(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldActionType, opts...).ToFunc()
 }
 
+// ByActionIndex orders the results by the action_index field.
+func ByActionIndex(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldActionIndex, opts...).ToFunc()
+}
+
 // ByStatus orders the results by the status field.
 func ByStatus(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStatus, opts...).ToFunc()
+}
+
+// ByRateDecision orders the results by the rate_decision field.
+func ByRateDecision(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRateDecision, opts...).ToFunc()
+}
+
+// ByCounterFlushed orders the results by the counter_flushed field.
+func ByCounterFlushed(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCounterFlushed, opts...).ToFunc()
 }
 
 // ByError orders the results by the error field.
@@ -236,6 +291,11 @@ func ByError(opts ...sql.OrderTermOption) OrderOption {
 // ByResultRef orders the results by the result_ref field.
 func ByResultRef(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldResultRef, opts...).ToFunc()
+}
+
+// ByDeliveredVia orders the results by the delivered_via field.
+func ByDeliveredVia(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeliveredVia, opts...).ToFunc()
 }
 
 // ByMatchedThrough orders the results by the matched_through field.
@@ -298,9 +358,29 @@ func ByStartedAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStartedAt, opts...).ToFunc()
 }
 
+// ByDeliveryStartedAt orders the results by the delivery_started_at field.
+func ByDeliveryStartedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeliveryStartedAt, opts...).ToFunc()
+}
+
 // ByFinishedAt orders the results by the finished_at field.
 func ByFinishedAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldFinishedAt, opts...).ToFunc()
+}
+
+// ByHistoryIncluded orders the results by the history_included field.
+func ByHistoryIncluded(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHistoryIncluded, opts...).ToFunc()
+}
+
+// ByHistoryBytes orders the results by the history_bytes field.
+func ByHistoryBytes(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHistoryBytes, opts...).ToFunc()
+}
+
+// ByHistoryTruncated orders the results by the history_truncated field.
+func ByHistoryTruncated(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHistoryTruncated, opts...).ToFunc()
 }
 
 // ByCreated orders the results by the created field.

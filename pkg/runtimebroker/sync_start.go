@@ -79,7 +79,7 @@ var errInvalidLaunchSlug = errors.New("agent slug must be a single path element"
 //     (sync or async, on any replica sharing the storage) has since taken
 //     the name.
 //
-// Every create that is not provision-only takes one before
+// Every create (including provision-only and reprovision) takes one before
 // buildStartContext. An async create hands its registry record over to the
 // launch (handOff) and so never writes a marker here; runLaunch writes its
 // own.
@@ -249,7 +249,7 @@ func (ss *syncStart) takeName(opts api.StartOptions) error {
 	if ss.projectPath == "" {
 		return nil
 	}
-	if err := writeLaunchMarker(ss.projectPath, ss.sharedWorkspace, ss.key.Slug, ss.owner); err != nil {
+	if err := writeLaunchMarkerForProject(ss.projectPath, ss.key.ProjectID, ss.sharedWorkspace, ss.key.Slug, ss.owner); err != nil {
 		// Without the marker the failure cleanup can never confirm
 		// ownership and would leave the files behind, so fail here, as
 		// runLaunch does, rather than start with no way to clean up. Clear
@@ -286,7 +286,7 @@ func (ss *syncStart) ownsName() bool {
 	if ss.projectPath == "" {
 		return false
 	}
-	return launchMarkerMatches(ss.projectPath, ss.sharedWorkspace, ss.key.Slug, ss.owner)
+	return launchMarkerMatchesForProject(ss.projectPath, ss.key.ProjectID, ss.sharedWorkspace, ss.key.Slug, ss.owner)
 }
 
 // testHookNameRegistrationBeforeBegin, when set (tests only), runs in
@@ -316,7 +316,7 @@ func (ss *syncStart) finish() {
 		testHookSyncStartFinish(ss.key)
 	}
 	if ss.projectPath != "" {
-		removeLaunchMarkerIfMatches(ss.projectPath, ss.sharedWorkspace, ss.key.Slug, ss.owner)
+		removeLaunchMarkerIfMatchesForProject(ss.projectPath, ss.key.ProjectID, ss.sharedWorkspace, ss.key.Slug, ss.owner)
 	}
 	if ss.registry != nil && !ss.handedOff {
 		ss.registry.Finish(ss.key, ss.rec)
@@ -396,7 +396,7 @@ func (s *Server) writeCreateRegistrationError(w http.ResponseWriter, span trace.
 			"Failed to create agent: "+err.Error()+" (stopped, deleted, or superseded by a newer start of the same name)", nil)
 	default:
 		markAttemptFailed(http.StatusInternalServerError, "failed to create agent")
-		RuntimeError(w, "Failed to create agent: "+err.Error())
+		RuntimeError(w, runtimeOpError(opCreateAgent, err).Error())
 	}
 }
 
@@ -438,6 +438,6 @@ func (s *Server) writeStartRegistrationError(w http.ResponseWriter, span trace.S
 		writeError(w, http.StatusConflict, api.BrokerErrCodeStartCancelled,
 			"Failed to start agent: "+err.Error()+" (stopped, deleted, or superseded by a newer start of the same name)", nil)
 	default:
-		RuntimeError(w, "Failed to start agent: "+err.Error())
+		RuntimeError(w, runtimeOpError(opStartAgent, err).Error())
 	}
 }

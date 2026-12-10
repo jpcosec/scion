@@ -37,7 +37,6 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
-	"github.com/GoogleCloudPlatform/scion/pkg/projectfs/provisioner"
 	"github.com/GoogleCloudPlatform/scion/pkg/provision"
 	"github.com/GoogleCloudPlatform/scion/pkg/shareddirs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -52,86 +51,23 @@ const errWorkspaceWritesUnavailable = "Workspace writes are not available in thi
 // maxUploadTotalSize is the maximum total request body size for file uploads (100MB).
 const maxUploadTotalSize = 100 * 1024 * 1024
 
-// maxUploadFileSize is the maximum size for a single uploaded file (50MB).
+// maxUploadFileSize is the maximum size for a single uploaded template or
+// harness-config file (50MB). Project workspace and shared directory uploads
+// use server.hub.uploads.max_workspace_file_size instead.
 const maxUploadFileSize = 50 * 1024 * 1024
+
+// WorkspaceUploadMaxFileBytes returns the effective per-file size limit for
+// workspace and shared-dir uploads, backed by live Layer-1 opsettings
+// (server.hub.uploads.max_workspace_file_size, ptone/scion#9619).
+func (s *Server) WorkspaceUploadMaxFileBytes(_ context.Context) int64 {
+	return s.ResolvedUploads().EffectiveMaxWorkspaceFileSize()
+}
 
 // maxEditableFileSize is the maximum file size the editor will serve for inline editing (1MB).
 const maxEditableFileSize = 1 * 1024 * 1024
 
 // maxPreviewFileSize is the maximum file size for read-only preview (50MB).
 const maxPreviewFileSize = 50 * 1024 * 1024
-
-// untrustedContentSandboxCSP is sent on hub responses whose bytes are written
-// by users or agents rather than by the hub: workspace and shared-dir files
-// (above all ?view=true HTML and SVG, which would otherwise render on the
-// hub's origin with the viewer's session), and chat attachments. Anything that
-// can write into a project, including its agents, could otherwise act as
-// whoever opens the file. A sandboxed document gets an opaque origin: its
-// scripts still run, so generated reports and visualisations keep working,
-// but it cannot use the viewer's cookies against the hub or read the
-// responses. allow-same-origin must never be added: it would undo exactly
-// that isolation. The header has no effect when the response is loaded as a
-// subresource such as an <img>, so inline image previews are unaffected.
-//
-// frame-ancestors 'none': these pages are never embedded in other pages,
-// with or without the web frontend in front of the hub.
-//
-// allow-modals lets a document call print() (a report's Print button) and
-// show alert/confirm/prompt dialogs. A dialog gives the document no reach
-// beyond its own opaque origin: it is UI the document could draw itself.
-//
-// Never add allow-top-navigation-to-custom-protocols either: it would let the
-// content launch desktop protocol handlers (mailto:, ms-word:, vscode:)
-// without a click.
-const untrustedContentSandboxCSP = "sandbox " + untrustedContentSandboxTokens + sandboxCSPSuffix
-
-// agentServedPageSandboxCSP is the same policy with the tokens interactive
-// apps need added to its sandbox directive. It is sent on pages an agent
-// serves live through the port-forward and conduit proxies, which are apps
-// (dashboards with search boxes and filters, 3D and map viewers) rather than
-// stored files.
-const agentServedPageSandboxCSP = "sandbox " + untrustedContentSandboxTokens + " " + agentServedPageSandboxTokens + sandboxCSPSuffix
-
-// untrustedContentSandboxTokens are the sandbox tokens for every response
-// whose bytes are written by users or agents. allow-same-origin must never
-// be added.
-const untrustedContentSandboxTokens = "allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"
-
-// agentServedPageSandboxTokens are added on agent-served pages only. None of
-// them reaches past the page's opaque origin:
-//   - allow-forms: a POST form the page submits is a cross-site request and
-//     carries no SameSite=Lax session cookie; a GET form is a top-level
-//     navigation a script can already make.
-//   - allow-pointer-lock: needs a user gesture and is always released by Esc.
-//   - allow-orientation-lock: locks screen rotation, normally only in
-//     fullscreen.
-//   - allow-presentation: the browser always asks which screen to use.
-const agentServedPageSandboxTokens = "allow-forms allow-pointer-lock allow-orientation-lock allow-presentation"
-
-// sandboxCSPSuffix follows the sandbox directive in every sandbox policy, so
-// tokens are added to the token lists above, never appended to a finished
-// policy string.
-const sandboxCSPSuffix = "; frame-ancestors 'none'"
-
-// untrustedContentPermissionsPolicy turns off the powerful browser features
-// for user- and agent-written content. Browsers already deny most of them to
-// an opaque origin; the header makes that hold independently of browser
-// behaviour. It replaces webPermissionsPolicy on these responses, so it
-// denies everything that one does. clipboard-read is off so a page cannot
-// read what the viewer copied elsewhere; writing to the clipboard stays
-// allowed.
-const untrustedContentPermissionsPolicy = "accelerometer=(), gyroscope=(), magnetometer=(), " +
-	"camera=(), microphone=(), geolocation=(), display-capture=(), " +
-	"usb=(), serial=(), hid=(), bluetooth=(), payment=(), " +
-	"publickey-credentials-get=(), publickey-credentials-create=(), clipboard-read=()"
-
-// setUntrustedContentHeaders sets the sandbox csp, Permissions-Policy and
-// Referrer-Policy on a hub response whose bytes are written by users or agents.
-func setUntrustedContentHeaders(h http.Header, csp string) {
-	h.Set("Content-Security-Policy", csp)
-	h.Set("Permissions-Policy", untrustedContentPermissionsPolicy)
-	h.Set("Referrer-Policy", "no-referrer")
-}
 
 // contentDisposition builds a Content-Disposition header value with
 // mime.FormatMediaType, as the skill and template handlers do, so non-ASCII
@@ -316,6 +252,9 @@ func (walkDirSearcher) Search(root *os.Root, query string, limit int) (FileSearc
 			return err
 		}
 		if path == "." || d.IsDir() {
+			return nil
+		}
+		if isUploadPartialName(d.Name()) {
 			return nil
 		}
 		info, infoErr := d.Info()
@@ -604,53 +543,91 @@ func (s *Server) handleProjectWorkspace(w http.ResponseWriter, r *http.Request, 
 	// Every verb below operates through this Root and never on a path joined
 	// onto the workspace path. Uploads and writes may still materialize the
 	// workspace on first use, as they always have; reads and deletes do not.
-	// Writes are refused before anything is created when the write gate is
-	// closed.
-	createIfMissing := r.Method == http.MethodPost || r.Method == http.MethodPut
+	// Method/path validation and write-gate checks run before opening or
+	// creating the workspace root so rejected requests leave no side effect on
+	// disk.
 	gate := s.workspaceWriteGate(resolved)
-	if createIfMissing && gate.refuse(w) {
-		return
-	}
-	root, err := resolved.Open(createIfMissing)
-	if err != nil {
-		if sharedBaseMissing(resolved) {
-			// The share is not mounted: storage unavailable, not an empty
-			// workspace.
-			writeWorkspaceStorageUnavailable(w, errWorkspaceStorageUnavailable)
-			return
-		}
-		if errors.Is(err, fs.ErrNotExist) {
-			if r.Method == http.MethodGet && filePath == "" {
-				writeJSON(w, http.StatusOK, ProjectWorkspaceListResponse{Files: []ProjectWorkspaceFile{}, MigrationNotice: notice})
-				return
+	openRoot := func(createIfMissing bool) (*os.Root, func(), bool) {
+		root, err := resolved.Open(createIfMissing)
+		if err != nil {
+			if sharedBaseMissing(resolved) {
+				// The share is not mounted: storage unavailable, not an empty
+				// workspace.
+				writeWorkspaceStorageUnavailable(w, errWorkspaceStorageUnavailable)
+				return nil, nil, false
 			}
-			NotFound(w, "File")
-			return
+			if errors.Is(err, fs.ErrNotExist) {
+				if r.Method == http.MethodGet && filePath == "" {
+					writeJSON(w, http.StatusOK, ProjectWorkspaceListResponse{Files: []ProjectWorkspaceFile{}, MigrationNotice: notice})
+					return nil, nil, false
+				}
+				NotFound(w, "File")
+				return nil, nil, false
+			}
+			slog.ErrorContext(ctx, "failed to open project workspace",
+				"project_id", project.ID, "error", err)
+			InternalError(w)
+			return nil, nil, false
 		}
-		slog.ErrorContext(ctx, "failed to open project workspace",
-			"project_id", project.ID, "error", err)
-		InternalError(w)
-		return
+		return root, func() { _ = root.Close() }, true
 	}
-	defer func() { _ = root.Close() }()
 
 	switch {
 	case r.Method == http.MethodGet && filePath == "":
-		s.handleProjectWorkspaceList(w, r, root, notice)
+		// list
 	case r.Method == http.MethodGet && filePath != "":
-		s.handleProjectWorkspaceDownload(w, r, root, filePath)
+		if err := validateWorkspaceReadPath(filePath); err != nil {
+			BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", filePath, err.Error()))
+			return
+		}
 	case r.Method == http.MethodPost && filePath == "":
-		s.handleProjectWorkspaceUpload(w, r, root, gate)
+		// Upload validates all multipart file paths before opening or creating
+		// the workspace root so a rejected upload leaves nothing on disk.
+		s.handleProjectWorkspaceUpload(w, r, func() (*os.Root, func(), bool) {
+			return openRoot(true)
+		}, gate)
+		return
 	case r.Method == http.MethodPut && filePath != "":
-		s.handleProjectWorkspaceWrite(w, r, root, filePath, gate)
+		if gate.refuse(w) {
+			return
+		}
+		if err := validateWorkspaceWritePath(filePath); err != nil {
+			BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", filePath, err.Error()))
+			return
+		}
 	case r.Method == http.MethodDelete && filePath != "":
-		s.handleProjectWorkspaceDelete(w, root, filePath, gate)
+		if gate.refuse(w) {
+			return
+		}
+		if err := validateWorkspaceWritePath(filePath); err != nil {
+			BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", filePath, err.Error()))
+			return
+		}
 	default:
 		if filePath == "" {
 			MethodNotAllowed(w, http.MethodGet, http.MethodPost)
 		} else {
 			MethodNotAllowed(w, http.MethodGet, http.MethodPut, http.MethodDelete)
 		}
+		return
+	}
+
+	createIfMissing := r.Method == http.MethodPut && filePath != ""
+	root, closeRoot, ok := openRoot(createIfMissing)
+	if !ok {
+		return
+	}
+	defer closeRoot()
+
+	switch {
+	case r.Method == http.MethodGet && filePath == "":
+		s.handleProjectWorkspaceList(w, r, root, notice)
+	case r.Method == http.MethodGet && filePath != "":
+		s.handleProjectWorkspaceDownload(w, r, root, filePath)
+	case r.Method == http.MethodPut && filePath != "":
+		s.handleProjectWorkspaceWrite(w, r, root, filePath, gate)
+	case r.Method == http.MethodDelete && filePath != "":
+		s.handleProjectWorkspaceDelete(w, root, filePath, gate)
 	}
 }
 
@@ -700,7 +677,10 @@ func (s *Server) handleSharedDirFileList(w http.ResponseWriter, r *http.Request,
 }
 
 // handleProjectWorkspaceUpload handles file uploads to a project workspace.
-func (s *Server) handleProjectWorkspaceUpload(w http.ResponseWriter, r *http.Request, root *os.Root, gate writeGate) {
+// openRoot is called only after the multipart form is parsed and every uploaded
+// file path and size has been validated, so rejected uploads leave no side
+// effects on disk (e.g. creating a missing shared-dir leaf).
+func (s *Server) handleProjectWorkspaceUpload(w http.ResponseWriter, r *http.Request, openRoot func() (*os.Root, func(), bool), gate writeGate) {
 	// Phase 0 safety gate: reject writes on Cloud Run to storage that is not
 	// durable for this target (the caller's gate).
 	if gate.refuse(w) {
@@ -728,18 +708,28 @@ func (s *Server) handleProjectWorkspaceUpload(w http.ResponseWriter, r *http.Req
 
 	// Validate every file (the field name is its relative path) before
 	// writing any, so a refused file leaves the workspace unchanged.
+	// Legacy single-request multipart uploads remain clamped to 100 MiB
+	// (config.MaxUploadFileSize) regardless of max_workspace_file_size; larger
+	// files use resumable chunked uploads.
+	maxFile := min(s.ResolvedUploads().EffectiveMaxWorkspaceFileSize(), config.MaxUploadFileSize)
 	for relPath, fileHeaders := range r.MultipartForm.File {
 		if err := validateWorkspaceWritePath(relPath); err != nil {
 			BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", relPath, err.Error()))
 			return
 		}
 		for _, fh := range fileHeaders {
-			if fh.Size > maxUploadFileSize {
-				BadRequest(w, fmt.Sprintf("File %q exceeds 50MB limit", relPath))
+			if fh.Size > maxFile {
+				writeFileTooLarge(w, relPath, maxFile)
 				return
 			}
 		}
 	}
+
+	root, closeRoot, ok := openRoot()
+	if !ok {
+		return
+	}
+	defer closeRoot()
 
 	var uploaded []ProjectWorkspaceFile
 
@@ -777,6 +767,13 @@ func (s *Server) handleProjectWorkspaceUpload(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, ProjectWorkspaceUploadResponse{
 		Files: uploaded,
 	})
+}
+
+// writeFileTooLarge answers 413 for a file above the per-file upload limit.
+func writeFileTooLarge(w http.ResponseWriter, name string, limit int64) {
+	writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+		fmt.Sprintf("File %q exceeds the maximum size of %s (%d bytes)", name, formatByteSize(limit), limit),
+		map[string]interface{}{"maxSize": limit})
 }
 
 // handleProjectWorkspaceDownload serves a single file from a project workspace.
@@ -909,6 +906,9 @@ func writeDirectoryToZip(zw *zip.Writer, root *os.Root) error {
 		}
 
 		if path == "." || d.IsDir() {
+			return nil
+		}
+		if isUploadPartialName(d.Name()) {
 			return nil
 		}
 
@@ -1234,6 +1234,55 @@ func (s *Server) handleSharedDirFiles(w http.ResponseWriter, r *http.Request, pr
 		Conflict(w, resolveErr.Error())
 		return
 	}
+	// Validate the method/path combination and request file path before
+	// opening or creating the shared directory leaf, so rejected requests
+	// leave no side effect on disk.
+	switch {
+	case r.Method == http.MethodGet && filePath == "":
+		// list
+	case r.Method == http.MethodGet && filePath != "":
+		if err := validateWorkspaceReadPath(filePath); err != nil {
+			BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", filePath, err.Error()))
+			return
+		}
+	case r.Method == http.MethodPost && filePath == "":
+		// upload: multipart file paths are validated inside
+		// handleProjectWorkspaceUpload before opening or creating the leaf.
+	case r.Method == http.MethodPut && filePath != "":
+		if s.sharedDirWriteGate(resolution).refuse(w) {
+			return
+		}
+		if err := validateWorkspaceWritePath(filePath); err != nil {
+			BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", filePath, err.Error()))
+			return
+		}
+	case r.Method == http.MethodDelete && filePath != "":
+		if s.sharedDirWriteGate(resolution).refuse(w) {
+			return
+		}
+		if err := validateWorkspaceWritePath(filePath); err != nil {
+			BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", filePath, err.Error()))
+			return
+		}
+	default:
+		if filePath == "" {
+			MethodNotAllowed(w, http.MethodGet, http.MethodPost)
+		} else {
+			MethodNotAllowed(w, http.MethodGet, http.MethodPut, http.MethodDelete)
+		}
+		return
+	}
+
+	// Upload validates all multipart file paths before opening or creating the
+	// shared directory leaf so a rejected upload leaves nothing on disk.
+	if r.Method == http.MethodPost && filePath == "" {
+		gate := s.sharedDirWriteGate(resolution)
+		s.handleProjectWorkspaceUpload(w, r, func() (*os.Root, func(), bool) {
+			return s.openSharedDirRootOrRespond(w, ctx, projectID, dirName, resolution, true, false)
+		}, gate)
+		return
+	}
+
 	// The unconditional os.MkdirAll that used to stand here is gone. Browsing
 	// a project should not bring directories into existence as a side effect,
 	// and creating one on a GET meant the hub reached out along a path whose
@@ -1241,57 +1290,55 @@ func (s *Server) handleSharedDirFiles(w http.ResponseWriter, r *http.Request, pr
 	// write still creates the directory on first use, which is the case that
 	// needed it; a list of a directory that does not exist yet is an empty
 	// list, and a read or delete in one is a 404.
-	createIfMissing := r.Method == http.MethodPost || r.Method == http.MethodPut
-
-	// Refuse a routed write (upload, write, delete) before opening, and so
-	// before creating, the directory when its storage is not durable on this
-	// hub. Unrouted method/path combinations still answer 405 below. The
-	// write handlers check the same gate again as defense in depth.
-	isWrite := (r.Method == http.MethodPost && filePath == "") ||
-		(r.Method == http.MethodPut && filePath != "") ||
-		(r.Method == http.MethodDelete && filePath != "")
-	if isWrite && s.sharedDirWriteGate(resolution).refuse(w) {
+	createIfMissing := r.Method == http.MethodPut && filePath != ""
+	isList := r.Method == http.MethodGet && filePath == ""
+	root, closeRoot, ok := s.openSharedDirRootOrRespond(w, ctx, projectID, dirName, resolution, createIfMissing, isList)
+	if !ok {
 		return
 	}
-
-	root, err := s.openSharedDirRoot(resolution, createIfMissing)
-	if err != nil {
-		if os.IsNotExist(err) {
-			if r.Method == http.MethodGet && filePath == "" {
-				writeJSON(w, http.StatusOK, SharedDirListResponse{
-					Files:         []ProjectWorkspaceFile{},
-					ProviderCount: resolution.ProviderCount,
-				})
-				return
-			}
-			NotFound(w, "Shared directory")
-			return
-		}
-		slog.ErrorContext(ctx, "failed to open shared directory",
-			"project_id", projectID, "dir", dirName, "error", err)
-		InternalError(w)
-		return
-	}
-	defer func() { _ = root.Close() }()
+	defer closeRoot()
 
 	switch {
 	case r.Method == http.MethodGet && filePath == "":
 		s.handleSharedDirFileList(w, r, root, resolution)
 	case r.Method == http.MethodGet && filePath != "":
 		s.handleProjectWorkspaceDownload(w, r, root, filePath)
-	case r.Method == http.MethodPost && filePath == "":
-		s.handleProjectWorkspaceUpload(w, r, root, s.sharedDirWriteGate(resolution))
 	case r.Method == http.MethodPut && filePath != "":
 		s.handleProjectWorkspaceWrite(w, r, root, filePath, s.sharedDirWriteGate(resolution))
 	case r.Method == http.MethodDelete && filePath != "":
 		s.handleProjectWorkspaceDelete(w, root, filePath, s.sharedDirWriteGate(resolution))
-	default:
-		if filePath == "" {
-			MethodNotAllowed(w, http.MethodGet, http.MethodPost)
-		} else {
-			MethodNotAllowed(w, http.MethodGet, http.MethodPut, http.MethodDelete)
-		}
 	}
+}
+
+// openSharedDirRootOrRespond opens the shared dir root (creating the leaf when
+// createIfMissing is true) and writes the HTTP error or empty-list response on
+// failure.
+func (s *Server) openSharedDirRootOrRespond(
+	w http.ResponseWriter,
+	ctx context.Context,
+	projectID, dirName string,
+	resolution *sharedDirResolution,
+	createIfMissing, isList bool,
+) (*os.Root, func(), bool) {
+	root, err := s.openSharedDirRoot(resolution, createIfMissing)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if isList {
+				writeJSON(w, http.StatusOK, SharedDirListResponse{
+					Files:         []ProjectWorkspaceFile{},
+					ProviderCount: resolution.ProviderCount,
+				})
+				return nil, nil, false
+			}
+			NotFound(w, "Shared directory")
+			return nil, nil, false
+		}
+		slog.ErrorContext(ctx, "failed to open shared directory",
+			"project_id", projectID, "dir", dirName, "error", err)
+		InternalError(w)
+		return nil, nil, false
+	}
+	return root, func() { _ = root.Close() }, true
 }
 
 // sharedDirResolution holds the resolved path and metadata for shared dir browsing.
@@ -1322,7 +1369,11 @@ func (r *sharedDirResolution) onSharedBackend() bool {
 // brokers' leaf contract). No caller joins paths and opens them itself.
 func (s *Server) openSharedDirRoot(resolution *sharedDirResolution, createIfMissing bool) (*os.Root, error) {
 	if createIfMissing {
-		if _, err := (provisioner.Provisioner{}).EnsureLeaf(resolution.Resolved); err != nil {
+		p, err := s.leafProvisioner(resolution.Resolved)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.EnsureLeaf(resolution.Resolved); err != nil {
 			return nil, err
 		}
 	}
@@ -1377,6 +1428,10 @@ func (s *Server) projectStorageLayout() (projectfs.Layout, error) {
 // errSharedDirNotDeclared is returned for a shared dir the project does not
 // declare (projectfs.ErrNoMount). Its message is fixed and carries no path.
 var errSharedDirNotDeclared = errors.New("shared directory is not declared on this project")
+
+// errSharedDirRequiresColocatedBroker is returned on the local layout for a
+// git-backed project that has no co-located runtime broker provider.
+var errSharedDirRequiresColocatedBroker = errors.New("shared directory file browsing requires a co-located runtime broker")
 
 // resolveSharedDirPath resolves where a project's shared directory lives,
 // through the layout authority (pkg/projectfs) on the Layout from
@@ -1466,7 +1521,7 @@ func (s *Server) resolveSharedDirMount(ctx context.Context, project *store.Proje
 		return localSharedDirResolution(sdPath, providerCount, mount), nil
 	}
 
-	return nil, fmt.Errorf("shared directory file browsing requires a co-located runtime broker")
+	return nil, errSharedDirRequiresColocatedBroker
 }
 
 // localSharedDirResolution wraps a local-layout shared dir path, already
@@ -1600,15 +1655,11 @@ func resolveHubProjectSharedDirPath(project *store.Project, dirName string) (str
 	return expected, nil
 }
 
-// workspaceRecordsProjectIdentity reports whether the .scion entry at
-// scionPath records a project identity: either it is a marker file, or it is
-// a directory holding a project-id. Only a project-id that does not exist
-// counts as no identity; an empty project-id or any other error reading it is
-// returned as an error.
+// workspaceRecordsProjectIdentity reports whether the .scion directory at
+// scionPath records a project identity (a project-id file). Only a missing
+// .scion directory or missing project-id file counts as no identity; an empty
+// project-id or any other error reading it is returned as an error.
 func workspaceRecordsProjectIdentity(scionPath string) (bool, error) {
-	if config.IsProjectMarkerFile(scionPath) {
-		return true, nil
-	}
 	id, err := config.ReadProjectID(scionPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -1623,21 +1674,15 @@ func workspaceRecordsProjectIdentity(scionPath string) (bool, error) {
 }
 
 // validateWorkspaceFilePath validates that a file path is safe for workspace operations.
-// It rejects empty paths, absolute paths, and path traversal.
+// It rejects empty paths and any path that is not local to the workspace root
+// (absolute paths, path traversal, and on Windows volume/drive-relative and reserved names).
 func validateWorkspaceFilePath(path string) error {
 	if path == "" {
 		return fmt.Errorf("path is empty")
 	}
 
-	// Reject absolute paths
-	if filepath.IsAbs(path) {
-		return fmt.Errorf("absolute paths not allowed")
-	}
-
-	// Clean the path and check for traversal
-	cleaned := filepath.Clean(path)
-	if strings.HasPrefix(cleaned, "..") || strings.Contains(cleaned, string(filepath.Separator)+"..") {
-		return fmt.Errorf("path traversal not allowed")
+	if !filepath.IsLocal(path) {
+		return fmt.Errorf("path is not local")
 	}
 
 	return nil
@@ -1747,8 +1792,8 @@ func writeWorkspaceFileError(w http.ResponseWriter, kind, relPath string, err er
 	}
 }
 
-// workspaceBodyLimit returns the request body cap for workspace file writes
-// and uploads: maxUploadTotalSize, unless a test lowered it through
+// workspaceBodyLimit returns the request body cap for file writes and uploads:
+// maxUploadTotalSize, unless a test lowered it through
 // workspaceBodyLimitForTest.
 func (s *Server) workspaceBodyLimit() int64 {
 	if s.workspaceBodyLimitForTest > 0 {
@@ -1758,15 +1803,14 @@ func (s *Server) workspaceBodyLimit() int64 {
 }
 
 // writeWorkspaceBodyTooLarge answers 413 when err is, or wraps, the error
-// http.MaxBytesReader returns past the workspace body limit, and reports
-// whether it did.
+// http.MaxBytesReader returns past the body limit, and reports whether it did.
 func writeWorkspaceBodyTooLarge(w http.ResponseWriter, err error) bool {
 	var tooLarge *http.MaxBytesError
 	if !errors.As(err, &tooLarge) {
 		return false
 	}
 	writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
-		fmt.Sprintf("Request body exceeds the %d byte limit", tooLarge.Limit), nil)
+		fmt.Sprintf("Request body exceeds the %s limit", formatByteSize(tooLarge.Limit)), nil)
 	return true
 }
 
@@ -1840,10 +1884,22 @@ func (s *Server) handleProjectWorkspacePull(w http.ResponseWriter, r *http.Reque
 		pullResult, err = util.PullSharedWorkspace(workspacePath, cloneURL, "")
 	} else {
 		if refuseErr := s.refuseSSHCloneURL(ctx, project, cloneURL); refuseErr != nil {
-			writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidRequest, refuseErr.Error(), nil)
+			if !writeSharedCloneSourceRefused(w, refuseErr) {
+				slog.Warn("shared workspace pull: failed to check ssh clone URL",
+					"project_id", project.ID, "error", refuseErr.Error())
+				InternalError(w)
+			}
 			return
 		}
-		token, hardening := s.hostGitAccess(ctx, project, cloneURL)
+		token, hardening, accessErr := s.resolveHostGitAccess(ctx, project, cloneURL)
+		if accessErr != nil {
+			if !writeSharedCloneSourceRefused(w, accessErr) {
+				slog.Warn("shared workspace pull: failed to resolve git access",
+					"project_id", project.ID, "error", accessErr.Error())
+				InternalError(w)
+			}
+			return
+		}
 		pullResult, err = util.PullSharedWorkspaceHardened(workspacePath, cloneURL, token, hardening)
 	}
 	if err != nil {
@@ -1981,6 +2037,11 @@ func (s *Server) handleProjectWorkspaceRoutes(w http.ResponseWriter, r *http.Req
 		filePath := strings.TrimPrefix(subPath, "workspace/files")
 		filePath = strings.TrimPrefix(filePath, "/")
 		s.handleProjectWorkspace(w, r, project, filePath)
+
+	case subPath == "workspace/uploads" || strings.HasPrefix(subPath, "workspace/uploads/"):
+		uploadSubPath := strings.TrimPrefix(subPath, "workspace/uploads")
+		uploadSubPath = strings.TrimPrefix(uploadSubPath, "/")
+		s.handleProjectWorkspaceUploads(w, r, project, uploadSubPath)
 
 	default:
 		// Reached only for a workspace subpath with no handler, e.g.

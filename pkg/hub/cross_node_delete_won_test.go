@@ -110,7 +110,6 @@ func newCrossNodeLandingServer(t *testing.T, srv *Server, s store.Store) (*landi
 	ownerDisp := &landingOwnerDispatcher{bus: bus}
 	owner.SetDispatcher(ownerDisp)
 	owner.execDispatch = owner.executeDispatch
-	owner.deliverMsg = owner.deliverMessage
 
 	requester := NewHTTPAgentDispatcherWithClient(s, &mockRuntimeBrokerClient{returnErr: ErrLifecycleDeferred}, false, slog.Default())
 	requester.SetTokenGenerator(staticTokenGenerator{token: "test-token"})
@@ -163,7 +162,8 @@ func TestCrossNodeLifecycle_DeleteWonAfterLanding_CarriesOwnerWarnings(t *testin
 					return
 				}
 				require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-				code, details := errorBody(t, rec)
+				apiErr := decodeAPIError(t, rec.Body.Bytes()).Error
+				code, details := apiErr.Code, apiErr.Details
 				assert.Equal(t, ErrCodeDeleteInProgress, code)
 				assert.Equal(t, agent.ID, details["agentId"])
 				assert.Equal(t, []interface{}{warning}, details["warnings"],

@@ -31,6 +31,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentdeliveryhold"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentidentitykey"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentreadinessstreak"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentrecovery"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/delegationedge"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/entc"
@@ -134,8 +135,20 @@ type CompositeStore struct {
 	*SystemOneInstanceStore
 	*TriggerStore
 	*MessagePolicyStore
+	*RuleProposalStore
 	*AgentSuspendScreenStore
 	*UsageLedgerStore
+	*PricingConfigStore
+	*TrajectorySegmentStore
+	*TrajectoryHarvestStore
+	*UploadSessionStore
+	*ProjectGitSSHKeyStore
+	*AppSnapshotStore
+	*ProjectAppBindingStore
+	*ProjectWorkspaceMigrationStore
+	*JiraServiceAccountStore
+	*SCIMTokenStore
+	*JiraProjectLinkStore
 
 	client *ent.Client
 	inTx   bool // true when this CompositeStore wraps a transaction
@@ -300,6 +313,9 @@ func (c *CompositeStore) WithTx(ctx context.Context, fn func(tx store.Store) err
 func newTxCompositeStore(tx *ent.Tx) *CompositeStore {
 	txStore := NewCompositeStore(tx.Client())
 	txStore.inTx = true
+	txStore.ProjectStore.inTx = true
+	txStore.ProjectGitSSHKeyStore.inTx = true
+	txStore.ProjectWorkspaceMigrationStore.inTx = true
 	txStore.AgentStore.inTx = true
 	txStore.GroupStore.inTx = true
 	txStore.BrokerDispatchStore.inTx = true
@@ -318,7 +334,16 @@ func newTxCompositeStore(tx *ent.Tx) *CompositeStore {
 	txStore.ExternalStore.inTx = true
 	txStore.TriggerStore.inTx = true
 	txStore.MessagePolicyStore.inTx = true
+	txStore.RuleProposalStore.inTx = true
 	txStore.UsageLedgerStore.inTx = true
+	txStore.TrajectorySegmentStore.inTx = true
+	txStore.TrajectoryHarvestStore.inTx = true
+	txStore.UploadSessionStore.inTx = true
+	txStore.HubSettingStore.inTx = true
+	txStore.JiraServiceAccountStore.inTx = true
+	txStore.PricingConfigStore.inTx = true
+	txStore.SCIMTokenStore.inTx = true
+	txStore.JiraProjectLinkStore.inTx = true
 	return txStore
 }
 
@@ -327,58 +352,73 @@ func newTxCompositeStore(tx *ent.Tx) *CompositeStore {
 // underlying database, so cross-domain foreign keys (e.g. group -> project,
 // agent -> project) resolve natively without any shadow synchronization.
 func NewCompositeStore(client *ent.Client) *CompositeStore {
+	agentStore := NewAgentStore(client)
+	usageLedgerStore := NewUsageLedgerStore(client)
+	usageLedgerStore.trajectoryCapture = agentStore.trajectoryCapture
 	return &CompositeStore{
-		AgentStore:                  NewAgentStore(client),
-		ProjectStore:                NewProjectStore(client),
-		UserStore:                   NewUserStore(client),
-		SecretStore:                 NewSecretStore(client),
-		PendingSecretStore:          NewPendingSecretStore(client),
-		TemplateStore:               NewTemplateStore(client),
-		NotificationStore:           NewNotificationStore(client),
-		ScheduleStore:               NewScheduleStore(client),
-		MaintenanceStore:            NewMaintenanceStore(client),
-		MessageStore:                NewMessageStore(client),
-		ExternalStore:               NewExternalStore(client),
-		BrokerSecretStore:           NewBrokerSecretStore(client),
-		AllowListStore:              NewAllowListStore(client),
-		GroupStore:                  NewGroupStore(client),
-		BrokerDispatchStore:         NewBrokerDispatchStore(client),
-		LifecycleHookStore:          NewLifecycleHookStore(client),
-		SkillStore:                  NewSkillStore(client),
-		SkillRegistryStore:          NewSkillRegistryStore(client),
-		HubSettingStore:             NewHubSettingStore(client),
-		BrokerSettingStore:          NewBrokerSettingStore(client),
-		SkillInjectionStore:         NewSkillInjectionStore(client),
-		ProjectPreStartHookStore:    NewProjectPreStartHookStore(client),
-		AgentSessionMetricsStore:    NewAgentSessionMetricsStore(client),
-		ConversationStore:           NewConversationStore(client),
-		ThreadGroupStore:            NewThreadGroupStore(client),
-		RoleStore:                   NewRoleStore(client),
-		DelegationEdgeStore:         NewDelegationEdgeStore(client),
-		SAAssignmentStore:           NewSAAssignmentStore(client),
-		DelegationAdoptionStore:     NewDelegationAdoptionStore(client),
-		AgentHoldStore:              NewAgentHoldStore(client),
-		MembershipLossCheckStore:    NewMembershipLossCheckStore(client),
-		AgentCredentialStore:        NewAgentCredentialStore(client),
-		AgentDelegationStore:        NewAgentDelegationStore(client),
-		AgentIdentityKeyStore:       NewAgentIdentityKeyStore(client),
-		MutationAuditStore:          NewMutationAuditStore(client),
-		QuotaStore:                  NewQuotaStore(client),
-		AccessConstraintStore:       NewAccessConstraintStore(client),
-		ExternalIdentityStore:       NewExternalIdentityStore(client),
-		AgentReincarnationStore:     NewAgentReincarnationStore(client),
-		UserTerminalWorkspaceStore:  NewUserTerminalWorkspaceStore(client),
-		UserExecContainerStore:      NewUserExecContainerStore(client),
-		HubInstanceStore:            NewHubInstanceStore(client),
-		TestIdentityDelegationStore: NewTestIdentityDelegationStore(client),
-		UserDeletionStore:           NewUserDeletionStore(client),
-		DurableQueueStore:           NewDurableQueueStore(client),
-		SystemOneInstanceStore:      NewSystemOneInstanceStore(client),
-		TriggerStore:                NewTriggerStore(client),
-		MessagePolicyStore:          NewMessagePolicyStore(client),
-		AgentSuspendScreenStore:     NewAgentSuspendScreenStore(client),
-		UsageLedgerStore:            NewUsageLedgerStore(client),
-		client:                      client,
+		AgentStore:                     agentStore,
+		ProjectStore:                   NewProjectStore(client),
+		UserStore:                      NewUserStore(client),
+		SecretStore:                    NewSecretStore(client),
+		PendingSecretStore:             NewPendingSecretStore(client),
+		TemplateStore:                  NewTemplateStore(client),
+		NotificationStore:              NewNotificationStore(client),
+		ScheduleStore:                  NewScheduleStore(client),
+		MaintenanceStore:               NewMaintenanceStore(client),
+		MessageStore:                   NewMessageStore(client),
+		ExternalStore:                  NewExternalStore(client),
+		BrokerSecretStore:              NewBrokerSecretStore(client),
+		AllowListStore:                 NewAllowListStore(client),
+		GroupStore:                     NewGroupStore(client),
+		BrokerDispatchStore:            NewBrokerDispatchStore(client),
+		LifecycleHookStore:             NewLifecycleHookStore(client),
+		SkillStore:                     NewSkillStore(client),
+		SkillRegistryStore:             NewSkillRegistryStore(client),
+		HubSettingStore:                NewHubSettingStore(client),
+		BrokerSettingStore:             NewBrokerSettingStore(client),
+		SkillInjectionStore:            NewSkillInjectionStore(client),
+		ProjectPreStartHookStore:       NewProjectPreStartHookStore(client),
+		AgentSessionMetricsStore:       NewAgentSessionMetricsStore(client),
+		ConversationStore:              NewConversationStore(client),
+		ThreadGroupStore:               NewThreadGroupStore(client),
+		RoleStore:                      NewRoleStore(client),
+		DelegationEdgeStore:            NewDelegationEdgeStore(client),
+		SAAssignmentStore:              NewSAAssignmentStore(client),
+		DelegationAdoptionStore:        NewDelegationAdoptionStore(client),
+		AgentHoldStore:                 NewAgentHoldStore(client),
+		MembershipLossCheckStore:       NewMembershipLossCheckStore(client),
+		AgentCredentialStore:           NewAgentCredentialStore(client),
+		AgentDelegationStore:           NewAgentDelegationStore(client),
+		AgentIdentityKeyStore:          NewAgentIdentityKeyStore(client),
+		MutationAuditStore:             NewMutationAuditStore(client),
+		QuotaStore:                     NewQuotaStore(client),
+		AccessConstraintStore:          NewAccessConstraintStore(client),
+		ExternalIdentityStore:          NewExternalIdentityStore(client),
+		AgentReincarnationStore:        NewAgentReincarnationStore(client),
+		UserTerminalWorkspaceStore:     NewUserTerminalWorkspaceStore(client),
+		UserExecContainerStore:         NewUserExecContainerStore(client),
+		HubInstanceStore:               NewHubInstanceStore(client),
+		TestIdentityDelegationStore:    NewTestIdentityDelegationStore(client),
+		UserDeletionStore:              NewUserDeletionStore(client),
+		DurableQueueStore:              NewDurableQueueStore(client),
+		SystemOneInstanceStore:         NewSystemOneInstanceStore(client),
+		TriggerStore:                   NewTriggerStore(client),
+		MessagePolicyStore:             NewMessagePolicyStore(client),
+		RuleProposalStore:              NewRuleProposalStore(client),
+		AgentSuspendScreenStore:        NewAgentSuspendScreenStore(client),
+		UsageLedgerStore:               usageLedgerStore,
+		PricingConfigStore:             NewPricingConfigStore(client),
+		TrajectorySegmentStore:         NewTrajectorySegmentStore(client),
+		TrajectoryHarvestStore:         NewTrajectoryHarvestStore(client),
+		UploadSessionStore:             NewUploadSessionStore(client),
+		ProjectGitSSHKeyStore:          NewProjectGitSSHKeyStore(client),
+		AppSnapshotStore:               NewAppSnapshotStore(client),
+		ProjectAppBindingStore:         NewProjectAppBindingStore(client),
+		ProjectWorkspaceMigrationStore: NewProjectWorkspaceMigrationStore(client),
+		JiraServiceAccountStore:        NewJiraServiceAccountStore(client),
+		SCIMTokenStore:                 NewSCIMTokenStore(client),
+		JiraProjectLinkStore:           NewJiraProjectLinkStore(client),
+		client:                         client,
 	}
 }
 
@@ -489,7 +529,32 @@ func (c *CompositeStore) deleteAgentDependents(ctx context.Context, id string) e
 		Where(agentdeliveryhold.IDEQ(uid.String())).Exec(ctx); err != nil {
 		return err
 	}
+	if _, err := c.client.AgentReadinessStreak.Delete().
+		Where(agentreadinessstreak.IDEQ(uid.String())).Exec(ctx); err != nil {
+		return err
+	}
 	return nil
+}
+
+// CreateProject creates a new project and prunes any leftover
+// decision_retention override for its UUID in the same transaction so a
+// project created with a previously deleted project's UUID never revives a
+// stale override left from before delete-time pruning existed
+// (ptone/scion#9439). Because ProjectStore.CreateProject runs first, an
+// attempt to create a project with an already-existing live UUID fails with
+// ErrAlreadyExists without touching that live project's override.
+func (c *CompositeStore) CreateProject(ctx context.Context, p *store.Project) error {
+	if !c.inTx {
+		return c.WithTx(ctx, func(tx store.Store) error { return tx.CreateProject(ctx, p) })
+	}
+	if err := c.ProjectStore.CreateProject(ctx, p); err != nil {
+		return err
+	}
+	uid, err := parseUUID(p.ID)
+	if err != nil {
+		return err
+	}
+	return pruneDecisionRetentionProjectOverrideTx(ctx, c.entTx, c.isPostgres(), uid.String(), "project-create")
 }
 
 // DeleteProject deletes a project and cascade-deletes its agents (and each
@@ -577,6 +642,10 @@ func (c *CompositeStore) DeleteProject(ctx context.Context, id string) error {
 			Where(agentdeliveryhold.IDIn(ids...)).Exec(ctx); err != nil {
 			return err
 		}
+		if _, err := c.client.AgentReadinessStreak.Delete().
+			Where(agentreadinessstreak.IDIn(ids...)).Exec(ctx); err != nil {
+			return err
+		}
 		// Before the agent rows go (agent_id is ON DELETE SET NULL; see
 		// DeleteAgent).
 		if _, err := c.DeleteGroupMembershipsForAgents(ctx, ids); err != nil {
@@ -632,6 +701,23 @@ func (c *CompositeStore) DeleteProject(ctx context.Context, id string) error {
 	// Message policies and their decision records carry project_id with no
 	// DB-level FK edge; cascade them explicitly in the same transaction.
 	if err := deleteProjectMessagePolicies(ctx, c.client, uid); err != nil {
+		return err
+	}
+	// Rule proposals carry project_id as a plain UUID with no DB-level FK
+	// edge; delete them idempotently in the same transaction (ptone/scion#10464).
+	if err := deleteProjectRuleProposals(ctx, c.client, uid); err != nil {
+		return err
+	}
+	// Chat trigger bindings and chat trigger_events/trigger_fires carry
+	// project_id with no DB-level FK edge; delete them in the same tx (R4-1 [D4]).
+	if err := deleteProjectChatTriggerData(ctx, c.client, uid); err != nil {
+		return err
+	}
+	// Prune any per-project decision_retention override in the same transaction
+	// right before removing the project row (shortening any settings-revision
+	// lock hold) so re-creating a project with the same UUID starts clean
+	// (ptone/scion#9439).
+	if err := pruneDecisionRetentionProjectOverrideTx(ctx, c.entTx, c.isPostgres(), uid.String(), "project-delete"); err != nil {
 		return err
 	}
 	return c.ProjectStore.DeleteProject(ctx, id)
@@ -875,6 +961,10 @@ func (c *CompositeStore) purgeDeletedAgents(ctx context.Context, cutoff time.Tim
 				Where(agentdeliveryhold.IDIn(removed...)).Exec(ctx); err != nil {
 				return 0, err
 			}
+			if _, err := tx.AgentReadinessStreak.Delete().
+				Where(agentreadinessstreak.IDIn(removed...)).Exec(ctx); err != nil {
+				return 0, err
+			}
 			if err := deactivatePurgedAgentAuthority(ctx, txStore, removed, deactivation); err != nil {
 				return 0, err
 			}
@@ -883,6 +973,9 @@ func (c *CompositeStore) purgeDeletedAgents(ctx context.Context, cutoff time.Tim
 					return 0, err
 				}
 				if _, err := txStore.WithdrawAgentSecretRequestsOnDelete(ctx, id, now); err != nil {
+					return 0, err
+				}
+				if _, err := txStore.WithdrawAgentCommandRequestsOnDelete(ctx, id, now); err != nil {
 					return 0, err
 				}
 			}
@@ -1078,9 +1171,6 @@ func (c *CompositeStore) Migrate(ctx context.Context) error {
 	}
 	if err := c.MigrateGitHubTokenInjectionMode(ctx); err != nil {
 		return fmt.Errorf("github token injection mode migration: %w", err)
-	}
-	if err := c.BackfillDecisionChatKeys(ctx); err != nil {
-		return fmt.Errorf("decision chat_key backfill: %w", err)
 	}
 	if err := c.BackfillConversationMessageSeqs(ctx); err != nil {
 		return fmt.Errorf("conversation message seq backfill: %w", err)

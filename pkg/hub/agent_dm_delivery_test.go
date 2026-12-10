@@ -558,7 +558,7 @@ func TestDelivery_AutoWakeMentionDispatchTimeout_FinalizedFailed(t *testing.T) {
 	}
 
 	item := srv.agentDMAutoWakeItem(in, storeMsg, sm, sm)
-	item.deliver(ctx, target)
+	item.deliver(ctx, target, false)
 
 	got, err := s.GetMessage(ctx, storeMsg.ID)
 	require.NoError(t, err)
@@ -660,7 +660,7 @@ func TestDelivery_AutoWakeMentionAmbiguousDispatch_NotifiesSenderOnce(t *testing
 			}
 
 			item := srv.agentDMAutoWakeItem(in, storeMsg, sm, sm)
-			item.deliver(ctx, target)
+			item.deliver(ctx, target, false)
 
 			got, err := s.GetMessage(ctx, storeMsg.ID)
 			require.NoError(t, err)
@@ -749,7 +749,7 @@ func TestDelivery_AutoWakeMentionAmbiguousDispatch_NotifiesSenderOnce(t *testing
 		}
 
 		item := srv.agentDMAutoWakeItem(in, storeMsg, sm, sm)
-		item.deliver(ctx, target)
+		item.deliver(ctx, target, false)
 
 		got, err := s.GetMessage(ctx, storeMsg.ID)
 		require.NoError(t, err)
@@ -801,7 +801,7 @@ func TestDelivery_AutoWakeMentionAmbiguousDispatch_NotifiesSenderOnce(t *testing
 		}
 
 		item := srv.agentDMAutoWakeItem(in, storeMsg, sm, sm)
-		item.deliver(ctx, target)
+		item.deliver(ctx, target, false)
 
 		got, err := s.GetMessage(ctx, storeMsg.ID)
 		require.NoError(t, err)
@@ -1040,12 +1040,7 @@ func TestDelivery_DelegatedSendShuttingDown_RefusesBeforePersistence(t *testing.
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+target.ID+"/message", bytes.NewReader(bodyBytes))
 	req.Header.Set("Content-Type", "application/json")
-	delegated := &DelegatedAgentIdentity{
-		agentID:           sender.ID,
-		agentProjectID:    sender.ProjectID,
-		authorizingUserID: target.Ancestry[0],
-		grantID:           tid("delegated-shutdown-grant"),
-	}
+	delegated := newTestDelegatedAgentIdentity(sender.ID, sender.ProjectID, target.Ancestry[0], tid("delegated-shutdown-grant"))
 	req = req.WithContext(contextWithIdentity(req.Context(), delegated))
 	rec := httptest.NewRecorder()
 
@@ -1068,6 +1063,7 @@ func TestDelivery_ShuttingDownDuringWake_RefusesBeforePersistence(t *testing.T) 
 	// Grant owner role so sender is permitted to wake target, and suspend target.
 	target.Phase = "suspended"
 	require.NoError(t, s.UpdateAgent(ctx, target))
+	require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{Phase: "suspended"}))
 	ownerID := target.Ancestry[0]
 	userCtx := contextWithIdentity(ctx, NewAuthenticatedUser(ownerID, "delivery-owner@test.example", "Owner", "member", "cli"))
 	in := deliveryDMInput(sender, target, "shutting-down-after-wake")
@@ -1082,6 +1078,7 @@ func TestDelivery_ShuttingDownDuringWake_RefusesBeforePersistence(t *testing.T) 
 		target.Phase = "running"
 		target.Activity = "idle"
 		_ = s.UpdateAgent(ctx, target)
+		_ = s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{Phase: "running", Activity: "idle"})
 		srv.BeginShutdown()
 	}
 
@@ -1147,6 +1144,7 @@ type markFinalizationFaultStore struct {
 	dispatchedDeadlines []time.Time
 	failedDeadlines     []time.Time
 	sawExpiredCtx       bool
+	onMarkDispatched    func(ctx context.Context, id string)
 }
 
 func (w *markFinalizationFaultStore) MarkMessageDispatched(ctx context.Context, id string) (bool, error) {
@@ -1161,14 +1159,21 @@ func (w *markFinalizationFaultStore) MarkMessageDispatched(ctx context.Context, 
 	if dl, ok := ctx.Deadline(); ok {
 		w.dispatchedDeadlines = append(w.dispatchedDeadlines, dl)
 	}
+	hook := w.onMarkDispatched
 	if len(w.dispatchedErrs) > 0 {
 		err := w.dispatchedErrs[0]
 		w.dispatchedErrs = w.dispatchedErrs[1:]
 		w.mu.Unlock()
+		if hook != nil {
+			hook(ctx, id)
+		}
 		return false, err
 	}
 	casMiss := w.forceCASMiss
 	w.mu.Unlock()
+	if hook != nil {
+		hook(ctx, id)
+	}
 	if casMiss {
 		return false, nil
 	}
@@ -1399,4 +1404,254 @@ func TestDelivery_MarkDispatchedNonRetryableError_StopsImmediately(t *testing.T)
 	attempts := faultStore.dispatchedAttempts
 	faultStore.mu.Unlock()
 	assert.Equal(t, 1, attempts, "non-retryable store error must stop immediately without retry")
+
+	srv.dispatchedMarks.mu.Lock()
+	queued := len(srv.dispatchedMarks.pending)
+	srv.dispatchedMarks.mu.Unlock()
+	assert.Equal(t, 0, queued, "non-retryable store error must not enqueue deferred reconciliation")
+}
+
+func TestDelivery_MarkDispatchedOutlastsSyncRetries_DeferredReconcilerFlipsToDispatched(t *testing.T) {
+	origInit := pendingDispatchedMarkInitialDelay
+	origMax := pendingDispatchedMarkMaxDelay
+	pendingDispatchedMarkInitialDelay = 10 * time.Millisecond
+	pendingDispatchedMarkMaxDelay = 30 * time.Millisecond
+	t.Cleanup(func() {
+		pendingDispatchedMarkInitialDelay = origInit
+		pendingDispatchedMarkMaxDelay = origMax
+	})
+
+	srv, s, faultStore, fault, sender, target, dispatcher := deliverySetupWithFinalizationFault(t)
+
+	// Fail all 3 synchronous attempts plus 1 deferred background attempt to
+	// simulate a DB hold outlasting the synchronous finalization budget, then
+	// let attempt 5 succeed once the store recovers.
+	faultStore.dispatchedErrs = []error{
+		context.DeadlineExceeded,
+		context.DeadlineExceeded,
+		context.DeadlineExceeded,
+		context.DeadlineExceeded,
+	}
+	fault.Arm()
+
+	result, dmErr := srv.ExecuteAgentDM(context.Background(), deliveryDMInput(sender, target, "deferred-reconcile-dm"))
+	require.Nil(t, dmErr)
+	require.NotNil(t, result)
+	assert.Equal(t, AgentDMAmbiguous, result.Outcome,
+		"exhausted synchronous retries must still return ambiguous without blocking the caller")
+	assert.Len(t, dispatcher.getCalls(), 1, "broker dispatch must run only once")
+
+	require.Eventually(t, func() bool {
+		msg, err := s.GetMessage(context.Background(), result.MessageID)
+		return err == nil && msg != nil && msg.DispatchState == store.MessageDispatchDispatched && msg.DispatchedAt != nil
+	}, 2*time.Second, 10*time.Millisecond,
+		"deferred reconciler must flip the row from pending to dispatched once the store recovers")
+
+	assert.Len(t, dispatcher.getCalls(), 1, "deferred reconciliation must never redeliver to the broker")
+
+	faultStore.mu.Lock()
+	attempts := faultStore.dispatchedAttempts
+	faultStore.mu.Unlock()
+	assert.Equal(t, 5, attempts, "expected 3 synchronous attempts plus 2 deferred attempts")
+
+	stuckCount, err := s.CountStuckPendingMessages(context.Background(), time.Now().UTC().Add(time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, 0, stuckCount, "reconciled message must no longer appear as stuck pending")
+
+	srv.dispatchedMarks.mu.Lock()
+	remaining := len(srv.dispatchedMarks.pending)
+	srv.dispatchedMarks.mu.Unlock()
+	assert.Equal(t, 0, remaining, "reconciled message ID must be removed from the pending map")
+}
+
+func TestDelivery_MarkDispatchedDeferredReconciler_SweepFlushesBeforeStuckCheck(t *testing.T) {
+	origInit := pendingDispatchedMarkInitialDelay
+	pendingDispatchedMarkInitialDelay = time.Hour
+	t.Cleanup(func() {
+		pendingDispatchedMarkInitialDelay = origInit
+	})
+
+	srv, s, faultStore, fault, sender, target, dispatcher := deliverySetupWithFinalizationFault(t)
+
+	// Fail all 3 synchronous attempts so the message ID is queued for deferred
+	// reconciliation, while the long initial delay keeps the background timer
+	// from firing before the sweep runs.
+	faultStore.dispatchedErrs = []error{
+		context.DeadlineExceeded,
+		context.DeadlineExceeded,
+		context.DeadlineExceeded,
+	}
+	fault.Arm()
+
+	result, dmErr := srv.ExecuteAgentDM(context.Background(), deliveryDMInput(sender, target, "sweep-flush-dm"))
+	require.Nil(t, dmErr)
+	require.NotNil(t, result)
+	assert.Equal(t, AgentDMAmbiguous, result.Outcome)
+	assert.Len(t, dispatcher.getCalls(), 1)
+
+	// All 3 injected errors were consumed by the synchronous attempts, so the
+	// store has now recovered before the sweep runs.
+	srv.brokerMessageSweepHandler()(context.Background())
+
+	msg, err := s.GetMessage(context.Background(), result.MessageID)
+	require.NoError(t, err)
+	assert.Equal(t, store.MessageDispatchDispatched, msg.DispatchState,
+		"sweep pre-flush must transition recovered known-dispatched rows before counting or expiring stuck pending messages")
+	assert.NotNil(t, msg.DispatchedAt)
+	assert.Len(t, dispatcher.getCalls(), 1, "sweep flush must never redeliver to the broker")
+}
+
+func TestDelivery_MarkDispatchedDeferredReconciler_ShutdownStopsCleanly(t *testing.T) {
+	origInit := pendingDispatchedMarkInitialDelay
+	pendingDispatchedMarkInitialDelay = time.Hour
+	t.Cleanup(func() {
+		pendingDispatchedMarkInitialDelay = origInit
+	})
+
+	srv, _, faultStore, fault, sender, target, _ := deliverySetupWithFinalizationFault(t)
+	faultStore.dispatchedErrs = []error{
+		context.DeadlineExceeded,
+		context.DeadlineExceeded,
+		context.DeadlineExceeded,
+	}
+	fault.Arm()
+
+	result, dmErr := srv.ExecuteAgentDM(context.Background(), deliveryDMInput(sender, target, "shutdown-reconciler-dm"))
+	require.Nil(t, dmErr)
+	require.NotNil(t, result)
+	assert.Equal(t, AgentDMAmbiguous, result.Outcome)
+
+	require.NoError(t, srv.CleanupBackgroundResources(context.Background()))
+
+	srv.dispatchedMarks.mu.Lock()
+	stopped := srv.dispatchedMarks.stopped
+	running := srv.dispatchedMarks.running
+	srv.dispatchedMarks.mu.Unlock()
+	assert.True(t, stopped, "CleanupBackgroundResources must stop the deferred reconciler")
+	assert.False(t, running, "deferred reconciler worker must exit before CleanupBackgroundResources returns")
+
+	// Enqueuing after shutdown must be a no-op and must not restart the worker.
+	srv.enqueueDispatchedMarkRetry("late-msg-id")
+	srv.dispatchedMarks.mu.Lock()
+	runningAfter := srv.dispatchedMarks.running
+	srv.dispatchedMarks.mu.Unlock()
+	assert.False(t, runningAfter, "enqueue after shutdown must not restart the worker")
+}
+
+func TestDelivery_MarkDispatchedDeferredReconciler_SerializesConcurrentFlushes(t *testing.T) {
+	srv, _, faultStore, fault, _, _, _ := deliverySetupWithFinalizationFault(t)
+	t.Cleanup(srv.stopDispatchedMarkReconciler)
+
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var inFlight, maxInFlight int
+	var concMu sync.Mutex
+
+	faultStore.mu.Lock()
+	faultStore.forceCASMiss = true
+	faultStore.onMarkDispatched = func(_ context.Context, _ string) {
+		concMu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		concMu.Unlock()
+		entered <- struct{}{}
+		<-release
+		concMu.Lock()
+		inFlight--
+		concMu.Unlock()
+	}
+	faultStore.mu.Unlock()
+	fault.Arm()
+
+	srv.dispatchedMarks.mu.Lock()
+	srv.dispatchedMarks.pending = map[string]time.Time{
+		"msg-concurrent-flush": time.Now().Add(time.Minute),
+	}
+	srv.dispatchedMarks.mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		srv.flushPendingDispatchedMarks(context.Background())
+	}()
+
+	// Wait until the first flush is inside MarkMessageDispatched before
+	// launching the second concurrent flush (simulating sweep + reconciler).
+	<-entered
+	secondDone := make(chan bool, 1)
+	go func() {
+		defer wg.Done()
+		secondDone <- srv.flushPendingDispatchedMarks(context.Background())
+	}()
+
+	// Give the second goroutine a brief moment to block on flushMu and confirm
+	// it does not enter MarkMessageDispatched concurrently.
+	select {
+	case <-entered:
+		close(release)
+		t.Fatal("second concurrent flush entered MarkMessageDispatched while first flush was in flight")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(release)
+	wg.Wait()
+
+	assert.False(t, <-secondDone, "second flush must see empty pending map after first flush completes")
+	concMu.Lock()
+	assert.Equal(t, 1, maxInFlight, "concurrent flushes must be serialized")
+	concMu.Unlock()
+
+	faultStore.mu.Lock()
+	attempts := faultStore.dispatchedAttempts
+	faultStore.mu.Unlock()
+	assert.Equal(t, 1, attempts, "serialized second flush must not issue redundant MarkMessageDispatched calls")
+}
+
+func TestDelivery_MarkDispatchedDeferredReconciler_PreservesFreshDeadlineOverExpiredRemoval(t *testing.T) {
+	origInit := pendingDispatchedMarkInitialDelay
+	pendingDispatchedMarkInitialDelay = time.Hour
+	t.Cleanup(func() {
+		pendingDispatchedMarkInitialDelay = origInit
+	})
+
+	srv, _, faultStore, fault, _, _, _ := deliverySetupWithFinalizationFault(t)
+	t.Cleanup(srv.stopDispatchedMarkReconciler)
+
+	const expiredID = "msg-expired-then-refreshed"
+	const liveID = "msg-live-during-flush"
+
+	faultStore.mu.Lock()
+	faultStore.forceCASMiss = true
+	faultStore.onMarkDispatched = func(_ context.Context, id string) {
+		if id == liveID {
+			// Simulate a concurrent re-enqueue refreshing expiredID with a new
+			// future deadline while this flush pass is still in flight.
+			srv.enqueueDispatchedMarkRetry(expiredID)
+		}
+	}
+	faultStore.mu.Unlock()
+	fault.Arm()
+
+	expiredDL := time.Now().Add(-time.Minute)
+	srv.dispatchedMarks.mu.Lock()
+	srv.dispatchedMarks.pending = map[string]time.Time{
+		expiredID: expiredDL,
+		liveID:    time.Now().Add(time.Minute),
+	}
+	srv.dispatchedMarks.mu.Unlock()
+
+	progressed := srv.flushPendingDispatchedMarks(context.Background())
+	assert.True(t, progressed)
+
+	srv.dispatchedMarks.mu.Lock()
+	_, liveStillPending := srv.dispatchedMarks.pending[liveID]
+	refreshedDL, expiredStillPending := srv.dispatchedMarks.pending[expiredID]
+	srv.dispatchedMarks.mu.Unlock()
+
+	assert.False(t, liveStillPending, "flushed live entry must be removed from pending")
+	assert.True(t, expiredStillPending, "freshly re-enqueued entry must not be deleted by stale expiry removal")
+	assert.True(t, refreshedDL.After(expiredDL), "preserved entry must retain the refreshed deadline")
 }

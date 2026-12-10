@@ -69,6 +69,26 @@ type ResourceRecord struct {
 	Status       string
 	SourceURL    string
 	SourceCommit string
+	// ManagedBy is store.ManagedByApp when the row is owned by a bound Scion
+	// Application; imports and syncs must not overwrite such a row.
+	ManagedBy string
+}
+
+// appManagedResourceError reports an import that targets a resource owned by a
+// bound Scion Application.
+type appManagedResourceError struct{ name string }
+
+func (e *appManagedResourceError) Error() string {
+	return "resource " + e.name + " is managed by a bound application; detach the application to edit"
+}
+
+// refuseIfAppManaged returns an appManagedResourceError when existing is owned
+// by a bound Scion Application.
+func refuseIfAppManaged(existing *ResourceRecord) error {
+	if existing != nil && existing.ManagedBy == store.ManagedByApp {
+		return &appManagedResourceError{name: existing.Name}
+	}
+	return nil
 }
 
 // Resource lifecycle states. Templates and harness-configs use identical string
@@ -376,14 +396,15 @@ func (rs *ResourceStore) checkWithin(got os.FileInfo, dir string) error {
 // Bootstrap imports a new resource directory or syncs an existing one into the
 // storage backend + DB. When force is true it always re-uploads; when false
 // it short-circuits if the aggregate content hash already matches what is
-// stored. Returns whether the stored content changed.
-func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeID, sourceURL string, force bool) (bool, error) {
+// stored. Returns whether the stored content changed and the resulting
+// content hash of the resource.
+func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeID, sourceURL string, force bool) (bool, string, error) {
 	srv := rs.srv
 	p := rs.pers
 	kind := p.Kind()
 	stor := srv.GetStorage()
 	if stor == nil {
-		return false, fmt.Errorf("storage backend is not configured")
+		return false, "", fmt.Errorf("storage backend is not configured")
 	}
 
 	var cd *collectedDir
@@ -394,18 +415,18 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 		// tree before collecting it.
 		got, err := os.Lstat(dir)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		if err := rs.checkWithin(got, dir); err != nil {
-			return false, err
+			return false, "", err
 		}
 		if cd, err = rs.collectFiles(dir); err != nil {
-			return false, err
+			return false, "", err
 		}
 	} else {
 		var err error
 		if cd, err = rs.normalizeAndCollect(dir); err != nil {
-			return false, err
+			return false, "", err
 		}
 	}
 	defer func() { _ = cd.root.Close() }()
@@ -414,14 +435,18 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 	slug := api.Slugify(name)
 	existing, err := p.GetBySlug(ctx, slug, scope, scopeID)
 	if err != nil {
-		return false, err
+		return false, "", err
+	}
+
+	if err := refuseIfAppManaged(existing); err != nil {
+		return false, "", err
 	}
 
 	// Pre-upload content check: runs after GetBySlug so templatePersistence
 	// sees the existing row's manifest (change-only validation per D1/D3) and
 	// before Create/upload so a refusal writes nothing.
 	if err := rs.checkDir(ctx, name, cd); err != nil {
-		return false, err
+		return false, "", err
 	}
 
 	if existing == nil {
@@ -442,36 +467,40 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 			SourceCommit:  rs.sourceCommit,
 		}
 		if err := p.Create(ctx, rec, cd); err != nil {
-			return false, err
+			return false, "", err
 		}
 
 		uploaded, _, err := rs.uploadFiles(ctx, stor, root, rec.StoragePath, files)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		rec.Files = uploaded
 		rec.ContentHash = rs.srv.computeContentHash(uploaded)
 		rec.Status = resourceStatusActive
 		if err := p.Update(ctx, rec, cd); err != nil {
-			return false, err
+			return false, "", err
 		}
 
 		srv.resourceLog.Info(p.Label()+": imported resource",
 			"name", name, "files", len(uploaded), "harness", rec.Harness)
 		p.PostFinalize(ctx, rec, cd)
-		return true, nil
+		return true, rec.ContentHash, nil
 	}
 
 	// Existing resource — refuse under createOnly (agent template import).
 	if rs.createOnly {
-		return false, errors.New("template exists; agents can only create new templates")
+		return false, "", errors.New("template exists; agents can only create new templates")
 	}
 
 	// Existing resource — short-circuit on unchanged content unless forced.
 	if !force {
 		if rs.srv.computeContentHash(toResourceFiles(files)) == existing.ContentHash {
 			existing.SourceCommit = rs.sourceCommit
-			return p.OnHashMatch(ctx, existing, cd)
+			changed, err := p.OnHashMatch(ctx, existing, cd)
+			if err != nil {
+				return false, "", err
+			}
+			return changed, existing.ContentHash, nil
 		}
 	}
 
@@ -482,7 +511,7 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 
 	uploaded, _, err := rs.uploadFiles(ctx, stor, root, storagePath, files)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 
 	newHash := rs.srv.computeContentHash(uploaded)
@@ -505,11 +534,11 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 	// Commit. Objects of files the manifest drops are removed by the blob
 	// garbage collector, not here.
 	if err := rs.commitUploaded(ctx, existing, cd); err != nil {
-		return false, err
+		return false, "", err
 	}
 
 	p.PostFinalize(ctx, existing, cd)
-	return changed, nil
+	return changed, newHash, nil
 }
 
 // --- Template persistence -------------------------------------------------
@@ -905,6 +934,7 @@ func templateToRecord(t *store.Template) *ResourceRecord {
 		Status:        t.Status,
 		SourceURL:     t.SourceURL,
 		SourceCommit:  t.SourceCommit,
+		ManagedBy:     t.ManagedBy,
 	}
 }
 
@@ -968,6 +998,7 @@ func (p *harnessConfigPersistence) Create(ctx context.Context, rec *ResourceReco
 		Status:        rec.Status,
 		StorageBucket: rec.StorageBucket,
 		SourceURL:     rec.SourceURL,
+		SourceCommit:  rec.SourceCommit,
 	}
 	// New harness-configs are created in the blob layout, with a row-unique
 	// storage path (ptone/scion#4219).
@@ -1000,7 +1031,12 @@ func (p *harnessConfigPersistence) Update(ctx context.Context, rec *ResourceReco
 	// A retry against a re-read row finds the uploaded blobs again (they
 	// are idempotent), and writes from the collected directory any blob
 	// missing under the fresh row's content base.
-	opts := harnessConfigCommitOpts{collected: cd, written: p.written}
+	opts := harnessConfigCommitOpts{
+		collected:       cd,
+		written:         p.written,
+		sourceCommit:    rec.SourceCommit,
+		setSourceCommit: true,
+	}
 
 	work := *hc
 	apply(&work)
@@ -1040,10 +1076,16 @@ func (p *harnessConfigPersistence) rereadAfterConflict(ctx context.Context, hc *
 // skipped.
 func (p *harnessConfigPersistence) OnHashMatch(ctx context.Context, rec *ResourceRecord, cd *collectedDir) (bool, error) {
 	hc := p.model
-	if harnessConfigIndexMatches(hc, deriveHarnessConfigIndexFromCollected(cd, hc.Name)) {
+	indexMatches := harnessConfigIndexMatches(hc, deriveHarnessConfigIndexFromCollected(cd, hc.Name))
+	commitMatches := hc.SourceCommit == rec.SourceCommit
+	if indexMatches && commitMatches {
 		return false, nil
 	}
-	opts := harnessConfigCommitOpts{collected: cd}
+	opts := harnessConfigCommitOpts{
+		collected:       cd,
+		sourceCommit:    rec.SourceCommit,
+		setSourceCommit: true,
+	}
 	work := *hc
 	err := p.s.commitHarnessConfigFiles(ctx, &work, work.Files, opts)
 	if errors.Is(err, store.ErrHarnessConfigConflict) {
@@ -1063,9 +1105,11 @@ func (p *harnessConfigPersistence) OnHashMatch(ctx context.Context, rec *Resourc
 		return false, fmt.Errorf("%s: failed to re-derive harness config %q: %w", p.Label(), hc.Name, err)
 	}
 	*hc = work
-	p.s.resourceLog.Info(p.Label()+": re-derived harness config index",
-		"harness_config", hc.Name, "harness", hc.Harness)
-	return false, nil
+	if !indexMatches {
+		p.s.resourceLog.Info(p.Label()+": re-derived harness config index",
+			"harness_config", hc.Name, "harness", hc.Harness)
+	}
+	return !commitMatches, nil
 }
 
 // PostFinalize starts an image status check for the committed image. It
@@ -1192,5 +1236,7 @@ func harnessConfigToRecord(hc *store.HarnessConfig) *ResourceRecord {
 		Files:         hc.Files,
 		Status:        hc.Status,
 		SourceURL:     hc.SourceURL,
+		SourceCommit:  hc.SourceCommit,
+		ManagedBy:     hc.ManagedBy,
 	}
 }

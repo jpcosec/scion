@@ -27,12 +27,16 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/tmuxdeliver"
 	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/control"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	conduitv1 "github.com/GoogleCloudPlatform/scion/proto/conduit/v1"
@@ -758,4 +762,708 @@ func TestConduitDeliver_DeliveredPublishesLiveSSE(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected live SSE event when conduit delivery marks message delivered")
 	}
+}
+
+func TestBrokerAgentDeliver_VerifiedOutcomesAndNotReadyHold(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("verified delivered sets delivered_at and persists verified and attempts", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		f.startDeliverAgent(t, http.StatusOK, `{"outcome":"delivered","stage":"confirm","verified":true,"verify":"hook:model-start","attempts":2}`)
+		id := f.msg(t, store.MessageDispatchDispatched)
+
+		code, resp := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-ver-1", id))
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, agentcontrol.OutcomeDelivered, resp.Outcome)
+		require.NotNil(t, resp.Verified)
+		assert.True(t, *resp.Verified)
+		assert.Equal(t, "hook:model-start", resp.Verify)
+		assert.Equal(t, 2, resp.Attempts)
+
+		msg, err := f.store.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchDelivered, msg.DispatchState)
+		require.NotNil(t, msg.DeliveredAt)
+		require.NotNil(t, msg.DeliveryOutcome)
+		assert.Equal(t, "delivered", msg.DeliveryOutcome.Outcome)
+		require.NotNil(t, msg.DeliveryOutcome.Verified)
+		assert.True(t, *msg.DeliveryOutcome.Verified)
+		assert.Equal(t, "hook:model-start", msg.DeliveryOutcome.Verify)
+		assert.Equal(t, 2, msg.DeliveryOutcome.Attempts)
+
+		// Replay returns the stored verified/attempts fields too.
+		code, replay := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-ver-1", id))
+		require.Equal(t, http.StatusOK, code)
+		assert.True(t, replay.Replayed)
+		require.NotNil(t, replay.Verified)
+		assert.True(t, *replay.Verified)
+		assert.Equal(t, 2, replay.Attempts)
+	})
+
+	t.Run("unconfirmed maps to partial without delivered_at", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		f.startDeliverAgent(t, http.StatusOK, `{"outcome":"unconfirmed","stage":"confirm","attempts":2}`)
+		id := f.msg(t, store.MessageDispatchDispatched)
+
+		code, resp := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-unconf-1", id))
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, agentcontrol.OutcomeUnconfirmed, resp.Outcome)
+		assert.Equal(t, 2, resp.Attempts)
+
+		msg, err := f.store.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchPartial, msg.DispatchState)
+		assert.Nil(t, msg.DeliveredAt)
+		require.NotNil(t, msg.DeliveryOutcome)
+		assert.Equal(t, "unconfirmed", msg.DeliveryOutcome.Outcome)
+		assert.Equal(t, 2, msg.DeliveryOutcome.Attempts)
+		assert.Equal(t, store.DeliveryStatusUnconfirmed, msg.DeliveryStatus)
+	})
+
+	t.Run("not_ready unbinds and places rows into P2A ready hold", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase:    "running",
+			Activity: "initializing",
+		}))
+		f.startDeliverAgent(t, http.StatusUnprocessableEntity, `{"outcome":"not_ready","stage":"ready"}`)
+		id := f.msg(t, store.MessageDispatchDispatched)
+		code, resp := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-notready-1", id))
+		require.Equal(t, http.StatusUnprocessableEntity, code)
+		assert.Equal(t, agentcontrol.OutcomeNotReady, resp.Outcome)
+		assert.Equal(t, agentcontrol.StageReady, resp.Stage)
+		msg, err := f.store.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, msg.DispatchState)
+		assert.Equal(t, store.MessageHoldKindReady, msg.HoldKind)
+		assert.Nil(t, msg.DeliveredAt)
+		require.NotNil(t, msg.DeliveryOutcome)
+		assert.Equal(t, "not_ready", msg.DeliveryOutcome.Outcome)
+		assert.Equal(t, "ready", msg.DeliveryOutcome.Stage)
+		assert.True(t, resp.Held, "hub must report held=true when every row entered P2A ready hold")
+	})
+
+	t.Run("hub 400 validation sets reason hub_rejected and strips spoofed agent fields", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		id := f.msg(t, store.MessageDispatchDispatched)
+
+		// Duplicate message_ids rejected by Hub before calling agent.
+		code, resp := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-dup-1", id, id))
+		require.Equal(t, http.StatusBadRequest, code)
+		assert.Equal(t, agentcontrol.OutcomeInvalid, resp.Outcome)
+		assert.Equal(t, agentcontrol.ReasonHubRejected, resp.Reason)
+		assert.Equal(t, agentcontrol.FieldMessageIDs, resp.Field)
+
+		// Agent 400 cannot spoof Reason=hub_rejected or Held=true.
+		f.startDeliverAgent(t, http.StatusBadRequest, `{"outcome":"invalid","reason":"hub_rejected","held":true,"field":"text"}`)
+		code, resp = f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-agent-400", id))
+		require.Equal(t, http.StatusBadRequest, code)
+		assert.Equal(t, agentcontrol.OutcomeInvalid, resp.Outcome)
+		assert.Empty(t, resp.Reason, "hub must strip agent-sent reason")
+		assert.False(t, resp.Held, "hub must strip agent-sent held")
+		assert.Equal(t, agentcontrol.FieldText, resp.Field)
+	})
+
+	t.Run("not_ready during HARNESS_ERROR does not double redrive and delivers when readiness returns", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityHarnessError),
+		}))
+		sender := &store.User{
+			ID:          uuid.NewString(),
+			Email:       "he-sender@example.com",
+			DisplayName: "HE Sender",
+			Role:        store.UserRoleAdmin,
+			Status:      "active",
+		}
+		require.NoError(t, f.store.CreateUser(ctx, sender))
+		disp := &recordingDispatcher{}
+		f.srv.SetDispatcher(disp)
+
+		f.startDeliverAgent(t, http.StatusUnprocessableEntity, `{"outcome":"not_ready","stage":"ready"}`)
+		id := uuid.NewString()
+		require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
+			ID:            id,
+			ProjectID:     f.launched.ProjectID,
+			Sender:        "user:" + sender.Email,
+			SenderID:      sender.ID,
+			Recipient:     "agent:" + f.launched.Slug,
+			RecipientID:   f.launched.ID,
+			Msg:           "hello during harness error",
+			Type:          "instruction",
+			AgentID:       f.launched.ID,
+			DispatchState: store.MessageDispatchDispatched,
+		}))
+
+		// 1. /deliver gets 422 not_ready -> holds row with hold_kind=ready, sets
+		// held=true, and does NOT immediately redrive despite agentAcceptsInput==true.
+		code, resp := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-he-1", id))
+		require.Equal(t, http.StatusUnprocessableEntity, code)
+		assert.Equal(t, agentcontrol.OutcomeNotReady, resp.Outcome)
+		assert.True(t, resp.Held)
+
+		msg, err := f.store.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, msg.DispatchState)
+		assert.Equal(t, store.MessageHoldKindReady, msg.HoldKind)
+
+		time.Sleep(150 * time.Millisecond)
+		assert.Empty(t, disp.getCalls(), "must not immediately redrive during HARNESS_ERROR after not_ready")
+
+		// 2. Late async broker failure report for the original attempt is ignored
+		// (row is already held) and must not re-hold or trigger a second redrive.
+		outcome := f.srv.applyBrokerMessageFailureOutcome(ctx, f.broker, messageDeliveryFailure{
+			MessageID: id,
+			AgentID:   f.launched.ID,
+			ProjectID: f.launched.ProjectID,
+			Code:      messageFailureCodeAwaitingSession,
+			Reason:    messageFailureReasonNotReady,
+		})
+		assert.Equal(t, brokerFailureIgnored, outcome)
+		time.Sleep(100 * time.Millisecond)
+		assert.Empty(t, disp.getCalls(), "async not_ready failure report must not trigger redrive")
+
+		// 2b. Direct redrive nudges (e.g. queued pending pass, defer reschedule,
+		// or Conduit session admission) during active not_ready backoff must not
+		// bypass backoff and claim hold_kind=ready rows (ptone/scion#11062, R1).
+		f.srv.scheduleHeldMessageRedrive(f.launched.ID)
+		f.srv.onAgentConduitSessionAdmitted(f.launched.ID, []string{agentcontrol.RouteDeliverMessage})
+		time.Sleep(150 * time.Millisecond)
+		assert.Empty(t, disp.getCalls(), "redrive nudges during not_ready backoff must not claim hold_kind=ready rows")
+		stillHeld, err := f.store.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, stillHeld.DispatchState)
+
+		// 3. Stale not_ready report must never fail a row that has already moved
+		// on to delivering.
+		deliveringID := f.msg(t, store.MessageDispatchDelivering)
+		outcome = f.srv.applyBrokerMessageFailureOutcome(ctx, f.broker, messageDeliveryFailure{
+			MessageID: deliveringID,
+			AgentID:   f.launched.ID,
+			ProjectID: f.launched.ProjectID,
+			Code:      messageFailureCodeAwaitingSession,
+			Reason:    messageFailureReasonNotReady,
+		})
+		assert.Equal(t, brokerFailureIgnored, outcome)
+		stillDelivering, err := f.store.GetMessage(ctx, deliveringID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchDelivering, stillDelivering.DispatchState)
+
+		// 4. Readiness returns (HARNESS_ERROR -> IDLE via status report): clears
+		// backoff and redrives the held message exactly once.
+		statusRec := doRequest(t, f.srv, http.MethodPost, "/api/v1/agents/"+f.launched.ID+"/status", map[string]any{
+			"phase":    string(state.PhaseRunning),
+			"activity": string(state.ActivityIdle),
+		})
+		require.Equal(t, http.StatusOK, statusRec.Code, "status body: %s", statusRec.Body.String())
+
+		require.Eventually(t, func() bool {
+			return len(disp.getCalls()) == 1
+		}, 5*time.Second, 25*time.Millisecond, "held message must be redriven once HARNESS_ERROR transitions to IDLE")
+		time.Sleep(150 * time.Millisecond)
+		assert.Len(t, disp.getCalls(), 1, "held message must not be redriven more than once")
+
+		afterMsg, err := f.store.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchDispatched, afterMsg.DispatchState)
+	})
+
+	t.Run("not_ready backoff suppresses sweep until expiry then redrives", func(t *testing.T) {
+		origBackoff := messageNotReadyRedriveBackoff
+		messageNotReadyRedriveBackoff = 120 * time.Millisecond
+		t.Cleanup(func() { messageNotReadyRedriveBackoff = origBackoff })
+
+		f := newDeliverFixture(t)
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityHarnessError),
+		}))
+		sender := &store.User{
+			ID:          uuid.NewString(),
+			Email:       "he-sweep-sender@example.com",
+			DisplayName: "HE Sweep Sender",
+			Role:        store.UserRoleAdmin,
+			Status:      "active",
+		}
+		require.NoError(t, f.store.CreateUser(ctx, sender))
+		disp := &recordingDispatcher{}
+		f.srv.SetDispatcher(disp)
+
+		f.startDeliverAgent(t, http.StatusUnprocessableEntity, `{"outcome":"not_ready","stage":"ready"}`)
+		id := uuid.NewString()
+		require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
+			ID:            id,
+			ProjectID:     f.launched.ProjectID,
+			Sender:        "user:" + sender.Email,
+			SenderID:      sender.ID,
+			Recipient:     "agent:" + f.launched.Slug,
+			RecipientID:   f.launched.ID,
+			Msg:           "hello sweep backoff",
+			Type:          "instruction",
+			AgentID:       f.launched.ID,
+			DispatchState: store.MessageDispatchDispatched,
+		}))
+
+		code, resp := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-he-sweep", id))
+		require.Equal(t, http.StatusUnprocessableEntity, code)
+		assert.True(t, resp.Held)
+
+		// Sweep during active backoff must skip redrive.
+		f.srv.sweepHeldMessages(ctx)
+		time.Sleep(40 * time.Millisecond)
+		assert.Empty(t, disp.getCalls(), "sweepHeldMessages must skip redrive while not_ready backoff is active")
+
+		// Once backoff expires, sweepHeldMessages redrives the held row once.
+		time.Sleep(110 * time.Millisecond)
+		f.srv.sweepHeldMessages(ctx)
+		require.Eventually(t, func() bool {
+			return len(disp.getCalls()) == 1
+		}, 5*time.Second, 25*time.Millisecond, "sweepHeldMessages must redrive held row once not_ready backoff expires")
+	})
+
+	t.Run("conduit 422 not_ready stores ready_reason, sanitizes diag, strips hub-owned fields, and enriches expiry notice", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityInitializing),
+		}))
+		// Capture messageLog output to verify ready_reason and sanitized ready_detail are logged.
+		var logBuf bytes.Buffer
+		origLog := f.srv.messageLog
+		f.srv.messageLog = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		t.Cleanup(func() { f.srv.messageLog = origLog })
+
+		// Create an agent sender so expiry dispatches a DELIVERY_FAILED notice.
+		senderAgent := &store.Agent{
+			ID:              uuid.NewString(),
+			Slug:            "sender-agent",
+			Name:            "Sender Agent",
+			ProjectID:       f.launched.ProjectID,
+			RuntimeBrokerID: f.broker,
+			Phase:           string(state.PhaseRunning),
+			Activity:        string(state.ActivityIdle),
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, senderAgent))
+		disp := &recordingDispatcher{}
+		f.srv.SetDispatcher(disp)
+		f.srv.SetMessageBrokerProxy(NewMessageBrokerProxy(nil, f.store, NewChannelEventPublisher(), func() AgentDispatcher { return disp }, f.srv.messageLog))
+
+		// Agent sends 422 not_ready with spoofed hub-owned Reason/Held and a
+		// ReadyDiag whose detail contains control + bidi runes.
+		f.startDeliverAgent(t, http.StatusUnprocessableEntity,
+			`{"outcome":"not_ready","stage":"ready","reason":"spoofed_reason","held":true,"ready_diag":{"reason":"pane_unmatched","detail":"top\u001b[31m\u202e\n>\nbottom"}}`)
+
+		msgID := uuid.NewString()
+		require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
+			ID:            msgID,
+			ProjectID:     f.launched.ProjectID,
+			Sender:        "agent:" + senderAgent.Slug,
+			SenderID:      senderAgent.ID,
+			Recipient:     "agent:" + f.launched.Slug,
+			RecipientID:   f.launched.ID,
+			Msg:           "please respond",
+			Type:          "instruction",
+			AgentID:       f.launched.ID,
+			DispatchState: store.MessageDispatchDispatched,
+		}))
+
+		code, resp := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-ready-diag", msgID))
+		require.Equal(t, http.StatusUnprocessableEntity, code)
+		assert.Equal(t, agentcontrol.OutcomeNotReady, resp.Outcome)
+		assert.Empty(t, resp.Reason, "hub-owned Reason must still be stripped")
+		assert.True(t, resp.Held, "hub sets Held=true after holding row")
+		require.NotNil(t, resp.ReadyDiag, "sanitized ReadyDiag must be preserved")
+		assert.Equal(t, tmuxdeliver.ReadyReasonPaneUnmatched, resp.ReadyDiag.Reason)
+		assert.Equal(t, "top[31m > bottom", resp.ReadyDiag.Detail)
+
+		// Stored DeliveryOutcome must carry ready_reason without detail.
+		heldMsg, err := f.store.GetMessage(ctx, msgID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, heldMsg.DispatchState)
+		assert.Equal(t, store.MessageHoldKindReady, heldMsg.HoldKind)
+		require.NotNil(t, heldMsg.DeliveryOutcome)
+		assert.Equal(t, agentcontrol.OutcomeNotReady, heldMsg.DeliveryOutcome.Outcome)
+		assert.Equal(t, agentcontrol.StageReady, heldMsg.DeliveryOutcome.Stage)
+		assert.Equal(t, tmuxdeliver.ReadyReasonPaneUnmatched, heldMsg.DeliveryOutcome.ReadyReason)
+
+		// Log line must record ready_reason and sanitized ready_detail.
+		logText := logBuf.String()
+		assert.Contains(t, logText, "ready_reason=pane_unmatched")
+		assert.Contains(t, logText, `ready_detail="top[31m > bottom"`)
+		assert.NotContains(t, logText, "\x1b")
+
+		// Now expire the held message and verify the sender notice includes the
+		// reason hint, reason code, and inspect hint (and NOT raw pane detail).
+		failReason := store.MessageHoldFailReasonReadyTimeout
+		heldMsg.DispatchFailureReason = &failReason
+		f.srv.notifyExpiredHeldMessages(ctx, []store.Message{*heldMsg}, holdFailReasonSessionTimeout)
+
+		calls := disp.getCalls()
+		require.Len(t, calls, 1)
+		notice := calls[0].Message
+		assert.Contains(t, notice, "agent did not become ready — harness pane did not match ready prompt [pane_unmatched]")
+		assert.Contains(t, notice, "Inspect with `scion look "+f.launched.Slug+"`.")
+		assert.NotContains(t, notice, "top[31m")
+	})
+
+	t.Run("conduit 422 not_ready rejects invalid ready_diag code", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityInitializing),
+		}))
+		f.startDeliverAgent(t, http.StatusUnprocessableEntity,
+			`{"outcome":"not_ready","stage":"ready","reason":"spoof","held":true,"ready_diag":{"reason":"INVALID_CODE!"}}`)
+
+		msgID := f.msg(t, store.MessageDispatchDispatched)
+		code, resp := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-bad-diag", msgID))
+		require.Equal(t, http.StatusUnprocessableEntity, code)
+		assert.Empty(t, resp.Reason)
+		assert.Nil(t, resp.ReadyDiag, "invalid reason with empty detail must be dropped")
+
+		heldMsg, err := f.store.GetMessage(ctx, msgID)
+		require.NoError(t, err)
+		require.NotNil(t, heldMsg.DeliveryOutcome)
+		assert.Empty(t, heldMsg.DeliveryOutcome.ReadyReason)
+	})
+}
+
+func TestReadinessStreak_HubWritersAndNoticeCache(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("W1_conduit_not_ready_records_streak_once_even_when_rows_not_held", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		// Put agent in stopped phase so HoldMessageAwaitingSession returns held=false.
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase: string(state.PhaseStopped),
+		}))
+		ag, err := f.store.GetAgent(ctx, f.launched.ID)
+		require.NoError(t, err)
+
+		var recordCalls atomic.Int32
+		_, fault := installStoreFault(t, f.srv, func(inner store.Store, flt *storeFaultSwitch) *hubstorefakes.HookStore {
+			return &hubstorefakes.HookStore{
+				Store: inner,
+				Fault: flt,
+				OnRecordNotReady: func(ctx context.Context, agentID, runID, reason, detail string, now time.Time) (store.ReadinessStreak, error) {
+					recordCalls.Add(1)
+					return inner.RecordNotReady(ctx, agentID, runID, reason, detail, now)
+				},
+			}
+		})
+		fault.Arm()
+
+		f.startDeliverAgent(t, http.StatusUnprocessableEntity,
+			`{"outcome":"not_ready","stage":"ready","ready_diag":{"reason":"pane_unmatched","detail":"bad\u001b[31m pane"}}`)
+
+		msg1 := f.msg(t, store.MessageDispatchDispatched)
+		msg2 := f.msg(t, store.MessageDispatchDispatched)
+		code, resp := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-w1-multi", msg1, msg2))
+		require.Equal(t, http.StatusUnprocessableEntity, code)
+		assert.False(t, resp.Held, "stopped agent rows are not held")
+		assert.Equal(t, int32(1), recordCalls.Load(), "W1 must call RecordNotReady once per call regardless of message count or hold result")
+
+		st, err := f.store.GetReadinessStreak(ctx, f.launched.ID)
+		require.NoError(t, err)
+		require.NotNil(t, st)
+		assert.Equal(t, ag.RunID, st.RunID)
+		assert.Equal(t, 1, st.Consecutive)
+		assert.Equal(t, tmuxdeliver.ReadyReasonPaneUnmatched, st.LastReason)
+		assert.Equal(t, "bad[31m pane", st.LastDetail)
+	})
+
+	t.Run("W3_conduit_success_outcomes_reset_streak_but_stale_and_in_progress_do_not", func(t *testing.T) {
+		seedStreak := func(t *testing.T, f *deliverFixture) {
+			t.Helper()
+			_, err := f.store.RecordNotReady(ctx, f.launched.ID, "run-w3", "pane_unmatched", "d", time.Now().UTC().Add(-time.Minute))
+			require.NoError(t, err)
+			st, err := f.store.GetReadinessStreak(ctx, f.launched.ID)
+			require.NoError(t, err)
+			require.NotNil(t, st)
+		}
+
+		// Outcomes that prove readiness passed MUST reset the streak.
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{name: "delivered", status: http.StatusOK, body: `{"outcome":"delivered","stage":"verified"}`},
+			{name: "unconfirmed", status: http.StatusOK, body: `{"outcome":"unconfirmed","stage":"verified"}`},
+			{name: "agent-partial", status: http.StatusOK, body: `{"outcome":"partial","stage":"paste"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newDeliverFixture(t)
+				seedStreak(t, f)
+				f.startDeliverAgent(t, tc.status, tc.body)
+				msgID := f.msg(t, store.MessageDispatchDispatched)
+				code, _ := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-w3-"+tc.name, msgID))
+				require.Equal(t, tc.status, code)
+
+				st, err := f.store.GetReadinessStreak(ctx, f.launched.ID)
+				require.NoError(t, err)
+				assert.Nil(t, st, "W3 outcome %s must reset readiness streak", tc.name)
+			})
+		}
+
+		// Hub-synthesised stale/unexpected partials and 409 in_progress MUST NOT reset the streak.
+		for _, tc := range []struct {
+			name       string
+			status     int
+			body       string
+			wantStatus int
+		}{
+			{name: "stale-500", status: http.StatusInternalServerError, body: `not-json`, wantStatus: http.StatusBadGateway},
+			{name: "in-progress-409", status: http.StatusConflict, body: `{"outcome":"in_progress","stage":"paste"}`, wantStatus: http.StatusConflict},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newDeliverFixture(t)
+				seedStreak(t, f)
+				f.startDeliverAgent(t, tc.status, tc.body)
+				msgID := f.msg(t, store.MessageDispatchDispatched)
+				code, _ := f.postDeliver(t, f.broker, f.launched.ID, deliverReq("d-w3-noreset-"+tc.name, msgID))
+				require.Equal(t, tc.wantStatus, code)
+
+				st, err := f.store.GetReadinessStreak(ctx, f.launched.ID)
+				require.NoError(t, err)
+				assert.NotNil(t, st, "W3 outcome %s must NOT reset readiness streak", tc.name)
+			})
+		}
+	})
+
+	t.Run("W2_broker_message_failures_records_once_per_agent_per_report", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		_, err := f.store.SetAgentRunID(ctx, f.launched.ID, "run-w2", nil)
+		require.NoError(t, err)
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityInitializing),
+		}))
+
+		var recordCalls atomic.Int32
+		_, fault := installStoreFault(t, f.srv, func(inner store.Store, flt *storeFaultSwitch) *hubstorefakes.HookStore {
+			return &hubstorefakes.HookStore{
+				Store: inner,
+				Fault: flt,
+				OnRecordNotReady: func(ctx context.Context, agentID, runID, reason, detail string, now time.Time) (store.ReadinessStreak, error) {
+					recordCalls.Add(1)
+					return inner.RecordNotReady(ctx, agentID, runID, reason, detail, now)
+				},
+			}
+		})
+		fault.Arm()
+
+		msg1 := f.msg(t, store.MessageDispatchDispatched)
+		msg2 := f.msg(t, store.MessageDispatchDispatched)
+		msg3 := f.msg(t, store.MessageDispatchDispatched)
+
+		body, err := json.Marshal(messageDeliveryFailuresRequest{
+			Failures: []messageDeliveryFailure{
+				{
+					MessageID: msg1,
+					Code:      messageFailureCodeAwaitingSession,
+					Reason:    messageFailureReasonNotReady,
+					ReadyDiag: &tmuxdeliver.ReadyDiag{
+						Reason: tmuxdeliver.ReadyReasonPaneUnmatched,
+						Detail: "w2\x1b[31m pane",
+					},
+				},
+				{MessageID: msg2, Code: messageFailureCodeAwaitingSession, Reason: messageFailureReasonNotReady},
+				{MessageID: msg3, Code: messageFailureCodeAwaitingSession, Reason: messageFailureReasonNotReady},
+			},
+		})
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/runtime-brokers/"+f.broker+"/message-failures", bytes.NewReader(body))
+		req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity(f.broker)))
+		rr := httptest.NewRecorder()
+		f.srv.handleRuntimeBrokerByIDInternal(rr, req, f.broker, "message-failures")
+		require.Equal(t, http.StatusOK, rr.Code)
+
+		assert.Equal(t, int32(1), recordCalls.Load(), "W2 must call RecordNotReady once per agent per report")
+		st, err := f.store.GetReadinessStreak(ctx, f.launched.ID)
+		require.NoError(t, err)
+		require.NotNil(t, st)
+		assert.Equal(t, "run-w2", st.RunID)
+		assert.Equal(t, 1, st.Consecutive)
+		assert.Equal(t, tmuxdeliver.ReadyReasonPaneUnmatched, st.LastReason)
+		assert.Equal(t, "w2[31m pane", st.LastDetail)
+	})
+
+	t.Run("W2_broker_fail_through_renders_streak_clause", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		_, err := f.store.SetAgentRunID(ctx, f.launched.ID, "run-w2-ft", nil)
+		require.NoError(t, err)
+		// Stopped phase forces HoldMessageAwaitingSession to return held=false
+		// so the failure takes the fail-through branch and notifies the sender.
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, f.launched.ID, store.AgentStatusUpdate{
+			Phase: string(state.PhaseStopped),
+		}))
+
+		senderAgent := &store.Agent{
+			ID:              uuid.NewString(),
+			Slug:            "sender-agent",
+			Name:            "Sender Agent",
+			ProjectID:       f.launched.ProjectID,
+			RuntimeBrokerID: f.broker,
+			Phase:           string(state.PhaseRunning),
+			Activity:        string(state.ActivityIdle),
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, senderAgent))
+		disp := &recordingDispatcher{}
+		f.srv.SetDispatcher(disp)
+		f.srv.SetMessageBrokerProxy(NewMessageBrokerProxy(nil, f.store, NewChannelEventPublisher(), func() AgentDispatcher { return disp }, f.srv.messageLog))
+
+		// Seed 2 prior failures so this fail-through report brings consecutive to 3.
+		first := time.Date(2026, 12, 8, 22, 3, 11, 0, time.UTC)
+		_, err = f.store.RecordNotReady(ctx, f.launched.ID, "run-w2-ft", tmuxdeliver.ReadyReasonPaneUnmatched, "old-1", first)
+		require.NoError(t, err)
+		_, err = f.store.RecordNotReady(ctx, f.launched.ID, "run-w2-ft", tmuxdeliver.ReadyReasonPaneUnmatched, "old-2", first.Add(30*time.Second))
+		require.NoError(t, err)
+
+		msg1 := uuid.NewString()
+		msg2 := uuid.NewString()
+		for _, id := range []string{msg1, msg2} {
+			require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
+				ID:            id,
+				ProjectID:     f.launched.ProjectID,
+				Sender:        "agent:" + senderAgent.Slug,
+				SenderID:      senderAgent.ID,
+				Recipient:     "agent:" + f.launched.Slug,
+				RecipientID:   f.launched.ID,
+				Msg:           "hello",
+				Type:          "instruction",
+				AgentID:       senderAgent.ID,
+				DispatchState: store.MessageDispatchDispatched,
+			}))
+		}
+
+		body, err := json.Marshal(messageDeliveryFailuresRequest{
+			Failures: []messageDeliveryFailure{
+				{
+					MessageID: msg1,
+					Code:      messageFailureCodeAwaitingSession,
+					Reason:    messageFailureReasonNotReady,
+					ReadyDiag: &tmuxdeliver.ReadyDiag{
+						Reason: tmuxdeliver.ReadyReasonPaneUnmatched,
+						Detail: "secret-pane-text",
+					},
+				},
+				{
+					MessageID: msg2,
+					Code:      messageFailureCodeAwaitingSession,
+					Reason:    messageFailureReasonNotReady,
+					ReadyDiag: &tmuxdeliver.ReadyDiag{
+						Reason: tmuxdeliver.ReadyReasonPaneUnmatched,
+						Detail: "secret-pane-text",
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/runtime-brokers/"+f.broker+"/message-failures", bytes.NewReader(body))
+		req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity(f.broker)))
+		rr := httptest.NewRecorder()
+		f.srv.handleRuntimeBrokerByIDInternal(rr, req, f.broker, "message-failures")
+		require.Equal(t, http.StatusOK, rr.Code)
+
+		calls := disp.getCalls()
+		require.Len(t, calls, 2)
+		for _, c := range calls {
+			assert.Contains(t, c.Message, "agent harness did not become ready — harness pane did not match ready prompt [pane_unmatched]; 3 consecutive not_ready failures since 2026-12-08T22:03:11Z. Inspect with `scion look "+f.launched.Slug+"`.")
+			assert.NotContains(t, c.Message, "secret-pane-text")
+		}
+	})
+
+	t.Run("W4_broker_delivery_outcome_resets_streak", func(t *testing.T) {
+		for _, outcome := range []string{"delivered", "unconfirmed"} {
+			t.Run(outcome, func(t *testing.T) {
+				f := newDeliverFixture(t)
+				_, err := f.store.RecordNotReady(ctx, f.launched.ID, "run-w4", "pane_unmatched", "", time.Now().UTC().Add(-time.Minute))
+				require.NoError(t, err)
+				msgID := f.msg(t, store.MessageDispatchDispatched)
+
+				ok := f.srv.applyBrokerMessageDeliveryOutcome(ctx, f.broker, messageDeliveryConfirmation{
+					MessageID: msgID,
+					Outcome:   outcome,
+				})
+				require.True(t, ok)
+
+				st, err := f.store.GetReadinessStreak(ctx, f.launched.ID)
+				require.NoError(t, err)
+				assert.Nil(t, st, "W4 outcome %s must reset readiness streak", outcome)
+			})
+		}
+	})
+
+	t.Run("notifyExpiredHeldMessages_caches_streak_per_recipient_and_renders_clause", func(t *testing.T) {
+		f := newDeliverFixture(t)
+		senderAgent := &store.Agent{
+			ID:              uuid.NewString(),
+			Slug:            "sender-agent",
+			Name:            "Sender Agent",
+			ProjectID:       f.launched.ProjectID,
+			RuntimeBrokerID: f.broker,
+			Phase:           string(state.PhaseRunning),
+			Activity:        string(state.ActivityIdle),
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, senderAgent))
+		disp := &recordingDispatcher{}
+		f.srv.SetDispatcher(disp)
+		f.srv.SetMessageBrokerProxy(NewMessageBrokerProxy(nil, f.store, NewChannelEventPublisher(), func() AgentDispatcher { return disp }, f.srv.messageLog))
+
+		// Seed a 4-attempt streak starting at 2026-12-08T22:03:11Z.
+		first := time.Date(2026, 12, 8, 22, 3, 11, 500000000, time.UTC)
+		for i := 0; i < 4; i++ {
+			_, err := f.store.RecordNotReady(ctx, f.launched.ID, "run-notice", tmuxdeliver.ReadyReasonPaneUnmatched, "tail", first.Add(time.Duration(i)*30*time.Second))
+			require.NoError(t, err)
+		}
+
+		var getStreakCalls atomic.Int32
+		_, fault := installStoreFault(t, f.srv, func(inner store.Store, flt *storeFaultSwitch) *hubstorefakes.HookStore {
+			return &hubstorefakes.HookStore{
+				Store: inner,
+				Fault: flt,
+				OnGetReadinessStreak: func(ctx context.Context, agentID string) (*store.ReadinessStreak, error) {
+					getStreakCalls.Add(1)
+					return inner.GetReadinessStreak(ctx, agentID)
+				},
+			}
+		})
+		fault.Arm()
+
+		failReason := store.MessageHoldFailReasonReadyTimeout
+		expired := make([]store.Message, 3)
+		for i := range expired {
+			expired[i] = store.Message{
+				ID:                    uuid.NewString(),
+				ProjectID:             f.launched.ProjectID,
+				Sender:                "agent:" + senderAgent.Slug,
+				SenderID:              senderAgent.ID,
+				Recipient:             "agent:" + f.launched.Slug,
+				RecipientID:           f.launched.ID,
+				AgentID:               senderAgent.ID,
+				Msg:                   fmt.Sprintf("msg-%d", i),
+				Type:                  "instruction",
+				HoldKind:              store.MessageHoldKindReady,
+				DispatchFailureReason: &failReason,
+				DeliveryOutcome: &store.DeliveryOutcome{
+					Outcome:     agentcontrol.OutcomeNotReady,
+					Stage:       agentcontrol.StageReady,
+					ReadyReason: tmuxdeliver.ReadyReasonPaneUnmatched,
+				},
+			}
+		}
+
+		f.srv.notifyExpiredHeldMessages(ctx, expired, holdFailReasonSessionTimeout)
+
+		assert.Equal(t, int32(1), getStreakCalls.Load(), "GetReadinessStreak must be cached per recipient within notifyExpiredHeldMessages")
+		calls := disp.getCalls()
+		require.Len(t, calls, 3)
+		for _, c := range calls {
+			assert.Contains(t, c.Message, "agent did not become ready — harness pane did not match ready prompt [pane_unmatched]; 4 consecutive not_ready failures since 2026-12-08T22:03:11Z. Inspect with `scion look "+f.launched.Slug+"`.")
+		}
+	})
 }

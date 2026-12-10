@@ -18,14 +18,18 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import {
   addLeaveGuard,
   browserPath,
+  consumeVetoRestore,
   fullPageUrl,
+  isSafeSameOriginPath,
   loadPage,
   mayLeave,
   navigateTo,
   noteShownEntry,
+  openInNewTab,
   pushInPageFragment,
   pushUrl,
   replaceSearch,
+  safeSameOriginPath,
   stripBasePath,
   vetoPopState,
 } from './navigation.js';
@@ -101,6 +105,40 @@ describe('loadPage', () => {
   });
 });
 
+describe('openInNewTab', () => {
+  it('opens an app path with the base path prefix and noopener by default', () => {
+    vi.stubEnv('BASE_URL', '/scion/');
+    const fakeWin = {} as Window;
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(fakeWin);
+    try {
+      const result = openInNewTab('/api/v1/agents/a1/ports/3000/proxy/');
+      expect(result).toBe(fakeWin);
+      expect(openSpy).toHaveBeenCalledWith(
+        '/scion/api/v1/agents/a1/ports/3000/proxy/',
+        '_blank',
+        'noopener'
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('leaves external URLs unchanged and forwards custom window features', () => {
+    vi.stubEnv('BASE_URL', '/scion/');
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    try {
+      openInNewTab('https://example.com/docs', 'noopener,noreferrer');
+      expect(openSpy).toHaveBeenCalledWith(
+        'https://example.com/docs',
+        '_blank',
+        'noopener,noreferrer'
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+});
+
 describe('stripBasePath', () => {
   it('is a no-op when served at the root', () => {
     vi.stubEnv('BASE_URL', '/');
@@ -164,7 +202,7 @@ describe('replaceSearch', () => {
     expect(window.location.search).toBe('?q=new&tab=mine');
     expect(window.location.hash).toBe('#top');
     expect(window.history.length).toBe(before);
-    expect(window.history.state).toEqual({ keep: 1 });
+    expect(window.history.state).toMatchObject({ keep: 1 });
   });
 
   it('accepts a string with or without a leading ? and clears on empty', () => {
@@ -187,7 +225,7 @@ describe('pushInPageFragment', () => {
     expect(window.location.search).toBe('?x=1');
     expect(window.location.hash).toBe('#row-a');
     expect(window.history.length).toBe(before + 1);
-    expect(window.history.state).toEqual({ [IN_PAGE_STATE_KEY]: { row: 'a' } });
+    expect(window.history.state).toMatchObject({ [IN_PAGE_STATE_KEY]: { row: 'a' } });
     expect(replace).toHaveBeenCalledWith({ keep: 1, [IN_PAGE_STATE_KEY]: { row: null } }, '');
     const shell = { currentPath: '/health?x=1' } as RouteShell;
     expect(isInPagePop(window.history.state, '/health?x=1', shell, false)).toBe(true);
@@ -211,7 +249,7 @@ describe('pushInPageFragment', () => {
     pushInPageFragment('#row-b', { row: 'b' }, { row: null });
     expect(replace).not.toHaveBeenCalled();
     expect(window.location.hash).toBe('#row-b');
-    expect(window.history.state).toEqual({ [IN_PAGE_STATE_KEY]: { row: 'b' } });
+    expect(window.history.state).toMatchObject({ [IN_PAGE_STATE_KEY]: { row: 'b' } });
     replace.mockRestore();
   });
 
@@ -244,20 +282,24 @@ describe('leave guards (ptone/scion#3460)', () => {
   });
 
   it('on a vetoed popstate, puts back the URL and state last noted as on screen', () => {
-    window.history.replaceState({ page: 'editor' }, '', '/admin/access-boundaries/new');
+    window.history.replaceState({ page: 'editor' }, '', '/admin/access-boundaries/new#rules');
     const remove = addLeaveGuard(() => false);
-    // The page changes its own query after the guard was added.
-    replaceSearch('step=2');
-    // Back has already moved the browser to the previous entry.
-    window.history.pushState({}, '', '/admin/access-boundaries');
-    const before = window.history.length;
+    try {
+      // The page changes its own query after the guard was added.
+      replaceSearch('step=2');
+      // Back has already moved the browser to the previous entry.
+      window.history.pushState({}, '', '/admin/access-boundaries');
+      const before = window.history.length;
 
-    expect(vetoPopState()).toBe(true);
-    expect(window.location.pathname).toBe('/admin/access-boundaries/new');
-    expect(window.location.search).toBe('?step=2');
-    expect(window.history.state).toEqual({ page: 'editor' });
-    expect(window.history.length).toBe(before + 1);
-    remove();
+      expect(vetoPopState()).toBe(true);
+      expect(window.location.pathname).toBe('/admin/access-boundaries/new');
+      expect(window.location.search).toBe('?step=2');
+      expect(window.location.hash).toBe('#rules');
+      expect(window.history.state).toMatchObject({ page: 'editor' });
+      expect(window.history.length).toBe(before + 1);
+    } finally {
+      remove();
+    }
   });
 
   it('leaves the URL alone on a popstate every guard allows', () => {
@@ -269,5 +311,267 @@ describe('leave guards (ptone/scion#3460)', () => {
     expect(vetoPopState()).toBe(false);
     expect(window.location.pathname).toBe('/admin/access-boundaries');
     remove();
+  });
+
+  it('on a vetoed Back, restores via history.go(+1) and preserves the forward stack', async () => {
+    window.history.replaceState({}, '', '/projects');
+    noteShownEntry();
+    pushUrl('/admin/access-boundaries/new');
+    pushUrl('/admin/users');
+
+    // Move back to the middle entry and note it as shown.
+    window.history.back();
+    await vi.waitFor(() => expect(window.location.pathname).toBe('/admin/access-boundaries/new'));
+    noteShownEntry();
+
+    const lengthBefore = window.history.length;
+    const goSpy = vi.spyOn(window.history, 'go');
+    const pushSpy = vi.spyOn(window.history, 'pushState');
+    const remove = addLeaveGuard(() => false);
+    try {
+      // Simulate browser Back from the guarded middle entry to /projects.
+      window.history.back();
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/projects'));
+
+      expect(vetoPopState()).toBe(true);
+      expect(goSpy).toHaveBeenCalledWith(1);
+      expect(pushSpy).not.toHaveBeenCalled();
+
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/admin/access-boundaries/new'));
+      expect(consumeVetoRestore()).toBe(true);
+      expect(consumeVetoRestore()).toBe(false);
+      expect(window.history.length).toBe(lengthBefore);
+    } finally {
+      remove();
+      goSpy.mockRestore();
+      pushSpy.mockRestore();
+    }
+
+    // Forward stack must still be intact after the vetoed Back.
+    window.history.forward();
+    await vi.waitFor(() => expect(window.location.pathname).toBe('/admin/users'));
+  });
+
+  it('on a vetoed Forward, restores via history.go(-1) without pushing a duplicate entry', async () => {
+    window.history.replaceState({}, '', '/projects');
+    noteShownEntry();
+    pushUrl('/admin/access-boundaries/new');
+    pushUrl('/admin/users');
+
+    // Move back to the middle entry and note it as shown.
+    window.history.back();
+    await vi.waitFor(() => expect(window.location.pathname).toBe('/admin/access-boundaries/new'));
+    noteShownEntry();
+
+    const lengthBefore = window.history.length;
+    const goSpy = vi.spyOn(window.history, 'go');
+    const pushSpy = vi.spyOn(window.history, 'pushState');
+    const remove = addLeaveGuard(() => false);
+    try {
+      // Simulate browser Forward from the guarded middle entry to /admin/users.
+      window.history.forward();
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/admin/users'));
+
+      expect(vetoPopState()).toBe(true);
+      expect(goSpy).toHaveBeenCalledWith(-1);
+      expect(pushSpy).not.toHaveBeenCalled();
+
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/admin/access-boundaries/new'));
+      expect(consumeVetoRestore()).toBe(true);
+      expect(consumeVetoRestore()).toBe(false);
+      expect(window.history.length).toBe(lengthBefore);
+    } finally {
+      remove();
+      goSpy.mockRestore();
+      pushSpy.mockRestore();
+    }
+
+    // Back must still go directly to /projects (no duplicate /admin/users below).
+    window.history.back();
+    await vi.waitFor(() => expect(window.location.pathname).toBe('/projects'));
+  });
+
+  it('on a multi-step vetoed Back, restores via history.go(+delta)', async () => {
+    window.history.replaceState({}, '', '/projects');
+    noteShownEntry();
+    pushUrl('/admin/users');
+    pushUrl('/admin/access-boundaries/new');
+
+    const goSpy = vi.spyOn(window.history, 'go');
+    const remove = addLeaveGuard(() => false);
+    try {
+      window.history.go(-2);
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/projects'));
+
+      expect(vetoPopState()).toBe(true);
+      expect(goSpy).toHaveBeenCalledWith(2);
+
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/admin/access-boundaries/new'));
+      expect(consumeVetoRestore()).toBe(true);
+    } finally {
+      remove();
+      goSpy.mockRestore();
+    }
+  });
+
+  it('consumeVetoRestore preserves pendingRestoreIndex across a non-matching popstate until the restore arrives', async () => {
+    window.history.replaceState({}, '', '/projects');
+    noteShownEntry();
+    pushUrl('/admin/users');
+    pushUrl('/admin/access-boundaries/new');
+
+    const origGo = window.history.go.bind(window.history);
+    let deferredDelta: number | null = null;
+    const goSpy = vi.spyOn(window.history, 'go').mockImplementation((delta?: number) => {
+      deferredDelta = delta ?? 0;
+    });
+    const remove = addLeaveGuard(() => false);
+    try {
+      window.history.back();
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/admin/users'));
+
+      expect(vetoPopState()).toBe(true);
+      expect(deferredDelta).toBe(1);
+
+      // Before history.go(+1) executes, an intermediate popstate at a different
+      // history index must return false without clearing pendingRestoreIndex.
+      expect(consumeVetoRestore()).toBe(false);
+
+      // Now let the queued history.go(+1) arrive at the guarded entry.
+      origGo(deferredDelta!);
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/admin/access-boundaries/new'));
+      expect(consumeVetoRestore()).toBe(true);
+      expect(consumeVetoRestore()).toBe(false);
+    } finally {
+      remove();
+      goSpy.mockRestore();
+    }
+  });
+
+  it('vetoPopState pushState fallback clears any stale pendingRestoreIndex', async () => {
+    window.history.replaceState({}, '', '/projects');
+    noteShownEntry();
+    pushUrl('/admin/access-boundaries/new');
+
+    const goSpy = vi.spyOn(window.history, 'go').mockImplementation(() => {});
+    const remove = addLeaveGuard(() => false);
+    try {
+      window.history.back();
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/projects'));
+
+      // First veto sets pendingRestoreIndex via history.go(+1) (stubbed not to arrive).
+      expect(vetoPopState()).toBe(true);
+      expect(goSpy).toHaveBeenCalledWith(1);
+
+      // An untracked entry falls back to pushState(shownEntry.state, ...) and must
+      // clear pendingRestoreIndex so the restored index is not left stale.
+      window.history.replaceState({}, '', '/untracked');
+      expect(vetoPopState()).toBe(true);
+      expect(consumeVetoRestore()).toBe(false);
+    } finally {
+      remove();
+      goSpy.mockRestore();
+    }
+  });
+});
+
+describe('isSafeSameOriginPath / safeSameOriginPath', () => {
+  // Mirrored in pkg/hub/web_devsignin_test.go (TestLocalRedirectPath_SameOriginParityVectors):
+  // client and server must make the same accept/reject decision for every entry.
+  const parityVectors: Array<[string, string, boolean]> = [
+    ['root path', '/', true],
+    ['simple app path', '/projects/p1', true],
+    ['path with trailing slash', '/api/v1/agents/a1/ports/8080/proxy/', true],
+    ['path with query', '/projects/p1?tab=agents', true],
+    ['path with query and fragment', '/projects/p1?tab=agents#logs', true],
+    ['path with encoded slash in query', '/projects/p1/agents/a1?tab=logs&q=a%2Fb#sec', true],
+    ['path with encoded space', '/projects/my%20project?next=%2Fagents#top', true],
+    ['path with dots in segment names', '/projects/.hidden/v1.2/a..b/...', true],
+    ['path with dot-segments only in query and fragment', '/projects/p1?path=../foo#..', true],
+    ['base-prefixed path', '/scion/projects/p1?tab=agents#logs', true],
+    ['empty string', '', false],
+    ['relative without leading slash', 'projects/p1', false],
+    ['leading space', ' /projects/p1', false],
+    ['https absolute URL', 'https://evil.example/path', false],
+    ['http absolute URL', 'http://evil.example/path', false],
+    ['scheme with single slash', 'https:/evil.example', false],
+    ['scheme-relative //host', '//evil.example/path', false],
+    ['scheme-relative with userinfo', '//user@evil.example/', false],
+    ['backslash after slash', '/\\evil.example', false],
+    ['leading backslash', '\\evil.example', false],
+    ['encoded double slash lowercase', '/%2f%2fevil.example/x', false],
+    ['encoded double slash uppercase', '/%2F%2Fevil.example/x', false],
+    ['encoded single slash after leading slash', '/%2fevil.example', false],
+    ['encoded double slash mid-path', '/projects/%2F%2Fevil.example?tab=a', false],
+    ['encoded double slash without leading slash', '%2f%2fevil.example', false],
+    ['encoded backslash lowercase', '/%5cevil.example', false],
+    ['encoded backslash uppercase', '/%5Cevil.example', false],
+    ['encoded backslash mid-path', '/projects/%5Cevil.example?tab=a', false],
+    ['javascript scheme', 'javascript:alert(1)', false],
+    ['data scheme', 'data:text/html,<script>alert(1)</script>', false],
+    ['CRLF control chars', '/ok\r\nSet-Cookie: x=1', false],
+    ['LF control char', '/projects/p1\n/bad', false],
+    ['tab control char', '/\t/evil.example', false],
+    ['NUL control char', '/ok\x00', false],
+    ['DEL control char', '/\x7f/evil.example', false],
+    ['encoded CRLF in path', '/ok%0d%0aSet-Cookie:%20x=1', false],
+    ['encoded NUL in path', '/%00', false],
+    ['malformed percent encoding', '/%ZZ', false],
+    ['single dot segment root', '/.', false],
+    ['double dot segment root', '/..', false],
+    ['single dot segment leading', '/./projects', false],
+    ['single dot segment middle', '/a/./b', false],
+    ['single dot segment trailing', '/a/.', false],
+    ['double dot segment leading', '/../projects', false],
+    ['double dot segment middle', '/a/../b', false],
+    ['double dot segment trailing', '/a/..', false],
+    ['double dot segment with query and fragment', '/a/../b?tab=1#top', false],
+    ['double dot segment scheme-relative', '/..//evil.example', false],
+    ['double dot segment mid-path scheme-relative', '/a/..//evil.example', false],
+    ['encoded single dot lowercase', '/a/%2e/b', false],
+    ['encoded single dot uppercase', '/a/%2E/b', false],
+    ['encoded single dot trailing', '/a/%2e', false],
+    ['encoded double dot lowercase', '/a/%2e%2e/b', false],
+    ['encoded double dot uppercase', '/a/%2E%2E/b', false],
+    ['mixed encoded double dot leading', '/a/%2e./b', false],
+    ['mixed encoded double dot trailing', '/a/.%2e/b', false],
+    ['encoded double dot root', '/%2e%2e', false],
+    ['encoded double dot with encoded slash', '/a/%2e%2e%2fb', false],
+    ['encoded double dot scheme-relative', '/%2e%2e//evil.example', false],
+  ];
+
+  const clientOnlyInvalidCases: Array<[string, string | null | undefined]> = [
+    ['null', null],
+    ['undefined', undefined],
+    ['line separator normalized by URL', '/\u2028x'],
+  ];
+
+  it.each(parityVectors)('parity vector %s: %j -> accept=%s', (_label, target, accept) => {
+    expect(isSafeSameOriginPath(target)).toBe(accept);
+    if (accept) {
+      expect(safeSameOriginPath(target)).toBe(target);
+      expect(safeSameOriginPath(target, '/home')).toBe(target);
+    } else {
+      expect(safeSameOriginPath(target)).toBe('/');
+      expect(safeSameOriginPath(target, '/home')).toBe('/home');
+    }
+  });
+
+  it.each(clientOnlyInvalidCases)('rejects %s and returns fallback', (_label, target) => {
+    expect(isSafeSameOriginPath(target)).toBe(false);
+    expect(safeSameOriginPath(target)).toBe('/');
+    expect(safeSameOriginPath(target, '/home')).toBe('/home');
+  });
+
+  it.each([
+    ['empty fallback', ''],
+    ['absolute URL fallback', 'https://evil.example/'],
+    ['scheme-relative fallback', '//evil.example/path'],
+    ['javascript fallback', 'javascript:alert(1)'],
+    ['dot-segment fallback', '/a/../b'],
+    ['encoded dot-segment fallback', '/a/%2e%2e/b'],
+  ])('falls back to / when fallback itself is unsafe (%s)', (_label, unsafeFallback) => {
+    expect(safeSameOriginPath('https://evil.example/target', unsafeFallback)).toBe('/');
+    expect(safeSameOriginPath(null, unsafeFallback)).toBe('/');
   });
 });

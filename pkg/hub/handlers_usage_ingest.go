@@ -15,6 +15,7 @@
 package hub
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,12 +23,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	hubpricing "github.com/GoogleCloudPlatform/scion/pkg/hub/pricing"
+	"github.com/GoogleCloudPlatform/scion/pkg/pricing"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 )
@@ -191,7 +195,11 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 		return
 	}
 
-	receivedAt := time.Now().UTC().Truncate(time.Microsecond)
+	nowFn := s.usageIngestNowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	receivedAt := nowFn().UTC().Truncate(time.Microsecond)
 	maxFuture := receivedAt.Add(telemetrycontract.UsageIngestMaxFutureSkew)
 
 	var lastSourceActivity *time.Time
@@ -261,7 +269,40 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 		return attr, "", "", nil
 	}
 
+	type rejectedEventSeq struct {
+		runID string
+		epoch string
+		seq   int64
+	}
 	rejected := make([]telemetrycontract.UsageIngestRejection, 0)
+	rejectedSeqs := make([]rejectedEventSeq, 0)
+	recordRejectedSeq := func(ev *telemetrycontract.UsageEvent) {
+		if ev == nil || ev.ProducerSeq < 1 || ev.ProducerSeq > telemetrycontract.MaxSafeInteger {
+			return
+		}
+		if ev.AgentID != "" && ev.AgentID != agentID {
+			return
+		}
+		runID := strings.TrimSpace(ev.RunID)
+		if runID == "" {
+			runID = strings.TrimSpace(req.RunID)
+		}
+		if runID == "" {
+			runID = strings.TrimSpace(tokenRunID)
+		}
+		epoch := strings.TrimSpace(ev.ProducerEpoch)
+		if epoch == "" {
+			epoch = strings.TrimSpace(req.ProducerEpoch)
+		}
+		if runID == "" || epoch == "" {
+			return
+		}
+		rejectedSeqs = append(rejectedSeqs, rejectedEventSeq{
+			runID: runID,
+			epoch: epoch,
+			seq:   ev.ProducerSeq,
+		})
+	}
 	validEvents := make([]*store.UsageEvent, 0, len(req.Events))
 	eventIndexByID := make(map[string]int, len(req.Events))
 
@@ -275,6 +316,7 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 				Code:    telemetrycontract.UsageRejectInvalidEvent,
 				Reason:  err.Error(),
 			})
+			recordRejectedSeq(ev)
 			continue
 		}
 
@@ -287,6 +329,7 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 				Code:    telemetrycontract.UsageRejectInvalidEvent,
 				Reason:  err.Error(),
 			})
+			recordRejectedSeq(ev)
 			continue
 		}
 
@@ -309,6 +352,7 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 				Code:    telemetrycontract.UsageRejectHubMismatch,
 				Reason:  "event hub_id does not match this hub",
 			})
+			recordRejectedSeq(ev)
 			continue
 		}
 
@@ -320,6 +364,7 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 				Code:    telemetrycontract.UsageRejectValueOutOfRange,
 				Reason:  err.Error(),
 			})
+			recordRejectedSeq(ev)
 			continue
 		}
 
@@ -332,6 +377,7 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 				Code:    telemetrycontract.UsageRejectInvalidTimestamp,
 				Reason:  err.Error(),
 			})
+			recordRejectedSeq(ev)
 			continue
 		}
 		if eventTS.After(maxFuture) {
@@ -398,6 +444,12 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 			costSource = &src
 		}
 
+		inputDerivation := ev.InputDerivation
+		identityAmbiguous := ev.IdentityAmbiguous
+		sourceOccurrence := ev.SourceOccurrence
+		sourceEventID := ev.SourceEventID
+		sourceSchemaVersion := ev.SourceSchemaVersion
+
 		storeEv := &store.UsageEvent{
 			HubID:                effectiveHubID,
 			EventID:              ev.EventID,
@@ -432,6 +484,11 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 			ProducerEpoch:        ev.ProducerEpoch,
 			ProducerSeq:          ev.ProducerSeq,
 			Anomalous:            anomalous,
+			InputDerivation:      &inputDerivation,
+			IdentityAmbiguous:    &identityAmbiguous,
+			SourceOccurrence:     &sourceOccurrence,
+			SourceEventID:        &sourceEventID,
+			SourceSchemaVersion:  &sourceSchemaVersion,
 		}
 		if storeEv.BrokerID == "" && brokerID != "" {
 			storeEv.BrokerID = brokerID
@@ -444,11 +501,66 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 
 	// Build meter_health update for events and/or empty heartbeats.
 	mhUpdate, err := buildMeterHealthUpdate(
-		agentID, agent, &req, tokenRunID, receivedAt, lastSourceActivity, validEvents, resolveAttribution,
+		agentID, agent, &req, tokenRunID, receivedAt, lastSourceActivity, validEvents,
+		func(runID, epoch string) []int64 {
+			var out []int64
+			for _, rs := range rejectedSeqs {
+				if rs.runID == runID && rs.epoch == epoch && rs.seq > 0 {
+					out = append(out, rs.seq)
+				}
+			}
+			return out
+		},
+		resolveAttribution,
 	)
 	if err != nil {
 		writeErrorFromErr(w, err, "")
 		return
+	}
+
+	// Populate usage_events.charged_group_ids from the Hub-frozen
+	// run_attribution.BillingUserID (never from the request payload) when
+	// tokenomics.token_budgets is enabled (Tokenomics P3.3, §4.4). Batched:
+	// one cache lookup per distinct billing user, active pooled bindings
+	// loaded once per call.
+	if len(validEvents) > 0 && s.experimentEnabled(experiments.TokenomicsTokenBudgets) {
+		distinctUsers := make([]string, 0, len(validEvents))
+		seenUsers := make(map[string]struct{}, len(validEvents))
+		for _, ev := range validEvents {
+			if ev.BillingUserID != nil && *ev.BillingUserID != "" {
+				uid := *ev.BillingUserID
+				if _, ok := seenUsers[uid]; !ok {
+					seenUsers[uid] = struct{}{}
+					distinctUsers = append(distinctUsers, uid)
+				}
+			}
+		}
+		if len(distinctUsers) > 0 {
+			if resolver := s.PooledGroupResolver(); resolver != nil {
+				groupsByUser, resolveErr := resolver.ResolveForUsers(ctx, distinctUsers)
+				if resolveErr != nil {
+					resolver.RecordResolveError(ctx)
+					slog.Warn("usage ingest: failed to resolve pooled budget groups",
+						"agent_id", agentID, "error", resolveErr)
+				} else {
+					for _, ev := range validEvents {
+						if ev.BillingUserID != nil && *ev.BillingUserID != "" {
+							if gids := groupsByUser[*ev.BillingUserID]; len(gids) > 0 {
+								ev.ChargedGroupIDs = append([]string(nil), gids...)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Price accepted events prospectively at ingest when tokenomics.pricing is
+	// enabled, resolving the provider once for the entire batch. Events ingested
+	// while pricing is off leave cost columns NULL and do not increment
+	// cost_metered_events in rollups.
+	if len(validEvents) > 0 && s.experimentEnabled(experiments.TokenomicsPricing) {
+		priceUsageBatch(ctx, s.PricingProvider(), validEvents)
 	}
 
 	res, err := s.store.IngestUsageBatch(ctx, &store.UsageIngestBatchInput{
@@ -468,6 +580,48 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 	// residual batches). Emission never fails or slows the ingest response.
 	if req.DirectOTelSuppressed && len(res.InsertedEvents) > 0 {
 		s.UsageOTelMetrics().RecordCommittedEvents(ctx, res.InsertedEvents, attrCache)
+	}
+
+	// Post-commit raw-token budget evaluation (Tokenomics P3.1/P3.2 B1, D4):
+	// runs strictly after IngestUsageBatch commits when tokenomics.token_budgets
+	// is enabled. For batches with newly inserted rows, the notice is derived
+	// directly from the evaluator pass (zero extra queries); otherwise (empty
+	// heartbeats / all-duplicate batches) fall back to active budget state.
+	// Evaluation errors are logged and never fail or change the HTTP status.
+	var budgetNotice *telemetrycontract.UsageBudgetNotice
+	if s.experimentEnabled(experiments.TokenomicsTokenBudgets) {
+		if eval := s.TokenBudgetEvaluator(); eval != nil {
+			var noticeStatus *BudgetNoticeStatus
+			if len(res.InsertedEvents) > 0 {
+				noticeStatus = eval.EvaluateIngestedEventsWithNotice(ctx, res.InsertedEvents)
+			} else if agent != nil && agent.ProjectID != "" {
+				var billingUserID string
+				for _, attr := range attrCache {
+					if attr != nil && attr.BillingUserID != nil && *attr.BillingUserID != "" {
+						billingUserID = *attr.BillingUserID
+						break
+					}
+				}
+				if billingUserID == "" && len(attrCache) == 0 {
+					if uid, rerr := s.resolveAdmissionBillingUserID(ctx, agent); rerr == nil {
+						billingUserID = uid
+					}
+				}
+				noticeStatus = eval.HighestActiveBudgetNotice(ctx, agent.ProjectID, billingUserID)
+			}
+			if noticeStatus != nil {
+				budgetNotice = &telemetrycontract.UsageBudgetNotice{
+					State:       noticeStatus.State,
+					Limit:       noticeStatus.LimitName,
+					Unit:        noticeStatus.Unit,
+					ScopeKind:   noticeStatus.ScopeKind,
+					Consumed:    noticeStatus.Consumed,
+					Max:         noticeStatus.Cap,
+					WindowEnd:   noticeStatus.WindowEnd.UTC().Format(time.RFC3339),
+					TokenAction: noticeStatus.TokenAction,
+				}
+			}
+		}
 	}
 
 	if len(res.Rejected) > 0 {
@@ -492,6 +646,7 @@ func (s *Server) ingestUsageEvents(w http.ResponseWriter, r *http.Request, agent
 			Action: telemetrycontract.UsageEnforcementActionNone,
 		},
 		SuppressDirectOTel: s.UsageOTelMetrics().HasConfiguredSink(),
+		BudgetNotice:       budgetNotice,
 	})
 }
 
@@ -503,6 +658,7 @@ func buildMeterHealthUpdate(
 	receivedAt time.Time,
 	lastSourceActivity *time.Time,
 	validEvents []*store.UsageEvent,
+	rejectedSeqsFor func(runID, epoch string) []int64,
 	resolveAttribution func(runID string) (*store.RunAttribution, string, string, error),
 ) (*store.UsageMeterHealthUpdate, error) {
 	mhRunID := strings.TrimSpace(req.RunID)
@@ -540,6 +696,19 @@ func buildMeterHealthUpdate(
 			receivedSeqs = append(receivedSeqs, ev.ProducerSeq)
 		}
 	}
+	var rejectedSeqs []int64
+	if rejectedSeqsFor != nil {
+		rejectedSeqs = rejectedSeqsFor(mhRunID, mhEpoch)
+	}
+
+	relocUndelivered := req.RelocatedUndelivered
+	if relocUndelivered < 0 {
+		relocUndelivered = 0
+	}
+	relocHubCount := req.RelocatedHubCount
+	if relocHubCount < 0 {
+		relocHubCount = 0
+	}
 
 	return &store.UsageMeterHealthUpdate{
 		AgentID:              agentID,
@@ -548,9 +717,12 @@ func buildMeterHealthUpdate(
 		LastReceiptAt:        receivedAt,
 		ProducerSeq:          req.ProducerSeq,
 		ReceivedSeqs:         receivedSeqs,
+		RejectedSeqs:         rejectedSeqs,
 		LastSourceActivityAt: lastSourceActivity,
 		SupportedSignals:     append([]string(nil), req.SupportedSignals...),
 		SchemaDriftDetected:  req.SchemaDriftDetected,
+		RelocatedUndelivered: relocUndelivered,
+		RelocatedHubCount:    relocHubCount,
 		FinalState:           req.FinalState,
 	}, nil
 }
@@ -570,6 +742,7 @@ func checkUsageEventNoNULBytes(ev *telemetrycontract.UsageEvent) error {
 		{"source_kind", ev.SourceKind},
 		{"source_identity", ev.SourceIdentity},
 		{"source_event_id", ev.SourceEventID},
+		{"source_schema_version", ev.SourceSchemaVersion},
 		{"session_id", ev.SessionID},
 		{"status", ev.Status},
 		{"token_status", ev.TokenStatus},
@@ -632,4 +805,221 @@ func copyUsageInt64Ptr(v *int64) *int64 {
 	}
 	cp := *v
 	return &cp
+}
+
+// eventCostClassification is the single pure output of classifyEventCost for
+// one Track 1 usage event at ingest.
+type eventCostClassification struct {
+	CostSource     string
+	CostUSDNanos   *int64
+	UnpricedReason string
+	Malformed      bool
+}
+
+// budgetChargeNanos is the single choke point returning the nano-USD amount
+// charged to USD budgets for one usage event (Tokenomics P9.2b, contract v7).
+//
+// Policy (higher of two):
+//
+//	max(valid reported USD cost nanos, resolver-priced nanos from override or catalog)
+//
+// over whichever of the two exist; if neither exists, returns 0. Anomalous
+// events always charge 0. An event that is unpriced by C3 display rules (e.g.
+// unmeasured tokens or unavailable resolver) but carries a valid reported USD
+// cost is still charged that reported cost while still counting as unpriced for
+// coverage and deny. Displayed estimates keep C3 precedence unchanged.
+func budgetChargeNanos(ev *store.UsageEvent, c eventCostClassification, res *pricing.Resolver, resolveErr error) int64 {
+	if ev == nil || ev.Anomalous {
+		return 0
+	}
+
+	var reportedNanos int64
+	if ev.ReportedCostMicros != nil && *ev.ReportedCostMicros > 0 {
+		currency := ""
+		if ev.ReportedCostCurrency != nil {
+			currency = strings.TrimSpace(*ev.ReportedCostCurrency)
+		}
+		if currency == "" || strings.EqualFold(currency, "USD") {
+			if *ev.ReportedCostMicros <= math.MaxInt64/1000 {
+				reportedNanos = *ev.ReportedCostMicros * 1000
+			} else {
+				reportedNanos = math.MaxInt64
+			}
+		}
+	}
+
+	var resolverNanos int64
+	switch c.CostSource {
+	case string(pricing.CostSourceOverride), string(pricing.CostSourceCatalog):
+		if c.CostUSDNanos != nil && *c.CostUSDNanos > 0 {
+			resolverNanos = *c.CostUSDNanos
+		}
+	case string(pricing.CostSourceReported):
+		// C3 chose Tier 2 (reported) over Tier 3 (catalog). Price without the
+		// reported cost so budgets charge max(reported, catalog).
+		if res != nil && resolveErr == nil && (ev.Calls <= 0 || !isUnmeasuredTokenStatus(ev.TokenStatus)) {
+			in := pricing.UsageInput{
+				Model:             ev.Model,
+				ServiceTier:       pricing.ServiceTierDefault,
+				EventTS:           ev.EventTS,
+				Calls:             ev.Calls,
+				Input:             ev.Input,
+				Output:            ev.Output,
+				CacheRead:         ev.CacheRead,
+				CacheWrite:        ev.CacheWrite,
+				CacheWrite1h:      ev.CacheWrite1h,
+				ContextInputTotal: nil,
+			}
+			priced := res.Price(in)
+			if (priced.CostSource == pricing.CostSourceOverride || priced.CostSource == pricing.CostSourceCatalog) && priced.TotalCostUSD != nil {
+				if nanos, ok := pricing.RatToNanos(priced.TotalCostUSD); ok && nanos > 0 {
+					resolverNanos = nanos
+				}
+			}
+		}
+	}
+
+	if reportedNanos > resolverNanos {
+		return reportedNanos
+	}
+	return resolverNanos
+}
+
+// budgetCostCountsAsUnpriced is the single choke point determining whether a
+// classified usage event increments unpriced budget coverage counters. Its
+// result is persisted on usage_events.cost_counts_unpriced so ingest counters,
+// group seeder backfill, and member breakdowns sum the persisted column only.
+func budgetCostCountsAsUnpriced(ev *store.UsageEvent, c eventCostClassification) bool {
+	if c.CostSource != string(pricing.CostSourceUnpriced) {
+		return false
+	}
+	return store.UsageEventCountsAsUnpriced(ev)
+}
+
+// priceUsageBatch resolves the Hub's pricing provider once for the entire
+// ingest batch and classifies each validated event through classifyEventCost.
+// When provider is nil, events are left unmetered (nil CostSource,
+// BudgetChargeNanos, and CostCountsUnpriced).
+// When the provider has never loaded a resolver (ErrPricingUnavailable),
+// PricingRevision is left nil so it is not mistaken for revision 0.
+func priceUsageBatch(ctx context.Context, provider hubpricing.ResolverProvider, events []*store.UsageEvent) {
+	if provider == nil || len(events) == 0 {
+		return
+	}
+	res, rev, err := provider.Current(ctx)
+	var revPtr *int64
+	if err == nil || errors.Is(err, hubpricing.ErrConfigInvalid) {
+		r := rev
+		revPtr = &r
+	}
+	for _, ev := range events {
+		if ev == nil {
+			continue
+		}
+		c := classifyEventCost(ev, res, err)
+		src := c.CostSource
+		ev.CostSource = &src
+		ev.CostUSDNanos = c.CostUSDNanos
+		if c.UnpricedReason != "" {
+			r := c.UnpricedReason
+			ev.CostUnpricedReason = &r
+		} else {
+			ev.CostUnpricedReason = nil
+		}
+		ev.PricingRevision = copyUsageInt64Ptr(revPtr)
+		ev.CostPricingMalformed = c.Malformed
+		charge := budgetChargeNanos(ev, c, res, err)
+		ev.BudgetChargeNanos = &charge
+		unpriced := budgetCostCountsAsUnpriced(ev, c)
+		ev.CostCountsUnpriced = &unpriced
+	}
+}
+
+func isUnmeasuredTokenStatus(tokenStatus string) bool {
+	switch tokenStatus {
+	case telemetrycontract.TokenStatusPartial,
+		telemetrycontract.TokenStatusNotReported,
+		telemetrycontract.TokenStatusUnverified,
+		telemetrycontract.TokenStatusMalformed:
+		return true
+	default:
+		return false
+	}
+}
+
+// classifyEventCost is the single pure classification choke point for Track 1
+// ingest pricing. It applies the unmeasured-token rule before any resolver
+// branch, maps resolver/provider errors explicitly, and forwards
+// PricedUsage.Malformed so downstream rollup aggregation never matches reason
+// strings.
+func classifyEventCost(ev *store.UsageEvent, res *pricing.Resolver, resolveErr error) eventCostClassification {
+	if ev == nil {
+		return eventCostClassification{}
+	}
+
+	// Calls with partial, unmeasured, or malformed token counts must never price
+	// as a confident estimate, regardless of whether a resolver is available.
+	if ev.Calls > 0 && isUnmeasuredTokenStatus(ev.TokenStatus) {
+		return eventCostClassification{
+			CostSource:     string(pricing.CostSourceUnpriced),
+			UnpricedReason: "unmeasured_tokens",
+			Malformed:      true,
+		}
+	}
+
+	if resolveErr != nil || res == nil {
+		reason := hubpricing.UnpricedReasonUnavailable
+		if errors.Is(resolveErr, hubpricing.ErrConfigInvalid) {
+			reason = hubpricing.UnpricedReasonConfigInvalid
+		}
+		_, overflow := telemetrycontract.SumNonNegativeTokens(ev.Input, ev.Output, ev.CacheRead, ev.CacheWrite)
+		return eventCostClassification{
+			CostSource:     string(pricing.CostSourceUnpriced),
+			UnpricedReason: reason,
+			Malformed:      overflow || ev.Calls != 0,
+		}
+	}
+
+	var reportedCurrency string
+	if ev.ReportedCostCurrency != nil {
+		reportedCurrency = *ev.ReportedCostCurrency
+	}
+	in := pricing.UsageInput{
+		Model:                ev.Model,
+		ServiceTier:          pricing.ServiceTierDefault,
+		EventTS:              ev.EventTS,
+		Calls:                ev.Calls,
+		Input:                ev.Input,
+		Output:               ev.Output,
+		CacheRead:            ev.CacheRead,
+		CacheWrite:           ev.CacheWrite,
+		CacheWrite1h:         ev.CacheWrite1h,
+		ContextInputTotal:    nil,
+		ReportedCostMicros:   ev.ReportedCostMicros,
+		ReportedCostCurrency: reportedCurrency,
+	}
+	priced := res.Price(in)
+
+	if priced.CostSource != pricing.CostSourceUnpriced && priced.TotalCostUSD != nil {
+		nanos, ok := pricing.RatToNanos(priced.TotalCostUSD)
+		if ok {
+			return eventCostClassification{
+				CostSource:   string(priced.CostSource),
+				CostUSDNanos: &nanos,
+			}
+		}
+		// Per-event conversion exceeding int64 is treated as malformed
+		// (unpriced, reason cost_overflow).
+		return eventCostClassification{
+			CostSource:     string(pricing.CostSourceUnpriced),
+			UnpricedReason: "cost_overflow",
+			Malformed:      true,
+		}
+	}
+
+	return eventCostClassification{
+		CostSource:     string(pricing.CostSourceUnpriced),
+		UnpricedReason: priced.UnpricedReason,
+		Malformed:      priced.Malformed,
+	}
 }

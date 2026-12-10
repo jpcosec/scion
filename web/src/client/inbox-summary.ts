@@ -26,8 +26,8 @@
  * - Always fetches `previews=0`; Inbox cards render summary-of-state prose from
  *   `count`, `capped`, and `breakdown`.
  * - Safety poll: 5 min while SSE is healthy, 30 s while unhealthy.
- * - Schedules an expiry refresh from `min(category.nextExpiresAt)` across
- *   expiring categories (`pending_secrets`, `agent_secrets`).
+ * - Schedules an expiry refresh from `min(category.nextExpiresAt)` across all
+ *   expiring categories.
  */
 
 import { apiFetch } from './api.js';
@@ -55,16 +55,30 @@ const MAX_EXPIRY_TIMER_MS = 60 * 60 * 1000; // 1 hour clamp
 
 export type InboxCategoryState = 'ok' | 'disabled' | 'unavailable' | 'error';
 
-export type InboxCategoryKey = 'decisions' | 'waiting' | 'pending_secrets' | 'reviews' | 'chat';
+export type InboxCategoryKey =
+  | 'decisions'
+  | 'agent_secrets'
+  | 'agent_executions'
+  | 'waiting'
+  | 'pending_secrets'
+  | 'reviews'
+  | 'chat';
 
 export type InboxBreakdownKey =
   | 'agents'
   | 'projects'
+  | 'secretsProjects'
   | 'toAddress'
+  | 'toAddressCapped'
   | 'requested'
+  | 'requestedCapped'
+  | 'drafts'
+  | 'draftsCapped'
   | 'unreadConversations'
   | 'dms'
-  | 'mentions';
+  | 'mentions'
+  | 'starredMessages'
+  | 'starredMessagesCapped';
 
 export interface InboxCategory<TPreview = unknown> {
   state: InboxCategoryState;
@@ -90,6 +104,7 @@ export interface InboxSummaryResponse {
     reviews: InboxCategory;
     chat: InboxCategory;
     agent_secrets?: InboxCategory;
+    agent_executions?: InboxCategory;
   };
 }
 
@@ -252,8 +267,10 @@ export class InboxSummaryStore {
     stateManager.addEventListener('inbox-changed', this.boundOnInboxChanged);
     stateManager.addEventListener('notification-created', this.boundOnTriggerEvent);
     stateManager.addEventListener('decision-updated', this.boundOnTriggerEvent);
+    stateManager.addEventListener('message-action-updated', this.boundOnTriggerEvent);
     stateManager.addEventListener('chat-message-received', this.boundOnTriggerEvent);
     stateManager.addEventListener('chat-read-state-updated', this.boundOnTriggerEvent);
+    stateManager.addEventListener('chat-stars-updated', this.boundOnTriggerEvent);
     stateManager.addEventListener('connected', this.boundOnTriggerEvent);
 
     if (typeof window !== 'undefined') {
@@ -285,8 +302,10 @@ export class InboxSummaryStore {
     stateManager.removeEventListener('inbox-changed', this.boundOnInboxChanged);
     stateManager.removeEventListener('notification-created', this.boundOnTriggerEvent);
     stateManager.removeEventListener('decision-updated', this.boundOnTriggerEvent);
+    stateManager.removeEventListener('message-action-updated', this.boundOnTriggerEvent);
     stateManager.removeEventListener('chat-message-received', this.boundOnTriggerEvent);
     stateManager.removeEventListener('chat-read-state-updated', this.boundOnTriggerEvent);
+    stateManager.removeEventListener('chat-stars-updated', this.boundOnTriggerEvent);
     stateManager.removeEventListener('connected', this.boundOnTriggerEvent);
 
     if (typeof window !== 'undefined') {
@@ -403,7 +422,7 @@ export class InboxSummaryStore {
       clearTimeout(this.expiryTimer);
       this.expiryTimer = null;
     }
-    const candidates = [summary.categories?.pending_secrets, summary.categories?.agent_secrets];
+    const candidates = Object.values(summary.categories ?? {});
 
     let soonestMs = Number.POSITIVE_INFINITY;
     for (const cat of candidates) {

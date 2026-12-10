@@ -49,14 +49,15 @@ func DedupMentionNames(lists ...[]string) []string {
 
 // MentionResult represents the outcome of a single mention fan-out attempt.
 //
-// Status is one of: "delivered", "not_found", "error" (the original set), or
-// — for agent-authored mention fan-out — "suppressed" (blocked by the
-// per-pair loop-protection cap), "unauthorized" (the recipient denied the
-// sender a DM), "rate_limited" (the sender's aggregate send budget was
-// exhausted mid-fan-out), "ambiguous" (dispatch may or may not have
-// succeeded, mirroring AgentDMAmbiguous), or "timeout" (the aggregate
-// fan-out deadline elapsed). "deduplicated" is a *response* status for an
-// old CLI's redundant follow-up mention POST, not a MentionResult status.
+// Status is one of: "delivered", "held" (queued for a suspended agent until
+// resume), "deferred" (saved for a reincarnating agent's catch-up), "not_found",
+// "error" (the original set), or — for agent-authored mention fan-out —
+// "suppressed" (blocked by the per-pair loop-protection cap), "unauthorized"
+// (the recipient denied the sender a DM), "rate_limited" (the sender's
+// aggregate send budget was exhausted mid-fan-out), "ambiguous" (dispatch may
+// or may not have succeeded, mirroring AgentDMAmbiguous), or "timeout" (the
+// aggregate fan-out deadline elapsed). "deduplicated" is a *response* status
+// for an old CLI's redundant follow-up mention POST, not a MentionResult status.
 type MentionResult struct {
 	Slug   string `json:"slug"`
 	Status string `json:"status"`
@@ -70,6 +71,13 @@ type MentionResult struct {
 	// SuspendReason records why the target agent was suspended (e.g. "user",
 	// "idle", "stalled") when AgentPhase is "suspended".
 	SuspendReason string `json:"suspend_reason,omitempty"`
+
+	// Interrupted reports whether a requested interrupt actually applied to
+	// this mentioned recipient (ptone/scion#2832). Present only when the
+	// sender requested interrupt=true and the mention was delivered: true
+	// means the broker received an interrupt dispatch; false means the
+	// interrupt was downgraded to a normal queued/buffered delivery.
+	Interrupted *bool `json:"interrupted,omitempty"`
 }
 
 // MentionOptions configures optional mention extraction and translation
@@ -89,9 +97,10 @@ type MentionOptions struct {
 //
 // An @ preceded by a non-whitespace character (e.g. inside an email address like
 // user@example.com) is not treated as a mention trigger. Tokens starting with
-// "@." or "@/" (relative or absolute paths such as @./foo or @/etc/hosts) and
-// bare numeric or hexadecimal ID tokens (such as @10, @5aaf533a, or a 40-char
-// commit SHA) are ignored.
+// "@.", "@/" (relative or absolute paths such as @./foo or @/etc/hosts), or
+// "@-" (prose hyphenations such as @-mentioning) and bare numeric or
+// hexadecimal ID tokens (such as @10, @5aaf533a, or a 40-char commit SHA) are
+// ignored.
 func ExtractMentions(text string) []string {
 	var mentions []string
 	seen := make(map[string]bool)
@@ -100,11 +109,11 @@ func ExtractMentions(text string) []string {
 			continue
 		}
 		raw := strings.TrimPrefix(word, "@")
-		if strings.HasPrefix(raw, ".") || strings.HasPrefix(raw, "/") {
+		if hasIgnoredMentionPrefix(raw) {
 			continue
 		}
 		name := trimMentionPunct(raw)
-		if name == "" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "/") || isNumericOrHexToken(name) {
+		if name == "" || hasIgnoredMentionPrefix(name) || isNumericOrHexToken(name) {
 			continue
 		}
 		lower := strings.ToLower(name)
@@ -114,6 +123,13 @@ func ExtractMentions(text string) []string {
 		}
 	}
 	return mentions
+}
+
+// hasIgnoredMentionPrefix reports whether a post-'@' token starts with a
+// prefix that cannot begin an agent slug: path prefixes ("." or "/") or a
+// leading hyphen ("-", as in prose like "@-mentioning").
+func hasIgnoredMentionPrefix(s string) bool {
+	return strings.HasPrefix(s, ".") || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "-")
 }
 
 // minHexIDLength is the minimum length of a bare hexadecimal token (such as a
@@ -207,7 +223,7 @@ func ExtractWrappedMentions(text string) []string {
 			name = strings.TrimSuffix(name, "_")
 		}
 		name = trimMentionPunct(name)
-		if name != "" && !isNumericOrHexToken(name) {
+		if name != "" && !hasIgnoredMentionPrefix(name) && !isNumericOrHexToken(name) {
 			lower := strings.ToLower(name)
 			if !seen[lower] {
 				seen[lower] = true
@@ -545,6 +561,33 @@ func isASCIIWordOrUnderscore(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+// IsMentionableHandle reports whether handle matches the ASCII mention token
+// grammar ([a-zA-Z0-9_](?:[\w.+-]*[a-zA-Z0-9_-])?) and is not a bare numeric
+// or hex ID token that ExtractMentions ignores. Mirrors TS isMentionableHandle
+// (web/src/components/shared/chat/prose-mentions.ts).
+func IsMentionableHandle(handle string) bool {
+	if len(handle) == 0 || isNumericOrHexToken(handle) {
+		return false
+	}
+	if !isASCIIWordOrUnderscore(handle[0]) {
+		return false
+	}
+	if len(handle) == 1 {
+		return true
+	}
+	last := handle[len(handle)-1]
+	if !isASCIIWordOrUnderscore(last) && last != '-' {
+		return false
+	}
+	for i := 1; i < len(handle)-1; i++ {
+		b := handle[i]
+		if !isASCIIWordOrUnderscore(b) && b != '.' && b != '+' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func isValidCodeSpanSlug(s string) bool {
 	if len(s) == 0 || !isASCIIWordOrUnderscore(s[0]) || s[len(s)-1] == '.' {
 		return false
@@ -714,11 +757,11 @@ func IsLeadingMentionWithOptions(text, firstMentionName string, opts MentionOpti
 	}
 	if strings.HasPrefix(fields[0], "@") {
 		raw := strings.TrimPrefix(fields[0], "@")
-		if strings.HasPrefix(raw, ".") || strings.HasPrefix(raw, "/") {
+		if hasIgnoredMentionPrefix(raw) {
 			return false
 		}
 		name := trimMentionPunct(raw)
-		return name != "" && !isNumericOrHexToken(name) && strings.EqualFold(name, firstMentionName)
+		return name != "" && !hasIgnoredMentionPrefix(name) && !isNumericOrHexToken(name) && strings.EqualFold(name, firstMentionName)
 	}
 	if !opts.CodeSpanMentions {
 		return false

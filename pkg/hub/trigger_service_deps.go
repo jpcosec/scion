@@ -1,0 +1,201 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package hub
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"net/url"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/apierr"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/agentrole"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authzkernel"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/firepayload"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubdeps"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/principal"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/source"
+	"github.com/GoogleCloudPlatform/scion/pkg/storage"
+	"github.com/GoogleCloudPlatform/scion/pkg/store"
+)
+
+// TriggerPresetFieldErrorView is the seam-local representation of a
+// content-free validation error on a single preset form field.
+type TriggerPresetFieldErrorView struct {
+	Field   string `json:"field"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// TriggerPresetCompileErrorView is the seam-local representation of a
+// provider-neutral preset validation error.
+type TriggerPresetCompileErrorView struct {
+	Message string                        `json:"message"`
+	Fields  []TriggerPresetFieldErrorView `json:"fields,omitempty"`
+}
+
+// triggerAuthz is the narrow authorization decider consumed by triggerService.
+// *AuthzService satisfies it.
+type triggerAuthz interface {
+	CheckAccess(ctx context.Context, identity principal.Identity, resource authzkernel.Resource, action authzkernel.Action) Decision
+}
+
+// TriggerRevealer is the area-facing contract for per-request exec argv
+// redaction and live dispatch_agent effective role/token presentation.
+// Implemented in package hub by *execRevealer.
+type TriggerRevealer interface {
+	firepayload.Revealer
+	EffectiveDispatchAgentRole(tr store.Trigger, spec TriggerActionSpec) string
+	ResolveEffectiveDispatchGitHubToken(stored, sourceKind string) string
+}
+
+// noOpTriggerRevealer is a zero-alloc fail-closed TriggerRevealer returned
+// when *Server or its store is nil, or when a caller passes a nil revealer.
+// Its exec redaction matches noOpExecRevealer byte-for-byte.
+type noOpTriggerRevealer struct{}
+
+var _ TriggerRevealer = noOpTriggerRevealer{}
+
+func (noOpTriggerRevealer) PayloadFor(eventType, raw string) string {
+	if eventType != firepayload.ScheduledEventTypeExec && !firepayload.PayloadHasExecContent(raw) {
+		return raw
+	}
+	return firepayload.RedactExecPayload(raw)
+}
+
+func (noOpTriggerRevealer) ResolveCreator(string) (string, string) { return "", "" }
+
+func (noOpTriggerRevealer) PreloadCreators([]store.Schedule) {}
+
+func (noOpTriggerRevealer) Reveals(string) bool { return false }
+
+func (noOpTriggerRevealer) EffectiveDispatchAgentRole(_ store.Trigger, spec TriggerActionSpec) string {
+	if spec.NoAuth {
+		return string(agentrole.AgentRoleNone)
+	}
+	return spec.AgentRole
+}
+
+func (noOpTriggerRevealer) ResolveEffectiveDispatchGitHubToken(stored, _ string) string {
+	if stored != "" {
+		return stored
+	}
+	return firepayload.DispatchAgentGitHubTokenUserPreferred
+}
+
+// triggerServiceDeps is the hub-side dependency boundary for triggerService
+// (ptone/scion#11464, R2-3). Methods are added only when a consumer in the
+// trigger handler surface calls them — no speculative methods.
+//
+// Production code implements this interface solely via triggerDeps in
+// pkg/hub/deps_triggers.go (enforced by trigger_deps_guard_test.go).
+type triggerServiceDeps interface {
+	Store() store.Store
+	Authz() triggerAuthz
+	Callers() hubdeps.Callers
+	Storage() storage.Storage
+	ExperimentEnabled(name string) bool
+	ListOptionsFromQuery(query url.Values) store.ListOptions
+	RefuseVisitor(w http.ResponseWriter, identity principal.Identity) bool
+	SourceKindPolicyEnabled(ctx context.Context, policy trigger.SourceKindPolicy) bool
+	RegisteredTriggerSourcePresetKinds() []string
+	LookupTriggerPresetCatalog(kind string) source.Presets
+	CompileTriggerPreset(ctx context.Context, kind, projectID, presetID string, fields map[string]any) (compiled any, compileErr *TriggerPresetCompileErrorView, found bool, resolveErr error)
+	AuthorizeTriggerAccess(w http.ResponseWriter, r *http.Request, projectID string, action authzkernel.Action) bool
+	TriggerAccessDecision(ctx context.Context, projectID string, action authzkernel.Action, tr *store.Trigger) bool
+	AuthorizeTriggerEventAccess(w http.ResponseWriter, r *http.Request, projectID string, action authzkernel.Action) bool
+	AuthorizeTriggerEventRow(w http.ResponseWriter, r *http.Request, projectID string, action authzkernel.Action, ev *store.TriggerEvent) bool
+	TriggerEventAccessDecision(ctx context.Context, projectID string, action authzkernel.Action, ev *store.TriggerEvent) bool
+	WebhookEndpointAccessDecision(ctx context.Context, projectID string, action authzkernel.Action, ep *store.WebhookEndpoint) bool
+	NewTriggerRevealer(ctx context.Context) TriggerRevealer
+	Logger() *slog.Logger
+	ScheduledInitiator(attr store.InitiatorAttribution) firepayload.ScheduledInitiator
+}
+
+// triggerService holds trigger HTTP and authoring handlers decoupled from
+// *Server via triggerServiceDeps. It is a stateless value struct; all mutable
+// state stays on *Server and is read live through triggerServiceDeps. A zero
+// value (nil deps) fails closed on every method.
+type triggerService struct {
+	d triggerServiceDeps
+}
+
+// newTriggerService constructs a triggerService backed by d. In production
+// code this constructor is called solely by (*Server).triggerSvc in
+// pkg/hub/deps_triggers.go (enforced by trigger_deps_guard_test.go).
+func newTriggerService(d triggerServiceDeps) triggerService {
+	return triggerService{d: d}
+}
+
+// identityFromContext returns the authenticated identity from ctx via
+// triggerServiceDeps.Callers(), stripping typed-nil identities and failing
+// closed on nil deps.
+func (svc triggerService) identityFromContext(ctx context.Context) principal.Identity {
+	if svc.d == nil {
+		return nil
+	}
+	callers := svc.d.Callers()
+	if callers == nil {
+		return nil
+	}
+	id := callers.Identity(ctx)
+	if principal.IsNilIdentity(id) {
+		return nil
+	}
+	return id
+}
+
+// agentIdentityFromContext returns the authenticated agent identity from ctx
+// via triggerServiceDeps.Callers(), stripping typed-nil identities.
+func (svc triggerService) agentIdentityFromContext(ctx context.Context) principal.AgentIdentity {
+	id := svc.identityFromContext(ctx)
+	if id == nil {
+		return nil
+	}
+	if agent, ok := id.(principal.AgentIdentity); ok {
+		return agent
+	}
+	return nil
+}
+
+// isAgentCaller reports whether the authenticated identity in ctx is an agent.
+func (svc triggerService) isAgentCaller(ctx context.Context) bool {
+	id := svc.identityFromContext(ctx)
+	return id != nil && id.Type() == "agent"
+}
+
+// checkAgentReadScope enforces that agent callers hold ScopeProjectRead.
+func (svc triggerService) checkAgentReadScope(w http.ResponseWriter, r *http.Request) bool {
+	if agentIdent := svc.agentIdentityFromContext(r.Context()); agentIdent != nil {
+		if !agentIdent.HasScope(principal.ScopeProjectRead) {
+			apierr.WriteError(w, http.StatusForbidden, apierr.ErrCodeForbidden,
+				"Missing required scope: project:read", nil)
+			return false
+		}
+	}
+	return true
+}
+
+// logger returns the server's lifecycle logger via triggerServiceDeps.Logger(),
+// falling back to slog.Default() when deps or its logger is nil.
+func (svc triggerService) logger() *slog.Logger {
+	if svc.d != nil {
+		if l := svc.d.Logger(); l != nil {
+			return l
+		}
+	}
+	return slog.Default()
+}

@@ -6,6 +6,9 @@ Scion release notes are published for each preview and stable release. Earlier n
 
 ## Releases
 
+- [v0.4.0](/scion/release-notes/v0-4-0/)
+- [v0.4.0-preview.6](/scion/release-notes/v0-4-0-preview-6/)
+- [v0.4.0-preview.5](/scion/release-notes/v0-4-0-preview-5/)
 - [v0.4.0-preview.4](/scion/release-notes/v0-4-0-preview-4/)
 - [v0.4.0-preview.3](/scion/release-notes/v0-4-0-preview-3/)
 - [v0.4.0-preview.2](/scion/release-notes/v0-4-0-preview-2/)
@@ -13,6 +16,100 @@ Scion release notes are published for each preview and stable release. Earlier n
 - [v0.3.0](/scion/release-notes/v0-3-0/)
 - [v0.3.0-preview.7](/scion/release-notes/v0-3-0-preview-7/)
 - [v0.3.0-preview.6](/scion/release-notes/v0-3-0-preview-6/)
+
+## Opt-in `project:secret_read` UAT selector for creating and reincarnating `full` agents
+
+Supersedes the earlier note stating that no user access token grants `project:secret:read` for runtime secret reads or the `full` agent role:
+
+- **Experiment gate (`hub.uat_secret_read_selector`, server layer, alpha, off by default):** Enable per Hub in **Admin → Operations Settings → Experiments** (or `scion hub experiments enable hub.uat_secret_read_selector`). While off, minting `project:secret_read` returns `400` (`invalid scope`), `GET /api/v1/auth/scopes` omits it, and existing tokens behave unchanged.
+- **Project-only boundary and flat-role mint eligibility:** `project:secret_read` is allowed only on project-bounded tokens (`--boundary project`; hub-bounded requests return `boundary_not_allowed`). Only issuers holding `project.secret_read` in the target project's role (`project-owner`, `project-admin`, or a custom project role containing `project.secret_read`) may mint it. No scope alias expands to it.
+- **Exact 16-selector set for `full` agents:** To create or reincarnate a `full` agent from a project-bounded UAT (giving the agent `project:secret:read` in its JWT for runtime project-secret reads), mint the token with:
+  `agent:attach`, `agent:create`, `agent:delete`, `agent:lifecycle`, `agent:set_message_mode`, `gcp_service_account:assign`, `harness_config:list`, `harness_config:read`, `project:read`, `project:secret_read`, `skill:list`, `skill:read`, `template:create`, `template:list`, `template:read`, `template:update`.
+- **Kill-switch scope:** Turning `hub.uat_secret_read_selector` off blocks new mints, omits the selector from `/api/v1/auth/scopes`, and strips `project.secret_read` from live tokens at validation and UAT-backed execution paths (API calls, scheduled fires, Conduit relay sessions, and scope reissues). Agents already created while the flag was on keep their stored delegation edges.
+- **Token revocation vs. derived agents:** Revoking a `project:secret_read` UAT immediately blocks future direct API/HTTP calls, UAT-authored scheduled events and triggers, Conduit relay UAT sessions, and scope reissues citing that token, but does **not** deactivate already-created agents' delegation edges or stop their JWT refresh or runtime secret reads. To remediate a compromised token, **revoke the token AND stop/delete (or reincarnate under a session) any `full` agents it created** (demoting or suspending the issuer also blocks runtime reads immediately).
+- **Downgrade note:** No database migration or `DowngradeFloor` bump is required. However, older Hub binaries do not recognize the `hub.uat_secret_read_selector` gate: tokens already minted with `project:secret_read` retain `project.secret_read` in their stored ceiling and work ungated on older binaries (though older binaries cannot mint new ones). Revoke `project:secret_read` tokens before downgrading if the gate matters.
+
+## Breaking change: strict two-layer Hub settings precedence (`SCION_SERVER_*` rejected for Layer-1 settings)
+
+Hub server settings now follow a strict two-layer contract with no per-key exceptions:
+
+- **Layer-0 (process / infrastructure)** settings (listeners, database DSN, auth mode, OAuth, storage, Runtime Broker, logging, proxies) remain node-local (`SCION_SERVER_*` / CLI flags > `settings.yaml` > defaults).
+- **Layer-1 (Hub operational)** settings (every section owned by `opsettings.Registry`, stored in `hub_settings`) are **database-authoritative** (`DB managed > DB seeded (settings.yaml > SCION_SEED_* > defaults) > defaults`).
+
+**What breaks on upgrade:**
+
+- **Fail-fast Hub startup on Layer-1 `SCION_SERVER_*` variables:** Hub-enabled processes (hosted Hub, combo server, and workstation Hub) now refuse to start before opening the database if any Layer-1 `SCION_SERVER_*` environment variable is set (including canonical names, legacy aliases, map-section variables such as `SCION_SERVER_PROFILES_<name>_*`, and retired maintenance variables). The startup error and `scion server preflight` (`settings.layer1_server_env`) list every offending variable alongside its exact `SCION_SEED_*` replacement (or indicate **Web UI / Admin API only** where no seed form exists). Broker-only and `--role relay` processes do not fail; they log one `WARN` naming ignored Layer-1 variables, and broker-only processes continue to accept `SCION_SERVER_HUB_ENDPOINT` as the Hub URL to connect to.
+- **`--admin-emails` CLI flag:** Now acts as a seed input (ordered directly above `SCION_SEED_SERVER_HUB_ADMINEMAILS`, below `settings.yaml`, and never overriding a `managed` `access` row).
+- **Previously pinned `public_url` and `authorized_domains`:** Environment pins for `server.hub.public_url` and `server.auth.authorized_domains` have been removed. `SCION_SERVER_BASE_URL` / `--base-url` remains a Layer-0 process setting (OAuth redirect base and cookie `Secure` flag) and acts only as a fallback public URL when the database has no valid `endpoints.public_url`. **Action after upgrade:** if you previously relied on an environment variable to override a stale database value, check **Admin → Server Config → General** (`public_url`) and **Admin → Access Settings → Sign-in** (`authorized_domains`) after upgrading.
+- **Helm chart maintenance values removed:** `hub.adminMode` and `hub.maintenanceMessage` have been removed from the `scion-hub` Helm chart (chart rendering now fails with an actionable error if either key is set). Manage maintenance mode and banner text in **Admin → Maintenance** (or `PUT /api/v1/admin/maintenance`).
+- **Admin API & Web UI:** `GET /api/v1/admin/server-config` now reports only Layer-0 keys in `env_overrides` / `env_values` and removes `deprecated_env_keys` and `public_url_status.pinned_by`. All Layer-1 fields are editable in the Web UI (RBAC permitting).
+
+### Migration table
+
+| Before | After |
+| :--- | :--- |
+| `SCION_SERVER_HUB_ADMINEMAILS` | `SCION_SEED_SERVER_HUB_ADMINEMAILS` (initial seed only; managed in **Admin → Access Settings**) |
+| `SCION_SERVER_AUTH_AUTHORIZEDDOMAINS` | `SCION_SEED_SERVER_AUTH_AUTHORIZEDDOMAINS` (initial seed only; managed in **Admin → Access Settings**) |
+| `SCION_SERVER_AUTH_DEFAULTUSERROLE` | `SCION_SEED_SERVER_AUTH_DEFAULTUSERROLE` (initial seed only; managed in **Admin → Access Settings**) |
+| `SCION_SERVER_HUB_ENDPOINT` *(on Hub processes)* | `SCION_SEED_SERVER_HUB_ENDPOINT` (or `SCION_SERVER_BASE_URL` for Layer-0 web origin / fallback; broker-only processes still accept `SCION_SERVER_HUB_ENDPOINT`) |
+| `SCION_SERVER_<OTHER_LAYER1_KEY>` | `SCION_SEED_SERVER_<KEY>` (for `server.*` keys) or `SCION_SEED_<KEY>` (for top-level keys); see startup error / `scion server preflight` for exact names |
+| `SCION_SERVER_TELEMETRY_ENFORCED` / `telemetry.analytics_export.*` / `telemetry.trajectory.*` | **Web UI / Admin API only** (DB-only keys; no seed env variable) |
+| `SCION_SERVER_ADMIN_MODE`, `SCION_SERVER_MAINTENANCE_MESSAGE`, Helm `hub.adminMode` / `hub.maintenanceMessage` | **Admin → Maintenance** Web UI or `PUT /api/v1/admin/maintenance` (remove Helm values) |
+
+### Break-glass admin recovery
+
+When an operator is locked out of admin access or sign-in, use the direct-database break-glass CLI commands (see [Admin Settings — Break-glass Admin Recovery](/scion/reference/admin-settings/#break-glass-admin-recovery)):
+
+- **`scion admin promote --email <you> [--db <url>] [--config <path>]`** — promotes an existing signed-in user to admin with a protected `admin-api` binding that survives restarts even when `admin_emails` does not list them (and upgrades config-only `system-reconcile` admins to protected bindings).
+- **`scion admin settings reset --section access [--db <url>] [--config <path>]`** — deletes the `managed` `access` row from `hub_settings` so seed values (`settings.yaml` / `SCION_SEED_*`) apply on the next Hub restart when `authorized_domains` or `user_access_mode` blocks sign-in.
+
+No database schema migration or `DowngradeFloor` bump is required. See [Settings Precedence — Hub server settings](/scion/reference/settings-precedence/#hub-server-settings-strict-two-layer-model) and [Admin Settings Model](/scion/reference/admin-settings/).
+
+## Hub pricing: startup check for snapshot-conflicting admin aliases
+
+- **Pricing snapshot upgrades vs. existing admin aliases:** When a Scion upgrade bundles a pricing snapshot that adds a `model_key` or `unpriceable_models` entry matching an existing Hub admin pricing alias, the stored pricing configuration becomes invalid on upgrade and pricing fails closed (`pricing_config_invalid`) until repaired. The Hub now checks stored admin aliases against the embedded pricing snapshots at startup and logs each conflicting alias (with its `alias`, `alias_id`, `model_key`, and reason) while allowing startup to complete so administrators can remove the conflicting alias or import a repaired configuration via `scion admin pricing export` / `scion admin pricing import`. See [Pricing Configuration Format (v1)](/scion/reference/pricing-config/).
+
+## GitHub App integration: Project GitHub page, Integrations → GitHub, extra read-only repositories, and schema-aware presets
+
+GitHub App management and automation have been consolidated into dedicated admin and project surfaces, alongside experimental extra read-only repository access and schema-aware trigger presets:
+
+- **Project GitHub page (`/projects/{id}/github`):** Projects with a repository on the configured GitHub App host now have a single **GitHub** page with **Connection**, **Agent access**, and (when `hub.triggers` and `hub.github_triggers` are on) **Automation** tabs, backed by `GET /api/v1/projects/{id}/github` and [`scion project github`](/scion/reference/cli/#scion-project) (`status`, `bind`, `unbind`, `permissions`, `repos`). GitHub rules on the project **Triggers** page are read-only and link back to the project GitHub page.
+- **Admin Integrations → GitHub:** Hub-level GitHub App setup, installation discovery, permission sync, and repository primary-project routing now live under **Integrations → GitHub** rather than **Server Config**.
+- **Extra read-only repositories (`hub.github_extra_repos`, experimental):** Projects associated with a GitHub App installation can list up to 20 sibling repositories from the same installation account (`PUT`/`DELETE /api/v1/projects/{id}/github-extra-repos`, `scion project github repos`) so agents can clone/fetch them via a separate read-only installation token and Hub-side `gh://` skills can resolve from them. Governed by the Hub-level [`server.github_app.extra_repos_policy`](/scion/reference/admin-settings/#github-app-extra-repositories-policy) setting (`project_admin` default, `hub_admin`, or `off`).
+- **Schema-aware presets:** Trigger presets (`GET /api/v1/trigger-presets`) now include optional `PresetField.options` descriptors pointing at provider-backed option sources (`GET /api/v1/projects/{id}/github/options?kind=labels|branches|commands_in_use`), and [`scion trigger preset apply --strict`](/scion/reference/cli/#scion-trigger) fails instead of warning when a preset widens eligibility.
+- **Installation agent default role:** installation-token `dispatch_agent` rules default to the `baseline` agent role (see the detailed entry under [Triggers & Webhooks Stage 2](#triggers--webhooks-stage-2-agent-bound-endpoints-dispatch_agent-offline-queuing-ordered-actions-and-large-payloads) below).
+- **Downgrade behaviour (no `DowngradeFloor` bump):** All schema changes are additive, so `pkg/version.DowngradeFloor` is not bumped. If a Hub is downgraded to an older binary that predates these fields, it treats `subject_mode = reuse` as `new` and ignores `coalescing` and `deferred` fire rows.
+
+## Project broadcast removed
+
+The project broadcast feature has been removed:
+
+- **Hub API:** `POST /api/v1/projects/{id}/broadcast` has been removed and now returns `404 Not Found`. Project-wide and global broker broadcast subscriptions and fan-out helpers have also been removed.
+- **CLI & client:** The `scion broadcast` command (including `--all`) and `hubclient.AgentService.BroadcastMessage` / `BroadcastMessageWithOptions` have been removed. Passing the retired `--broadcast` or `--all` flags to `scion message` now points to explicit recipients or group conversations.
+- **Web UI:** The broadcast compose box on the project detail **Messages** section has been removed (project message logs remain viewable read-only).
+- **Replacement:** Use a [group conversation](/scion/hosted/user/messaging/) (`scion conversation create` + `scion message conv:<id>` with `@`-mentions for agents that need proactive delivery) or explicit `group[...]` addressing (`scion message "group[a,b]" ...`).
+- **Historical data:** Existing stored messages with `broadcasted = true` remain readable and continue to display their read-only `broadcast` badge; no database migration or `DowngradeFloor` bump is required.
+
+## Trigger fires: pre-delivery reclaim (experimental) and accurate closed `exec` fire reporting
+
+- **Pre-delivery reclaim for stranded offline-queue trigger fires (`hub.trigger_fire_reclaim`, alpha, off by default):** When enabled alongside `hub.triggers`, fires queued with `--offline queue` whose delivery attempt was interrupted (for example by a Hub crash) are returned to the offline queue to be retried when no delivery had started (such fires whose `--queue-ttl` has already elapsed become `expired` instead of `failed`). Fires whose delivery had already started are not reclaimed and are marked `failed`, avoiding duplicate deliveries. Reclaim runs in the hourly trigger maintenance pass, so a stranded fire may wait up to about an hour; the Hub reads the flag on each pass, so no restart is needed. Enable only after every Hub replica runs a release that supports `hub.trigger_fire_reclaim`, and disable it before downgrading any Hub replica. With the experiment off, behaviour is unchanged. See [Experiments](/scion/reference/experiments/#server-experiments-with-notes).
+- **Accurate metrics and audit for closed or finished `exec` trigger fires (not gated by `hub.trigger_fire_reclaim`):** Trigger `exec` fires that were already closed or finished before dispatch are no longer reported as `fired` in metrics or audit records.
+
+## Custom system roles contained to the global catalog
+
+System-scope catalog grants (`skill`, `template`, `harness_config`) are now contained to the `global` catalog for every non-admin system-scope role — custom system roles (bound to users or groups) no longer grant cross-user or cross-project catalog access. Only built-in `hub-admin` and `super-admin` retain cross-scope catalog visibility.
+
+- **Cloned `hub-member` / `hub-viewer` roles eligible for `default_user_role`:** Catalog read/list permissions (`skill.{read,list}`, `template.{read,list}`, `harness_config.{read,list}`) are now allowed on custom `server.auth.default_user_role` definitions under `hub.custom_default_user_role` without leaking other users' or other projects' catalog records.
+- **Bare catalog writes and progeny execution-project admission:** A custom system-scope role carrying bare `skill.{create,update,delete}` or `template.{create,update,delete}` no longer writes project- or user-scoped records (and does not write `global` records — use `skill.*_global`/`template.*_global` for global writes and project-scoped roles for project writes). Bare `harness_config.{create,update,delete}` on a custom system-scope role still writes **global** harness configs (there is no `*_global` twin), while no longer applying to project- or user-scoped harness configs. Likewise, a creator whose project-catalog read previously came only from a custom system role no longer receives execution-project progeny skill reads in projects where they are not a member. See [Hub roles](/scion/hosted/ha/permissions/#hub-roles).
+
+## Triggers & Webhooks Stage 2: agent-bound endpoints, `dispatch_agent`, offline queuing, ordered `actions[]`, and large payloads
+
+Behind the `hub.triggers` [experiment](/scion/reference/experiments/) (alpha, off by default), the Triggers & Webhooks system now includes agent-bound endpoints, `dispatch_agent` and `exec` trigger actions, prefix-classified templating (`scion trigger render`), offline message queuing (`waiting`/`expired`), `hub_token`/`github_v1`/`stripe_v1` ingress modes with routing hints, large payloads up to 1 MiB in Hub-private object storage, ordered `actions[]` (1–8 actions per trigger), the project **Triggers** web page (`/projects/{id}/triggers`), notify-on-failure, and the `scion-triggers` platform skill. See [Triggers & Webhooks](/scion/hosted/user/triggers/).
+
+- **GitHub installation trigger agents default to `baseline`:** installation agents (`githubToken: installation`) now default to `baseline` unless the author sets `agentRole` explicitly (configurable via project annotation `scion.io/default-installation-agent-role` or Hub `agent_defaults.default_installation_agent_role`, capped by `scion.io/max-agent-role`, Hub `default_max_agent_role`, and the author's delegation ceiling). The resolved role and source (`explicit`, `installation_default`, or `ladder`) are stored on the rule at authoring time and recorded in `agent_delegation` create audit records. Existing installation rules with an empty `agentRole` are backfilled to the installation default at first startup (and legacy explicit roles without `agentRoleSource` are stamped `explicit`), emitting a `trigger_installation_role_backfill` mutation audit record per updated rule (with a content-free fire-time fallback and `scion.hub.trigger.installation_role_fallback_total` metric for any unbackfilled row). In addition, agent-principal triggers that explicitly request an `agentRole` above `scion.io/max-agent-role` are now refused (`403`) rather than silently capped, matching user-principal behavior. Reorders are identified by position until stable action ids land (ptone/scion#10209); set roles explicitly on every `dispatch_agent` action when reordering, adding, or removing actions.
+- **`--to-self` now binds with lifetime `agent` by default and `--message` is optional:** running `scion trigger webhook create --name <n> --to-self` inside an agent container now binds the endpoint to that agent with lifetime `agent` (deleted with the agent unless `--persistent` is passed) and defaults the trigger message to `Webhook event received.` when `--message` is omitted.
+- **Literal `${` in trigger message text must be escaped as `$${`:** `message` actions now parse `${<path>}` templates. Existing Stage 1 trigger messages containing a literal `${` are refused at fire time until escaped as `$${`.
+- **Downgrade floor (`nightly-20261129` effective; Stage 2 minimum `nightly-20261128`):** Stage 2 ordered `actions[]` per trigger (`trigger_fires.action_index` and per-action uniqueness/claims) requires at least `nightly-20261128`; `pkg/version.DowngradeFloor` on `main` is currently `nightly-20261129`, so Hubs running this release refuse downgrades to binaries older than `nightly-20261129`.
 
 ## Secret type `variable` removed; `on_demand` secret type added
 

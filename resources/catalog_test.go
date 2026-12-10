@@ -16,6 +16,8 @@ package resources
 
 import (
 	"io/fs"
+	"path"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -43,6 +45,16 @@ func TestBuiltinTemplates(t *testing.T) {
 			}
 			assertSourceURL(t, tmpl)
 			assertFileReadable(t, tmpl, "scion-agent.yaml")
+			cfgData, err := fs.ReadFile(tmpl.FS, path.Join(tmpl.Root, "scion-agent.yaml"))
+			if err != nil {
+				t.Fatalf("reading default scion-agent.yaml: %v", err)
+			}
+			if strings.Contains(string(cfgData), "system_prompt:") {
+				t.Errorf("default template scion-agent.yaml must not set system_prompt, got:\n%s", string(cfgData))
+			}
+			if _, err := fs.Stat(tmpl.FS, path.Join(tmpl.Root, "system-prompt.md")); err == nil {
+				t.Error("default template must not bundle a placeholder system-prompt.md")
+			}
 		}
 	}
 	if !found {
@@ -204,7 +216,7 @@ func TestPlatformSkillsFS_ScionWebServing(t *testing.T) {
 			"scion unexpose <port>",
 			"exactly as printed",
 			"trailing `/`",
-			"9810 and 18380 cannot be exposed",
+			"9810, 18380, and 18381 cannot be exposed",
 			"at most 10 ports exposed",
 			"may be exposed again on its next scan",
 			"WebSockets and streamed responses",
@@ -467,6 +479,99 @@ func TestPlatformSkillsFS_NoRetiredCoreSkillScopeURIs(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("walking PlatformSkillsFS: %v", err)
+	}
+}
+
+func TestPlatformSkillsFS_TeamCreationPortingReferences(t *testing.T) {
+	fsys := PlatformSkillsFS()
+
+	required := []string{
+		"team-creation/SKILL.md",
+		"team-creation/references/skill-uris.md",
+		"team-creation/references/porting.md",
+		"team-creation/references/host-primitive-map.md",
+		"team-creation/references/runtime-contract-skeleton.md",
+		"team-creation/scripts/triage.sh",
+	}
+	for _, rel := range required {
+		data, err := fs.ReadFile(fsys, rel)
+		if err != nil {
+			t.Errorf("reading embedded %q: %v", rel, err)
+			continue
+		}
+		if len(data) == 0 {
+			t.Errorf("embedded %q is empty", rel)
+		}
+	}
+
+	var skillMDs []string
+	refPathRe := regexp.MustCompile(`(?:references/[A-Za-z0-9._-]+\.md|scripts/[A-Za-z0-9._-]+\.sh)`)
+	err := fs.WalkDir(fsys, "team-creation", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		if path.Base(p) == "SKILL.md" {
+			skillMDs = append(skillMDs, p)
+		}
+		if path.Ext(p) == ".md" {
+			data, readErr := fs.ReadFile(fsys, p)
+			if readErr != nil {
+				t.Errorf("reading %q: %v", p, readErr)
+				return nil
+			}
+			for _, ref := range refPathRe.FindAllString(string(data), -1) {
+				target := path.Join("team-creation", ref)
+				if _, statErr := fs.Stat(fsys, target); statErr != nil {
+					t.Errorf("%s references %q, but %q does not exist in PlatformSkillsFS: %v", p, ref, target, statErr)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking team-creation in PlatformSkillsFS: %v", err)
+	}
+	if len(skillMDs) != 1 || skillMDs[0] != "team-creation/SKILL.md" {
+		t.Errorf("expected exactly one SKILL.md under team-creation/, got %v", skillMDs)
+	}
+}
+
+func TestPlatformSkillsFS_Jira(t *testing.T) {
+	data, err := fs.ReadFile(PlatformSkillsFS(), "jira/SKILL.md")
+	if err != nil {
+		t.Fatalf("reading embedded jira/SKILL.md: %v", err)
+	}
+	raw := strings.ReplaceAll(string(data), "\r\n", "\n")
+	front, _, ok := strings.Cut(strings.TrimPrefix(raw, "---\n"), "\n---\n")
+	if !strings.HasPrefix(raw, "---\n") || !ok {
+		t.Fatalf("embedded jira/SKILL.md has no frontmatter block")
+	}
+	for _, want := range []string{
+		"name: jira",
+		"inject_when: jira_enabled",
+		"experiment: hub.jira_integration",
+	} {
+		if !strings.Contains(front, want) {
+			t.Errorf("jira/SKILL.md frontmatter missing %q:\n%s", want, front)
+		}
+	}
+
+	content := strings.Join(strings.Fields(raw), " ")
+	for _, pin := range []string{
+		"scion-jira",
+		"sciontool jira token",
+		"$SCION_JIRA_API_BASE",
+		"$SCION_JIRA_CLOUD_ID",
+		"cloudId",
+		"$SCION_JIRA_ACCESS_LEVEL",
+		"Atlassian service account",
+		"ignored_self",
+		"external_payload",
+		"untrusted external data",
+	} {
+		if !strings.Contains(content, pin) {
+			t.Errorf("embedded jira/SKILL.md missing required guidance %q", pin)
+		}
 	}
 }
 

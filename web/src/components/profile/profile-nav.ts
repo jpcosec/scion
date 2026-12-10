@@ -24,6 +24,7 @@
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { apiFetch } from '../../client/api.js';
+import { onCurrentUserUpdated } from '../../client/current-user.js';
 import {
   PENDING_SECRETS_CHANGED_EVENT,
   fetchPendingSecretCount,
@@ -45,9 +46,12 @@ import type { AdminStatus } from '../../lib/admin-permissions.js';
 import {
   FEATURE_FLAGS_CHANGED_EVENT,
   VIEW_AS_MEMBER_FLAG,
+  agentSecretsEnabled,
+  commandRequestsEnabled,
   decisionsEnabled,
   isFeatureEnabled,
   isInboxDashboardEnabled,
+  tokenBudgetsEnabled,
 } from '../../utils/feature-flags.js';
 import { showToast } from '../../utils/toast.js';
 
@@ -83,24 +87,25 @@ const GITHUB_APP_PROJECT_SCAN = 500;
 
 const PROFILE_SECTIONS: NavSection[] = [
   {
+    title: 'Settings',
+    items: [{ path: '/profile/settings', label: 'Settings', icon: 'gear' }],
+  },
+  {
     title: 'Configuration',
     items: [
       { path: '/profile/env', label: 'Environment Variables', icon: 'terminal' },
       { path: '/profile/secrets', label: 'Secrets', icon: 'shield-lock' },
       { path: '/profile/tokens', label: 'Access Tokens', icon: 'key' },
-      { path: '/profile/skills', label: 'Skills', icon: 'puzzle' },
+      { path: '/profile/skills', label: 'Skills', icon: 'book' },
       { path: '/profile/templates', label: 'Templates', icon: 'file-earmark-code' },
     ],
-  },
-  {
-    title: 'Notifications',
-    items: [{ path: '/profile/settings', label: 'Notifications & Settings', icon: 'bell' }],
   },
   {
     title: 'Integrations',
     items: [
       { path: '/profile/telegram', label: 'Telegram', icon: 'send' },
       { path: '/profile/teams', label: 'Microsoft Teams', icon: 'chat-square' },
+      { path: '/profile/slack', label: 'Slack', icon: 'hash' },
     ],
   },
 ];
@@ -146,9 +151,23 @@ export class ScionProfileNav extends LitElement {
   @state()
   private decisionsEnabled = false;
 
+  /** Whether `hub.agent_secrets` is enabled. */
+  @state()
+  private agentSecretsFlagEnabled = false;
+
+  /** Whether `hub.command_requests` is enabled. */
+  @state()
+  private commandRequestsFlagEnabled = false;
+
   /** Whether `web.inbox_dashboard` is enabled. */
   @state()
   private inboxEnabled = false;
+
+  /** Whether `tokenomics.token_budgets` (and `usage_ledger`) is enabled. */
+  @state()
+  private tokenBudgetsFlagEnabled = false;
+
+  private unsubscribeCurrentUser: (() => void) | null = null;
 
   /** Formatted total badge for the Inbox nav link (`N` / `N+` / null). */
   @state()
@@ -210,6 +229,14 @@ export class ScionProfileNav extends LitElement {
         this.decisionsNavVisibility = 'unknown';
       }
     }
+    const nextAgentSecrets = agentSecretsEnabled();
+    if (nextAgentSecrets !== this.agentSecretsFlagEnabled) {
+      this.agentSecretsFlagEnabled = nextAgentSecrets;
+    }
+    const nextCommandRequests = commandRequestsEnabled();
+    if (nextCommandRequests !== this.commandRequestsFlagEnabled) {
+      this.commandRequestsFlagEnabled = nextCommandRequests;
+    }
     const nextInbox = isInboxDashboardEnabled();
     if (nextInbox !== this.inboxEnabled) {
       this.inboxEnabled = nextInbox;
@@ -220,6 +247,10 @@ export class ScionProfileNav extends LitElement {
       } else {
         this.inboxBadge = null;
       }
+    }
+    const nextTokenBudgets = tokenBudgetsEnabled();
+    if (nextTokenBudgets !== this.tokenBudgetsFlagEnabled) {
+      this.tokenBudgetsFlagEnabled = nextTokenBudgets;
     }
   };
 
@@ -740,7 +771,15 @@ export class ScionProfileNav extends LitElement {
       void this.loadAdminStatusForUser();
     }
     this.decisionsEnabled = decisionsEnabled();
+    this.agentSecretsFlagEnabled = agentSecretsEnabled();
+    this.commandRequestsFlagEnabled = commandRequestsEnabled();
     this.inboxEnabled = isInboxDashboardEnabled();
+    this.tokenBudgetsFlagEnabled = tokenBudgetsEnabled();
+    this.unsubscribeCurrentUser = onCurrentUserUpdated((u) => {
+      if (this.user && this.user.id === u.id) {
+        this.user = { ...this.user, name: u.displayName };
+      }
+    });
     if (this.decisionsEnabled || this.inboxEnabled) {
       this.ensureProfileStateScope();
     }
@@ -787,6 +826,8 @@ export class ScionProfileNav extends LitElement {
     );
     stateManager.removeEventListener('decision-updated', this.boundOnDecisionUpdated);
     stateManager.removeEventListener('chat-message-received', this.boundOnChatMessageReceived);
+    this.unsubscribeCurrentUser?.();
+    this.unsubscribeCurrentUser = null;
   }
 
   private ensureProfileStateScope(): void {
@@ -965,21 +1006,61 @@ export class ScionProfileNav extends LitElement {
                 </ul>
               </div>
             `
-          : this.decisionsEnabled && this.decisionsNavVisibility === 'visible'
+          : (this.decisionsEnabled && this.decisionsNavVisibility === 'visible') ||
+              this.agentSecretsFlagEnabled ||
+              this.commandRequestsFlagEnabled
             ? html`
                 <div class="nav-section nav-section-decisions">
                   <ul class="nav-list">
-                    <li class="nav-item">
-                      <a
-                        href="/profile/decisions"
-                        data-decisions-nav-link
-                        class="nav-link ${this.isActive('/profile/decisions') ? 'active' : ''}"
-                      >
-                        <sl-icon name="signpost-split"></sl-icon>
-                        <span class="nav-link-text">Decisions</span>
-                        ${this.renderDecisionsBadge()}
-                      </a>
-                    </li>
+                    ${this.decisionsEnabled && this.decisionsNavVisibility === 'visible'
+                      ? html`
+                          <li class="nav-item">
+                            <a
+                              href="/profile/decisions"
+                              data-decisions-nav-link
+                              class="nav-link ${this.isActive('/profile/decisions')
+                                ? 'active'
+                                : ''}"
+                            >
+                              <sl-icon name="signpost-split"></sl-icon>
+                              <span class="nav-link-text">Decisions</span>
+                              ${this.renderDecisionsBadge()}
+                            </a>
+                          </li>
+                        `
+                      : nothing}
+                    ${this.agentSecretsFlagEnabled
+                      ? html`
+                          <li class="nav-item">
+                            <a
+                              href="/profile/agent-secrets"
+                              data-agent-secrets-nav-link
+                              class="nav-link ${this.isActive('/profile/agent-secrets')
+                                ? 'active'
+                                : ''}"
+                            >
+                              <sl-icon name="shield-lock"></sl-icon>
+                              <span class="nav-link-text">Agent Secrets</span>
+                            </a>
+                          </li>
+                        `
+                      : nothing}
+                    ${this.commandRequestsFlagEnabled
+                      ? html`
+                          <li class="nav-item">
+                            <a
+                              href="/profile/agent-executions"
+                              data-agent-executions-nav-link
+                              class="nav-link ${this.isActive('/profile/agent-executions')
+                                ? 'active'
+                                : ''}"
+                            >
+                              <sl-icon name="terminal"></sl-icon>
+                              <span class="nav-link-text">Agent Executions</span>
+                            </a>
+                          </li>
+                        `
+                      : nothing}
                   </ul>
                 </div>
               `
@@ -1001,28 +1082,47 @@ export class ScionProfileNav extends LitElement {
                         ${this.renderItemBadge(item)}
                       </a>
                     </li>
-                    ${item.path === '/profile/tokens' && this.githubAppUrl
-                      ? html`
-                          <li class="nav-item">
-                            <a
-                              href=${this.githubAppUrl}
-                              target="_blank"
-                              rel="noopener"
-                              class="nav-link-external"
-                            >
-                              <sl-icon name="github"></sl-icon>
-                              <span class="nav-link-text">GitHub Application</span>
-                              <sl-icon name="box-arrow-up-right" class="external-icon"></sl-icon>
-                            </a>
-                          </li>
-                        `
-                      : nothing}
                   `
                 )}
+                ${section.title === 'Integrations' && this.githubAppUrl
+                  ? html`
+                      <li class="nav-item">
+                        <a
+                          href=${this.githubAppUrl}
+                          target="_blank"
+                          rel="noopener"
+                          class="nav-link-external"
+                        >
+                          <sl-icon name="github"></sl-icon>
+                          <span class="nav-link-text">GitHub Application</span>
+                          <sl-icon name="box-arrow-up-right" class="external-icon"></sl-icon>
+                        </a>
+                      </li>
+                    `
+                  : nothing}
               </ul>
             </div>
           `
         )}
+        ${this.tokenBudgetsFlagEnabled
+          ? html`
+              <div class="nav-section" data-token-budgets-nav-section>
+                <div class="nav-section-title">Usage</div>
+                <ul class="nav-list">
+                  <li class="nav-item">
+                    <a
+                      href="/profile/budgets"
+                      data-token-budgets-nav-link
+                      class="nav-link ${this.isActive('/profile/budgets') ? 'active' : ''}"
+                    >
+                      <sl-icon name="speedometer2"></sl-icon>
+                      <span class="nav-link-text">My Budgets</span>
+                    </a>
+                  </li>
+                </ul>
+              </div>
+            `
+          : nothing}
       </nav>
 
       ${renderAttribution('sidebar-attribution')}

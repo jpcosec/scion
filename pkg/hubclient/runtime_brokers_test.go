@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/tmuxdeliver"
 )
 
 func TestListBrokerProjectsResponse_MarshalJSON(t *testing.T) {
@@ -251,4 +253,105 @@ func TestRuntimeBrokers_ListAndGetVersionStatus(t *testing.T) {
 	if list.HubVersion != "" || list.Brokers[0].VersionStatus != "" {
 		t.Errorf("older Hub: hubVersion %q, versionStatus %q; want both empty", list.HubVersion, list.Brokers[0].VersionStatus)
 	}
+}
+
+func TestRuntimeBrokers_ListAndGetHostOS(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if r.URL.Path == "/api/v1/runtime-brokers" {
+			_, _ = w.Write([]byte(`{"brokers":[{"id":"b1","version":"v1.2.0","hostOs":"linux"},{"id":"b2","version":"v1.1.0"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"b1","version":"v1.2.0","hostOs":"darwin"}`))
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	list, err := client.RuntimeBrokers().List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(list.Brokers) != 2 || list.Brokers[0].HostOS != "linux" || list.Brokers[1].HostOS != "" {
+		t.Errorf("List brokers = %+v; want b1=linux, b2=''", list.Brokers)
+	}
+	got, err := client.RuntimeBrokers().Get(context.Background(), "b1")
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	if got.HostOS != "darwin" {
+		t.Errorf("Get HostOS = %q, want darwin", got.HostOS)
+	}
+}
+
+func TestMessageFailure_ReadyDiagJSON(t *testing.T) {
+	t.Run("round_trip_with_ready_diag", func(t *testing.T) {
+		orig := MessageFailure{
+			MessageID: "msg-1",
+			AgentID:   "agent-1",
+			ProjectID: "proj-1",
+			Code:      MessageFailureCodeAwaitingSession,
+			Reason:    "not_ready",
+			ReadyDiag: &tmuxdeliver.ReadyDiag{
+				Reason:  tmuxdeliver.ReadyReasonPaneUnmatched,
+				Detail:  "line1 ⏎ ∅",
+				Cleared: true,
+			},
+		}
+		data, err := json.Marshal(orig)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatalf("Unmarshal map failed: %v", err)
+		}
+		if _, ok := raw["readyDiag"]; !ok {
+			t.Fatalf("expected readyDiag key in JSON: %s", string(data))
+		}
+
+		var decoded MessageFailure
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+		if decoded.ReadyDiag == nil {
+			t.Fatalf("decoded ReadyDiag is nil")
+		}
+		if decoded.ReadyDiag.Reason != orig.ReadyDiag.Reason ||
+			decoded.ReadyDiag.Detail != orig.ReadyDiag.Detail ||
+			decoded.ReadyDiag.Cleared != orig.ReadyDiag.Cleared {
+			t.Fatalf("decoded ReadyDiag = %+v, want %+v", decoded.ReadyDiag, orig.ReadyDiag)
+		}
+	})
+
+	t.Run("omitempty_and_mixed_version_decode", func(t *testing.T) {
+		orig := MessageFailure{
+			MessageID: "msg-2",
+			Code:      MessageFailureCodeAwaitingSession,
+			Reason:    "not_ready",
+		}
+		data, err := json.Marshal(orig)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatalf("Unmarshal map failed: %v", err)
+		}
+		if _, ok := raw["readyDiag"]; ok {
+			t.Fatalf("nil ReadyDiag must be omitted from JSON: %s", string(data))
+		}
+
+		// Older broker payload without readyDiag decodes cleanly.
+		legacy := `{"messageId":"msg-legacy","code":"awaiting_session","reason":"not_ready","futureField":"ignored"}`
+		var decoded MessageFailure
+		if err := json.Unmarshal([]byte(legacy), &decoded); err != nil {
+			t.Fatalf("Unmarshal legacy failed: %v", err)
+		}
+		if decoded.MessageID != "msg-legacy" || decoded.ReadyDiag != nil {
+			t.Fatalf("unexpected legacy decode: %+v", decoded)
+		}
+	})
 }

@@ -31,6 +31,7 @@ import type { User } from '../../shared/types.js';
 import { performLogout } from '../../utils/auth.js';
 import { setDocumentTitle, PAGE_TITLE_EVENT } from '../../client/page-title.js';
 import type { PageTitleDetail } from '../../client/page-title.js';
+import { onCurrentUserUpdated } from '../../client/current-user.js';
 import { enterAppFrame, exitAppFrame } from '../shared/app-frame.js';
 import {
   TestHubBannerController,
@@ -46,12 +47,19 @@ const PROFILE_TITLES: Record<string, string> = {
   '/profile': 'Profile',
   '/profile/inbox': 'Inbox',
   '/profile/decisions': 'Decisions',
+  '/profile/agent-secrets': 'Agent Secrets',
+  '/profile/agent-executions': 'Agent Executions',
   '/profile/env': 'Environment Variables',
   '/profile/secrets': 'Secrets',
   '/profile/settings': 'Settings',
+  '/profile/budgets': 'My Budgets',
   '/profile/tokens': 'Access Tokens',
   '/profile/skills': 'Skills',
   '/profile/templates': 'Templates',
+  '/profile/telegram': 'Telegram',
+  '/profile/teams': 'Microsoft Teams',
+  '/profile/discord': 'Discord',
+  '/profile/slack': 'Slack',
 };
 
 @customElement('scion-profile-shell')
@@ -71,6 +79,7 @@ export class ScionProfileShell extends LitElement {
   /** The test-hub banner's status (shared/test-hub-banner.ts). */
   private _testHubBanner = new TestHubBannerController(this);
   private _pageTitleHandler = this.handlePageTitle.bind(this);
+  private _unsubscribeCurrentUser: (() => void) | null = null;
 
   static override styles = css`
     ${testHubBannerStyles}
@@ -185,6 +194,11 @@ export class ScionProfileShell extends LitElement {
     super.connectedCallback();
     enterAppFrame();
     this.addEventListener(PAGE_TITLE_EVENT, this._pageTitleHandler as EventListener);
+    this._unsubscribeCurrentUser = onCurrentUserUpdated((u) => {
+      if (this.user && this.user.id === u.id) {
+        this.user = { ...this.user, name: u.displayName };
+      }
+    });
     try {
       this._sidebarCollapsed = localStorage.getItem('scion-sidebar-collapsed') === 'true';
     } catch {
@@ -196,6 +210,8 @@ export class ScionProfileShell extends LitElement {
     super.disconnectedCallback();
     exitAppFrame();
     this.removeEventListener(PAGE_TITLE_EVENT, this._pageTitleHandler as EventListener);
+    this._unsubscribeCurrentUser?.();
+    this._unsubscribeCurrentUser = null;
   }
 
   private handlePageTitle(event: CustomEvent<PageTitleDetail>): void {
@@ -214,6 +230,10 @@ export class ScionProfileShell extends LitElement {
 
   private updateDocumentTitle(): void {
     const title = this.getPageTitle();
+    if (title === 'Profile') {
+      setDocumentTitle('Profile');
+      return;
+    }
     setDocumentTitle(title, 'Profile');
   }
 
@@ -268,7 +288,8 @@ export class ScionProfileShell extends LitElement {
   }
 
   private getPageTitle(): string {
-    const pathname = this.currentPath.split(/[?#]/, 1)[0] || '';
+    const rawPathname = this.currentPath.split(/[?#]/, 1)[0] || '';
+    const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') || '/' : rawPathname;
     if (/^\/profile\/templates\/[^/]+$/.test(pathname)) {
       return 'Template';
     }

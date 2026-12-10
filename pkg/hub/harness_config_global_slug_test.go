@@ -61,7 +61,7 @@ func assertSlugReserved(t *testing.T, rec *httptest.ResponseRecorder, slug strin
 func assertGlobalNameReserved(t *testing.T, rec *httptest.ResponseRecorder, field, value string) {
 	t.Helper()
 	require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
-	code, _ := errorBody(t, rec)
+	code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 	assert.Equal(t, ErrCodeGlobalNameReserved, code, "body: %s", rec.Body.String())
 	assert.Contains(t, rec.Body.String(), value)
 	assert.Contains(t, rec.Body.String(), `"reason":"shadows_global"`)
@@ -381,7 +381,7 @@ func TestImportTemplate_BundledHarnessConfigGlobalSlug(t *testing.T) {
 
 	tmplDir := filepath.Join(wsRoot, "templates", "bundle-tmpl")
 	for rel, body := range map[string]string{
-		"scion-agent.yaml":                        "harness: claude\n",
+		"scion-agent.yaml":                        "default_harness_config: claude\n",
 		"harness-configs/shared-name/config.yaml": "harness: claude\n",
 		"harness-configs/own-bundled/config.yaml": "harness: claude\n",
 	} {

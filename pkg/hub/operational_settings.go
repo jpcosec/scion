@@ -15,6 +15,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -106,11 +108,13 @@ type Layer1Snapshot struct {
 	AuthorizedDomains []string
 
 	// Lifecycle
-	AutoSuspendStalled  bool
-	StalledThreshold    string // DB-backed snapshots only (see type comment)
-	AutoSuspendIdle     bool
-	IdleSuspendAfter    string // DB-backed snapshots only (see type comment)
-	SoftDeleteRetention string // DB-backed snapshots only (see type comment); "" = startup value
+	AutoSuspendStalled            bool
+	StalledThreshold              string // DB-backed snapshots only (see type comment)
+	AutoSuspendIdle               bool
+	IdleSuspendAfter              string // DB-backed snapshots only (see type comment)
+	BackgroundLivenessCapLocal    string // DB-backed snapshots only (see type comment)
+	BackgroundLivenessCapReserved string // DB-backed snapshots only (see type comment)
+	SoftDeleteRetention           string // DB-backed snapshots only (see type comment); "" = startup value
 	// SoftDeleteRetainFiles is nil when unset; ApplySnapshot then uses the
 	// startup value. DB-backed snapshots only (see type comment).
 	SoftDeleteRetainFiles *bool
@@ -139,9 +143,12 @@ type Layer1Snapshot struct {
 	HasMaintenanceRow bool
 
 	// Telemetry
-	TelemetryEnabled  *bool
-	TelemetryEnforced bool
-	TelemetryConfig   *config.V1TelemetryConfig
+	TelemetryEnabled             *bool
+	TelemetryEnforced            bool
+	TelemetryEnforcedInvalid     bool
+	TrajectoryAllowProjectOptOut *bool
+	AnalyticsExport              *opsettings.TelemetryAnalyticsExportSettings
+	TelemetryConfig              *config.V1TelemetryConfig
 
 	// Auto-expose ports
 	AutoExposePortsEnabled *bool
@@ -159,6 +166,12 @@ type Layer1Snapshot struct {
 	Branding         *config.BrandingConfig
 	BrandingInDB     bool
 	BrandingFromFile bool
+
+	// Uploads (uploads section: server.hub.uploads); zero fields mean default.
+	Uploads         config.HubUploadsConfig
+	UploadsSettings opsettings.UploadsSettings
+	UploadsInDB     bool
+	UploadsFromFile bool
 
 	// Agent secrets
 	AgentSecretsUserScopeOnly *bool
@@ -222,6 +235,23 @@ type Layer1Snapshot struct {
 	GitHubPrivateKeyPath        string
 	GitHubAppSlug               string
 	GitHubCommandMentionAliases []string
+	GitHubExtraReposPolicy      string
+
+	// Jira Cloud (non-secret fields only)
+	JiraSiteURL         string
+	JiraCloudID         string
+	JiraWebhooksEnabled bool
+	JiraMCPEnabled      bool
+	JiraMCPURL          string
+	JiraAPIBaseURL      string
+	JiraAuthURL         string
+
+	// SCIM 2.0 provisioning (non-secret fields only)
+	SCIMEnabled            bool
+	SCIMMaxTokens          int
+	SCIMTokenMaxExpiryDays int
+	SCIMRateLimitPerMinute int
+	SCIMDeleteMode         string
 
 	// Notifications
 	NotificationChannels []config.V1NotificationChannelConfig
@@ -348,6 +378,9 @@ type OperationalSettings struct {
 	stopPropagation context.CancelFunc
 	propagationWg   sync.WaitGroup
 
+	// profileRefWorkerFn overrides server.runProfileReferenceWorker in tests.
+	profileRefWorkerFn func(context.Context)
+
 	// revision is the highest operational-settings revision
 	// (store.HubSettingsRevisionSection) seen by Refresh, Update or
 	// DeleteSection; 0 until the store reports one. It only grows, except
@@ -407,16 +440,16 @@ func (o *OperationalSettings) checkWriteGuard(ctx context.Context, section strin
 
 // NewOperationalSettings creates a new OperationalSettings service.
 //
-// bootstrapKoanf is the full bootstrap merge (defaults → SEED → yaml → SERVER)
+// bootstrapKoanf is the seed bootstrap merge (defaults → SCION_SEED_* → yaml)
 // used as the fallback for sections absent from the DB. envKoanf is retained
-// only for env-override detection; it is NOT merged into Snapshot.
+// only for Layer-0 env-override detection; it is NOT merged into Snapshot.
 func NewOperationalSettings(
 	st store.HubSettingStore,
 	bootstrapKoanf *koanf.Koanf,
 	envKoanf *koanf.Koanf,
 ) *OperationalSettings {
 	envOverrides := make(map[string]bool)
-	for _, key := range opsettings.DetectEnvOverrides(envKoanf) {
+	for _, key := range opsettings.DetectLayer0EnvOverrides(envKoanf) {
 		envOverrides[key] = true
 	}
 
@@ -431,7 +464,7 @@ func NewOperationalSettings(
 }
 
 // SetUnseededBootstrap records the bootstrap merge without the SCION_SEED_*
-// layer (config.LoadUnseededBootstrapKoanfWithConfigPath). The hub's
+// layer (config.LoadFileBootstrapKoanf). The hub's
 // endpoint resolution at startup ignores seed values, so with no saved
 // public URL, Snapshot takes the public URL the admin view shows from this
 // merge rather than from the full bootstrap merge (ptone/scion#4826).
@@ -449,9 +482,8 @@ func (o *OperationalSettings) SetUnseededBootstrap(k *koanf.Koanf) {
 	o.hasUnseededPublicURL = true
 }
 
-// SetAboveSeedBootstrap records the bootstrap merge with only the layers
-// above SCION_SEED_*, without the coded defaults
-// (config.LoadAboveSeedBootstrapKoanfWithConfigPath). With it and the
+// SetAboveSeedBootstrap records the file-only bootstrap merge without coded
+// defaults or SCION_SEED_* (config.LoadFileOnlyKoanf). With it and the
 // unseeded bootstrap set, the admin view attributes a superseded key that
 // none of those layers sets to the seed layer when a seed value exists,
 // else to the coded defaults (ptone/scion#4983). Without it (tests,
@@ -580,13 +612,15 @@ func (o *OperationalSettings) refresh(ctx context.Context) (changed []string, re
 	seen := make(map[string]bool, len(rows))
 
 	for _, row := range rows {
-		if row.Section == "_meta" || row.Section == store.HubSettingsRevisionSection {
+		sec := opsettings.SectionByName(row.Section)
+		if sec == nil {
 			continue
 		}
 		seen[row.Section] = true
 
 		prev, exists := o.cache[row.Section]
-		if reset || !exists || prev.Revision != row.Revision {
+		if reset || !exists || prev.Revision != row.Revision ||
+			!bytes.Equal(prev.Value, row.Value) || !prev.UpdatedAt.Equal(row.UpdatedAt) {
 			changed = append(changed, row.Section)
 		}
 		malformed := !json.Valid(row.Value)
@@ -595,7 +629,7 @@ func (o *OperationalSettings) refresh(ctx context.Context) (changed []string, re
 				"section", row.Section,
 				"revision", row.Revision,
 			)
-		} else if sec := opsettings.SectionByName(row.Section); sec != nil && sec.New != nil {
+		} else if sec.New != nil {
 			// Syntactically valid JSON can still be semantically wrong (e.g.
 			// {"cross_project_messaging_enabled":"yes"} — valid JSON, but "yes"
 			// does not unmarshal into *bool). Detect at ingest so the failure
@@ -750,13 +784,36 @@ func (o *OperationalSettings) Snapshot() Layer1Snapshot {
 		var ts opsettings.TelemetrySettings
 		if err := json.Unmarshal(rawTel, &ts); err != nil {
 			slog.Error("operational settings: cannot decode telemetry DB row for enforced flag", "error", err)
-		} else if resolved, err := ts.Resolve(); err != nil {
-			slog.Error("operational settings: ignoring invalid telemetry.enforced in DB row", "error", err)
+			var probe struct {
+				Enforced bool `json:"enforced"`
+			}
+			if json.Unmarshal(rawTel, &probe) == nil && probe.Enforced {
+				snap.TelemetryEnforcedInvalid = true
+			}
 		} else {
-			snap.TelemetryEnforced = resolved.Enforced
+			if ts.Trajectory != nil {
+				snap.TrajectoryAllowProjectOptOut = copyBoolPtr(ts.Trajectory.AllowProjectOptOut)
+			}
+			if ts.AnalyticsExport != nil {
+				aeCopy := *ts.AnalyticsExport
+				if ts.AnalyticsExport.BatchSize != nil {
+					bs := *ts.AnalyticsExport.BatchSize
+					aeCopy.BatchSize = &bs
+				}
+				snap.AnalyticsExport = &aeCopy
+			}
+			if resolved, err := ts.Resolve(); err != nil {
+				slog.Error("operational settings: ignoring invalid telemetry.enforced in DB row", "error", err)
+				if ts.Enforced {
+					snap.TelemetryEnforcedInvalid = true
+				}
+			} else {
+				snap.TelemetryEnforced = resolved.Enforced
+			}
 		}
 	}
 	_, snap.BrandingInDB = dbSections[opsettings.BrandingSectionName]
+	_, snap.UploadsInDB = dbSections[opsettings.UploadsSectionName]
 	snap.FromOperationalSettings = true
 	snap.Revision = revision
 	snap.Seq = seq
@@ -901,6 +958,19 @@ func (o *OperationalSettings) updateInternal(
 	origin string,
 	skipAgentLimitsCrossSection bool,
 ) (int64, bool, error) {
+	return o.updateInternalWithTxHook(ctx, section, doc, updatedBy, expectedRevision, origin, skipAgentLimitsCrossSection, nil)
+}
+
+func (o *OperationalSettings) updateInternalWithTxHook(
+	ctx context.Context,
+	section string,
+	doc json.RawMessage,
+	updatedBy string,
+	expectedRevision int64,
+	origin string,
+	skipAgentLimitsCrossSection bool,
+	txHook func(ctx context.Context, tx store.Store) error,
+) (int64, bool, error) {
 	if err := o.checkWriteGuard(ctx, section); err != nil {
 		return 0, false, err
 	}
@@ -919,7 +989,24 @@ func (o *OperationalSettings) updateInternal(
 		}
 	}
 
-	result, err := o.store.UpsertHubSetting(ctx, section, doc, updatedBy, expectedRevision, origin)
+	var result *store.HubSetting
+	var err error
+	if txHook != nil {
+		if txStore, ok := o.store.(store.Store); ok {
+			err = txStore.WithTx(ctx, func(tx store.Store) error {
+				var uErr error
+				result, uErr = tx.UpsertHubSetting(ctx, section, doc, updatedBy, expectedRevision, origin)
+				if uErr != nil {
+					return uErr
+				}
+				return txHook(ctx, tx)
+			})
+		} else {
+			result, err = o.store.UpsertHubSetting(ctx, section, doc, updatedBy, expectedRevision, origin)
+		}
+	} else {
+		result, err = o.store.UpsertHubSetting(ctx, section, doc, updatedBy, expectedRevision, origin)
+	}
 	if err != nil {
 		return 0, false, err
 	}
@@ -1143,7 +1230,7 @@ func (o *OperationalSettings) refreshThrough(ctx context.Context, writeRevision 
 	return false
 }
 
-// EnvOverriddenKeys returns the list of Layer-1 koanf keys that are overridden
+// EnvOverriddenKeys returns the list of Layer-0 koanf keys that are overridden
 // by environment variables on this node.
 func (o *OperationalSettings) EnvOverriddenKeys() []string {
 	keys := make([]string, 0, len(o.envOverrides))
@@ -1190,7 +1277,7 @@ func (o *OperationalSettings) StartPropagation(ctx context.Context, server *Serv
 		defer unsub()
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Error("Settings propagation subscription loop panicked — propagation stopped on this replica", "panic", r)
+				slog.Error("Settings propagation subscription loop panicked — propagation stopped on this replica", "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
 		o.runSubscriptionLoop(propCtx, ch, server)
@@ -1202,22 +1289,26 @@ func (o *OperationalSettings) StartPropagation(ctx context.Context, server *Serv
 		defer o.propagationWg.Done()
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Error("Settings propagation poll backstop panicked — propagation stopped on this replica", "panic", r)
+				slog.Error("Settings propagation poll backstop panicked — propagation stopped on this replica", "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
 		o.runPollBackstop(propCtx, server)
 	}()
 
 	// --- Built-in profile reference counts (ptone/scion#5113) ---
+	profileRefWorker := server.runProfileReferenceWorker
+	if o.profileRefWorkerFn != nil {
+		profileRefWorker = o.profileRefWorkerFn
+	}
 	o.propagationWg.Add(1)
 	go func() {
 		defer o.propagationWg.Done()
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Error("Built-in profile reference worker panicked — reference counts stopped on this replica", "panic", r)
+				slog.Error("Built-in profile reference worker panicked — reference counts stopped on this replica", "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
-		server.runProfileReferenceWorker(propCtx)
+		profileRefWorker(propCtx)
 	}()
 
 	// --- Reconnect refresh callback (§3.6 reconnect) ---
@@ -1303,13 +1394,20 @@ func (o *OperationalSettings) runPollBackstop(ctx context.Context, server *Serve
 // ApplySnapshot writes the same values and ApplyMaintenanceFromSnapshot
 // is idempotent by design.
 func (o *OperationalSettings) refreshAndApply(ctx context.Context, server *Server) {
+	if _, err := o.refreshAndApplyResult(ctx, server); err != nil {
+		slog.Error("Settings propagation refresh failed", "error", err)
+	}
+}
+
+// refreshAndApplyResult performs a Refresh, applies any changed sections (or a
+// store reset) to server, and returns the list of changed sections.
+func (o *OperationalSettings) refreshAndApplyResult(ctx context.Context, server *Server) ([]string, error) {
 	o.mu.RLock()
 	generation := o.generation
 	o.mu.RUnlock()
 	changed, err := o.Refresh(ctx)
 	if err != nil {
-		slog.Error("Settings propagation refresh failed", "error", err)
-		return
+		return nil, err
 	}
 	o.mu.RLock()
 	reset := o.generation != generation
@@ -1320,6 +1418,7 @@ func (o *OperationalSettings) refreshAndApply(ctx context.Context, server *Serve
 		ApplySnapshot(server, snap)
 		ApplyMaintenanceFromSnapshot(server, snap)
 	}
+	return changed, nil
 }
 
 // loadSectionDocIntoKoanf loads a single section's JSON document into the
@@ -1346,6 +1445,8 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 	snap.StalledThreshold = k.String("server.hub.stalled_threshold")
 	snap.AutoSuspendIdle = k.Bool("server.hub.auto_suspend_idle")
 	snap.IdleSuspendAfter = k.String("server.hub.idle_suspend_after")
+	snap.BackgroundLivenessCapLocal = k.String("server.hub.background_liveness_cap_local")
+	snap.BackgroundLivenessCapReserved = k.String("server.hub.background_liveness_cap_reserved")
 	snap.SoftDeleteRetention = k.String("server.hub.soft_delete_retention")
 	if k.Exists("server.hub.soft_delete_retain_files") {
 		v := k.Bool("server.hub.soft_delete_retain_files")
@@ -1386,6 +1487,36 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 	if k.Exists(config.HubTracingEnabledKey) {
 		v := k.Bool(config.HubTracingEnabledKey)
 		snap.HubTracingEnabled = &v
+	}
+
+	// Uploads (server.hub.uploads)
+	if k.Exists(config.HubUploadsMaxAttachmentSizeKey) {
+		snap.Uploads.MaxAttachmentSize = k.Int64(config.HubUploadsMaxAttachmentSizeKey)
+	}
+	if k.Exists(config.HubUploadsMaxWorkspaceFileSizeKey) {
+		snap.Uploads.MaxWorkspaceFileSize = k.Int64(config.HubUploadsMaxWorkspaceFileSizeKey)
+	}
+	if k.Exists(config.HubUploadsChunkBytesKey) {
+		v := k.Int64(config.HubUploadsChunkBytesKey)
+		snap.UploadsSettings.ChunkBytes = &v
+	}
+	if k.Exists(config.HubUploadsSessionIdleTTLKey) {
+		snap.UploadsSettings.SessionIdleTTL = k.String(config.HubUploadsSessionIdleTTLKey)
+	}
+	if k.Exists(config.HubUploadsSessionMaxLifetimeKey) {
+		snap.UploadsSettings.SessionMaxLifetime = k.String(config.HubUploadsSessionMaxLifetimeKey)
+	}
+	if k.Exists(config.HubUploadsMaxSessionsPerUserKey) {
+		v := k.Int(config.HubUploadsMaxSessionsPerUserKey)
+		snap.UploadsSettings.MaxSessionsPerUser = &v
+	}
+	if k.Exists(config.HubUploadsMaxPendingBytesPerUserKey) {
+		v := k.Int64(config.HubUploadsMaxPendingBytesPerUserKey)
+		snap.UploadsSettings.MaxPendingBytesPerUser = &v
+	}
+	if k.Exists(config.HubUploadsMaxPendingBytesHubKey) {
+		v := k.Int64(config.HubUploadsMaxPendingBytesHubKey)
+		snap.UploadsSettings.MaxPendingBytesHub = &v
 	}
 
 	// Branding
@@ -1480,6 +1611,45 @@ func buildSnapshotFromKoanf(k *koanf.Koanf) Layer1Snapshot {
 	snap.GitHubPrivateKeyPath = k.String("server.github_app.private_key_path")
 	snap.GitHubAppSlug = k.String("server.github_app.app_slug")
 	snap.GitHubCommandMentionAliases = k.Strings("server.github_app.command_mention_aliases")
+	snap.GitHubExtraReposPolicy = k.String("server.github_app.extra_repos_policy")
+
+	// Jira Cloud
+	snap.JiraSiteURL = k.String("server.jira.site_url")
+	snap.JiraCloudID = k.String("server.jira.cloud_id")
+	snap.JiraWebhooksEnabled = k.Bool("server.jira.webhooks_enabled")
+	snap.JiraMCPEnabled = k.Bool("server.jira.mcp_enabled")
+	snap.JiraMCPURL = k.String("server.jira.mcp_url")
+	snap.JiraAPIBaseURL = k.String("server.jira.api_base_url")
+	snap.JiraAuthURL = k.String("server.jira.auth_url")
+
+	// SCIM 2.0 provisioning: resolve through opsettings.SCIMSettings.Effective()
+	// using key presence so an explicit 0 in bootstrap settings.yaml clamps to
+	// the minimum bound (1) identically to scimStoredConfig, rather than
+	// collapsing to the unset compiled default.
+	var scimSettings opsettings.SCIMSettings
+	if k.Exists("server.scim.enabled") {
+		v := k.Bool("server.scim.enabled")
+		scimSettings.Enabled = &v
+	}
+	if k.Exists("server.scim.max_tokens") {
+		v := k.Int("server.scim.max_tokens")
+		scimSettings.MaxTokens = &v
+	}
+	if k.Exists("server.scim.token_max_expiry_days") {
+		v := k.Int("server.scim.token_max_expiry_days")
+		scimSettings.TokenMaxExpiryDays = &v
+	}
+	if k.Exists("server.scim.rate_limit_per_minute") {
+		v := k.Int("server.scim.rate_limit_per_minute")
+		scimSettings.RateLimitPerMinute = &v
+	}
+	scimSettings.DeleteMode = k.String("server.scim.delete_mode")
+	scimEff := scimSettings.Effective()
+	snap.SCIMEnabled = scimEff.Enabled
+	snap.SCIMMaxTokens = scimEff.MaxTokens
+	snap.SCIMTokenMaxExpiryDays = scimEff.TokenMaxExpiryDays
+	snap.SCIMRateLimitPerMinute = scimEff.RateLimitPerMinute
+	snap.SCIMDeleteMode = scimEff.DeleteMode
 
 	// Notifications
 	if k.Exists("server.notification_channels") {
@@ -1602,6 +1772,23 @@ func BuildLayer1SnapshotFromFile(gc *config.GlobalConfig) Layer1Snapshot {
 	snap.GitHubPrivateKeyPath = gc.GitHubApp.PrivateKeyPath
 	snap.GitHubAppSlug = gc.GitHubApp.AppSlug
 	snap.GitHubCommandMentionAliases = slices.Clone(gc.GitHubApp.CommandMentionAliases)
+	snap.GitHubExtraReposPolicy = gc.GitHubApp.ExtraReposPolicy
+
+	// Jira Cloud (non-secret)
+	snap.JiraSiteURL = gc.Jira.SiteURL
+	snap.JiraCloudID = gc.Jira.CloudID
+	snap.JiraWebhooksEnabled = gc.Jira.WebhooksEnabled
+	snap.JiraMCPEnabled = gc.Jira.MCPEnabled
+	snap.JiraMCPURL = gc.Jira.MCPURL
+	snap.JiraAPIBaseURL = gc.Jira.APIBaseURL
+	snap.JiraAuthURL = gc.Jira.AuthURL
+
+	// SCIM 2.0 provisioning (non-secret)
+	snap.SCIMEnabled = gc.SCIM.Enabled
+	snap.SCIMMaxTokens = gc.SCIM.MaxTokens
+	snap.SCIMTokenMaxExpiryDays = gc.SCIM.TokenMaxExpiryDays
+	snap.SCIMRateLimitPerMinute = gc.SCIM.RateLimitPerMinute
+	snap.SCIMDeleteMode = gc.SCIM.DeleteMode
 
 	// Project defaults — read from settings.yaml project_defaults section
 	snap.DefaultScratchpad = gc.DefaultScratchpad
@@ -1626,6 +1813,10 @@ func BuildLayer1SnapshotFromFile(gc *config.GlobalConfig) Layer1Snapshot {
 	// Branding — applied live in file mode too.
 	snap.Branding = gc.Hub.Branding.Clone()
 	snap.BrandingFromFile = true
+
+	// Uploads — applied live in file mode too.
+	snap.Uploads = gc.Hub.Uploads
+	snap.UploadsFromFile = true
 
 	// Agent defaults — read from settings.yaml top-level keys
 	snap.DefaultHarnessConfig = gc.DefaultHarnessConfig
@@ -1810,6 +2001,22 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		applied = append(applied, "telemetry_enforced")
 	}
 	s.config.TelemetryEnforced = telemetryEnforced
+	trajectoryAllowOptOut := copyBoolPtr(s.config.TrajectoryAllowProjectOptOut)
+	if snap.FromOperationalSettings {
+		trajectoryAllowOptOut = copyBoolPtr(snap.TrajectoryAllowProjectOptOut)
+	}
+	if !boolPtrEqual(s.config.TrajectoryAllowProjectOptOut, trajectoryAllowOptOut) {
+		applied = append(applied, "telemetry_trajectory_allow_project_opt_out")
+	}
+	s.config.TrajectoryAllowProjectOptOut = trajectoryAllowOptOut
+	analyticsExport := s.config.AnalyticsExport
+	if snap.FromOperationalSettings {
+		analyticsExport = snap.AnalyticsExport
+	}
+	if !reflect.DeepEqual(s.config.AnalyticsExport, analyticsExport) {
+		applied = append(applied, "telemetry_analytics_export")
+	}
+	s.config.AnalyticsExport = analyticsExport
 	telemetryConfig := s.config.TelemetryConfig
 	if snap.TelemetryConfig != nil {
 		telemetryConfig = config.ConvertV1TelemetryToAPI(snap.TelemetryConfig)
@@ -1881,8 +2088,16 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 	}
 
 	// Admin emails — sanitize (TrimSpace + ToLower, drop empties) to match
-	// the normalization the user store applies (D11-fix).
-	if len(snap.AdminEmails) > 0 {
+	// the normalization the user store applies (D11-fix). On DB tier, always
+	// assign snap.AdminEmails even when empty (never fall back to the startup
+	// list).
+	if snap.FromOperationalSettings {
+		sanitized := config.SanitizeEmailList(snap.AdminEmails)
+		if !slices.Equal(s.config.AdminEmails, sanitized) {
+			applied = append(applied, "admin_emails")
+		}
+		s.config.AdminEmails = sanitized
+	} else if len(snap.AdminEmails) > 0 {
 		s.config.AdminEmails = config.SanitizeEmailList(snap.AdminEmails)
 		applied = append(applied, "admin_emails")
 	}
@@ -1937,6 +2152,30 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		}
 	}
 
+	// Background liveness caps (local & reserved runtimes; "0s" disables)
+	if snap.BackgroundLivenessCapLocal != "" {
+		if d, err := time.ParseDuration(snap.BackgroundLivenessCapLocal); err == nil && d >= 0 {
+			if s.config.BackgroundLivenessCapLocal == nil || *s.config.BackgroundLivenessCapLocal != d {
+				applied = append(applied, "background_liveness_cap_local")
+			}
+			v := d
+			s.config.BackgroundLivenessCapLocal = &v
+		} else {
+			slog.Warn("invalid background_liveness_cap_local duration, keeping current value", "value", snap.BackgroundLivenessCapLocal, "error", err)
+		}
+	}
+	if snap.BackgroundLivenessCapReserved != "" {
+		if d, err := time.ParseDuration(snap.BackgroundLivenessCapReserved); err == nil && d >= 0 {
+			if s.config.BackgroundLivenessCapReserved == nil || *s.config.BackgroundLivenessCapReserved != d {
+				applied = append(applied, "background_liveness_cap_reserved")
+			}
+			v := d
+			s.config.BackgroundLivenessCapReserved = &v
+		} else {
+			slog.Warn("invalid background_liveness_cap_reserved duration, keeping current value", "value", snap.BackgroundLivenessCapReserved, "error", err)
+		}
+	}
+
 	// Start claim timing. The base is the startup value, so removing a
 	// setting reverts to it.
 	sc, scWarns := parseStartClaimSettings(s.config.StartClaim, snap.StartClaimLeaseTTL, snap.StartMaxDuration, snap.StartUnconfirmedHold, snap.StartCreateUnconfirmedHold)
@@ -1961,10 +2200,9 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		applied = append(applied, gcpIAMSection)
 	}
 
-	// Authorized domains (ptone/scion#6000): a SCION_SERVER_* pin on this
-	// node, then the saved list, then the startup value
-	// (authorizedDomainsForSnapshot).
-	domains := authorizedDomainsForSnapshot(snap, s.startupLayer1.AuthorizedDomains)
+	// Authorized domains: snapshot only (DB row, else seed bootstrap when
+	// absent).
+	domains := authorizedDomainsForSnapshot(snap)
 	if !slices.Equal(s.config.AuthorizedDomains, domains) {
 		applied = append(applied, "authorized_domains")
 	}
@@ -1984,6 +2222,7 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 	// the role definition (and fall back with a warning if missing/ineligible).
 	// When the experiment is off, normalize anything other than member/viewer
 	// to member (design D6). "" stays unset here (clear semantics).
+	prevDefaultRole := s.config.DefaultUserRole
 	defaultRole := snap.DefaultUserRole
 	if defaultRole != "" && !s.experimentEnabled(experiments.CustomDefaultUserRole) {
 		if n := normalizedDefaultRole(defaultRole); n != defaultRole {
@@ -1999,6 +2238,7 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		s.config.DefaultUserRole = ""
 		applied = append(applied, "default_user_role")
 	}
+	defaultRoleChanged := s.config.DefaultUserRole != prevDefaultRole
 
 	// GitHub App non-sensitive config. In a DB-backed snapshot without an
 	// app_id the startup values are used, so clearing the section reverts
@@ -2021,6 +2261,7 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		}
 		gh.AppSlug = snap.GitHubAppSlug
 		gh.CommandMentionAliases = slices.Clone(snap.GitHubCommandMentionAliases)
+		gh.ExtraReposPolicy = snap.GitHubExtraReposPolicy
 	} else {
 		if snap.GitHubAppSlug != "" {
 			gh.AppSlug = snap.GitHubAppSlug
@@ -2028,10 +2269,58 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		if len(snap.GitHubCommandMentionAliases) > 0 {
 			gh.CommandMentionAliases = slices.Clone(snap.GitHubCommandMentionAliases)
 		}
+		if snap.GitHubExtraReposPolicy != "" {
+			gh.ExtraReposPolicy = snap.GitHubExtraReposPolicy
+		}
 	}
 	githubAppChanged := s.setGitHubAppPublicLocked(gh)
 	if githubAppChanged {
 		applied = append(applied, "github_app")
+	}
+
+	// Jira Cloud site config: live-reloaded without restart.
+	// AllowNonAtlassianEndpoints is an operator-only server override (A2 sec M1)
+	// and is always preserved across DB operational-settings reloads.
+	jiraNext := JiraServerConfig{
+		SiteURL:                    snap.JiraSiteURL,
+		CloudID:                    snap.JiraCloudID,
+		WebhooksEnabled:            snap.JiraWebhooksEnabled,
+		MCPEnabled:                 snap.JiraMCPEnabled,
+		MCPURL:                     snap.JiraMCPURL,
+		APIBaseURL:                 snap.JiraAPIBaseURL,
+		AuthURL:                    snap.JiraAuthURL,
+		AllowNonAtlassianEndpoints: s.config.JiraConfig.AllowNonAtlassianEndpoints,
+	}
+	jiraChanged := false
+	jiraPromptSweep := false
+	if snap.FromOperationalSettings || jiraNext != (JiraServerConfig{AllowNonAtlassianEndpoints: s.config.JiraConfig.AllowNonAtlassianEndpoints}) {
+		if s.config.JiraConfig != jiraNext {
+			prevSite := strings.TrimSpace(s.config.JiraConfig.SiteURL)
+			prevCloud := strings.TrimSpace(s.config.JiraConfig.CloudID)
+			nextSite := strings.TrimSpace(jiraNext.SiteURL)
+			nextCloud := strings.TrimSpace(jiraNext.CloudID)
+			s.config.JiraConfig = jiraNext
+			jiraChanged = true
+			if nextSite != "" && nextCloud != "" && (nextSite != prevSite || nextCloud != prevCloud) {
+				jiraPromptSweep = true
+			}
+			applied = append(applied, "jira")
+		}
+	}
+
+	// SCIM 2.0 provisioning config: live-reloaded without restart.
+	scimNext := SCIMServerConfig{
+		Enabled:            snap.SCIMEnabled,
+		MaxTokens:          snap.SCIMMaxTokens,
+		TokenMaxExpiryDays: snap.SCIMTokenMaxExpiryDays,
+		RateLimitPerMinute: snap.SCIMRateLimitPerMinute,
+		DeleteMode:         snap.SCIMDeleteMode,
+	}
+	if snap.FromOperationalSettings || scimNext != (SCIMServerConfig{}) {
+		if s.config.SCIMConfig != scimNext {
+			s.config.SCIMConfig = scimNext
+			applied = append(applied, "scim")
+		}
 	}
 
 	// Hub name: the configured value, or when unset the name this replica
@@ -2071,14 +2360,37 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 	// The parsed content host and the classification are derived here, once
 	// per apply (newContentURLLiveState), so no request parses either URL.
 	prevContent := s.contentURLLiveState()
-	nextContent := newContentURLLiveState(snap.ContentURL, snap.ContentURLAllowSameSite, hubEndpointsFromConfig(s.config).Public, s.config.AgentEndpoint)
-	if prevContent.URL != nextContent.URL {
-		applied = append(applied, "content_url")
+	publicEndpoint := hubEndpointsFromConfig(s.config).Public
+	piURL := s.config.PublicIngress.URL
+	nextContent := newContentURLLiveState(snap.ContentURL, snap.ContentURLAllowSameSite, publicEndpoint, s.config.AgentEndpoint, piURL)
+	if nextContent.class.state == ContentURLStatePublicIngressHost {
+		// Reject a live content_url apply whose host collides with
+		// server.hub.public_ingress.url so the previous host-role table stays
+		// intact.
+		_ = s.contentURLChecked(nextContent, publicEndpoint)
+	} else {
+		piEnabled := piURL != "" && s.experimentEnabled(experiments.HubPublicIngress)
+		if tbl, err := s.buildHostRoleTable(nextContent, publicEndpoint, piEnabled); err != nil {
+			slog.Error("ApplySnapshot: host-role guard table construction failed; retaining previous table", "error", err)
+		} else {
+			if prevContent.URL != nextContent.URL {
+				applied = append(applied, "content_url")
+			}
+			if prevContent.AllowSameSite != nextContent.AllowSameSite {
+				applied = append(applied, "content_url_allow_same_site")
+			}
+			s.contentURLLive.Store(nextContent)
+			s.hostRoleTableCache.Store(&cachedHostRoleTable{
+				live:                 nextContent,
+				public:               publicEndpoint,
+				agentEndpoint:        s.config.AgentEndpoint,
+				publicIngressURL:     piURL,
+				publicIngressEnabled: piEnabled,
+				disabledCategories:   slices.Clone(s.config.PublicIngress.DisabledCategories),
+				table:                tbl,
+			})
+		}
 	}
-	if prevContent.AllowSameSite != nextContent.AllowSameSite {
-		applied = append(applied, "content_url_allow_same_site")
-	}
-	s.contentURLLive.Store(nextContent)
 
 	// image_registry is not applied here: every hub read resolves it from
 	// the operational settings when it needs it (hubScopeImageRegistry,
@@ -2176,10 +2488,35 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		applied = append(applied, opsettings.BrandingSectionName)
 	}
 
+	// Uploads (server.hub.uploads)
+	nextUploads := s.config.Uploads
+	switch {
+	case !snap.Uploads.IsZero():
+		nextUploads = snap.Uploads
+	case snap.FromOperationalSettings:
+		if snap.UploadsInDB {
+			nextUploads = config.HubUploadsConfig{}
+		} else {
+			nextUploads = s.startupLayer1.Uploads
+		}
+	case snap.UploadsFromFile:
+		nextUploads = config.HubUploadsConfig{}
+	}
+	if s.config.Uploads != nextUploads {
+		s.config.Uploads = nextUploads
+		applied = append(applied, opsettings.UploadsSectionName)
+	}
+
 	s.mu.Unlock()
 
 	if githubAppChanged {
 		s.syncGitHubAppHealthCheckSchedule()
+	}
+	if jiraChanged {
+		s.syncJiraHealthCheckSchedule()
+		if jiraPromptSweep {
+			s.triggerJiraHealthSweepPrompt()
+		}
 	}
 
 	if iamChanged {
@@ -2339,10 +2676,16 @@ func ApplySnapshot(s *Server, snap Layer1Snapshot) map[string]interface{} {
 		"secrets.backend",
 	}
 
-	// hub.lifecycle_events, hub.triggers, and tokenomics.usage_ledger are read on every apply.
+	// hub.lifecycle_events, hub.triggers, and tokenomics.usage_ledger are read on every apply;
+	// hub-members default role is reconciled only when the effective default_user_role changed
+	// (including when hub.custom_default_user_role toggles a custom role on or off).
 	s.reconcileLifecycleEvents(context.Background())
 	s.reconcileTriggerDrainer(context.Background())
 	s.reconcileUsageLedgerAsync(context.Background())
+	s.reconcileTokenBudgets(context.Background())
+	if defaultRoleChanged {
+		s.reconcileHubMembersDefaultRole(context.Background())
+	}
 
 	return map[string]interface{}{
 		"applied":          applied,
@@ -2382,23 +2725,7 @@ func ApplyMaintenanceFromSnapshot(s *Server, snap Layer1Snapshot) {
 	}
 	s.settingsApply.recordLocked(snap)
 
-	if s.maintenanceBreakGlass() {
-		_, msg := s.maintenance.State()
-		if snap.MaintenanceMessage != "" {
-			msg = snap.MaintenanceMessage
-		}
-		s.maintenance.Set(true, msg)
-		return
-	}
 	s.maintenance.Set(snap.AdminMode, snap.MaintenanceMessage)
-}
-
-// maintenanceBreakGlass reports whether a workstation hub was started in
-// admin mode (SCION_SERVER_ADMIN_MODE=true or settings.yaml admin_mode: true).
-// That startup state wins over a DB maintenance row; on hosted hubs the row
-// wins.
-func (s *Server) maintenanceBreakGlass() bool {
-	return s.workstation && s.config.AdminMode
 }
 
 // ProjectDefaultScratchpad returns whether the default scratchpad shared
@@ -2620,6 +2947,31 @@ func (o *OperationalSettings) Artifacts() opsettings.ArtifactsConfig {
 		// check existed) turns remote images off. Say so once per revision.
 		slog.Warn("artifacts settings: remote images are off because a remote image setting is invalid",
 			"problem", cfg.RemoteImagesInvalid, "revision", state.Revision)
+	}
+	return cfg
+}
+
+// Uploads returns the resolved resumable chunked upload settings (the
+// "uploads" section, ptone/scion#8654 §3.11). It returns
+// opsettings.DefaultUploadsConfig when the section is absent, and
+// opsettings.MalformedUploadsConfig (compiled defaults with Malformed=true)
+// when the stored document is unreadable or invalid.
+//
+// Hot-reloadable: reads from the DB-backed cache on every request.
+func (o *OperationalSettings) Uploads() opsettings.UploadsConfig {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	state, ok := o.cache[opsettings.UploadsSectionName]
+	if !ok {
+		return opsettings.DefaultUploadsConfig()
+	}
+	if state.Malformed {
+		return opsettings.MalformedUploadsConfig()
+	}
+	cfg, err := opsettings.ParseUploadsDoc(state.Value)
+	if err != nil {
+		return opsettings.MalformedUploadsConfig()
 	}
 	return cfg
 }

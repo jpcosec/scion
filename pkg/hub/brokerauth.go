@@ -299,6 +299,7 @@ type BrokerJoinRequest struct {
 	JoinToken    string                `json:"joinToken"`
 	Hostname     string                `json:"hostname"`
 	Version      string                `json:"version"`
+	HostOS       string                `json:"hostOs,omitempty"`
 	Capabilities []string              `json:"capabilities,omitempty"`
 	Profiles     []store.BrokerProfile `json:"profiles,omitempty"`
 	// WorkspaceStorage is the broker's workspace storage descriptor. An
@@ -351,6 +352,14 @@ func capabilitiesFromStrings(names []string) *store.BrokerCapabilities {
 			}
 			continue
 		}
+		// "scmSkillProvider:<provider>" adds one provider to
+		// SCMSkillProviders (ptone/scion#1421).
+		if p, ok := strings.CutPrefix(strings.TrimSpace(name), "scmSkillProvider:"); ok {
+			if p != "" && !slices.Contains(caps.SCMSkillProviders, p) {
+				caps.SCMSkillProviders = append(caps.SCMSkillProviders, p)
+			}
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(name)) {
 		case "webpty", "web_pty":
 			caps.WebPTY = true
@@ -380,6 +389,10 @@ func capabilitiesFromStrings(names []string) *store.BrokerCapabilities {
 			caps.HomeFiles = true
 		case "githubtokeninstallationonly", "github_token_installation_only":
 			caps.GitHubTokenInstallationOnly = true
+		case "hubghcredentialref", "hub_gh_credential_ref":
+			caps.HubGHCredentialRef = true
+		case "appsnapshots", "app_snapshots", "app-snapshots":
+			caps.AppSnapshots = true
 		case "reprovisionemptyperagent", "reprovision_empty_per_agent":
 			caps.ReprovisionEmptyPerAgent = true
 		case "changedfields", "changed_fields":
@@ -388,6 +401,8 @@ func capabilitiesFromStrings(names []string) *store.BrokerCapabilities {
 			caps.ClearedFields = true
 		case "unlimitedcountlimits", "unlimited_count_limits":
 			caps.UnlimitedCountLimits = true
+		case "limitceilings", "limit_ceilings":
+			caps.LimitCeilings = true
 		case "clearedresourcesubfields", "cleared_resource_subfields":
 			caps.ClearedResourceSubfields = true
 		case "startsinflight", "starts_in_flight":
@@ -396,6 +411,10 @@ func capabilitiesFromStrings(names []string) *store.BrokerCapabilities {
 			caps.TemplateTiers = true
 		case "witargetsv1", "wi_targets_v1":
 			caps.WITargetsV1 = true
+		case "gitsshkey", "git_ssh_key":
+			caps.GitSSHKey = true
+		case "capturehold", "capture_hold":
+			caps.CaptureHold = true
 		}
 	}
 	return caps
@@ -981,6 +1000,10 @@ func applyBrokerJoinRequest(broker *store.RuntimeBroker, req BrokerJoinRequest, 
 	// untagged build, which must show as unknown rather than keep a stale
 	// token from an earlier join (ptone/scion#5972).
 	broker.Version = brokerVersionToken(req.Version)
+	// HostOS is normalised to a bounded lowercase ASCII token; empty or
+	// invalid values store "" so older or re-joined brokers do not keep a
+	// stale host OS. Compatibility metadata only.
+	broker.HostOS = api.NormalizeBrokerHostOS(req.HostOS)
 	if broker.Version == "" || broker.Version == "unknown" {
 		slog.Warn("Runtime broker joined without a build version",
 			"broker_id", broker.ID,
@@ -1219,6 +1242,15 @@ func (s *BrokerAuthService) requireLiveBroker(ctx context.Context, brokerID stri
 	}
 	return nil
 }
+
+// maxBrokerSignedJSONBodySize matches the 2 MiB HMAC signed-request ceiling
+// enforced by BrokerAuthMiddleware (apiclient.MaxSignedRequestBodyBytes) so
+// broker-authenticated JSON ingest endpoints never silently drop below the
+// signed ceiling.
+const (
+	maxBrokerSignedJSONBodySize = apiclient.MaxSignedRequestBodyBytes
+	brokerSignedBodyTooLargeMsg = apiclient.SignedBodyTooLargeMessage
+)
 
 // limitBrokerAuthBody bounds r's body before the verifier reads it to build
 // the canonical string. The verifiers have no response writer, so the cap is
@@ -1648,11 +1680,9 @@ func (svc *BrokerAuthService) resolveOnBehalfOf(ctx context.Context, r *http.Req
 		return nil, http.StatusForbidden, fmt.Errorf("on-behalf-of principal not found")
 	}
 
-	// C2b containment: fail closed on any non-active status. The original
-	// check compared against the string literal "suspended"; this version
-	// uses the store constant and inverts the test so that any future
-	// non-active status (e.g. "invited", "deactivated") also fails closed.
-	if user.Status != store.UserStatusActive {
+	// C2b containment: fail closed on any non-active status via the shared
+	// account-status rule so any future non-active status also fails closed.
+	if !userAccountActive(user) {
 		return nil, http.StatusForbidden, fmt.Errorf("on-behalf-of principal is not active (status: %s)", user.Status)
 	}
 	if emailResolvedPrincipalRefused(identifier, user) {
@@ -1719,13 +1749,25 @@ func (svc *BrokerAuthService) applyOnBehalfOf(ctx context.Context, w http.Respon
 func BrokerAuthMiddleware(svc *BrokerAuthService) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Layer 4 hard-stop (ptone/scion#11037): never execute broker HMAC
+			// authentication on public-ingress requests.
+			if IsPublicIngressRequest(r.Context()) {
+				next.ServeHTTP(w, r)
+				return
+			}
+
 			// Skip if broker auth service is not configured
 			if svc == nil || !svc.config.Enabled {
 				next.ServeHTTP(w, r)
 				return
 			}
 
-			// Skip if not a broker-authenticated request
+			// Skip if not a broker-authenticated request, or if targeting SCIM 2.0
+			// (which is authenticated exclusively by UnifiedAuthMiddleware Step 0).
+			if isSCIMPath(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			brokerID := r.Header.Get(HeaderBrokerID)
 			if brokerID == "" {
 				next.ServeHTTP(w, r)

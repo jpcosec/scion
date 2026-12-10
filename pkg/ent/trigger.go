@@ -72,6 +72,8 @@ type Trigger struct {
 	ActionType string `json:"action_type,omitempty"`
 	// ActionPayload holds the value of the "action_payload" field.
 	ActionPayload string `json:"action_payload,omitempty"`
+	// Actions holds the value of the "actions" field.
+	Actions string `json:"actions,omitempty"`
 	// SubjectDialect holds the value of the "subject_dialect" field.
 	SubjectDialect string `json:"subject_dialect,omitempty"`
 	// SubjectRule holds the value of the "subject_rule" field.
@@ -84,10 +86,16 @@ type Trigger struct {
 	MaxFiresPerMinute int `json:"max_fires_per_minute,omitempty"`
 	// MaxConcurrentDispatches holds the value of the "max_concurrent_dispatches" field.
 	MaxConcurrentDispatches int `json:"max_concurrent_dispatches,omitempty"`
+	// IncludeAgentMessages holds the value of the "include_agent_messages" field.
+	IncludeAgentMessages bool `json:"include_agent_messages,omitempty"`
+	// Notify holds the value of the "notify" field.
+	Notify string `json:"notify,omitempty"`
 	// Status holds the value of the "status" field.
 	Status string `json:"status,omitempty"`
 	// StatusReason holds the value of the "status_reason" field.
 	StatusReason string `json:"status_reason,omitempty"`
+	// Monotonic per-mutation revision
+	Revision int64 `json:"revision,omitempty"`
 	// LastFireAt holds the value of the "last_fire_at" field.
 	LastFireAt *time.Time `json:"last_fire_at,omitempty"`
 	// LastFireStatus holds the value of the "last_fire_status" field.
@@ -114,9 +122,11 @@ func (*Trigger) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case trigger.FieldFixtureRootID, trigger.FieldFixtureIssuerID:
 			values[i] = &sql.NullScanner{S: new(uuid.UUID)}
-		case trigger.FieldAttributionVersion, trigger.FieldAuthorizationRevision, trigger.FieldAuthorityCeilingVersion, trigger.FieldCoalesceWindowSeconds, trigger.FieldMaxFiresPerMinute, trigger.FieldMaxConcurrentDispatches, trigger.FieldFireCount, trigger.FieldErrorCount:
+		case trigger.FieldIncludeAgentMessages:
+			values[i] = new(sql.NullBool)
+		case trigger.FieldAttributionVersion, trigger.FieldAuthorizationRevision, trigger.FieldAuthorityCeilingVersion, trigger.FieldCoalesceWindowSeconds, trigger.FieldMaxFiresPerMinute, trigger.FieldMaxConcurrentDispatches, trigger.FieldRevision, trigger.FieldFireCount, trigger.FieldErrorCount:
 			values[i] = new(sql.NullInt64)
-		case trigger.FieldInitiatorPrincipalKind, trigger.FieldInitiatorPrincipalID, trigger.FieldInitiatorCredentialKind, trigger.FieldInitiatorCredentialID, trigger.FieldInitiatorCredentialSnapshot, trigger.FieldAuthorityCeilingKind, trigger.FieldAuthorityCeilingPermissionIds, trigger.FieldAuthorityCeilingBoundaryKind, trigger.FieldAuthorityCeilingBoundaryProjectID, trigger.FieldName, trigger.FieldDescription, trigger.FieldSourceKind, trigger.FieldSourceID, trigger.FieldMatchTypes, trigger.FieldMatchDialect, trigger.FieldMatchRule, trigger.FieldMatchRules, trigger.FieldMatchForm, trigger.FieldActionType, trigger.FieldActionPayload, trigger.FieldSubjectDialect, trigger.FieldSubjectRule, trigger.FieldSubjectMode, trigger.FieldStatus, trigger.FieldStatusReason, trigger.FieldLastFireStatus, trigger.FieldLastFireError, trigger.FieldCreatedBy:
+		case trigger.FieldInitiatorPrincipalKind, trigger.FieldInitiatorPrincipalID, trigger.FieldInitiatorCredentialKind, trigger.FieldInitiatorCredentialID, trigger.FieldInitiatorCredentialSnapshot, trigger.FieldAuthorityCeilingKind, trigger.FieldAuthorityCeilingPermissionIds, trigger.FieldAuthorityCeilingBoundaryKind, trigger.FieldAuthorityCeilingBoundaryProjectID, trigger.FieldName, trigger.FieldDescription, trigger.FieldSourceKind, trigger.FieldSourceID, trigger.FieldMatchTypes, trigger.FieldMatchDialect, trigger.FieldMatchRule, trigger.FieldMatchRules, trigger.FieldMatchForm, trigger.FieldActionType, trigger.FieldActionPayload, trigger.FieldActions, trigger.FieldSubjectDialect, trigger.FieldSubjectRule, trigger.FieldSubjectMode, trigger.FieldNotify, trigger.FieldStatus, trigger.FieldStatusReason, trigger.FieldLastFireStatus, trigger.FieldLastFireError, trigger.FieldCreatedBy:
 			values[i] = new(sql.NullString)
 		case trigger.FieldAuthorityCeilingSourceExpiresAt, trigger.FieldLastFireAt, trigger.FieldCreated, trigger.FieldUpdated:
 			values[i] = new(sql.NullTime)
@@ -316,6 +326,12 @@ func (_m *Trigger) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ActionPayload = value.String
 			}
+		case trigger.FieldActions:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field actions", values[i])
+			} else if value.Valid {
+				_m.Actions = value.String
+			}
 		case trigger.FieldSubjectDialect:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field subject_dialect", values[i])
@@ -352,6 +368,18 @@ func (_m *Trigger) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.MaxConcurrentDispatches = int(value.Int64)
 			}
+		case trigger.FieldIncludeAgentMessages:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field include_agent_messages", values[i])
+			} else if value.Valid {
+				_m.IncludeAgentMessages = value.Bool
+			}
+		case trigger.FieldNotify:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field notify", values[i])
+			} else if value.Valid {
+				_m.Notify = value.String
+			}
 		case trigger.FieldStatus:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field status", values[i])
@@ -363,6 +391,12 @@ func (_m *Trigger) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field status_reason", values[i])
 			} else if value.Valid {
 				_m.StatusReason = value.String
+			}
+		case trigger.FieldRevision:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field revision", values[i])
+			} else if value.Valid {
+				_m.Revision = value.Int64
 			}
 		case trigger.FieldLastFireAt:
 			if value, ok := values[i].(*sql.NullTime); !ok {
@@ -552,6 +586,9 @@ func (_m *Trigger) String() string {
 	builder.WriteString("action_payload=")
 	builder.WriteString(_m.ActionPayload)
 	builder.WriteString(", ")
+	builder.WriteString("actions=")
+	builder.WriteString(_m.Actions)
+	builder.WriteString(", ")
 	builder.WriteString("subject_dialect=")
 	builder.WriteString(_m.SubjectDialect)
 	builder.WriteString(", ")
@@ -570,11 +607,20 @@ func (_m *Trigger) String() string {
 	builder.WriteString("max_concurrent_dispatches=")
 	builder.WriteString(fmt.Sprintf("%v", _m.MaxConcurrentDispatches))
 	builder.WriteString(", ")
+	builder.WriteString("include_agent_messages=")
+	builder.WriteString(fmt.Sprintf("%v", _m.IncludeAgentMessages))
+	builder.WriteString(", ")
+	builder.WriteString("notify=")
+	builder.WriteString(_m.Notify)
+	builder.WriteString(", ")
 	builder.WriteString("status=")
 	builder.WriteString(_m.Status)
 	builder.WriteString(", ")
 	builder.WriteString("status_reason=")
 	builder.WriteString(_m.StatusReason)
+	builder.WriteString(", ")
+	builder.WriteString("revision=")
+	builder.WriteString(fmt.Sprintf("%v", _m.Revision))
 	builder.WriteString(", ")
 	if v := _m.LastFireAt; v != nil {
 		builder.WriteString("last_fire_at=")

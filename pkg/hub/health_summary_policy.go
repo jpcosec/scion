@@ -83,6 +83,16 @@ const HealthAttentionBrokerVersionMismatch = "broker_version_mismatch"
 // as hubclient.HealthAttentionBrokerVersionUnknown.
 const HealthAttentionBrokerVersionUnknown = "broker_version_unknown"
 
+// HealthAttentionIntegrationVersionIncompatible is the attention item kind for
+// a live-reported broker plugin whose MinScionVersion exceeds the hub's version
+// (ptone/scion#9453). Mirrored as hubclient.HealthAttentionIntegrationVersionIncompatible.
+const HealthAttentionIntegrationVersionIncompatible = "integration_version_incompatible"
+
+// HealthAttentionAgentReadiness is the attention item kind for an active
+// running agent with repeated consecutive not_ready delivery failures
+// (ptone/scion#11451). Mirrored as hubclient.HealthAttentionAgentReadiness.
+const HealthAttentionAgentReadiness = "agent_readiness"
+
 // Attention subject types.
 const (
 	HealthSubjectHub         = "hub"
@@ -104,8 +114,8 @@ type HealthAttentionItem struct {
 	Severity string `json:"severity"`
 	// Kind is hub_check, hub_instance, broker_offline, broker_degraded,
 	// broker_command_path, broker_nfs, broker_host_identity,
-	// broker_version_mismatch, broker_version_unknown, integration, dispatch,
-	// agents or schedule.
+	// broker_version_mismatch, broker_version_unknown, integration,
+	// integration_version_incompatible, dispatch, agents or schedule.
 	Kind    string                 `json:"kind"`
 	Subject HealthAttentionSubject `json:"subject"`
 	// Message is a fixed, server-composed sentence.
@@ -130,7 +140,8 @@ type HealthAttentionSubject struct {
 //     as degraded or unhealthy, reports an unhealthy NFS workspace share, or
 //     has a host identity state of mismatch or pinned_absent;
 //   - degraded when dispatch has stuck messages or stuck broker dispatches;
-//   - degraded when a managed integration reports unhealthy;
+//   - degraded when a managed integration reports unhealthy or requires a
+//     newer Scion version (MinScionVersion) than the hub runs;
 //   - degraded when at least agentErrorDegradedRatio of the considered
 //     agents are in error or crashed.
 //
@@ -260,10 +271,10 @@ func deriveHealthSummaryStatus(resp *HealthSummaryResponse) (string, []HealthAtt
 	// Stale hub instances, after the broker items.
 	items = append(items, hubInstanceStoppedReportingAttention(resp.HubInstances)...)
 
-	// Integrations, in list order (sorted by name). Only unhealthy changes
-	// the status; degraded is a warning; unknown (not reported, not run
-	// by any live instance, or hub instance data not available) is
-	// neutral.
+	// Integrations, in list order (sorted by name). Only unhealthy or an
+	// incompatible MinScionVersion changes the status; degraded is a warning;
+	// unknown (not reported, not run by any live instance, or hub instance
+	// data not available) is neutral.
 	for _, it := range resp.Integrations {
 		subject := HealthAttentionSubject{Type: HealthSubjectIntegration, ID: it.Name, Name: it.Name}
 		switch it.Health {
@@ -277,6 +288,13 @@ func deriveHealthSummaryStatus(resp *HealthSummaryResponse) (string, []HealthAtt
 			items = append(items, HealthAttentionItem{
 				Severity: HealthAttentionWarning, Kind: HealthAttentionIntegration, Subject: subject,
 				Message: "Integration " + it.Name + " is degraded",
+			})
+		}
+		if healthSummaryIntegrationVersionIsIncompatible(it) {
+			degrade()
+			items = append(items, HealthAttentionItem{
+				Severity: HealthAttentionCritical, Kind: HealthAttentionIntegrationVersionIncompatible, Subject: subject,
+				Message: "Integration " + it.Name + " requires Scion " + it.MinScionVersion + " or newer; the hub runs " + resp.Hub.Version,
 			})
 		}
 	}
@@ -326,6 +344,7 @@ func deriveHealthSummaryStatus(resp *HealthSummaryResponse) (string, []HealthAtt
 		}
 	}
 
+	items = append(items, readinessStreakAttention(resp.ReadinessStreaks)...)
 	items = append(items, scheduleAttention(resp.Schedules)...)
 	items = append(items, triggerAttention(resp.Triggers)...)
 

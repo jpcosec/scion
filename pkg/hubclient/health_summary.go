@@ -67,6 +67,10 @@ type HealthSummary struct {
 	// Triggers lists failing and hub-paused triggers the caller may read
 	// when hub.triggers is enabled; nil when the experiment is off.
 	Triggers *HealthSummaryTriggers `json:"triggers,omitempty"`
+	// ReadinessStreaks lists active running agents with repeated not_ready
+	// delivery failures the caller may read; nil when the hub could not list
+	// them or predates readiness streak reporting.
+	ReadinessStreaks *HealthSummaryReadinessStreaks `json:"readiness_streaks"`
 
 	// Raw is the response body exactly as the hub sent it, so callers can
 	// pass the summary through without dropping fields this client does
@@ -85,6 +89,16 @@ const HealthAttentionBrokerVersionMismatch = "broker_version_mismatch"
 // online runtime broker that reports no usable version while the hub has a
 // single known version. It mirrors hub.HealthAttentionBrokerVersionUnknown.
 const HealthAttentionBrokerVersionUnknown = "broker_version_unknown"
+
+// HealthAttentionIntegrationVersionIncompatible is the attention item kind for
+// a live-reported broker plugin whose MinScionVersion exceeds the hub's
+// version. It mirrors hub.HealthAttentionIntegrationVersionIncompatible.
+const HealthAttentionIntegrationVersionIncompatible = "integration_version_incompatible"
+
+// HealthAttentionAgentReadiness is the attention item kind for an active
+// running agent with repeated consecutive not_ready delivery failures.
+// It mirrors hub.HealthAttentionAgentReadiness.
+const HealthAttentionAgentReadiness = "agent_readiness"
 
 // HealthAttentionItem is one entry of the "Needs attention" list.
 type HealthAttentionItem struct {
@@ -164,6 +178,9 @@ type HealthSummaryBroker struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Version string `json:"version"`
+	// HostOS is the broker's self-reported host operating system (runtime.GOOS),
+	// normalised to a bounded lowercase ASCII token. Compatibility metadata only.
+	HostOS string `json:"host_os,omitempty"`
 	// VersionStatus compares Version with hub.version: match, mismatch or
 	// unknown.
 	VersionStatus string `json:"version_status"`
@@ -256,14 +273,16 @@ type HealthSummaryDispatch struct {
 
 // HealthSummaryIntegration is one chat or messaging integration.
 type HealthSummaryIntegration struct {
-	Name       string     `json:"name"`
-	Platform   string     `json:"platform"`
-	Health     string     `json:"health"`
-	Connected  bool       `json:"connected"`
-	Version    string     `json:"version"`
-	Reason     string     `json:"reason,omitempty"`
-	ManagedBy  []string   `json:"managed_by,omitempty"`
-	ReportedAt *time.Time `json:"reported_at,omitempty"`
+	Name            string     `json:"name"`
+	Platform        string     `json:"platform"`
+	Health          string     `json:"health"`
+	Connected       bool       `json:"connected"`
+	Version         string     `json:"version"`
+	MinScionVersion string     `json:"min_scion_version,omitempty"`
+	VersionStatus   string     `json:"version_status,omitempty"`
+	Reason          string     `json:"reason,omitempty"`
+	ManagedBy       []string   `json:"managed_by,omitempty"`
+	ReportedAt      *time.Time `json:"reported_at,omitempty"`
 }
 
 // HealthSummaryIntegrationCounts aggregates the integrations by health.
@@ -316,10 +335,11 @@ type HealthHubInstance struct {
 // HealthHubInstanceIntegration is one integration as one hub instance
 // reported it.
 type HealthHubInstanceIntegration struct {
-	Name      string `json:"name"`
-	Health    string `json:"health"`
-	Connected bool   `json:"connected"`
-	Version   string `json:"version"`
+	Name            string `json:"name"`
+	Health          string `json:"health"`
+	Connected       bool   `json:"connected"`
+	Version         string `json:"version"`
+	MinScionVersion string `json:"min_scion_version,omitempty"`
 }
 
 // HealthHubInstanceDB is one hub instance's database connection pool.
@@ -427,6 +447,33 @@ type HealthPausedTrigger struct {
 	ActionType  string     `json:"action_type"`
 	Reason      string     `json:"reason"`
 	UpdatedAt   *time.Time `json:"updated_at"`
+}
+
+// HealthSummaryReadinessStreaks is the readiness streaks section: active
+// running agents with repeated not_ready delivery failures visible to the
+// caller.
+type HealthSummaryReadinessStreaks struct {
+	Threshold   int                     `json:"threshold"`
+	Items       []HealthReadinessStreak `json:"items"`
+	Total       int                     `json:"total"`
+	Truncated   bool                    `json:"truncated"`
+	ScanLimited bool                    `json:"scan_limited"`
+}
+
+// HealthReadinessStreak is one active running agent with repeated not_ready
+// delivery failures.
+type HealthReadinessStreak struct {
+	AgentID        string     `json:"agent_id"`
+	AgentName      string     `json:"agent_name"`
+	AgentSlug      string     `json:"agent_slug"`
+	ProjectID      string     `json:"project_id"`
+	ProjectSlug    string     `json:"project_slug"`
+	Consecutive    int        `json:"consecutive"`
+	LastReason     string     `json:"last_reason"`
+	LastReasonHint string     `json:"last_reason_hint,omitempty"`
+	FirstFailureAt *time.Time `json:"first_failure_at"`
+	LastFailureAt  *time.Time `json:"last_failure_at"`
+	Remedy         string     `json:"remedy"`
 }
 
 // HealthSummary fetches GET /api/v1/admin/health/summary. A 403 (caller

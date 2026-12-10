@@ -22,13 +22,30 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { navigateTo } from '../../client/navigation.js';
+import { triggersEnabled } from '../../utils/feature-flags.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
 import { formatInstantWithZone, formatRelative } from '../../utils/time.js';
 import { resourceStyles } from '../shared/resource-styles.js';
+import { DialogKeyboardController } from '../shared/dialog-keyboard.js';
+import '../shared/filter-box/filter-box.js';
+import type { FilterCommitDetail, FilterInputDetail } from '../shared/filter-box/filter-box.js';
+import { formatFilterResultCount } from '../shared/filter-box/filter-count.js';
+import { setSingleKeyInQuery, type Query } from '../../shared/filter-query/index.js';
+import './trigger-match-trace.js';
+import {
+  TRIGGER_EVENTS_FILTER_SCHEMA,
+  buildEventValueSuggestions,
+  extractEventServerParams,
+  isQueryActive,
+  matchTriggerEventQuery,
+  parseValidTriggerQuery,
+} from './trigger-filter.js';
 import {
   fireStatusBadgeVariant,
   type ListTriggerEventsResponse,
   type ListTriggerFiresResponse,
+  type SimulateTriggersResponse,
   type TriggerEventDetail,
   type TriggerEventSummary,
   type TriggerFire,
@@ -39,11 +56,15 @@ import {
   getEventColumns,
   getEventColumnsRegistration,
   getEventDetail,
+  getRegisteredSourceKinds,
+  renderEventColumnCell,
+  renderEventDetail,
   type EventColumnDef,
 } from './source-extensions.js';
 
 @customElement('scion-trigger-event-list')
 export class ScionTriggerEventList extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   readonly _zone = new DisplayZoneController(this);
 
   @property({ type: String })
@@ -52,6 +73,12 @@ export class ScionTriggerEventList extends LitElement {
   @property({ type: Array })
   endpoints: WebhookEndpoint[] = [];
 
+  @property({ type: String })
+  initialSourceKind = '';
+
+  @property({ type: String })
+  initialQuery = '';
+
   @state() private events: TriggerEventSummary[] = [];
   @state() private nextCursor = '';
   @state() private totalCount = 0;
@@ -59,10 +86,12 @@ export class ScionTriggerEventList extends LitElement {
   @state() private loadingMore = false;
   @state() private error: string | null = null;
 
-  // Filters
-  @state() private filterSourceId = '';
-  @state() private filterStatus = '';
-  @state() private filterSince = '';
+  // Shared filter-box state
+  @state() private filterQueryText = '';
+  @state() private filterQuery: Query | null = null;
+  @state() private filterCommitSeq = 0;
+  private committedServerKey = '';
+  private lastFetchNowMs = Date.now();
 
   // Event detail dialog
   @state() private detailOpen = false;
@@ -71,7 +100,15 @@ export class ScionTriggerEventList extends LitElement {
   @state() private detailEvent: TriggerEventDetail | null = null;
   @state() private detailFires: TriggerFire[] = [];
 
+  // Explain (dry-run simulate) state
+  @state() private explainLoading = false;
+  @state() private explainError: string | null = null;
+  @state() private explainResult: SimulateTriggersResponse | null = null;
+
   private loadSeq = 0;
+  private detailSeq = 0;
+  private explainSeq = 0;
+  private detailEventId = '';
 
   static override styles = [
     resourceStyles,
@@ -79,13 +116,14 @@ export class ScionTriggerEventList extends LitElement {
       .filter-bar {
         display: flex;
         flex-wrap: wrap;
-        align-items: flex-end;
+        align-items: flex-start;
         gap: 0.75rem;
         margin-bottom: 1rem;
       }
 
-      .filter-bar sl-select {
-        min-width: 11rem;
+      .filter-bar scion-filter-box {
+        flex: 1 1 320px;
+        max-width: 640px;
       }
 
       .mono {
@@ -100,6 +138,27 @@ export class ScionTriggerEventList extends LitElement {
 
       .clickable-row {
         cursor: pointer;
+      }
+
+      .matches-fires-cell {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.375rem;
+      }
+
+      .fires-link {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0.125rem 0.25rem;
+        border-radius: var(--scion-radius);
+        color: var(--scion-primary);
+        text-decoration: none;
+        line-height: 1;
+      }
+
+      .fires-link:hover {
+        background: var(--scion-bg-subtle);
       }
 
       .load-more {
@@ -145,40 +204,145 @@ export class ScionTriggerEventList extends LitElement {
         padding: 0.375rem 0.5rem;
         border-bottom: 1px solid var(--scion-border);
       }
+
+      .explain-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        margin-bottom: 0.5rem;
+      }
+
+      .explain-header .detail-title {
+        margin-bottom: 0;
+      }
     `,
   ];
 
   override connectedCallback(): void {
     super.connectedCallback();
+    this.seedInitialFilter(true);
     if (this.projectId) {
       void this.loadEvents(false);
+    }
+  }
+
+  override willUpdate(changed: Map<string, unknown>): void {
+    if (changed.has('initialQuery')) {
+      const prev = changed.get('initialQuery');
+      if (prev !== undefined || this.initialQuery.trim() !== '') {
+        this.applyFilterText(this.initialQuery);
+        return;
+      }
+    }
+    if (changed.has('initialSourceKind') && !this.initialQuery.trim()) {
+      this.seedInitialFilter(true);
     }
   }
 
   override updated(changed: Map<string, unknown>): void {
     if (changed.has('projectId') && this.projectId) {
       void this.loadEvents(false);
+      return;
+    }
+    if (
+      (changed.has('initialQuery') ||
+        changed.has('initialSourceKind') ||
+        changed.has('endpoints')) &&
+      this.projectId
+    ) {
+      const nextServer = this.computeServerParams();
+      if (nextServer.serverKey !== this.committedServerKey) {
+        void this.loadEvents(false);
+      }
     }
   }
 
-  private computeSinceIso(): string {
-    if (!this.filterSince) return '';
-    const now = Date.now();
-    const hours =
-      this.filterSince === '1h'
-        ? 1
-        : this.filterSince === '24h'
-          ? 24
-          : this.filterSince === '7d'
-            ? 168
-            : 0;
-    if (!hours) return '';
-    return new Date(now - hours * 3600 * 1000).toISOString();
+  private applyFilterText(raw: string): void {
+    this.filterQueryText = raw;
+    this.filterQuery = raw.trim()
+      ? parseValidTriggerQuery(raw, TRIGGER_EVENTS_FILTER_SCHEMA)
+      : null;
+  }
+
+  private seedInitialFilter(allowSourceSeed: boolean): void {
+    const raw =
+      this.initialQuery.trim() !== ''
+        ? this.initialQuery
+        : allowSourceSeed && this.initialSourceKind.trim() !== ''
+          ? setSingleKeyInQuery(
+              '',
+              'source',
+              this.initialSourceKind.trim(),
+              TRIGGER_EVENTS_FILTER_SCHEMA
+            )
+          : '';
+    this.applyFilterText(raw);
+  }
+
+  private knownSourceKinds(): Set<string> {
+    return new Set(getRegisteredSourceKinds().map(({ sourceKind }) => sourceKind.toLowerCase()));
+  }
+
+  private computeServerParams(nowMs = Date.now()) {
+    return extractEventServerParams(
+      this.filterQuery,
+      this.endpoints,
+      this.knownSourceKinds(),
+      nowMs
+    );
+  }
+
+  private handleFilterInput(e: CustomEvent<FilterInputDetail>): void {
+    this.filterQueryText = e.detail.value;
+  }
+
+  private handleFilterCommit(e: CustomEvent<FilterCommitDetail>): void {
+    this.filterQueryText = e.detail.value;
+    this.filterQuery = e.detail.query;
+    this.filterCommitSeq++;
+    this.dispatchEvent(
+      new CustomEvent<{ value: string }>('filter-query-change', {
+        detail: { value: e.detail.value },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    const nextServer = this.computeServerParams();
+    if (nextServer.serverKey !== this.committedServerKey) {
+      void this.loadEvents(false);
+    }
+  }
+
+  private clearFilter(): void {
+    this.filterQueryText = '';
+    this.filterQuery = null;
+    this.filterCommitSeq++;
+    this.dispatchEvent(
+      new CustomEvent<{ value: string }>('filter-query-change', {
+        detail: { value: '' },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    if (this.committedServerKey !== '') {
+      void this.loadEvents(false);
+    }
+  }
+
+  private filteredEvents(): TriggerEventSummary[] {
+    if (!this.filterQuery) return this.events;
+    return this.events.filter((ev) =>
+      matchTriggerEventQuery(this.filterQuery, ev, this.endpoints, this.lastFetchNowMs)
+    );
   }
 
   async loadEvents(append: boolean): Promise<void> {
     if (!this.projectId) return;
     const seq = ++this.loadSeq;
+    const nowMs = Date.now();
+    const serverParams = this.computeServerParams(nowMs);
+    this.committedServerKey = serverParams.serverKey;
     if (append) {
       this.loadingMore = true;
     } else {
@@ -187,10 +351,10 @@ export class ScionTriggerEventList extends LitElement {
     }
     try {
       const params = new URLSearchParams({ limit: '50' });
-      if (this.filterSourceId) params.set('sourceId', this.filterSourceId);
-      if (this.filterStatus) params.set('status', this.filterStatus);
-      const sinceIso = this.computeSinceIso();
-      if (sinceIso) params.set('since', sinceIso);
+      if (serverParams.source) params.set('source', serverParams.source);
+      if (serverParams.sourceId) params.set('sourceId', serverParams.sourceId);
+      if (serverParams.status) params.set('status', serverParams.status);
+      if (serverParams.since) params.set('since', serverParams.since);
       if (append && this.nextCursor) params.set('cursor', this.nextCursor);
 
       const res = await apiFetch(
@@ -204,6 +368,7 @@ export class ScionTriggerEventList extends LitElement {
       const data = (await res.json()) as ListTriggerEventsResponse;
       if (seq !== this.loadSeq) return;
       const pageItems = Array.isArray(data.events) ? data.events : [];
+      this.lastFetchNowMs = nowMs;
       this.events = append ? [...this.events, ...pageItems] : pageItems;
       this.nextCursor = data.nextCursor ?? '';
       this.totalCount = data.totalCount ?? this.events.length;
@@ -231,13 +396,24 @@ export class ScionTriggerEventList extends LitElement {
     }
   }
 
-  async openEventDetail(eventId: string): Promise<void> {
+  async openEventDetail(eventId: string, opts?: { explain?: boolean }): Promise<void> {
     if (!this.projectId || !eventId) return;
+    const seq = ++this.detailSeq;
+    this.explainSeq++;
+    this.detailEventId = eventId;
     this.detailOpen = true;
     this.detailLoading = true;
     this.detailError = null;
     this.detailEvent = null;
     this.detailFires = [];
+    this.explainLoading = false;
+    this.explainError = null;
+    this.explainResult = null;
+
+    const shouldExplain = Boolean(opts?.explain) && triggersEnabled();
+    if (shouldExplain) {
+      void this.explainEvent(eventId);
+    }
 
     try {
       const base = `/api/v1/projects/${encodeURIComponent(this.projectId)}`;
@@ -245,11 +421,13 @@ export class ScionTriggerEventList extends LitElement {
         apiFetch(`${base}/trigger-events/${encodeURIComponent(eventId)}`),
         apiFetch(`${base}/trigger-fires?eventId=${encodeURIComponent(eventId)}&limit=50`),
       ]);
+      if (seq !== this.detailSeq) return;
       if (!evRes.ok) {
         this.detailError = await extractApiError(evRes, `HTTP ${evRes.status}`);
         return;
       }
       const ev = (await evRes.json()) as TriggerEventDetail;
+      if (seq !== this.detailSeq) return;
       this.detailEvent = ev;
 
       const detailExt = getEventDetail(ev.source.kind);
@@ -263,12 +441,75 @@ export class ScionTriggerEventList extends LitElement {
 
       if (firesRes.ok) {
         const firesData = (await firesRes.json()) as ListTriggerFiresResponse;
+        if (seq !== this.detailSeq) return;
         this.detailFires = Array.isArray(firesData.fires) ? firesData.fires : [];
       }
     } catch (err) {
+      if (seq !== this.detailSeq) return;
       this.detailError = err instanceof Error ? err.message : 'Failed to load event detail';
     } finally {
-      this.detailLoading = false;
+      if (seq === this.detailSeq) {
+        this.detailLoading = false;
+      }
+    }
+  }
+
+  async explainEvent(eventId: string): Promise<void> {
+    if (!this.projectId || !eventId || !triggersEnabled()) return;
+    const seq = ++this.explainSeq;
+    this.explainLoading = true;
+    this.explainError = null;
+    this.explainResult = null;
+
+    try {
+      const res = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(this.projectId)}/triggers/simulate`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ eventId }),
+        }
+      );
+      if (seq !== this.explainSeq || this.detailEventId !== eventId) return;
+      if (!res.ok) {
+        const msg = await extractApiError(res, `HTTP ${res.status}`);
+        if (seq !== this.explainSeq || this.detailEventId !== eventId) return;
+        this.explainError = msg;
+        return;
+      }
+      const data = (await res.json()) as SimulateTriggersResponse;
+      if (seq !== this.explainSeq || this.detailEventId !== eventId) return;
+      this.explainResult = data;
+    } catch (err) {
+      if (seq !== this.explainSeq || this.detailEventId !== eventId) return;
+      this.explainError =
+        err instanceof Error ? err.message : 'Failed to explain trigger evaluation';
+    } finally {
+      if (seq === this.explainSeq) {
+        this.explainLoading = false;
+      }
+    }
+  }
+
+  private eventFiresHref(eventId: string): string {
+    return `/projects/${encodeURIComponent(this.projectId)}/triggers?tab=history&eventId=${encodeURIComponent(eventId)}`;
+  }
+
+  private handleViewFiresClick(e: MouseEvent, eventId: string): void {
+    e.stopPropagation();
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+      return;
+    }
+    e.preventDefault();
+    const custom = new CustomEvent<{ eventId: string }>('view-event-fires', {
+      detail: { eventId },
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    this.dispatchEvent(custom);
+    if (!custom.defaultPrevented) {
+      navigateTo(this.eventFiresHref(eventId));
     }
   }
 
@@ -312,57 +553,32 @@ export class ScionTriggerEventList extends LitElement {
   }
 
   override render() {
+    const visibleEvents = this.filteredEvents();
     const extraCols = this.collectExtraColumns();
+    const canExplain = triggersEnabled();
+    const filterActive = isQueryActive(this.filterQuery, this.filterQueryText);
+    const resultCount = formatFilterResultCount({
+      active: filterActive,
+      matched: visibleEvents.length,
+      matchedApproximate: Boolean(this.nextCursor),
+      total: this.totalCount,
+      singular: 'event',
+      plural: 'events',
+    });
+
     return html`
       <div class="filter-bar">
-        <sl-select
-          label="Source endpoint"
-          size="small"
-          hoist
-          clearable
-          .value=${this.filterSourceId}
-          data-filter-event-source
-          @sl-change=${(e: Event) => {
-            this.filterSourceId = (e.target as HTMLSelectElement).value;
-            void this.loadEvents(false);
-          }}
-        >
-          ${this.endpoints.map((ep) => html`<sl-option value=${ep.id}>${ep.name}</sl-option>`)}
-        </sl-select>
-
-        <sl-select
-          label="Status"
-          size="small"
-          hoist
-          clearable
-          .value=${this.filterStatus}
-          data-filter-event-status
-          @sl-change=${(e: Event) => {
-            this.filterStatus = (e.target as HTMLSelectElement).value;
-            void this.loadEvents(false);
-          }}
-        >
-          <sl-option value="pending">Pending</sl-option>
-          <sl-option value="processed">Processed</sl-option>
-          <sl-option value="failed">Failed</sl-option>
-        </sl-select>
-
-        <sl-select
-          label="Time range"
-          size="small"
-          hoist
-          clearable
-          .value=${this.filterSince}
-          data-filter-event-since
-          @sl-change=${(e: Event) => {
-            this.filterSince = (e.target as HTMLSelectElement).value;
-            void this.loadEvents(false);
-          }}
-        >
-          <sl-option value="1h">Last hour</sl-option>
-          <sl-option value="24h">Last 24 hours</sl-option>
-          <sl-option value="7d">Last 7 days</sl-option>
-        </sl-select>
+        <scion-filter-box
+          view="trigger_events"
+          .value=${this.filterQueryText}
+          .valueSuggestions=${buildEventValueSuggestions(this.events, this.endpoints)}
+          .resultCount=${resultCount}
+          .resultCountCommit=${this.filterCommitSeq}
+          .resultCountLoading=${this.loading}
+          placeholder="Filter events… (try status:failed source:webhook is:matched)"
+          @filter-input=${this.handleFilterInput}
+          @filter-commit=${this.handleFilterCommit}
+        ></scion-filter-box>
 
         <sl-button size="small" variant="default" @click=${() => this.loadEvents(false)}>
           <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>
@@ -385,12 +601,28 @@ export class ScionTriggerEventList extends LitElement {
               <p>Loading trigger events...</p>
             </div>
           `
-        : this.events.length === 0
+        : visibleEvents.length === 0
           ? html`
               <div class="empty-state">
                 <sl-icon name="clock-history"></sl-icon>
-                <h3>No trigger events</h3>
-                <p>Events received on your project sources will appear here.</p>
+                <h3>${filterActive ? 'No matching trigger events' : 'No trigger events'}</h3>
+                <p>
+                  ${filterActive
+                    ? 'Try adjusting or clearing your filter query.'
+                    : 'Events received on your project sources will appear here.'}
+                </p>
+                ${filterActive
+                  ? html`
+                      <sl-button
+                        size="small"
+                        variant="default"
+                        data-clear-event-filter
+                        @click=${() => this.clearFilter()}
+                      >
+                        Clear filter
+                      </sl-button>
+                    `
+                  : nothing}
               </div>
             `
           : html`
@@ -407,10 +639,11 @@ export class ScionTriggerEventList extends LitElement {
                       ${extraCols.map(
                         (col) => html`<th data-ext-col-header=${col.id}>${col.header}</th>`
                       )}
+                      ${canExplain ? html`<th>Actions</th>` : nothing}
                     </tr>
                   </thead>
                   <tbody>
-                    ${this.events.map(
+                    ${visibleEvents.map(
                       (ev) => html`
                         <tr
                           class="clickable-row"
@@ -433,10 +666,49 @@ export class ScionTriggerEventList extends LitElement {
                               >${ev.status}</sl-badge
                             >
                           </td>
-                          <td>${ev.matchCount} / ${ev.fireCount}</td>
-                          ${extraCols.map(
-                            (col) => html`<td data-ext-col-cell=${col.id}>${col.render(ev)}</td>`
-                          )}
+                          <td>
+                            <span class="matches-fires-cell">
+                              <span>${ev.matchCount} / ${ev.fireCount}</span>
+                              ${ev.matchCount > 0 || ev.fireCount > 0
+                                ? html`
+                                    <a
+                                      class="fires-link"
+                                      href=${this.eventFiresHref(ev.id)}
+                                      title="View fires in History"
+                                      aria-label="View fires for event ${ev.id}"
+                                      data-view-event-fires=${ev.id}
+                                      @click=${(e: MouseEvent) =>
+                                        this.handleViewFiresClick(e, ev.id)}
+                                    >
+                                      <sl-icon name="clock-history" aria-hidden="true"></sl-icon>
+                                    </a>
+                                  `
+                                : nothing}
+                            </span>
+                          </td>
+                          ${extraCols.map((col) => {
+                            const text = renderEventColumnCell(col, ev);
+                            return html`<td data-ext-col-cell=${col.id}>${text}</td>`;
+                          })}
+                          ${canExplain
+                            ? html`
+                                <td>
+                                  <sl-button
+                                    size="small"
+                                    variant=${ev.matchCount === 0 ? 'primary' : 'default'}
+                                    data-explain-event=${ev.id}
+                                    ?data-explain-highlighted=${ev.matchCount === 0}
+                                    @click=${(e: Event) => {
+                                      e.stopPropagation();
+                                      void this.openEventDetail(ev.id, { explain: true });
+                                    }}
+                                  >
+                                    <sl-icon slot="prefix" name="search"></sl-icon>
+                                    Explain
+                                  </sl-button>
+                                </td>
+                              `
+                            : nothing}
                         </tr>
                       `
                     )}
@@ -464,7 +736,10 @@ export class ScionTriggerEventList extends LitElement {
 
   private renderDetailDialog() {
     const ev = this.detailEvent;
+    const canExplain = triggersEnabled();
     const detailExt = ev ? getEventDetail(ev.source.kind) : undefined;
+    const detailExtContent =
+      ev && detailExt ? renderEventDetail(ev.source.kind, detailExt, ev) : nothing;
     const overflowDownloadUrl = ev
       ? `/api/v1/projects/${encodeURIComponent(this.projectId)}/trigger-events/${encodeURIComponent(ev.id)}?payload=1`
       : '';
@@ -477,9 +752,15 @@ export class ScionTriggerEventList extends LitElement {
         data-event-detail-dialog
         @sl-after-hide=${(e: Event) => {
           if (e.target !== e.currentTarget) return;
+          this.detailSeq++;
+          this.explainSeq++;
+          this.detailEventId = '';
           this.detailOpen = false;
           this.detailEvent = null;
           this.detailFires = [];
+          this.explainLoading = false;
+          this.explainError = null;
+          this.explainResult = null;
         }}
       >
         ${this.detailLoading
@@ -524,11 +805,9 @@ export class ScionTriggerEventList extends LitElement {
                     </table>
                   </div>
 
-                  ${detailExt
+                  ${detailExtContent !== nothing
                     ? html`
-                        <div class="detail-section" data-ext-event-detail>
-                          ${detailExt.render(ev)}
-                        </div>
+                        <div class="detail-section" data-ext-event-detail>${detailExtContent}</div>
                       `
                     : nothing}
                   ${ev.attributes && Object.keys(ev.attributes).length > 0
@@ -609,6 +888,58 @@ ${this.formatPayload(ev.payload)}</pre
                           </table>
                         `}
                   </div>
+
+                  ${canExplain
+                    ? html`
+                        <div class="detail-section" data-event-explain-section>
+                          <div class="explain-header">
+                            <div class="detail-title">Match Explanation</div>
+                            <sl-button
+                              size="small"
+                              variant=${ev.matchCount === 0 ? 'primary' : 'default'}
+                              ?loading=${this.explainLoading}
+                              data-detail-explain-btn
+                              ?data-explain-highlighted=${ev.matchCount === 0}
+                              @click=${() => void this.explainEvent(ev.id)}
+                            >
+                              <sl-icon slot="prefix" name="search"></sl-icon>
+                              ${this.explainResult ? 'Re-run Explain' : 'Explain'}
+                            </sl-button>
+                          </div>
+                          ${this.explainLoading
+                            ? html`
+                                <div class="loading-state" data-explain-loading>
+                                  <sl-spinner></sl-spinner>
+                                  <p>Explaining trigger evaluation...</p>
+                                </div>
+                              `
+                            : this.explainError
+                              ? html`
+                                  <sl-alert variant="danger" open data-explain-error>
+                                    <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+                                    ${this.explainError}
+                                  </sl-alert>
+                                `
+                              : this.explainResult
+                                ? html`
+                                    <scion-trigger-match-trace
+                                      .candidates=${this.explainResult.candidates}
+                                      .notes=${this.explainResult.notes ?? []}
+                                      .budgetUsedMs=${this.explainResult.budgetUsedMs}
+                                      .event=${this.explainResult.event}
+                                    ></scion-trigger-match-trace>
+                                  `
+                                : ev.matchCount === 0
+                                  ? html`
+                                      <div class="muted" data-explain-nomatch-hint>
+                                        No triggers matched this event. Click Explain to see why
+                                        each candidate did not match.
+                                      </div>
+                                    `
+                                  : nothing}
+                        </div>
+                      `
+                    : nothing}
                 `
               : nothing}
 

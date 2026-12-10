@@ -140,6 +140,7 @@ func newCmdRunP2Fixture(t *testing.T, disp *cmdRunP2Dispatcher, capture *execCap
 	ag.Phase = string(state.PhaseSuspended)
 	ag.SuspendReason = string(state.SuspendReasonIdle)
 	require.NoError(t, f.store.UpdateAgent(ctx, ag))
+	require.NoError(t, f.store.UpdateAgentStatus(ctx, ag.ID, store.AgentStatusUpdate{Phase: string(state.PhaseSuspended)}))
 	f.launched = ag
 
 	_, err = f.store.PutUserExecContainer(ctx, f.owner.ID(), ag.ID)
@@ -181,7 +182,6 @@ func (f *cmdRunExecFixture) createPendingRequest(t *testing.T, key, script strin
 			ID:             api.NewUUID(),
 			ProjectID:      f.launched.ProjectID,
 			ConversationID: api.NewUUID(),
-			ThreadID:       "dm:user:" + f.owner.ID() + ":agent:" + f.asker.ID,
 			Sender:         "agent:" + f.asker.Slug,
 			SenderID:       f.asker.ID,
 			Recipient:      "user:" + f.owner.Email(),
@@ -311,6 +311,7 @@ func TestCommandRunP2_AC_F3_StartAlreadyInProgress_WaitsNotStarts(t *testing.T) 
 		if gerr == nil {
 			ag.Phase = string(state.PhaseRunning)
 			_ = fx.store.UpdateAgent(context.Background(), ag)
+			_ = fx.store.UpdateAgentStatus(context.Background(), ag.ID, store.AgentStatusUpdate{Phase: string(state.PhaseRunning)})
 			fx.startControlAgentAs(t, fx.public.URL, newRunID, true, execControlOptions(t), fx.capture.wrap)
 		}
 	}()
@@ -475,6 +476,7 @@ func TestCommandRunP2_AC_F3_LifecyclePermissionCheckedAtApproveAndWake(t *testin
 		require.NoError(t, err)
 		ag.Phase = string(state.PhaseRunning)
 		require.NoError(t, fx.store.UpdateAgent(ctx, ag))
+		require.NoError(t, fx.store.UpdateAgentStatus(ctx, ag.ID, store.AgentStatusUpdate{Phase: string(state.PhaseRunning)}))
 		now := time.Now().UTC()
 		idleSince := now.Add(-30 * time.Minute)
 		_, err = fx.store.(*entadapter.CompositeStore).DB().ExecContext(ctx,
@@ -529,6 +531,7 @@ func TestCommandRunP2_AC_F3_LifecyclePermissionCheckedAtApproveAndWake(t *testin
 						if gerr == nil && cur != nil {
 							cur.Phase = string(state.PhaseSuspended)
 							_ = fx.store.UpdateAgent(ctx, cur)
+							_ = fx.store.UpdateAgentStatus(ctx, cur.ID, store.AgentStatusUpdate{Phase: string(state.PhaseSuspended)})
 						}
 						_ = fx.store.ClearIdleSuspendClaim(ctx, ag.ID)
 					}()
@@ -596,6 +599,7 @@ func TestCommandRunP2_AC_F4_WakeFailed_WakeTimeout_ExecUnsupported_MarkerFile(t 
 		require.NoError(t, err)
 		ag.Phase = string(state.PhaseRunning)
 		require.NoError(t, fx.store.UpdateAgent(ctx, ag))
+		require.NoError(t, fx.store.UpdateAgentStatus(ctx, ag.ID, store.AgentStatusUpdate{Phase: string(state.PhaseRunning)}))
 		// Connect Conduit session advertising routes but NOT features (exec_capture.v1 / exec_workdir.v1).
 		fx.startControlAgentAsWithFeatures(t, fx.public.URL, ag.RunID, true, false, execControlOptions(t), fx.capture.wrap)
 
@@ -732,8 +736,7 @@ func TestCommandRunP2_AC_S5_ContainerChangedDuringWake(t *testing.T) {
 		pr, err := fx.store.CreateCommandRequestPrompt(ctx, &store.CommandRequestPromptInput{
 			Message: &store.Message{
 				ID: api.NewUUID(), ProjectID: fx.launched.ProjectID, ConversationID: api.NewUUID(),
-				ThreadID: "dm:user:" + approver2ID + ":agent:" + fx.asker.ID,
-				Sender:   "agent:" + fx.asker.Slug, SenderID: fx.asker.ID,
+				Sender: "agent:" + fx.asker.Slug, SenderID: fx.asker.ID,
 				Recipient: "user:approver2@conduit.test", RecipientID: approver2ID,
 			},
 			AgentID: fx.asker.ID, AgentName: fx.asker.Slug, ApproverID: approver2ID,
@@ -795,8 +798,11 @@ func TestCommandRunP2_SweeperC_MultiReplicaClaimAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusAccepted, res.Status)
 
-	// Wait briefly for echo to finish into its tombstone.
-	time.Sleep(150 * time.Millisecond)
+	// Wait for echo to finish into its tombstone before sweeping.
+	require.Eventually(t, func() bool {
+		st, err := fx.srv.AgentExecRunStatus(ctx, fx.launched.ID, fx.launched.RunID, run.ID, agentcontrol.ExecCaptureTail)
+		return err == nil && st.Finished()
+	}, 10*time.Second, 20*time.Millisecond, "exec run should finish into its tombstone before sweep")
 
 	// Create a second live run that is owned by this replica's tracker -> must
 	// be excluded by sweepCommandRuns.
@@ -1061,6 +1067,7 @@ func TestCommandRunP2_OptionalGuards(t *testing.T) {
 				if err == nil && ag != nil {
 					ag.Phase = string(state.PhaseStopped)
 					_ = fx.store.UpdateAgent(ctx, ag)
+					_ = fx.store.UpdateAgentStatus(ctx, ag.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)})
 				}
 			}
 		}

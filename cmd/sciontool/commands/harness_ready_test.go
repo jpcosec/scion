@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -370,7 +371,7 @@ func firstJSONLLine(t *testing.T, path string) []byte {
 // shape; grok-build is the exact synthetic payload its provision.py wires
 // ({"hookEventName": "SessionStart", "source": "new"}); copilot is the
 // documented sessionStart input delivered through the positional event path;
-// opencode is the first record of the real 1.18.33 capture
+// opencode is the first record of the real 2.5.0 capture
 // (session.created); muse-code has no capture, so it is a minimal payload
 // with the event name only; pi is the first record of the bridge-generated
 // fixture (harnesses/pi/scion-bridge.test.mjs pins it to the bridge's real
@@ -404,7 +405,7 @@ func TestProcessHookData_DialectSessionStartReadiness(t *testing.T) {
 			return positionalEventData("sessionStart", []byte(`{"sessionId":"s1","source":"startup"}`))
 		}, true},
 		{"opencode session.created capture", "opencode", "harnesses/opencode/dialect.yaml", func(t *testing.T) []byte {
-			return firstJSONLLine(t, repoPath(t, "pkg/sciontool/hooks/dialects/testdata/opencode/hook-payloads-1.18.33.jsonl"))
+			return firstJSONLLine(t, repoPath(t, "pkg/sciontool/hooks/dialects/testdata/opencode/hook-payloads-2.5.0.jsonl"))
 		}, true},
 		{"muse-code SessionStart", "muse-code", "harnesses/muse-code/dialect.yaml", raw(`{"hook_event_name":"SessionStart"}`), true},
 		{"pi session_start bridge payload", "pi", "harnesses/pi/dialect.yaml", func(t *testing.T) []byte {
@@ -550,4 +551,140 @@ func TestProcessHookData_PromptlessSessionStartKeepsInitializingAndWritesMarker(
 	got, ok := state.ParseReadyMarker(string(data))
 	require.True(t, ok)
 	assert.Equal(t, nonce, got)
+}
+
+// TestRecordPromptEvent_ContinuationModelStartAndBusyLifecycle verifies:
+//   - PreInvocation (model-start) with invocationNum == 0 advances seq and sets LastHook=model-start.
+//   - Post-tool continuation PreInvocation (invocationNum >= 1) does NOT advance seq
+//     (so it cannot falsely confirm a queued/dropped paste), while still updating LastHook=model-start.
+//   - model-end / tool-start / tool-end / agent-end update LastHook without advancing seq.
+func TestRecordPromptEvent_ContinuationModelStartAndBusyLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	useReadinessPaths(t, dir)
+	origEvents := promptEventsFilePath
+	eventsPath := filepath.Join(dir, "prompt-events")
+	promptEventsFilePath = eventsPath
+	t.Cleanup(func() { promptEventsFilePath = origEvents })
+
+	nonce, err := writeInitRunFile(state.DefaultReadySpec(state.ReadyStrategyDelay))
+	require.NoError(t, err)
+
+	readPE := func(t *testing.T) state.PromptEvents {
+		t.Helper()
+		b, err := os.ReadFile(eventsPath)
+		require.NoError(t, err)
+		var pe state.PromptEvents
+		require.NoError(t, json.Unmarshal(b, &pe))
+		return pe
+	}
+
+	// Turn 1 start: invocationNum == 0 confirms and marks busy.
+	recordPromptEvent(&hooks.Event{
+		Name: hooks.EventModelStart,
+		Data: hooks.EventData{Raw: map[string]interface{}{"invocationNum": float64(0)}},
+	})
+	pe := readPE(t)
+	assert.Equal(t, nonce, pe.Nonce)
+	assert.Equal(t, int64(1), pe.Seq)
+	assert.Equal(t, int64(1), pe.EventSeq[hooks.EventModelStart])
+	assert.Equal(t, hooks.EventModelStart, pe.LastHook)
+
+	// Tool start and end update LastHook without advancing seq.
+	recordPromptEvent(&hooks.Event{Name: hooks.EventToolStart})
+	pe = readPE(t)
+	assert.Equal(t, int64(1), pe.Seq)
+	assert.Equal(t, hooks.EventToolStart, pe.LastHook)
+
+	recordPromptEvent(&hooks.Event{Name: hooks.EventToolEnd})
+	pe = readPE(t)
+	assert.Equal(t, int64(1), pe.Seq)
+	assert.Equal(t, hooks.EventToolEnd, pe.LastHook)
+
+	// PostInvocation (model-end) clears busy without advancing seq.
+	recordPromptEvent(&hooks.Event{Name: hooks.EventModelEnd})
+	pe = readPE(t)
+	assert.Equal(t, int64(1), pe.Seq)
+	assert.Equal(t, hooks.EventModelEnd, pe.LastHook)
+
+	// Continuation PreInvocation (invocationNum == 1 and == 2) MUST NOT advance seq,
+	// but MUST update LastHook to model-start.
+	for _, inv := range []interface{}{float64(1), int(2), json.Number("3")} {
+		recordPromptEvent(&hooks.Event{
+			Name: hooks.EventModelStart,
+			Data: hooks.EventData{Raw: map[string]interface{}{"invocationNum": inv}},
+		})
+		pe = readPE(t)
+		assert.Equal(t, int64(1), pe.Seq, "continuation invocationNum=%v must not advance seq", inv)
+		assert.Equal(t, int64(1), pe.EventSeq[hooks.EventModelStart])
+		assert.Equal(t, hooks.EventModelStart, pe.LastHook)
+	}
+
+	// Stop (agent-end) clears busy without advancing seq.
+	recordPromptEvent(&hooks.Event{Name: hooks.EventAgentEnd})
+	pe = readPE(t)
+	assert.Equal(t, int64(1), pe.Seq)
+	assert.Equal(t, hooks.EventAgentEnd, pe.LastHook)
+
+	// Next user prompt (invocationNum == 0) advances seq to 2.
+	recordPromptEvent(&hooks.Event{
+		Name: hooks.EventModelStart,
+		Data: hooks.EventData{Raw: map[string]interface{}{"invocationNum": float64(0)}},
+	})
+	pe = readPE(t)
+	assert.Equal(t, int64(2), pe.Seq)
+	assert.Equal(t, int64(2), pe.EventSeq[hooks.EventModelStart])
+	assert.Equal(t, hooks.EventModelStart, pe.LastHook)
+
+	// session-start is not a busy lifecycle hook and must not overwrite LastHook.
+	recordPromptEvent(&hooks.Event{Name: hooks.EventSessionStart})
+	pe = readPE(t)
+	assert.Equal(t, int64(2), pe.Seq)
+	assert.Equal(t, hooks.EventModelStart, pe.LastHook)
+}
+
+// TestRecordPromptEvent_ConcurrentFlockPreservesAllSeq verifies that concurrent
+// confirm and lifecycle hook invocations serialize via flock and never drop a
+// confirm seq++ increment.
+func TestRecordPromptEvent_ConcurrentFlockPreservesAllSeq(t *testing.T) {
+	dir := t.TempDir()
+	useReadinessPaths(t, dir)
+	origEvents := promptEventsFilePath
+	eventsPath := filepath.Join(dir, "prompt-events")
+	promptEventsFilePath = eventsPath
+	t.Cleanup(func() { promptEventsFilePath = origEvents })
+
+	_, err := writeInitRunFile(state.DefaultReadySpec(state.ReadyStrategyDelay))
+	require.NoError(t, err)
+
+	const confirmWorkers = 12
+	const lifecycleWorkers = 12
+	var wg sync.WaitGroup
+	wg.Add(confirmWorkers + lifecycleWorkers)
+	for range confirmWorkers {
+		go func() {
+			defer wg.Done()
+			recordPromptEvent(&hooks.Event{
+				Name: hooks.EventModelStart,
+				Data: hooks.EventData{Raw: map[string]interface{}{"invocationNum": float64(0)}},
+			})
+		}()
+	}
+	for i := range lifecycleWorkers {
+		evName := hooks.EventToolStart
+		if i%2 == 1 {
+			evName = hooks.EventToolEnd
+		}
+		go func(name string) {
+			defer wg.Done()
+			recordPromptEvent(&hooks.Event{Name: name})
+		}(evName)
+	}
+	wg.Wait()
+
+	b, err := os.ReadFile(eventsPath)
+	require.NoError(t, err)
+	var pe state.PromptEvents
+	require.NoError(t, json.Unmarshal(b, &pe))
+	assert.Equal(t, int64(confirmWorkers), pe.Seq, "concurrent lifecycle writes must never drop a confirm seq++")
+	assert.Equal(t, int64(confirmWorkers), pe.EventSeq[hooks.EventModelStart])
 }

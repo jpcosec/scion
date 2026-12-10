@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -45,25 +46,49 @@ import (
 // regardless of age.
 const reconcileMinReservationAge = 15 * time.Minute
 
+// legacyRunningCreatedGrace is the age threshold after which a legacy
+// never-started row from an older hub (Phase=running, ContainerStatus="created",
+// zero LastSeen) no longer holds broker or project quota capacity
+// (ptone/scion#2028). Evaluated strictly against the store clock (StoreClock),
+// failing closed on clock read errors or zero/future timestamps.
+const legacyRunningCreatedGrace = 30 * time.Minute
+
+// quotaStoreNow reads the database clock via StoreClock. On error it logs a
+// warning and returns time.Time{} so callers fail closed (never falling back
+// to the local wall clock, ptone/scion#2028 CE-8/V2-4c).
+func (s *Server) quotaStoreNow(ctx context.Context) time.Time {
+	if s == nil || s.store == nil {
+		return time.Time{}
+	}
+	now, err := s.store.StoreClock(ctx)
+	if err != nil {
+		s.lifecycleLogger().Warn("quota: StoreClock failed; failing closed on time-gated capacity checks", "error", err)
+		return time.Time{}
+	}
+	return now
+}
+
 // isBrokerQuotaCountedPhase reports whether phase currently counts toward an
-// agent's runtime broker's max_agents_per_broker ceiling (ptone/scion#1963).
-// Only stopped, suspended, error and halted are excluded: a container in any
-// other phase (created/provisioning/cloning/starting/running) either
-// occupies, or is actively moving toward occupying, broker capacity. Stopped
-// and suspended agents have no running container; error means the container
-// already exited or crashed; halted means the platform ended it. The rule
+// agent's runtime broker's max_agents_per_broker ceiling (ptone/scion#1963,
+// ptone/scion#2028). Pre-dispatch phases (created, provisioning) and resting/
+// terminal phases (stopped, suspended, error, halted) are excluded. The rule
 // lives in the store (store.BrokerQuotaCountedPhase), which evaluates it on a
 // locked row for the conditional release (store.AgentReleaseCond.NotCounted).
 func isBrokerQuotaCountedPhase(phase string) bool {
 	return store.BrokerQuotaCountedPhase(phase)
 }
 
-// agentHoldsBrokerCapacity reports whether agent's reservation must be kept:
-// it is in a counted phase, or its stop is queued for an offline broker (the
-// container may still be running until the stop is applied or the container
-// is confirmed gone). See store.AgentHoldsBrokerCapacity.
+// agentHoldsBrokerCapacity reports whether agent's reservation must be kept
+// without a store clock or mixed-version override. See
+// store.AgentHoldsBrokerCapacity.
 func agentHoldsBrokerCapacity(agent *store.Agent) bool {
 	return store.AgentHoldsBrokerCapacity(agent)
+}
+
+// agentHoldsBrokerCapacityAt reports whether agent's reservation must be kept
+// at store clock now, applying legacyRunningCreatedGrace and countPreDispatch.
+func agentHoldsBrokerCapacityAt(agent *store.Agent, now time.Time, countPreDispatch bool) bool {
+	return store.AgentHoldsBrokerCapacityAt(agent, now, legacyRunningCreatedGrace, countPreDispatch)
 }
 
 // Sites of scion.hub.quota.backstop_reassert: a backstop re-assert that
@@ -175,18 +200,6 @@ func (s *Server) releaseBrokerQuota(ctx context.Context, agent *store.Agent) {
 	s.quotaService.Release(ctx, store.LimitMaxAgentsPerBroker, agent.ID)
 }
 
-// rollbackBrokerQuota undoes a checkAndReserveBrokerQuota reservation
-// after a failed dispatch, but only if that call created it
-// (ptone/scion#1978). When the reservation already existed (for example,
-// start called on an agent that is already running), the agent is still
-// counted and releasing it would let the broker exceed its cap.
-func (s *Server) rollbackBrokerQuota(ctx context.Context, agent *store.Agent, created bool) {
-	if !created {
-		return
-	}
-	s.releaseBrokerQuota(ctx, agent)
-}
-
 // releaseBrokerQuotaIf releases agent's max_agents_per_broker reservation
 // only if cond holds on the stored agent row, in one conditional store write
 // (store.ReleaseReservationIfAgent): a start that claimed the agent, or
@@ -199,25 +212,33 @@ func (s *Server) releaseBrokerQuotaIf(ctx context.Context, agent *store.Agent, c
 	if s.quotaService == nil || agent == nil || agent.RuntimeBrokerID == "" {
 		return false, nil
 	}
-	def, err := s.store.GetLimitDefinitionByName(ctx, store.LimitMaxAgentsPerBroker)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return false, nil
-		}
-		s.agentLifecycleLog.Warn("quota: conditional release: limit lookup failed",
-			"agent_id", agent.ID, "error", err)
-		return false, err
-	}
-	released, err = s.store.ReleaseReservationIfAgent(ctx, def.ID, agent.ID, cond)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return false, nil
-		}
-		s.agentLifecycleLog.Warn("quota: conditional release failed",
-			"agent_id", agent.ID, "error", err)
-		return false, err
-	}
-	return released, nil
+	logger := s.lifecycleLogger()
+	stepErr := runBestEffortCleanupStep(ctx, quotaReleaseTimeout, logger,
+		"quota_release", "recovered panic releasing quota reservation",
+		[]any{"limit", store.LimitMaxAgentsPerBroker, "resource_id", agent.ID},
+		func(releaseCtx context.Context) error {
+			def, lerr := s.store.GetLimitDefinitionByName(releaseCtx, store.LimitMaxAgentsPerBroker)
+			if lerr != nil {
+				if errors.Is(lerr, store.ErrNotFound) {
+					return nil
+				}
+				logger.Warn("quota: conditional release: limit lookup failed",
+					"agent_id", agent.ID, "error", lerr)
+				return lerr
+			}
+			rel, rerr := s.store.ReleaseReservationIfAgent(releaseCtx, def.ID, agent.ID, cond)
+			if rerr != nil {
+				if errors.Is(rerr, store.ErrNotFound) {
+					return nil
+				}
+				logger.Warn("quota: conditional release failed",
+					"agent_id", agent.ID, "error", rerr)
+				return rerr
+			}
+			released = rel
+			return nil
+		})
+	return released, stepErr
 }
 
 // releaseSlotIfIdle releases agentID's max_agents_per_broker reservation on
@@ -265,7 +286,7 @@ func (s *Server) readAgentForIdleRelease(ctx context.Context, agentID string) *s
 	row, err := s.store.GetAgent(ctx, agentID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			s.agentLifecycleLog.Warn("quota: release after the claim cleared: reading the agent failed",
+			s.lifecycleLogger().Warn("quota: release after the claim cleared: reading the agent failed",
 				"agent_id", agentID, "error", err)
 		}
 		return nil
@@ -288,7 +309,7 @@ func (s *Server) releaseIdleSlotOn(ctx context.Context, row *store.Agent, broker
 	def, err := s.store.GetLimitDefinitionByName(ctx, store.LimitMaxAgentsPerBroker)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			s.agentLifecycleLog.Warn("quota: release after the claim cleared: limit lookup failed",
+			s.lifecycleLogger().Warn("quota: release after the claim cleared: limit lookup failed",
 				"agent_id", row.ID, "error", err)
 		}
 		return
@@ -296,7 +317,7 @@ func (s *Server) releaseIdleSlotOn(ctx context.Context, row *store.Agent, broker
 	res, err := s.store.GetActiveReservation(ctx, def.ID, row.ID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			s.agentLifecycleLog.Warn("quota: release after the claim cleared: reading the reservation failed",
+			s.lifecycleLogger().Warn("quota: release after the claim cleared: reading the reservation failed",
 				"agent_id", row.ID, "error", err)
 		}
 		return
@@ -305,20 +326,22 @@ func (s *Server) releaseIdleSlotOn(ctx context.Context, row *store.Agent, broker
 		return
 	}
 	released, err := s.store.ReleaseReservationIfAgent(ctx, def.ID, row.ID, store.AgentReleaseCond{
-		ExpectedRunID:    row.RunID,
-		NoStartKindClaim: true,
-		NotCounted:       true,
-		ReservationID:    res.ID,
+		ExpectedRunID:      row.RunID,
+		NoStartKindClaim:   true,
+		NotCounted:         true,
+		LegacyRunningGrace: legacyRunningCreatedGrace,
+		CountPreDispatch:   !s.launchCommitQuotaAllowed(ctx),
+		ReservationID:      res.ID,
 	})
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			s.agentLifecycleLog.Warn("quota: release after the claim cleared failed",
+			s.lifecycleLogger().Warn("quota: release after the claim cleared failed",
 				"agent_id", row.ID, "reservation_id", res.ID, "error", err)
 		}
 		return
 	}
 	if released {
-		s.agentLifecycleLog.Info("quota: released the slot of an agent left idle when its claim cleared",
+		s.lifecycleLogger().Info("quota: released the slot of an agent left idle when its claim cleared",
 			"agent_id", row.ID, "runtime_broker_id", broker)
 	}
 }
@@ -328,8 +351,8 @@ func (s *Server) releaseIdleSlotOn(ctx context.Context, row *store.Agent, broker
 // beginStartDispatch. Returns nil if the reservation
 // succeeded, was already held (idempotent), or no limit is configured;
 // returns store.ErrQuotaExceeded or ErrQuotaLockContention otherwise.
-// created reports whether this call made a new reservation; pass it to
-// rollbackBrokerQuota if dispatch then fails.
+// created reports whether this call made a new reservation; on a subsequent
+// pre-launch failure release it conditionally via releaseBrokerQuotaIf.
 func (s *Server) checkAndReserveBrokerQuota(ctx context.Context, agent *store.Agent) (created bool, err error) {
 	if s.quotaService == nil || agent == nil || agent.RuntimeBrokerID == "" {
 		return false, nil
@@ -343,7 +366,7 @@ func (s *Server) checkAndReserveBrokerQuota(ctx context.Context, agent *store.Ag
 // a slot the caller already held, not a new admission decision. A restart
 // calls it after its stop leg and after its final write. The restart holds
 // its restart claim across both legs, and the observed-phase release skips
-// an agent holding a start-kind claim (reconcileBrokerQuotaOnPhaseChange),
+// an agent holding a start-kind claim (reconcileBrokerQuotaAfterPhaseWrite),
 // so the dying container's own stopped report no longer frees the slot. The
 // re-assert is therefore a backstop: it writes only if a release slipped
 // through an unguarded path, such as a report handled by another replica
@@ -485,23 +508,25 @@ func (s *Server) reportBrokerScopeConflict(site string, agent *store.Agent, held
 		"runtime_broker_id", agent.RuntimeBrokerID, "reservation_broker_id", heldBrokerID)
 }
 
-// reconcileBrokerQuotaOnPhaseChange updates agent's max_agents_per_broker
-// reservation to match an *observed* phase transition (heartbeat or agent
-// self-report status update) rather than an explicit lifecycle action. It is
-// the counterpart, for the "hub observes reality" paths, of the explicit
-// release/reserve calls in the lifecycle handlers (ptone/scion#1963).
+// reconcileBrokerQuotaAfterPhaseWrite updates agent's max_agents_per_broker
+// reservation to match an *observed* phase transition that has already been
+// persisted on the locked row (heartbeat, missing-container reconcile, or
+// agent self-report status update) rather than an explicit lifecycle action.
+// It is the counterpart, for the "hub observes reality" paths, of the explicit
+// release/reserve calls in the lifecycle handlers (ptone/scion#1963,
+// ptone/scion#5788).
 //
-//   - counted → not counted (e.g. the broker reports the container exited or
-//     crashed): release, unless a start owns the slot. The release is one
-//     conditional store write keyed on the run ID read with agent and on no
-//     start-kind claim being held (store.ReleaseReservationIfAgent), so a
-//     restart, or any start that claimed the agent or minted a run since the
-//     read, keeps its reservation; a stop-kind claim does not block it (a stop
-//     claim blocks every start). It is also skipped while a lifecycle
-//     operation for the agent runs on this replica. Countedness comes from
-//     the observed phase, not the stored row: two callers run before the
-//     phase is persisted, so the condition does not include NotCounted. A
-//     release skipped because a claim was held is completed by
+//   - counted → not counted (e.g. the broker or agent reports the container
+//     exited or crashed): release, unless a start owns the slot. The release
+//     is one conditional store write keyed on the run ID read with agent, no
+//     start-kind claim being held, and NotCounted on the locked row (with
+//     LegacyRunningGrace and CountPreDispatch) via
+//     store.ReleaseReservationIfAgent, so a restart, a start that claimed the
+//     agent or minted a run since the write, or a concurrent transition back
+//     to a counted phase on the same run ID never loses its slot; a stop-kind
+//     claim does not block it (a stop claim blocks every start). It is also
+//     skipped while a lifecycle operation for the agent runs on this replica.
+//     A release skipped because a claim was held is completed by
 //     releaseSlotIfIdle when the claim clears, or by the sweep.
 //   - not counted → counted (e.g. an operator or the runtime restarted the
 //     container out of band, and the hub only learns about it via heartbeat):
@@ -513,12 +538,13 @@ func (s *Server) reportBrokerScopeConflict(site string, agent *store.Agent, held
 // No-ops when oldPhase and newPhase agree on countedness (the overwhelmingly
 // common case — most heartbeats/status updates don't cross a counted
 // boundary), or when newPhase is empty (no phase change in this update).
-func (s *Server) reconcileBrokerQuotaOnPhaseChange(ctx context.Context, agent *store.Agent, oldPhase, newPhase string) {
+func (s *Server) reconcileBrokerQuotaAfterPhaseWrite(ctx context.Context, agent *store.Agent, oldPhase, newPhase string) {
 	if newPhase == "" || newPhase == oldPhase {
 		return
 	}
-	wasCounted := isBrokerQuotaCountedPhase(oldPhase)
-	nowCounted := isBrokerQuotaCountedPhase(newPhase)
+	countPreDispatch := !s.launchCommitQuotaAllowed(ctx)
+	wasCounted := isBrokerQuotaCountedPhase(oldPhase) || (countPreDispatch && (oldPhase == string(state.PhaseCreated) || oldPhase == string(state.PhaseProvisioning)))
+	nowCounted := isBrokerQuotaCountedPhase(newPhase) || (countPreDispatch && (newPhase == string(state.PhaseCreated) || newPhase == string(state.PhaseProvisioning)))
 	if wasCounted == nowCounted {
 		return
 	}
@@ -532,10 +558,14 @@ func (s *Server) reconcileBrokerQuotaOnPhaseChange(ctx context.Context, agent *s
 	if agent == nil || s.lifecycleOps.active(agent.ID) {
 		return
 	}
-	_, _ = s.releaseBrokerQuotaIf(ctx, agent, store.AgentReleaseCond{
-		ExpectedRunID:    agent.RunID,
-		NoStartKindClaim: true,
-	})
+	cond := store.AgentReleaseCond{
+		ExpectedRunID:      agent.RunID,
+		NoStartKindClaim:   true,
+		NotCounted:         true,
+		LegacyRunningGrace: legacyRunningCreatedGrace,
+		CountPreDispatch:   countPreDispatch,
+	}
+	_, _ = s.releaseBrokerQuotaIf(ctx, agent, cond)
 }
 
 // reconcileBrokerListLimit bounds the sweep's Runtime Broker list (one page,
@@ -658,6 +688,9 @@ func (s *Server) ReconcileStaleBrokerQuotaReservations(ctx context.Context) {
 		heldBroker[res.ResourceID] = res.ScopeID
 	}
 
+	now := s.quotaStoreNow(ctx)
+	countPreDispatch := !s.launchCommitQuotaAllowedFresh(ctx)
+
 	var checked, released, backfilled, conflicts int
 	for _, broker := range brokers.Items {
 		reservations := reservationsByBroker[broker.ID]
@@ -691,11 +724,11 @@ func (s *Server) ReconcileStaleBrokerQuotaReservations(ctx context.Context) {
 				}
 				continue
 			}
-			if !agentHoldsBrokerCapacity(agent) && time.Since(res.CreatedAt) >= reconcileMinReservationAge {
+			if !agentHoldsBrokerCapacityAt(agent, now, countPreDispatch) && (agent.IsUnderCaptureHold() || (!now.IsZero() && now.Sub(res.CreatedAt) >= reconcileMinReservationAge)) {
 				// No container to protect, wherever the row is: release.
 				// For a pinned agent's row on another broker this is not a
 				// move; its next start reserves on its own broker.
-				if s.releaseObservedIdleReservation(ctx, limitDef.ID, agent, res) {
+				if s.releaseObservedIdleReservation(ctx, limitDef.ID, agent, res, now, countPreDispatch) {
 					released++
 				}
 				continue
@@ -713,7 +746,7 @@ func (s *Server) ReconcileStaleBrokerQuotaReservations(ctx context.Context) {
 		// reservation (legacy agents predating the cap, or any other gap). A
 		// pinned agent's row on another broker is reported here only when
 		// that broker is not listed; the release pass reports it otherwise.
-		n, c, _, err := s.backfillBrokerAgents(ctx, limitDef.ID, broker.ID, func(agentID string) (string, bool, error) {
+		n, c, _, err := s.backfillBrokerAgents(ctx, limitDef.ID, broker.ID, now, countPreDispatch, func(agentID string) (string, bool, error) {
 			held, ok := heldBroker[agentID]
 			return held, ok, nil
 		}, func(held string) bool { return !listedBrokers[held] }, false)
@@ -754,12 +787,15 @@ func (s *Server) releaseObservedReservation(ctx context.Context, res *store.Usag
 // read, holds no start-kind claim and holds no capacity, in one conditional
 // store write (store.ReleaseReservationIfAgent). Reports whether it released
 // res. Best-effort: a failure is logged.
-func (s *Server) releaseObservedIdleReservation(ctx context.Context, limitDefID string, agent *store.Agent, res *store.UsageReservation) bool {
+func (s *Server) releaseObservedIdleReservation(ctx context.Context, limitDefID string, agent *store.Agent, res *store.UsageReservation, now time.Time, countPreDispatch bool) bool {
 	released, err := s.store.ReleaseReservationIfAgent(ctx, limitDefID, agent.ID, store.AgentReleaseCond{
-		ExpectedRunID:    agent.RunID,
-		NoStartKindClaim: true,
-		NotCounted:       true,
-		ReservationID:    res.ID,
+		ExpectedRunID:      agent.RunID,
+		NoStartKindClaim:   true,
+		NotCounted:         true,
+		LegacyRunningGrace: legacyRunningCreatedGrace,
+		CountPreDispatch:   countPreDispatch,
+		Now:                now,
+		ReservationID:      res.ID,
 	})
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		s.agentLifecycleLog.Warn("quota reconcile: failed to release reservation",
@@ -869,15 +905,41 @@ func (s *Server) releaseDeletedBrokerReservations(ctx context.Context, brokerID 
 }
 
 // brokerBackfillHolds reports whether the backfill records a reservation for
-// agent when it holds none: it is in a counted phase, or its stop is queued
-// and still intended (the container may still be running; container status
-// alone is not enough).
+// agent when it holds none (zero-clock steady-state convenience wrapper).
 func brokerBackfillHolds(agent *store.Agent) bool {
-	return isBrokerQuotaCountedPhase(agent.Phase) || (agentHoldsBrokerCapacity(agent) && queuedStopStillIntended(agent))
+	return brokerBackfillHoldsAt(agent, time.Time{}, false)
+}
+
+// brokerBackfillHoldsAt reports whether the unchecked backfill records a
+// reservation for agent when it holds none (ptone/scion#2028 F5). Strictly
+// separated from AgentHoldsBrokerCapacityAt: it MUST NEVER return true solely
+// because StartClaimState == StartClaimLive on a non-counted phase, because an
+// unchecked backfill between ClaimAgentStart and QuotaService.Reserve would let
+// Reserve's idempotent short-circuit bypass a full cap.
+func brokerBackfillHoldsAt(agent *store.Agent, now time.Time, countPreDispatch bool) bool {
+	if agent == nil || agent.IsUnderCaptureHold() {
+		return false
+	}
+	if agent.LaunchState == store.LaunchStateActive {
+		return true
+	}
+	if agent.StartClaimID != "" && agent.StartClaimState == store.StartClaimUnconfirmed && agent.StartClaimKind != store.StartClaimStop {
+		return true
+	}
+	if queuedStopStillIntended(agent) {
+		return true
+	}
+	if countPreDispatch && (agent.Phase == string(state.PhaseCreated) || agent.Phase == string(state.PhaseProvisioning)) {
+		return true
+	}
+	if agent.Phase == string(state.PhaseRunning) && agent.ContainerStatus == "created" && agent.LastSeen.IsZero() {
+		return now.IsZero() || agent.Created.IsZero() || now.UTC().Sub(agent.Created.UTC()) < legacyRunningCreatedGrace
+	}
+	return isBrokerQuotaCountedPhase(agent.Phase)
 }
 
 // backfillBrokerAgents records, without the cap check, the reservation of
-// every agent on brokerID that holds capacity (brokerBackfillHolds) and has
+// every agent on brokerID that holds capacity (brokerBackfillHoldsAt) and has
 // no active reservation. heldBroker reports, for such an agent, the broker
 // its active row is on (ok false when it holds none; err when that cannot be
 // read, and the agent is skipped this time): an agent with a row on brokerID
@@ -888,7 +950,7 @@ func brokerBackfillHolds(agent *store.Agent) bool {
 // reservations recorded, of conflicts reported and of agents skipped
 // because their reservation could not be read or written; err is the agent
 // list's error.
-func (s *Server) backfillBrokerAgents(ctx context.Context, limitDefID, brokerID string, heldBroker func(agentID string) (held string, ok bool, err error), reportHeld func(heldBrokerID string) bool, quiet bool) (backfilled, conflicts, skipped int, err error) {
+func (s *Server) backfillBrokerAgents(ctx context.Context, limitDefID, brokerID string, now time.Time, countPreDispatch bool, heldBroker func(agentID string) (held string, ok bool, err error), reportHeld func(heldBrokerID string) bool, quiet bool) (backfilled, conflicts, skipped int, err error) {
 	skipLog := s.agentLifecycleLog.Warn
 	if quiet {
 		skipLog = s.agentLifecycleLog.Debug
@@ -899,7 +961,7 @@ func (s *Server) backfillBrokerAgents(ctx context.Context, limitDefID, brokerID 
 	}
 	for i := range agents.Items {
 		agent := &agents.Items[i]
-		if !brokerBackfillHolds(agent) {
+		if !brokerBackfillHoldsAt(agent, now, countPreDispatch) {
 			continue
 		}
 		held, hasHeld, herr := heldBroker(agent.ID)
@@ -969,7 +1031,9 @@ func (s *Server) backfillBrokerReservations(ctx context.Context, brokerID string
 			return "", false, err
 		}
 	}
-	backfilled, conflicts, skipped, err := s.backfillBrokerAgents(ctx, limitDef.ID, brokerID, heldBroker, func(string) bool { return true }, true)
+	now := s.quotaStoreNow(ctx)
+	countPreDispatch := !s.launchCommitQuotaAllowed(ctx)
+	backfilled, conflicts, skipped, err := s.backfillBrokerAgents(ctx, limitDef.ID, brokerID, now, countPreDispatch, heldBroker, func(string) bool { return true }, true)
 	if err != nil {
 		s.agentLifecycleLog.Debug("quota backfill: failed to list agents for broker", "broker_id", brokerID, "error", err)
 		return false

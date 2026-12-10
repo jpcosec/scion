@@ -38,7 +38,7 @@ import (
 //	pty, ssh     → ActionAttach (agent.attach)
 //	tcp          → ActionPortAccess (agent.port_access) AND an authorized
 //	               agent-local target {127.0.0.1, port}: an exposed port or
-//	               an operator allow-listed one, never 9810/18380
+//	               an operator allow-listed one, never 9810/18380/18381
 //	logs, events → ActionRead (agent.read)
 //
 // ActionTunnel additionally gates requests that arrive through the
@@ -110,10 +110,10 @@ func (s *Server) authorizeConduitAction(ctx context.Context, identity Identity, 
 	if authzAction == ActionAttach {
 		// The same decision every attach-gated route makes (PTY, keys).
 		if denial := s.authorizeAgentTargetAction(ctx, identity, agent, ActionAttach); denial != nil {
-			if denial.indeterminate {
-				return fmt.Errorf("%w: %w: %s", errConduitForbidden, errConduitAuthzUnavailable, denial.reason)
+			if denial.Indeterminate() {
+				return fmt.Errorf("%w: %w: %s", errConduitForbidden, errConduitAuthzUnavailable, denial.Reason())
 			}
-			return fmt.Errorf("%w: %s", errConduitForbidden, denial.reason)
+			return fmt.Errorf("%w: %s", errConduitForbidden, denial.Reason())
 		}
 		return nil
 	}

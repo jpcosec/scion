@@ -112,11 +112,19 @@ func VerifyScionV1Signature(secret string, now time.Time, sigHeader, delivery, e
 // the given replay tolerance window (clamped to MinReplayWindow..MaxReplayWindow;
 // zero uses ReplayWindow = 300s, Stage 2 §7.3).
 func VerifyScionV1SignatureWithWindow(secret string, now time.Time, window time.Duration, sigHeader, delivery, event, subject string, body []byte) bool {
+	return verifyScionV1SignatureWithWindowReason(secret, now, window, sigHeader, delivery, event, subject, body) == ""
+}
+
+// verifyScionV1SignatureWithWindowReason verifies an X-Scion-Signature header
+// and returns "" on success or a closed SignatureFailureReason* constant on
+// failure. It preserves the exact validation and constant-time comparison order
+// of VerifyScionV1SignatureWithWindow without introducing timing-visible exits.
+func verifyScionV1SignatureWithWindowReason(secret string, now time.Time, window time.Duration, sigHeader, delivery, event, subject string, body []byte) string {
 	if secret == "" || sigHeader == "" {
-		return false
+		return SignatureFailureReasonPrecheck
 	}
 	if len(delivery)+len(event)+len(subject) > maxSignedHeaderBytes {
-		return false
+		return SignatureFailureReasonPrecheck
 	}
 	if window <= 0 {
 		window = ReplayWindow
@@ -134,48 +142,49 @@ func VerifyScionV1SignatureWithWindow(secret string, now time.Time, window time.
 	for _, part := range strings.Split(sigHeader, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
-			return false
+			return SignatureFailureReasonPrecheck
 		}
 		k, v, ok := strings.Cut(part, "=")
 		if !ok || v == "" {
-			return false
+			return SignatureFailureReasonPrecheck
 		}
 		switch k {
 		case "t":
 			if hasTS {
 				// Reject ambiguous multiple t= parameters.
-				return false
+				return SignatureFailureReasonPrecheck
 			}
 			hasTS = true
 			tsRaw = v
 		case "v1":
 			if len(v1Hexes) >= maxSignatureV1Candidates {
-				return false
+				return SignatureFailureReasonPrecheck
 			}
 			v1Hexes = append(v1Hexes, v)
 		default:
 			// Ignore unknown future signature tags (e.g. v2=), provided k is a simple token.
 			if strings.ContainsAny(k, " \t\r\n") {
-				return false
+				return SignatureFailureReasonPrecheck
 			}
 		}
 	}
 	if !hasTS || len(v1Hexes) == 0 {
-		return false
+		return SignatureFailureReasonPrecheck
 	}
 
 	ts, err := strconv.ParseInt(tsRaw, 10, 64)
 	if err != nil || strconv.FormatInt(ts, 10) != tsRaw {
-		return false
+		return SignatureFailureReasonPrecheck
 	}
 	windowSec := int64(window / time.Second)
 	diff := now.Unix() - ts
 	if diff < -windowSec || diff > windowSec {
-		return false
+		return SignatureFailureReasonReplay
 	}
 
 	expected := computeScionV1MAC(secret, tsRaw, delivery, event, subject, body)
 	matched := false
+	validCandidates := 0
 	for _, candHex := range v1Hexes {
 		if len(candHex) != sha256.Size*2 {
 			continue
@@ -184,11 +193,18 @@ func VerifyScionV1SignatureWithWindow(secret string, now time.Time, window time.
 		if decErr != nil {
 			continue
 		}
+		validCandidates++
 		if hmac.Equal(cand, expected) {
 			matched = true
 		}
 	}
-	return matched
+	if matched {
+		return ""
+	}
+	if validCandidates == 0 {
+		return SignatureFailureReasonPrecheck
+	}
+	return SignatureFailureReasonMismatch
 }
 
 // SourceReplayProtected reports whether a trigger source provides replay
@@ -199,16 +215,14 @@ func VerifyScionV1SignatureWithWindow(secret string, now time.Time, window time.
 //   - webhook endpoints with auth_mode = hub_token (authenticated live hub
 //     credential over TLS; no captured HMAC signature to replay);
 //   - webhook endpoints in scion_v1 or stripe_v1 signature mode;
-//   - github App sources (Stage 3 §4.4: per-project X-GitHub-Delivery dedup +
-//     signed-body freshness window).
+//   - registered app-shaped sources declaring SourceKindPolicy.ReplayProtected
+//     (e.g. GitHub App sources: per-project delivery dedup + signed-body
+//     freshness window).
 //
 // Body-only / github_v1 webhook modes with hmac auth do not authenticate
 // timestamps or delivery headers and therefore return false.
 func SourceReplayProtected(sourceKind string, ep *store.WebhookEndpoint) bool {
-	switch sourceKind {
-	case store.TriggerSourceKindGitHub:
-		return true
-	case store.TriggerSourceKindWebhook:
+	if sourceKind == store.TriggerSourceKindWebhook {
 		if ep == nil {
 			return false
 		}
@@ -221,9 +235,9 @@ func SourceReplayProtected(sourceKind string, ep *store.WebhookEndpoint) bool {
 		default:
 			return false
 		}
-	default:
-		return false
 	}
+	p, ok := LookupSourceKind(sourceKind)
+	return ok && p.ReplayProtected
 }
 
 // Closed-set refusal reasons returned by FireReplaySafe.

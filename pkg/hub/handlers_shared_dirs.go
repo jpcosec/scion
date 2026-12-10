@@ -23,7 +23,6 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
-	"github.com/GoogleCloudPlatform/scion/pkg/projectfs/provisioner"
 	"github.com/GoogleCloudPlatform/scion/pkg/shareddirs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -89,6 +88,10 @@ func (s *Server) handleProjectSharedDirRoutes(w http.ResponseWriter, r *http.Req
 		filePath := strings.TrimPrefix(rest, "files")
 		filePath = strings.TrimPrefix(filePath, "/")
 		s.handleSharedDirFiles(w, r, project, name, filePath)
+	case rest == "uploads" || strings.HasPrefix(rest, "uploads/"):
+		uploadSubPath := strings.TrimPrefix(rest, "uploads")
+		uploadSubPath = strings.TrimPrefix(uploadSubPath, "/")
+		s.handleProjectSharedDirUploads(w, r, project, name, uploadSubPath)
 	case rest == "":
 		s.handleProjectSharedDirByName(w, r, project, name)
 	default:
@@ -180,6 +183,16 @@ func (s *Server) handleProjectSharedDirs(w http.ResponseWriter, r *http.Request,
 			}
 		}
 
+		// Refuse colliding with a bound Scion Application's mountName (design §4.5, AC-9).
+		if s.applicationsEnabled() {
+			if binding, bindErr := s.store.GetProjectAppBinding(ctx, project.ID); bindErr == nil && binding != nil && binding.MountName == newDir.Name {
+				writeError(w, http.StatusConflict, ErrCodeAppMountNameConflict,
+					"Shared directory name \""+newDir.Name+"\" collides with bound application mountName",
+					map[string]interface{}{"mountName": binding.MountName})
+				return
+			}
+		}
+
 		project.SharedDirs = append(project.SharedDirs, newDir)
 		if err := s.store.UpdateProject(ctx, project); err != nil {
 			writeErrorFromErr(w, err, "")
@@ -209,7 +222,11 @@ func (s *Server) createSharedDirLeaf(ctx context.Context, project *store.Project
 			"project_id", project.ID, "shared_dir", sd.Name, "error", sanitizedStorageError(err))
 		return
 	}
-	if _, err := (provisioner.Provisioner{}).EnsureLeaf(resolution.Resolved); err != nil {
+	p, err := s.leafProvisioner(resolution.Resolved)
+	if err == nil {
+		_, err = p.EnsureLeaf(resolution.Resolved)
+	}
+	if err != nil {
 		s.projectsLogger().Warn("failed to create the shared dir leaf at declaration; it is created on first use",
 			"project_id", project.ID, "shared_dir", sd.Name, "error", sanitizedStorageError(err))
 	}

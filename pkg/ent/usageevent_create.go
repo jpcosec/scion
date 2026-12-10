@@ -411,6 +411,160 @@ func (_c *UsageEventCreate) SetNillableRelocatedFromHubID(v *string) *UsageEvent
 	return _c
 }
 
+// SetInputDerivation sets the "input_derivation" field.
+func (_c *UsageEventCreate) SetInputDerivation(v string) *UsageEventCreate {
+	_c.mutation.SetInputDerivation(v)
+	return _c
+}
+
+// SetNillableInputDerivation sets the "input_derivation" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableInputDerivation(v *string) *UsageEventCreate {
+	if v != nil {
+		_c.SetInputDerivation(*v)
+	}
+	return _c
+}
+
+// SetIdentityAmbiguous sets the "identity_ambiguous" field.
+func (_c *UsageEventCreate) SetIdentityAmbiguous(v bool) *UsageEventCreate {
+	_c.mutation.SetIdentityAmbiguous(v)
+	return _c
+}
+
+// SetNillableIdentityAmbiguous sets the "identity_ambiguous" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableIdentityAmbiguous(v *bool) *UsageEventCreate {
+	if v != nil {
+		_c.SetIdentityAmbiguous(*v)
+	}
+	return _c
+}
+
+// SetSourceOccurrence sets the "source_occurrence" field.
+func (_c *UsageEventCreate) SetSourceOccurrence(v int64) *UsageEventCreate {
+	_c.mutation.SetSourceOccurrence(v)
+	return _c
+}
+
+// SetNillableSourceOccurrence sets the "source_occurrence" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableSourceOccurrence(v *int64) *UsageEventCreate {
+	if v != nil {
+		_c.SetSourceOccurrence(*v)
+	}
+	return _c
+}
+
+// SetSourceEventID sets the "source_event_id" field.
+func (_c *UsageEventCreate) SetSourceEventID(v string) *UsageEventCreate {
+	_c.mutation.SetSourceEventID(v)
+	return _c
+}
+
+// SetNillableSourceEventID sets the "source_event_id" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableSourceEventID(v *string) *UsageEventCreate {
+	if v != nil {
+		_c.SetSourceEventID(*v)
+	}
+	return _c
+}
+
+// SetSourceSchemaVersion sets the "source_schema_version" field.
+func (_c *UsageEventCreate) SetSourceSchemaVersion(v string) *UsageEventCreate {
+	_c.mutation.SetSourceSchemaVersion(v)
+	return _c
+}
+
+// SetNillableSourceSchemaVersion sets the "source_schema_version" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableSourceSchemaVersion(v *string) *UsageEventCreate {
+	if v != nil {
+		_c.SetSourceSchemaVersion(*v)
+	}
+	return _c
+}
+
+// SetCostUsdNanos sets the "cost_usd_nanos" field.
+func (_c *UsageEventCreate) SetCostUsdNanos(v int64) *UsageEventCreate {
+	_c.mutation.SetCostUsdNanos(v)
+	return _c
+}
+
+// SetNillableCostUsdNanos sets the "cost_usd_nanos" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableCostUsdNanos(v *int64) *UsageEventCreate {
+	if v != nil {
+		_c.SetCostUsdNanos(*v)
+	}
+	return _c
+}
+
+// SetCostSource sets the "cost_source" field.
+func (_c *UsageEventCreate) SetCostSource(v string) *UsageEventCreate {
+	_c.mutation.SetCostSource(v)
+	return _c
+}
+
+// SetNillableCostSource sets the "cost_source" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableCostSource(v *string) *UsageEventCreate {
+	if v != nil {
+		_c.SetCostSource(*v)
+	}
+	return _c
+}
+
+// SetCostUnpricedReason sets the "cost_unpriced_reason" field.
+func (_c *UsageEventCreate) SetCostUnpricedReason(v string) *UsageEventCreate {
+	_c.mutation.SetCostUnpricedReason(v)
+	return _c
+}
+
+// SetNillableCostUnpricedReason sets the "cost_unpriced_reason" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableCostUnpricedReason(v *string) *UsageEventCreate {
+	if v != nil {
+		_c.SetCostUnpricedReason(*v)
+	}
+	return _c
+}
+
+// SetPricingRevision sets the "pricing_revision" field.
+func (_c *UsageEventCreate) SetPricingRevision(v int64) *UsageEventCreate {
+	_c.mutation.SetPricingRevision(v)
+	return _c
+}
+
+// SetNillablePricingRevision sets the "pricing_revision" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillablePricingRevision(v *int64) *UsageEventCreate {
+	if v != nil {
+		_c.SetPricingRevision(*v)
+	}
+	return _c
+}
+
+// SetBudgetChargeNanos sets the "budget_charge_nanos" field.
+func (_c *UsageEventCreate) SetBudgetChargeNanos(v int64) *UsageEventCreate {
+	_c.mutation.SetBudgetChargeNanos(v)
+	return _c
+}
+
+// SetNillableBudgetChargeNanos sets the "budget_charge_nanos" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableBudgetChargeNanos(v *int64) *UsageEventCreate {
+	if v != nil {
+		_c.SetBudgetChargeNanos(*v)
+	}
+	return _c
+}
+
+// SetCostCountsUnpriced sets the "cost_counts_unpriced" field.
+func (_c *UsageEventCreate) SetCostCountsUnpriced(v bool) *UsageEventCreate {
+	_c.mutation.SetCostCountsUnpriced(v)
+	return _c
+}
+
+// SetNillableCostCountsUnpriced sets the "cost_counts_unpriced" field if the given value is not nil.
+func (_c *UsageEventCreate) SetNillableCostCountsUnpriced(v *bool) *UsageEventCreate {
+	if v != nil {
+		_c.SetCostCountsUnpriced(*v)
+	}
+	return _c
+}
+
 // SetID sets the "id" field.
 func (_c *UsageEventCreate) SetID(v uuid.UUID) *UsageEventCreate {
 	_c.mutation.SetID(v)
@@ -788,6 +942,50 @@ func (_c *UsageEventCreate) createSpec() (*UsageEvent, *sqlgraph.CreateSpec) {
 		_spec.SetField(usageevent.FieldRelocatedFromHubID, field.TypeString, value)
 		_node.RelocatedFromHubID = &value
 	}
+	if value, ok := _c.mutation.InputDerivation(); ok {
+		_spec.SetField(usageevent.FieldInputDerivation, field.TypeString, value)
+		_node.InputDerivation = &value
+	}
+	if value, ok := _c.mutation.IdentityAmbiguous(); ok {
+		_spec.SetField(usageevent.FieldIdentityAmbiguous, field.TypeBool, value)
+		_node.IdentityAmbiguous = &value
+	}
+	if value, ok := _c.mutation.SourceOccurrence(); ok {
+		_spec.SetField(usageevent.FieldSourceOccurrence, field.TypeInt64, value)
+		_node.SourceOccurrence = &value
+	}
+	if value, ok := _c.mutation.SourceEventID(); ok {
+		_spec.SetField(usageevent.FieldSourceEventID, field.TypeString, value)
+		_node.SourceEventID = &value
+	}
+	if value, ok := _c.mutation.SourceSchemaVersion(); ok {
+		_spec.SetField(usageevent.FieldSourceSchemaVersion, field.TypeString, value)
+		_node.SourceSchemaVersion = &value
+	}
+	if value, ok := _c.mutation.CostUsdNanos(); ok {
+		_spec.SetField(usageevent.FieldCostUsdNanos, field.TypeInt64, value)
+		_node.CostUsdNanos = &value
+	}
+	if value, ok := _c.mutation.CostSource(); ok {
+		_spec.SetField(usageevent.FieldCostSource, field.TypeString, value)
+		_node.CostSource = &value
+	}
+	if value, ok := _c.mutation.CostUnpricedReason(); ok {
+		_spec.SetField(usageevent.FieldCostUnpricedReason, field.TypeString, value)
+		_node.CostUnpricedReason = &value
+	}
+	if value, ok := _c.mutation.PricingRevision(); ok {
+		_spec.SetField(usageevent.FieldPricingRevision, field.TypeInt64, value)
+		_node.PricingRevision = &value
+	}
+	if value, ok := _c.mutation.BudgetChargeNanos(); ok {
+		_spec.SetField(usageevent.FieldBudgetChargeNanos, field.TypeInt64, value)
+		_node.BudgetChargeNanos = &value
+	}
+	if value, ok := _c.mutation.CostCountsUnpriced(); ok {
+		_spec.SetField(usageevent.FieldCostCountsUnpriced, field.TypeBool, value)
+		_node.CostCountsUnpriced = &value
+	}
 	if nodes := _c.mutation.RunAttributionIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
 			Rel:     sqlgraph.M2O,
@@ -978,6 +1176,39 @@ func (u *UsageEventUpsertOne) UpdateNewValues() *UsageEventUpsertOne {
 		}
 		if _, exists := u.create.mutation.RelocatedFromHubID(); exists {
 			s.SetIgnore(usageevent.FieldRelocatedFromHubID)
+		}
+		if _, exists := u.create.mutation.InputDerivation(); exists {
+			s.SetIgnore(usageevent.FieldInputDerivation)
+		}
+		if _, exists := u.create.mutation.IdentityAmbiguous(); exists {
+			s.SetIgnore(usageevent.FieldIdentityAmbiguous)
+		}
+		if _, exists := u.create.mutation.SourceOccurrence(); exists {
+			s.SetIgnore(usageevent.FieldSourceOccurrence)
+		}
+		if _, exists := u.create.mutation.SourceEventID(); exists {
+			s.SetIgnore(usageevent.FieldSourceEventID)
+		}
+		if _, exists := u.create.mutation.SourceSchemaVersion(); exists {
+			s.SetIgnore(usageevent.FieldSourceSchemaVersion)
+		}
+		if _, exists := u.create.mutation.CostUsdNanos(); exists {
+			s.SetIgnore(usageevent.FieldCostUsdNanos)
+		}
+		if _, exists := u.create.mutation.CostSource(); exists {
+			s.SetIgnore(usageevent.FieldCostSource)
+		}
+		if _, exists := u.create.mutation.CostUnpricedReason(); exists {
+			s.SetIgnore(usageevent.FieldCostUnpricedReason)
+		}
+		if _, exists := u.create.mutation.PricingRevision(); exists {
+			s.SetIgnore(usageevent.FieldPricingRevision)
+		}
+		if _, exists := u.create.mutation.BudgetChargeNanos(); exists {
+			s.SetIgnore(usageevent.FieldBudgetChargeNanos)
+		}
+		if _, exists := u.create.mutation.CostCountsUnpriced(); exists {
+			s.SetIgnore(usageevent.FieldCostCountsUnpriced)
 		}
 	}))
 	return u
@@ -1297,6 +1528,39 @@ func (u *UsageEventUpsertBulk) UpdateNewValues() *UsageEventUpsertBulk {
 			}
 			if _, exists := b.mutation.RelocatedFromHubID(); exists {
 				s.SetIgnore(usageevent.FieldRelocatedFromHubID)
+			}
+			if _, exists := b.mutation.InputDerivation(); exists {
+				s.SetIgnore(usageevent.FieldInputDerivation)
+			}
+			if _, exists := b.mutation.IdentityAmbiguous(); exists {
+				s.SetIgnore(usageevent.FieldIdentityAmbiguous)
+			}
+			if _, exists := b.mutation.SourceOccurrence(); exists {
+				s.SetIgnore(usageevent.FieldSourceOccurrence)
+			}
+			if _, exists := b.mutation.SourceEventID(); exists {
+				s.SetIgnore(usageevent.FieldSourceEventID)
+			}
+			if _, exists := b.mutation.SourceSchemaVersion(); exists {
+				s.SetIgnore(usageevent.FieldSourceSchemaVersion)
+			}
+			if _, exists := b.mutation.CostUsdNanos(); exists {
+				s.SetIgnore(usageevent.FieldCostUsdNanos)
+			}
+			if _, exists := b.mutation.CostSource(); exists {
+				s.SetIgnore(usageevent.FieldCostSource)
+			}
+			if _, exists := b.mutation.CostUnpricedReason(); exists {
+				s.SetIgnore(usageevent.FieldCostUnpricedReason)
+			}
+			if _, exists := b.mutation.PricingRevision(); exists {
+				s.SetIgnore(usageevent.FieldPricingRevision)
+			}
+			if _, exists := b.mutation.BudgetChargeNanos(); exists {
+				s.SetIgnore(usageevent.FieldBudgetChargeNanos)
+			}
+			if _, exists := b.mutation.CostCountsUnpriced(); exists {
+				s.SetIgnore(usageevent.FieldCostCountsUnpriced)
 			}
 		}
 	}))

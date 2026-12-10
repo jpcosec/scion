@@ -29,7 +29,10 @@ replacement container finishes starting, verify that the agent reaches `running`
 than `error`) and confirm a resumed-work receipt; this proves runtime continuity, whereas
 `resolvedVersion` in `~/.scion/resolved-skills.json` inside the container verifies
 installed `gh://` skill revisions when a task depends on newly merged guidance
-(`--dry-run` does not show `gh://` skill commit changes).
+(`--dry-run` does not show `gh://` skill commit changes). That `resolvedVersion` proves
+only what was installed on disk, not whether the harness loaded or read the skill;
+`source: local` platform skills are verified by `SKILL.md` SHA-256, and mutable `gh://`
+refs (such as `@main`) may serve cached revisions until the cache window expires.
 
 ### Moving to another Runtime Broker
 
@@ -67,8 +70,11 @@ keeping its identity and its workspace (uncommitted work included). Check first 
 
 ## Default: delete when done
 
-`scion delete <name> --non-interactive` frees system resources.  **Delete is the
-default disposition for a completed agent.** Add `--preserve-branch` to keep the branch
+`scion delete <name> --non-interactive` frees system resources. **Delete is the
+default disposition for a completed agent.** Omit `--force`/`-f` on routine teardown:
+when trajectory capture custody hold is active, `--force` fails with
+`403 capture_force_delete_forbidden`, whereas plain `scion delete <name>` flushes
+capture and succeeds cleanly. Add `--preserve-branch` to keep the branch
 for later review — but the flag does not push; confirm the branch is on the remote first.
 
 When an agent must remain available for follow-up — such as an unanswered human question,
@@ -82,10 +88,11 @@ container-local `/tmp/` is wiped (keep reusable scripts, briefs, and handoffs in
 workspace or a shared directory). Suspension releases the active broker and project capacity slot without closing
 open human questions; human silence is not closure. An agent you suspend receives nothing
 until someone with lifecycle permission on it (normally you) resumes it: messages without
-`--wake` fail (`scion-messaging`), and its own schedules fire only if they set `--wake`
-(`scion-scheduler`). Before suspending, confirm the agent has read any notice you sent; a
-message sent moments earlier can still fail delivery. Keep an agent running while it waits
-on a delivery from a peer that cannot wake it. `scion stop` ends the session (the next
+`--wake` are durably queued on the Hub until resume (`409` `agent_message_queue_full` only
+when the queue is full; see `scion-messaging`), and its own schedules fire only if they set
+`--wake` (`scion-scheduler`). Before suspending, confirm the agent has read any notice you
+sent; a message sent moments earlier will not be read until resume. Keep an agent running
+while it waits on a delivery from a peer that cannot wake it. `scion stop` ends the session (the next
 `scion resume` begins a fresh session) and is justified only for short, time-boxed terminal or
 incident inspection when resume is unsupported or unwanted; do not leave agents stopped
 indefinitely.

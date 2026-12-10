@@ -23,16 +23,17 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/entc"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/enttest"
@@ -46,8 +47,9 @@ import (
 // *config.GlobalConfig, and through the environment for commands that load
 // the config themselves.
 type shadowGuardCommand struct {
-	name string
-	run  func(t *testing.T, dsn string, allowShadowed bool) error
+	name                string
+	run                 func(t *testing.T, dsn string, allowShadowed bool) error
+	overrideExpectedErr error
 }
 
 func shadowGuardCommands() []shadowGuardCommand {
@@ -109,9 +111,13 @@ func shadowGuardCommands() []shadowGuardCommand {
 			run: func(t *testing.T, dsn string, allowShadowed bool) error {
 				isolateConfig(t, allowShadowed)
 				srcPath := filepath.Join(t.TempDir(), "hub.db")
-				src, err := entc.OpenSQLite("file:"+srcPath+"?cache=shared", entc.PoolConfig{})
+				src, err := entc.OpenSQLite("file:"+srcPath+"?cache=shared", entc.PoolConfig{MaxOpenConns: 1})
 				require.NoError(t, err)
 				require.NoError(t, entc.AutoMigrate(context.Background(), src))
+				srcDrv, ok := entc.SQLDriver(src.Driver())
+				require.True(t, ok)
+				require.NoError(t, artifacts.NewStore(srcDrv.DB(), "sqlite").Init(context.Background()))
+				require.NoError(t, hub.NewWebChatStore(srcDrv.DB(), "sqlite").Init())
 				require.NoError(t, src.Close())
 
 				origFrom, origTo, origDrop := migrateFrom, migrateTo, migrateDropSource
@@ -136,9 +142,6 @@ func shadowGuardCommands() []shadowGuardCommand {
 			cmds = append(cmds, shadowGuardCommand{
 				name: name,
 				run: func(t *testing.T, dsn string, allowShadowed bool) error {
-					if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
-						t.Skip("--db detects PostgreSQL only from a postgres:// URL; SCION_TEST_POSTGRES_URL is a keyword/value DSN")
-					}
 					isolateConfig(t, allowShadowed)
 					origDB, origExecute := *o.db, *o.execute
 					t.Cleanup(func() { *o.db, *o.execute = origDB, origExecute })
@@ -204,7 +207,12 @@ func TestMaintenanceCommandsSchemaShadowGuard_Postgres(t *testing.T) {
 			})
 			t.Run("override migrates", func(t *testing.T) {
 				dsn, raw, empty := shadowedDSN(t)
-				require.NoError(t, c.run(t, dsn, true))
+				err := c.run(t, dsn, true)
+				if c.overrideExpectedErr != nil {
+					require.ErrorIs(t, err, c.overrideExpectedErr)
+				} else {
+					require.NoError(t, err)
+				}
 				assert.Positive(t, schemaTableCount(t, raw, empty), "with the override the migration creates the table set in the empty schema")
 			})
 		})

@@ -26,6 +26,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 )
 
 // Save-time warnings for per-profile default GCP service accounts
@@ -39,13 +40,15 @@ import (
 // the problem so the user learns about it at save time. Warnings never fail
 // the request, and an unknown state never warns.
 
-// projectSettingsWithWarnings is a project settings response plus advisory
-// warnings. Embedding keeps the JSON identical to a bare
-// hubclient.ProjectSettings when there are no warnings, so clients that
-// decode the settings fields are unaffected.
+// projectSettingsWithWarnings is a project settings response plus its
+// optimistic concurrency revision and advisory warnings. Embedding keeps the
+// settings fields at the top level, so clients that decode ProjectSettings are
+// unaffected.
 type projectSettingsWithWarnings struct {
 	*hubclient.ProjectSettings
-	Warnings []string `json:"warnings,omitempty"`
+	Revision          int64                                            `json:"revision"`
+	TrajectoryCapture *telemetrycontract.TrajectoryCapturePolicyStatus `json:"trajectory_capture,omitempty"`
+	Warnings          []string                                         `json:"warnings,omitempty"`
 }
 
 // profileDefaultSAWarnings returns the warnings for the per-profile default
@@ -96,12 +99,12 @@ func (s *Server) profileDefaultSAWarnings(ctx context.Context, projectID string,
 		}
 		var profileRows []kubernetesProfileMappings
 		for _, row := range rows {
-			if row.profile == profile {
+			if row.ProfileName() == profile {
 				profileRows = append(profileRows, row)
 			}
 		}
-		c := projectSAMappingViewFrom(profileRows).checkFor(sa.Email, expOn && sa.Managed, now)
-		if !c.warns() {
+		c := projectSAMappingViewFrom(profileRows).CheckFor(sa.Email, expOn && sa.Managed, now)
+		if !c.Warns() {
 			continue
 		}
 		// c.context() lists the profiles that decided not_mapped and counts
@@ -111,7 +114,7 @@ func (s *Server) profileDefaultSAWarnings(ctx context.Context, projectID string,
 		out = append(out, fmt.Sprintf(
 			"defaultGCPIdentityServiceAccountIDByProfile[%s]: GCP service account %s is not mapped to a Kubernetes ServiceAccount on profile %q%s; "+
 				"agents that get this default on that profile fail to start until a broker operator adds it to kubernetes_service_account_mappings",
-			profile, strings.ToLower(sa.Email), profile, c.context()))
+			profile, strings.ToLower(sa.Email), profile, c.Context()))
 	}
 	return out
 }

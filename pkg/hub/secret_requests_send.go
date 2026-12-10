@@ -80,10 +80,16 @@ func (s *Server) validateAgentSecretWriteConstraints(w http.ResponseWriter, ctx 
 			return false
 		}
 	}
+	if !s.validateReservedTelemetrySecret(w, store.ScopeAgent, key, secretType, effectiveTarget) {
+		return false
+	}
 	if rejectSystemOneReservedSecretWrite(w, key) {
 		return false
 	}
 	if rejectWebhookEndpointReservedSecretWrite(w, key) {
+		return false
+	}
+	if rejectJiraReservedSecretWrite(w, key) {
 		return false
 	}
 	if s.refuseInternalSecretMutation(w, ctx, key, store.ScopeAgent, agentID) {
@@ -338,6 +344,28 @@ func (s *Server) emitSecretRequestSendAudit(ctx context.Context, res *store.Secr
 				ActorID:       old.AgentID,
 				Details:       oldDetails,
 				Timestamp:     row.CreatedAt,
+			})
+		} else if cr.Replaced != nil && cr.ReplacedExpired && cr.Replaced.Status == store.SecretRequestStatusExpired {
+			old := cr.Replaced
+			oldDetails := map[string]string{
+				"secret_type": old.SecretType,
+			}
+			if old.Target != "" {
+				oldDetails["target"] = old.Target
+			}
+			s.emitMessageActionEvent(ctx, &MessageActionEvent{
+				Kind:      msgaction.KindSecretRequest,
+				EventType: MessageActionEventExpired,
+				RowID:     old.ID,
+				MessageID: old.MessageID,
+				ProjectID: old.ProjectID,
+				AgentID:   old.AgentID,
+				AgentName: old.AgentName,
+				Key:       old.Key,
+				Version:   old.Version,
+				ActorKind: MessageActionActorHub,
+				Details:   oldDetails,
+				Timestamp: row.CreatedAt,
 			})
 		}
 	}

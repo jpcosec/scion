@@ -293,10 +293,21 @@ class SettingsTest(unittest.TestCase):
             s = read_json(tmp, *SETTINGS)
         self.assertNotIn("defaultModel", s)
 
-    def _model_settings_for(self, model: str) -> dict:
-        with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_MODEL=model):
+    def _model_settings_for(self, model: str, **extra: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_MODEL=model, **extra):
             invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
             return read_json(tmp, *SETTINGS)
+
+    def test_provider_env_overrides_model_provider(self) -> None:
+        cases = [
+            ("ollama", "other/qwen3:8b", "ollama", "qwen3:8b"),
+            ("openai", "anthropic/claude-sonnet-4-5:high", "openai", "claude-sonnet-4-5"),
+        ]
+        for provider_env, model, want_provider, want_model in cases:
+            with self.subTest(provider=provider_env, model=model):
+                s = self._model_settings_for(model, SCION_PI_PROVIDER=provider_env)
+                self.assertEqual(s["defaultProvider"], want_provider)
+                self.assertEqual(s["defaultModel"], want_model)
 
     def test_model_colon_in_id_kept(self) -> None:
         # Colons that are part of the model ID (Ollama tags, Bedrock
@@ -321,7 +332,7 @@ class SettingsTest(unittest.TestCase):
                 self.assertEqual(s["defaultModel"], model_id)
 
     def test_model_thinking_suffix_stripped_every_level(self) -> None:
-        # pi 1.3.0's thinking levels (VALID_THINKING_LEVELS in its cli/args).
+        # pi 1.6.1's thinking levels (VALID_THINKING_LEVELS in its cli/args.ts).
         for level in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
             with self.subTest(level=level):
                 s = self._model_settings_for(f"anthropic/claude-sonnet-4-5:{level}")
@@ -556,15 +567,51 @@ class StaticBundleTest(unittest.TestCase):
         with open(os.path.join(HERE, *rel), encoding="utf-8") as f:
             return f.read()
 
+    def _dockerfile_pi_version(self) -> str:
+        d = self._read("Dockerfile")
+        code = re.sub(
+            r"\\\n",
+            " ",
+            "\n".join(line for line in d.splitlines() if not re.match(r"^\s*#", line)),
+        )
+        m = re.search(r"(?im)^[ \t]*ARG[ \t]+PI_VERSION=(\d+\.\d+\.\d+)\s*$", code)
+        self.assertIsNotNone(m)
+        assert m is not None
+        return m.group(1)
+
+    def test_thinking_levels_pinned_to_dockerfile_pi_version(self) -> None:
+        # Pin _THINKING_LEVELS to the Dockerfile's PI_VERSION so a pi version
+        # bump must re-check VALID_THINKING_LEVELS in pi's cli/args.ts.
+        pi_version = self._dockerfile_pi_version()
+        self.assertEqual(
+            provision._THINKING_LEVELS_PI_VERSION,
+            pi_version,
+            "Dockerfile PI_VERSION changed; re-check VALID_THINKING_LEVELS in pi's "
+            "packages/coding-agent/src/cli/args.ts and update _THINKING_LEVELS and "
+            "_THINKING_LEVELS_PI_VERSION in harnesses/pi/provision.py together",
+        )
+        self.assertEqual(
+            provision._THINKING_LEVELS,
+            frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"}),
+        )
+
     def test_dockerfile_pins_version_and_ignores_scripts(self) -> None:
         d = self._read("Dockerfile")
-        m = re.search(r"ARG PI_VERSION=(\d+\.\d+\.\d+)\n", d)
+        code = re.sub(
+            r"\\\n",
+            " ",
+            "\n".join(line for line in d.splitlines() if not re.match(r"^\s*#", line)),
+        )
+        decls = re.findall(r"(?im)^[ \t]*(?:ARG|ENV)\b[^\n]*\bPI_VERSION\b", code)
+        self.assertEqual(len(decls), 1, f"expected 1 ARG/ENV PI_VERSION declaration, got {decls}")
+        m = re.search(r"(?im)^[ \t]*ARG[ \t]+PI_VERSION=(\d+\.\d+\.\d+)\s*$", code)
         self.assertIsNotNone(m)
         pi_version = m.group(1)
-        self.assertIn("--ignore-scripts", d)
-        self.assertIn("npm ci", d)
-        self.assertNotRegex(d, r"(?i)@latest|:latest|PI_VERSION=latest")
-        self.assertIn("@earendil-works/pi-coding-agent@${PI_VERSION}", d)
+        self.assertRegex(code, r'\bif\s+\[\s*"\$\{PI_VERSION\}"\s*=\s*"\$\{locked_ver\}"\s*\]')
+        self.assertRegex(code, r"\bnpm ci\b[^;&|\n]*--ignore-scripts")
+        self.assertRegex(code, r"\bnpm install -g\b[^;&|\n]*--ignore-scripts")
+        self.assertNotRegex(code, r"(?i)@latest|:latest|PI_VERSION=latest")
+        self.assertIn("@earendil-works/pi-coding-agent@${PI_VERSION}", code)
 
         pkg = json.loads(self._read("package.json"))
         self.assertEqual(
@@ -581,12 +628,12 @@ class StaticBundleTest(unittest.TestCase):
             if not path:
                 continue
             self.assertTrue(
-                entry.get("resolved", "").startswith("https://"),
-                f"{path} missing resolved tarball URL in package-lock.json",
+                entry.get("resolved", "").startswith("https://registry.npmjs.org/"),
+                f"{path} resolved URL must start with https://registry.npmjs.org/ in package-lock.json",
             )
             self.assertTrue(
-                entry.get("integrity", "").startswith("sha"),
-                f"{path} missing integrity hash in package-lock.json",
+                entry.get("integrity", "").startswith("sha512-"),
+                f"{path} missing sha512- integrity hash in package-lock.json",
             )
 
     def test_config_declares_pi_and_safe_env(self) -> None:

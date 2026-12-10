@@ -101,13 +101,18 @@ var expectedSelectorRegistry = map[string][]string{
 	"hub_metrics:read":                {"hub.metrics.read"},
 	"hub_github_app:read":             {"hub.github_app.read"},
 	"hub_github_app:update":           {"hub.github_app.update"},
+	"hub_jira:read":                   {"hub.jira.read"},
+	"hub_scim:read":                   {"hub.scim.read"},
 	"hub_allow_list:read":             {"hub.allow_list.read"},
 	"hub_allow_list:update":           {"hub.allow_list.update"},
 	"inbox:read":                      {"inbox.read"},
 	"inbox:write":                     {"inbox.write"},
 	"project:clone":                   {"project.clone"},
+	"project:export":                  {"project.export"},
+	"project:import":                  {"project.import"},
 	"project:manage":                  {"project.manage"},
 	"project:read":                    {"project.read"},
+	"project:secret_read":             {"project.secret_read"},
 	"project:update":                  {"project.update"},
 	"project:list":                    {"project.list"},
 	"project:create":                  {"project.create"},
@@ -149,6 +154,11 @@ var expectedSelectorRegistry = map[string][]string{
 
 	// Project System One instance allowlist (owner/admin rule applies on top).
 	"project:manage_system_one_instances": {"project.manage_system_one_instances"},
+	// Standalone System One evaluation (ptone/scion#10138).
+	"system_one:evaluate": {"system_one.evaluate"},
+
+	// Project Track 2 trajectory read (owner/admin rule applies on top).
+	"project_trajectory:read": {"project.trajectory.read"},
 
 	// scheduled_event selectors (reads, cancellation, pause and authoring).
 	"scheduled_event:delete": {"scheduled_event.delete"},
@@ -633,5 +643,39 @@ func TestReservedIDs_MatchesReservedRows(t *testing.T) {
 		if !slices.Contains(got, id) {
 			t.Errorf("ReservedIDs() lacks %s", id)
 		}
+	}
+}
+
+// TestProjectSecretRead_NotInManageAliases pins the invariant that no manage
+// alias expands to project:secret_read / project.secret_read, so a future
+// alias cannot silently include it (ptone/scion#11442).
+func TestProjectSecretRead_NotInManageAliases(t *testing.T) {
+	t.Parallel()
+
+	for alias, resource := range UATManageAliases {
+		for _, scope := range UATManageScopesFor(resource) {
+			if scope == UATScopeProjectSecretRead {
+				t.Errorf("manage alias %q (resource %q) expands to %q; project:secret_read must stay opt-in", alias, resource, UATScopeProjectSecretRead)
+			}
+			if m, ok := ResolveSelector(scope); ok && slices.Contains(m.PermissionIDs, "project.secret_read") {
+				t.Errorf("manage alias %q (resource %q) expands to scope %q covering project.secret_read", alias, resource, scope)
+			}
+		}
+		if m, ok := ResolveSelector(alias); ok && slices.Contains(m.PermissionIDs, "project.secret_read") {
+			t.Errorf("manage alias %q resolves to project.secret_read", alias)
+		}
+	}
+}
+
+// TestProjectSecretRead_NoMintEligibilityRegistryEntry pins the invariant that
+// MintEligibilityRegistry has no entry for project.secret_read: absence means
+// MintEligibilityFlatRole, so mint eligibility is strictly flat-role
+// possession of project.secret_read and never a relationship descriptor
+// (ptone/scion#11442).
+func TestProjectSecretRead_NoMintEligibilityRegistryEntry(t *testing.T) {
+	t.Parallel()
+
+	if desc, exists := MintEligibilityRegistry["project.secret_read"]; exists {
+		t.Fatalf("MintEligibilityRegistry must have no entry for project.secret_read (got %+v); flat-role mint eligibility is required", desc)
 	}
 }

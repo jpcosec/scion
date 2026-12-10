@@ -36,22 +36,50 @@ type AccessSettings struct {
 
 // LifecycleSettings holds Layer-1 agent lifecycle settings.
 type LifecycleSettings struct {
-	AutoSuspendStalled         *bool  `json:"auto_suspend_stalled,omitempty"`
-	StalledThreshold           string `json:"stalled_threshold,omitempty"`
-	AutoSuspendIdle            *bool  `json:"auto_suspend_idle,omitempty"`
-	IdleSuspendAfter           string `json:"idle_suspend_after,omitempty"`
-	SoftDeleteRetention        string `json:"soft_delete_retention,omitempty"`
-	SoftDeleteRetainFiles      *bool  `json:"soft_delete_retain_files,omitempty"`
-	StartClaimLeaseTTL         string `json:"start_claim_lease_ttl,omitempty"`
-	StartMaxDuration           string `json:"start_max_duration,omitempty"`
-	StartUnconfirmedHold       string `json:"start_unconfirmed_hold,omitempty"`
-	StartCreateUnconfirmedHold string `json:"start_create_unconfirmed_hold,omitempty"`
+	AutoSuspendStalled            *bool  `json:"auto_suspend_stalled,omitempty"`
+	StalledThreshold              string `json:"stalled_threshold,omitempty"`
+	AutoSuspendIdle               *bool  `json:"auto_suspend_idle,omitempty"`
+	IdleSuspendAfter              string `json:"idle_suspend_after,omitempty"`
+	BackgroundLivenessCapLocal    string `json:"background_liveness_cap_local,omitempty"`
+	BackgroundLivenessCapReserved string `json:"background_liveness_cap_reserved,omitempty"`
+	SoftDeleteRetention           string `json:"soft_delete_retention,omitempty"`
+	SoftDeleteRetainFiles         *bool  `json:"soft_delete_retain_files,omitempty"`
+	StartClaimLeaseTTL            string `json:"start_claim_lease_ttl,omitempty"`
+	StartMaxDuration              string `json:"start_max_duration,omitempty"`
+	StartUnconfirmedHold          string `json:"start_unconfirmed_hold,omitempty"`
+	StartCreateUnconfirmedHold    string `json:"start_create_unconfirmed_hold,omitempty"`
 }
 
 // MaintenanceSettings holds Layer-1 maintenance/admin-mode settings.
 type MaintenanceSettings struct {
 	AdminMode          bool   `json:"admin_mode,omitempty"`
 	MaintenanceMessage string `json:"maintenance_message,omitempty"`
+}
+
+// TelemetryTrajectorySettings holds Hub-level Track 2 trajectory capture
+// operational settings (DB-only; not in broker settings.yaml).
+type TelemetryTrajectorySettings struct {
+	// AllowProjectOptOut controls whether projects may lower
+	// telemetry.trajectory.capture to metadata_only or off.
+	// Nil (unset) defaults to true.
+	AllowProjectOptOut *bool `json:"allow_project_opt_out,omitempty"`
+}
+
+// TelemetryAnalyticsExportSettings holds Hub-level analytics export operational
+// settings (DB-only; not in broker settings.yaml). Controls the periodic
+// singleton batch export under {hub_id}/analytics/v1/ when
+// tokenomics.analytics_export is enabled.
+type TelemetryAnalyticsExportSettings struct {
+	// TickInterval is the minimum interval between export ticks per stream
+	// (Go duration string, e.g. "5m"). Default 5m, min 1m, max 24h.
+	TickInterval string `json:"tick_interval,omitempty"`
+	// BatchSize is the maximum number of rows written per export object.
+	// Default 5000, min 500, max 50000.
+	BatchSize *int `json:"batch_size,omitempty"`
+	// LagWindow is the commit-order safety lag for table-tailed streams
+	// (only rows with received_at <= now - lag_window are eligible).
+	// Go duration string, e.g. "2m". Default 2m, min 30s, max 1h.
+	LagWindow string `json:"lag_window,omitempty"`
 }
 
 // TelemetrySettings holds the Layer-1 telemetry configuration.
@@ -61,6 +89,12 @@ type TelemetrySettings struct {
 	// Enforced makes telemetry mandatory for every agent this hub dispatches:
 	// project policy and requester on/off cannot disable it. Requires Enabled=true.
 	Enforced bool `json:"enforced,omitempty"`
+	// Trajectory holds Hub-level Track 2 trajectory capture policy settings
+	// (DB-only opsettings keys; not in broker settings.yaml).
+	Trajectory *TelemetryTrajectorySettings `json:"trajectory,omitempty"`
+	// AnalyticsExport holds Hub-level analytics export settings
+	// (DB-only opsettings keys; not in broker settings.yaml).
+	AnalyticsExport *TelemetryAnalyticsExportSettings `json:"analytics_export,omitempty"`
 }
 
 // Resolve validates the telemetry operational settings and returns the resolved
@@ -79,18 +113,19 @@ type AutoExposePortsSettings struct {
 
 // AgentDefaultsSettings holds Layer-1 default agent configuration.
 type AgentDefaultsSettings struct {
-	DefaultTemplate      string            `json:"default_template,omitempty"`
-	DefaultHarnessConfig string            `json:"default_harness_config,omitempty"`
-	DefaultHarnessAuth   string            `json:"default_harness_auth,omitempty"`
-	DefaultMaxTurns      int               `json:"default_max_turns,omitempty"`
-	DefaultMaxModelCalls int               `json:"default_max_model_calls,omitempty"`
-	DefaultMaxDuration   string            `json:"default_max_duration,omitempty"`
-	DefaultResources     *api.ResourceSpec `json:"default_resources,omitempty"`
-	DefaultModel         string            `json:"default_model,omitempty"`
-	DefaultThinkingLevel *int              `json:"default_thinking_level,omitempty"`
-	DefaultMaxAgentRole  string            `json:"default_max_agent_role,omitempty"`
-	DefaultAgentRole     string            `json:"default_agent_role,omitempty"`
-	DefaultRuntimeBroker string            `json:"default_runtime_broker,omitempty"`
+	DefaultTemplate              string            `json:"default_template,omitempty"`
+	DefaultHarnessConfig         string            `json:"default_harness_config,omitempty"`
+	DefaultHarnessAuth           string            `json:"default_harness_auth,omitempty"`
+	DefaultMaxTurns              int               `json:"default_max_turns,omitempty"`
+	DefaultMaxModelCalls         int               `json:"default_max_model_calls,omitempty"`
+	DefaultMaxDuration           string            `json:"default_max_duration,omitempty"`
+	DefaultResources             *api.ResourceSpec `json:"default_resources,omitempty"`
+	DefaultModel                 string            `json:"default_model,omitempty"`
+	DefaultThinkingLevel         *int              `json:"default_thinking_level,omitempty"`
+	DefaultMaxAgentRole          string            `json:"default_max_agent_role,omitempty"`
+	DefaultAgentRole             string            `json:"default_agent_role,omitempty"`
+	DefaultInstallationAgentRole string            `json:"default_installation_agent_role,omitempty"`
+	DefaultRuntimeBroker         string            `json:"default_runtime_broker,omitempty"`
 	// DefaultTimezone is the hub-level IANA timezone fallback (e.g.
 	// "America/Los_Angeles") for agent containers: applied as TZ when the
 	// agent has no pinned timezone and no storage-scope TZ environment
@@ -133,6 +168,140 @@ type GitHubAppSettings struct {
 	PrivateKeyPath        string   `json:"private_key_path,omitempty"`
 	AppSlug               string   `json:"app_slug,omitempty"`
 	CommandMentionAliases []string `json:"command_mention_aliases,omitempty"`
+	ExtraReposPolicy      string   `json:"extra_repos_policy,omitempty"`
+}
+
+// Compiled defaults for JiraSettings.
+const (
+	JiraDefaultMCPURL     = "https://mcp.atlassian.com/v2/mcp"
+	JiraDefaultAPIBaseURL = "https://api.atlassian.com"
+	JiraDefaultAuthURL    = "https://auth.atlassian.com"
+)
+
+// JiraSettings holds the Layer-1 Jira Cloud site configuration.
+// Secret material (webhook_secret, client_secret, mcp_api_key, mcp_read_api_key)
+// is excluded — it stays in the secret backend.
+type JiraSettings struct {
+	SiteURL         string `json:"site_url,omitempty"`
+	CloudID         string `json:"cloud_id,omitempty"`
+	WebhooksEnabled *bool  `json:"webhooks_enabled,omitempty"`
+	MCPEnabled      *bool  `json:"mcp_enabled,omitempty"`
+	MCPURL          string `json:"mcp_url,omitempty"`
+	APIBaseURL      string `json:"api_base_url,omitempty"`
+	AuthURL         string `json:"auth_url,omitempty"`
+}
+
+// WithDefaults returns a copy of j with compiled defaults populated for any
+// empty URL fields.
+func (j JiraSettings) WithDefaults() JiraSettings {
+	if j.MCPURL == "" {
+		j.MCPURL = JiraDefaultMCPURL
+	}
+	if j.APIBaseURL == "" {
+		j.APIBaseURL = JiraDefaultAPIBaseURL
+	}
+	if j.AuthURL == "" {
+		j.AuthURL = JiraDefaultAuthURL
+	}
+	return j
+}
+
+// SCIMSectionName is the Layer-1 operational settings section name for SCIM 2.0.
+const SCIMSectionName = "scim"
+
+// Compiled defaults and bounds for SCIMSettings.
+const (
+	SCIMDefaultEnabled = false
+
+	SCIMDefaultMaxTokens = 10
+	SCIMMinMaxTokens     = 1
+	SCIMMaxMaxTokens     = 50
+
+	SCIMDefaultTokenMaxExpiryDays = 365
+	SCIMMinTokenMaxExpiryDays     = 1
+	SCIMMaxTokenMaxExpiryDays     = 365
+
+	SCIMDefaultRateLimitPerMinute = 120
+	SCIMMinRateLimitPerMinute     = 1
+	SCIMMaxRateLimitPerMinute     = 10000
+
+	SCIMDefaultDeleteMode    = "deactivate"
+	SCIMDeleteModeSafeDelete = "safe_delete"
+	SCIMDeleteModeDeactivate = "deactivate"
+)
+
+// SCIMSettings holds the Layer-1 SCIM 2.0 provisioning configuration.
+// Bearer tokens are never stored here — they live in the scim_tokens table as
+// SHA-256 hashes. Provisioned users inherit the hub's default_user_role policy.
+type SCIMSettings struct {
+	Enabled            *bool  `json:"enabled,omitempty"`
+	MaxTokens          *int   `json:"max_tokens,omitempty"`
+	TokenMaxExpiryDays *int   `json:"token_max_expiry_days,omitempty"`
+	RateLimitPerMinute *int   `json:"rate_limit_per_minute,omitempty"`
+	DeleteMode         string `json:"delete_mode,omitempty"`
+}
+
+// SCIMConfig holds the resolved effective SCIM 2.0 provisioning configuration
+// with all compiled defaults populated.
+type SCIMConfig struct {
+	Enabled            bool   `json:"enabled"`
+	MaxTokens          int    `json:"max_tokens"`
+	TokenMaxExpiryDays int    `json:"token_max_expiry_days"`
+	RateLimitPerMinute int    `json:"rate_limit_per_minute"`
+	DeleteMode         string `json:"delete_mode"`
+}
+
+// DefaultSCIMConfig returns the compiled defaults for SCIM 2.0 provisioning.
+func DefaultSCIMConfig() SCIMConfig {
+	return SCIMConfig{
+		Enabled:            SCIMDefaultEnabled,
+		MaxTokens:          SCIMDefaultMaxTokens,
+		TokenMaxExpiryDays: SCIMDefaultTokenMaxExpiryDays,
+		RateLimitPerMinute: SCIMDefaultRateLimitPerMinute,
+		DeleteMode:         SCIMDefaultDeleteMode,
+	}
+}
+
+// Effective returns s resolved against the compiled defaults. It fails safe:
+// whatever s holds (a settings.yaml bootstrap value is never validated), the
+// result is a configuration a validated document could hold. A delete_mode
+// that does not normalize to an allowed value resolves to the default, and
+// each number is clamped to its bounds.
+func (s SCIMSettings) Effective() SCIMConfig {
+	c := DefaultSCIMConfig()
+	if s.Enabled != nil {
+		c.Enabled = *s.Enabled
+	}
+	if s.MaxTokens != nil {
+		c.MaxTokens = min(max(*s.MaxTokens, SCIMMinMaxTokens), SCIMMaxMaxTokens)
+	}
+	if s.TokenMaxExpiryDays != nil {
+		c.TokenMaxExpiryDays = min(max(*s.TokenMaxExpiryDays, SCIMMinTokenMaxExpiryDays), SCIMMaxTokenMaxExpiryDays)
+	}
+	if s.RateLimitPerMinute != nil {
+		c.RateLimitPerMinute = min(max(*s.RateLimitPerMinute, SCIMMinRateLimitPerMinute), SCIMMaxRateLimitPerMinute)
+	}
+	if mode, err := NormalizeSCIMDeleteMode(s.DeleteMode); err == nil && mode != "" {
+		c.DeleteMode = mode
+	}
+	return c
+}
+
+// WithDefaults returns a copy of s with compiled defaults populated for any
+// unset fields.
+func (s SCIMSettings) WithDefaults() SCIMSettings {
+	eff := s.Effective()
+	enabled := eff.Enabled
+	maxTokens := eff.MaxTokens
+	tokenMaxExpiryDays := eff.TokenMaxExpiryDays
+	rateLimit := eff.RateLimitPerMinute
+	return SCIMSettings{
+		Enabled:            &enabled,
+		MaxTokens:          &maxTokens,
+		TokenMaxExpiryDays: &tokenMaxExpiryDays,
+		RateLimitPerMinute: &rateLimit,
+		DeleteMode:         eff.DeleteMode,
+	}
 }
 
 // NotificationsSettings holds the Layer-1 notification channel configuration.
@@ -569,6 +738,24 @@ func ParseExperimentsDoc(raw json.RawMessage) (doc ExperimentsSettings, malforme
 
 // BrandingSectionName is the Layer-1 opsettings section name for server.hub.branding.
 const BrandingSectionName = "branding"
+
+// UploadsSectionName is the Layer-1 opsettings section name for server.hub.uploads.
+const UploadsSectionName = "uploads"
+
+// UploadsSettings holds Layer-1 web upload limits and resumable chunked upload
+// settings (server.hub.uploads, ptone/scion#9619 & ptone/scion#8654 §3.11),
+// applied live across replicas via OperationalSettings. Every field is
+// optional; omitted/nil fields take their compiled defaults.
+type UploadsSettings struct {
+	MaxAttachmentSize      *int64 `json:"max_attachment_size,omitempty"`
+	MaxWorkspaceFileSize   *int64 `json:"max_workspace_file_size,omitempty"`
+	ChunkBytes             *int64 `json:"chunk_bytes,omitempty"`
+	SessionIdleTTL         string `json:"session_idle_ttl,omitempty"`
+	SessionMaxLifetime     string `json:"session_max_lifetime,omitempty"`
+	MaxSessionsPerUser     *int   `json:"max_sessions_per_user,omitempty"`
+	MaxPendingBytesPerUser *int64 `json:"max_pending_bytes_per_user,omitempty"`
+	MaxPendingBytesHub     *int64 `json:"max_pending_bytes_hub,omitempty"`
+}
 
 // BrandingSettings holds Layer-1 Hub-wide UI branding configuration
 // (server.hub.branding). It embeds config.BrandingConfig to preserve full

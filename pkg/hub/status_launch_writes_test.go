@@ -25,10 +25,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,7 +41,8 @@ import (
 // (ptone/scion#5385): a reincarnation claimed in between still keeps the
 // heartbeat from storing the old run's phase and exit fields, because the
 // handler marks the write GuardReincarnation and the store re-checks the
-// guard on the row it locks. The container status still applies.
+// guard on the row it locks. The container status and last_seen update still
+// apply.
 func TestHeartbeat_ReincarnationStartedAfterRead(t *testing.T) {
 	srv, s, wrapped, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *reincarnateBeforeStatusStore {
 		return &reincarnateBeforeStatusStore{Store: inner, fault: f, t: t}
@@ -47,6 +50,10 @@ func TestHeartbeat_ReincarnationStartedAfterRead(t *testing.T) {
 	broker, project := newQuotaTestBrokerAndProject(t, s, "hb-reinc-race")
 	agent := newQuotaTestAgent(t, s, broker, project, "hb-reinc-race-agent", state.PhaseRunning)
 	require.NoError(t, s.UpdateAgentStatus(context.Background(), agent.ID, store.AgentStatusUpdate{Activity: string(state.ActivityWorking)}))
+	before, err := s.GetAgent(context.Background(), agent.ID)
+	require.NoError(t, err)
+	require.False(t, before.LastSeen.IsZero(), "setup: last_seen must be recorded before the heartbeat")
+	time.Sleep(2 * time.Millisecond)
 	fault.Arm()
 
 	ec := 1
@@ -71,6 +78,7 @@ func TestHeartbeat_ReincarnationStartedAfterRead(t *testing.T) {
 	assert.Empty(t, after.ExitReason, "a heartbeat read before the reincarnation must not store an exit reason")
 	assert.Empty(t, after.Message, "a heartbeat read before the reincarnation must not store a message")
 	assert.Equal(t, "Exited (1)", after.ContainerStatus, "the unguarded field must be written")
+	assert.True(t, after.LastSeen.After(before.LastSeen), "the heartbeat's last_seen update must still apply")
 }
 
 // TestSyncStart_ReplacesFailedAsyncStartLaunchError covers a failed
@@ -255,6 +263,7 @@ func TestHeartbeat_KeptCreateGetsResolvedConfig(t *testing.T) {
 			} else {
 				assert.Empty(t, got.Template, "this heartbeat must not record a template")
 				assert.Empty(t, got.AppliedConfig.HarnessConfig, "this heartbeat must not record a harness config")
+				assert.Empty(t, got.AppliedConfig.HarnessConfigSource, "this heartbeat must not record a harness config source")
 				assert.Empty(t, got.AppliedConfig.Image, "this heartbeat must not record an image")
 				assert.Equal(t, c.agentRuntime, got.Runtime, "this heartbeat must not record a runtime")
 			}
@@ -438,4 +447,135 @@ func TestReincarnateAgent_StartEchoKeepsNewerContainerStatus(t *testing.T) {
 	})
 	assert.Equal(t, "Up 3 seconds", final.ContainerStatus, "a container status recorded after the starting step must be kept")
 	assert.Equal(t, "new-template", final.Template, "the start-echoed template must still be persisted")
+}
+
+// TestReincarnateAgent_StartEchoKeepsNewerRuntimeState: a status report
+// that records a runtime state after the starting step's write (the
+// reincarnation guard leaves that field to status reports) keeps it; the
+// start echo's runtime state does not overwrite it. The other echoed
+// fields are still persisted (ptone/scion#5791).
+func TestReincarnateAgent_StartEchoKeepsNewerRuntimeState(t *testing.T) {
+	final := reincarnateWithStartAgentEcho(t, func(s store.Store, agentID string) {
+		require.NoError(t, s.UpdateAgentStatus(context.Background(), agentID, store.AgentStatusUpdate{RuntimeState: "container:reported"}))
+	})
+	assert.Equal(t, "container:reported", final.RuntimeState, "a runtime state recorded after the starting step must be kept")
+	assert.Equal(t, "Up 1 second", final.ContainerStatus, "the start-echoed container status must still be persisted")
+	assert.Equal(t, "new-template", final.Template, "the start-echoed template must still be persisted")
+	assert.Equal(t, "kubernetes", final.Runtime, "the start-echoed runtime must still be persisted")
+}
+
+// TestReincarnateAgent_StartEchoInterleavedStatusUpdate reproduces the
+// Postgres READ COMMITTED race between writeReincarnationStep's unlocked
+// GetAgent and its UpdateAgentStatus write (ptone/scion#11401): a concurrent
+// status update that commits after GetAgent returns and before
+// UpdateAgentStatus locks the row must not be overwritten by the start
+// echo's ContainerStatus or RuntimeState (including when the pre-start
+// values were empty strings).
+func TestReincarnateAgent_StartEchoInterleavedStatusUpdate(t *testing.T) {
+	cases := []struct {
+		name               string
+		initialStatus      string
+		initialRuntime     string
+		interleavedStatus  string
+		interleavedRuntime string
+	}{
+		{
+			name:               "non_empty_before_start",
+			initialStatus:      "Up 1 hour",
+			initialRuntime:     "container:old",
+			interleavedStatus:  "Up 5 seconds",
+			interleavedRuntime: "container:raced",
+		},
+		{
+			name:               "empty_before_start",
+			initialStatus:      "",
+			initialRuntime:     "",
+			interleavedStatus:  "Up 5 seconds",
+			interleavedRuntime: "container:raced",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				hook     *hubstorefakes.HookStore
+				fault    *storeFaultSwitch
+				injected atomic.Bool
+				targetID atomic.Value
+			)
+			disp := newReincarnateTestDispatcher()
+			srv, s, project, broker := setupReincarnateTestServerWith(t, disp, func(srv *Server) {
+				hook, fault = installStoreFault(t, srv, func(inner store.Store, f *storeFaultSwitch) *hubstorefakes.HookStore {
+					h := &hubstorefakes.HookStore{Store: inner, Fault: f}
+					h.OnWithTx = func(ctx context.Context, fn func(tx store.Store) error) error {
+						return inner.WithTx(ctx, func(tx store.Store) error {
+							txFault := &storeFaultSwitch{}
+							txFault.Arm()
+							txHook := &hubstorefakes.HookStore{Store: tx, Fault: txFault}
+							txHook.OnGetAgent = func(gctx context.Context, id string) (*store.Agent, error) {
+								a, err := tx.GetAgent(gctx, id)
+								if err != nil {
+									return nil, err
+								}
+								wantID, _ := targetID.Load().(string)
+								if wantID != "" && id == wantID && injected.CompareAndSwap(false, true) {
+									// Interleave a status update after the unlocked GetAgent
+									// returned and before UpdateAgent / UpdateAgentStatus runs,
+									// modeling a concurrent commit under Postgres READ COMMITTED.
+									if uerr := tx.UpdateAgentStatus(gctx, id, store.AgentStatusUpdate{
+										ContainerStatus: tc.interleavedStatus,
+										RuntimeState:    tc.interleavedRuntime,
+									}); uerr != nil {
+										return nil, uerr
+									}
+								}
+								return a, nil
+							}
+							return fn(txHook)
+						})
+					}
+					return h
+				})
+			})
+			_ = hook
+
+			agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
+				a.Template = "old-template"
+				a.Runtime = "docker"
+				a.RuntimeState = tc.initialRuntime
+				a.ContainerStatus = tc.initialStatus
+			})
+			targetID.Store(agent.ID)
+
+			disp.mu.Lock()
+			disp.startAgentEcho = func(a *store.Agent) {
+				a.Template = "new-template"
+				a.Runtime = "kubernetes"
+				a.RuntimeState = "container:new"
+				a.ContainerStatus = "Up 1 second"
+				// Arm right before the completion step's WithTx runs.
+				fault.Arm()
+			}
+			disp.mu.Unlock()
+
+			self := agentIdentityFor(agent.ID, project.ID)
+			req := reincarnateRequest(t, agent.ID, self, ReincarnateAgentRequest{})
+			rec := httptest.NewRecorder()
+			srv.handleReincarnateAgent(rec, req, agent.ID)
+			require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+			waitForReincarnationSettled(t, s, agent.ID)
+
+			require.True(t, injected.Load(), "setup: interleaved status update must have fired")
+			final, err := s.GetAgent(context.Background(), agent.ID)
+			require.NoError(t, err)
+			require.Equal(t, agent.Generation+1, final.Generation, "reincarnation must complete")
+			assert.Equal(t, store.ReincarnationStateNone, final.ReincarnationState)
+			assert.Equal(t, tc.interleavedStatus, final.ContainerStatus,
+				"interleaved ContainerStatus update must not be overwritten by start echo")
+			assert.Equal(t, tc.interleavedRuntime, final.RuntimeState,
+				"interleaved RuntimeState update must not be overwritten by start echo")
+			assert.Equal(t, "new-template", final.Template, "start-echoed template must still be persisted")
+			assert.Equal(t, "kubernetes", final.Runtime, "start-echoed runtime must still be persisted")
+		})
+	}
 }

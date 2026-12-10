@@ -40,6 +40,17 @@ variable "iap_audience" {
   type        = string
 }
 
+variable "public_ingress_url" {
+  description = "Optional front-door contract. The non-IAP public ingress URL (https://<host>), rendered as the chart's hub.publicIngress.url when non-empty. Null or empty omits hub.publicIngress so existing chart_values stay unchanged."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.public_ingress_url == null || var.public_ingress_url == "" || can(regex("^https://[^\\s/?#@]+$", var.public_ingress_url))
+    error_message = "public_ingress_url must be null, empty, or https://<host> with no path, query, fragment, or userinfo."
+  }
+}
+
 # --- Image ---
 
 variable "image_repository" {
@@ -205,6 +216,59 @@ variable "nfs_mount_root" {
       !can(regex("/\\.\\.?(/|$)", trimspace(var.nfs_mount_root)))
     )
     error_message = "nfs_mount_root must be an absolute, clean path: no trailing slash, no whitespace and no . or .. segments, such as /mnt/scion-nfs (the chart's workspaceStorage.nfs.mountRoot guard)."
+  }
+}
+
+variable "nfs_homes" {
+  description = "Agent home storage backend (the chart's workspaceStorage.nfs.homes): \"local\" (default, ephemeral in the pod) or \"nfs\" (per-agent directory on the NFS share; requires nfs.pv_name)."
+  type        = string
+  default     = "local"
+  nullable    = false
+
+  validation {
+    condition     = contains(["local", "nfs"], var.nfs_homes)
+    error_message = "nfs_homes must be \"local\" or \"nfs\" (the chart's workspaceStorage.nfs.homes guard)."
+  }
+
+  validation {
+    condition     = var.nfs_homes != "nfs" || try(trimspace(var.nfs.pv_name), "") != ""
+    error_message = "nfs_homes = \"nfs\" requires a non-empty nfs.pv_name (the chart's workspaceStorage.nfs.homes guard)."
+  }
+}
+
+variable "nfs_homes_options" {
+  description = "Operational knobs for NFS agent homes (the chart's workspaceStorage.nfs.homesOptions). Used only when nfs_homes is \"nfs\"."
+  type = object({
+    leaf                     = optional(string, "")
+    stop_grace_seconds       = optional(number, 0)
+    termination_wait_seconds = optional(number, 0)
+    skeleton_max_bytes       = optional(number, 0)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = contains(["", "pod", "broker"], var.nfs_homes_options.leaf)
+    error_message = "nfs_homes_options.leaf must be \"\", \"pod\", or \"broker\" (the chart's workspaceStorage.nfs.homesOptions.leaf guard)."
+  }
+
+  validation {
+    condition = (
+      var.nfs_homes_options.stop_grace_seconds >= 0 &&
+      var.nfs_homes_options.termination_wait_seconds >= 0 &&
+      var.nfs_homes_options.skeleton_max_bytes >= 0
+    )
+    error_message = "nfs_homes_options numeric fields must be non-negative (the chart's workspaceStorage.nfs.homesOptions guards)."
+  }
+
+  validation {
+    condition = var.nfs_homes == "nfs" || (
+      var.nfs_homes_options.leaf == "" &&
+      var.nfs_homes_options.stop_grace_seconds == 0 &&
+      var.nfs_homes_options.termination_wait_seconds == 0 &&
+      var.nfs_homes_options.skeleton_max_bytes == 0
+    )
+    error_message = "nfs_homes_options may be set only when nfs_homes is \"nfs\" (the chart's workspaceStorage.nfs.homesOptions guard)."
   }
 }
 

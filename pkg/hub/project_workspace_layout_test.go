@@ -137,8 +137,11 @@ func TestProjectWorkspaceFiles_Local_SlugPathUnchanged(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(workspacePath, "local.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, "local", string(got))
-	_, err = os.Stat(filepath.Join(workspacePath, ".scion", "settings.yaml"))
-	assert.NoError(t, err, "the local backend seeds .scion inside the workspace, as before")
+	scionEntry := filepath.Join(workspacePath, ".scion")
+	_, err = os.Lstat(scionEntry)
+	assert.True(t, os.IsNotExist(err), "the local backend does not write a .scion file inside the workspace")
+	_, err = os.Stat(filepath.Join(config.GetProjectConfigDir(workspacePath), "settings.yaml"))
+	assert.NoError(t, err, "settings.yaml should exist in the external project config dir")
 }
 
 // TestProjectWorkspaceFiles_VolumeBackends_UUIDTree: the platform volume
@@ -359,12 +362,14 @@ func TestProjectSlugRename_SharedBackend_UpdatesProjectSlugFile(t *testing.T) {
 }
 
 // TestProjectSlugFile_LocalBackendUnaffected: on the local backend the seed
-// keeps its existing form (no project-id / project-slug files are added).
+// keeps its InitProject form (no shared-backend project-id / project-slug files
+// are added).
 func TestProjectSlugFile_LocalBackendUnaffected(t *testing.T) {
 	f := newWorkspaceLayoutFixture(t)
 	_, workspacePath := createTestHubManagedProject(t, f.srv, "Local Slug")
+	cfgDir := config.GetProjectConfigDir(filepath.Join(workspacePath, ".scion"))
 	for _, name := range []string{projectkeys.ProjectIDFile, projectkeys.ProjectSlugFile} {
-		_, err := os.Stat(filepath.Join(workspacePath, ".scion", name))
+		_, err := os.Stat(filepath.Join(cfgDir, name))
 		assert.True(t, os.IsNotExist(err), "%s is not written on the local backend", name)
 	}
 }
@@ -496,7 +501,8 @@ func TestEnsureProjectConfigIdentities_LocalBackendUnaffected(t *testing.T) {
 	_, workspacePath := createTestHubManagedProject(t, f.srv, "Local Identity")
 	counts := f.srv.ensureProjectConfigIdentities(context.Background())
 	assert.Equal(t, projectConfigIdentityCounts{}, counts)
-	_, err := os.Stat(filepath.Join(workspacePath, ".scion", projectkeys.ProjectSlugFile))
+	cfgDir := config.GetProjectConfigDir(filepath.Join(workspacePath, ".scion"))
+	_, err := os.Stat(filepath.Join(cfgDir, projectkeys.ProjectSlugFile))
 	assert.True(t, os.IsNotExist(err))
 	checks := map[string]string{}
 	f.srv.checkProjectConfigIdentityHealth(checks)
@@ -646,7 +652,7 @@ func TestImportFromWorkspace_SymlinksAreNotFollowed(t *testing.T) {
 	outside := t.TempDir()
 	outTmpl := filepath.Join(outside, "templates", "leaked")
 	require.NoError(t, os.MkdirAll(outTmpl, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(outTmpl, "scion-agent.yaml"), []byte("harness: claude\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(outTmpl, "scion-agent.yaml"), []byte("default_harness_config: claude\n"), 0o644))
 
 	require.NoError(t, os.MkdirAll(filepath.Join(wsRoot, ".scion"), 0o755))
 	require.NoError(t, os.Symlink(filepath.Join(outside, "templates"), filepath.Join(wsRoot, ".scion", "templates")))
@@ -1057,7 +1063,7 @@ func TestCreateSharedWorkspaceProject_SharedBackend_SSHRefused(t *testing.T) {
 			before := len(*seen)
 			code, body := create(name, "github.com/team/s", lc.label)
 			require.Equal(t, http.StatusUnprocessableEntity, code, "%s: %s", name, body)
-			assert.Equal(t, want, decodeErrorMessage(t, body), name)
+			assert.Equal(t, want, decodeAPIError(t, body).Error.Message, name)
 			assert.Len(t, *seen, before, "%s: nothing is provisioned", name)
 			assert.Empty(t, projectRoots(), "%s: no project root or state directory is left", name)
 		}
@@ -1086,7 +1092,7 @@ func TestCreateSharedWorkspaceProject_SharedBackend_SSHRefused(t *testing.T) {
 	rec := doRequest(t, f.srv, http.MethodPost, "/api/v1/projects/"+src.ID+"/clone",
 		map[string]string{"name": "SCP Clone With Credential"})
 	require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
-	assert.Equal(t, sshSecretHTTPSOnlyText, decodeErrorMessage(t, rec.Body.Bytes()))
+	assert.Equal(t, sshSecretHTTPSOnlyText, decodeAPIError(t, rec.Body.Bytes()).Error.Message)
 	assert.Len(t, *seen, before, "the clone provisions nothing")
 	assert.Equal(t, []string{src.ID}, projectRoots(), "the refused clone leaves no project root")
 	assert.False(t, sshRan(t, record), "git must not reach ssh")
@@ -1143,4 +1149,86 @@ func TestProvisionSharedCloneRefusesHostCloneURLs(t *testing.T) {
 			assert.NoDirExists(t, workspace)
 		})
 	}
+}
+
+// TestLeafProvisioner_UsesRealLayoutAtAllHubSites (ptone/scion#7687):
+// leafProvisioner constructs a Provisioner with the hub's real Layout (shared-dir
+// layout for shared-dir Mounts, workspace layout for workspace Mounts, including
+// transitional split layouts), and all three hub leaf-creation sites
+// (createSharedDirLeaf, openSharedDirRoot, and agent-create shared workspace
+// leaf) create leaves at the real Layout's path.
+func TestLeafProvisioner_UsesRealLayoutAtAllHubSites(t *testing.T) {
+	t.Run("leafProvisioner selects real layout including split", func(t *testing.T) {
+		f := newWorkspaceLayoutFixture(t)
+		f.useNFS()
+
+		sdProv, err := f.srv.leafProvisioner(projectfs.Resolved{Kind: projectfs.KindSharedDir, Backend: projectfs.BackendNFS})
+		require.NoError(t, err)
+		assert.Equal(t, projectfs.BackendNFS, sdProv.Layout.Backend)
+		assert.Equal(t, f.shareBase, sdProv.Layout.HostBase)
+
+		wsProv, err := f.srv.leafProvisioner(projectfs.Resolved{Kind: projectfs.KindWorkspace, Backend: projectfs.BackendNFS})
+		require.NoError(t, err)
+		assert.Equal(t, projectfs.BackendNFS, wsProv.Layout.Backend)
+		assert.Equal(t, f.shareBase, wsProv.Layout.HostBase)
+
+		// Transitional split: local workspace + NFS shared dirs.
+		f.srv.config.ProjectStorageConfig = &config.V1ProjectStorageConfig{
+			Backend:             config.WorkspaceStorageBackendLocal,
+			LegacySharedDirsNFS: nfsConfig(f.mountRoot).NFS,
+		}
+		sdSplit, err := f.srv.leafProvisioner(projectfs.Resolved{Kind: projectfs.KindSharedDir, Backend: projectfs.BackendNFS})
+		require.NoError(t, err)
+		assert.Equal(t, projectfs.BackendNFS, sdSplit.Layout.Backend)
+		assert.Equal(t, f.shareBase, sdSplit.Layout.HostBase)
+
+		wsSplit, err := f.srv.leafProvisioner(projectfs.Resolved{Kind: projectfs.KindWorkspace, Backend: projectfs.BackendLocal})
+		require.NoError(t, err)
+		assert.Equal(t, projectfs.BackendLocal, wsSplit.Layout.Backend)
+	})
+
+	t.Run("all three hub sites create leaves at real layout path", func(t *testing.T) {
+		f := newWorkspaceLayoutFixture(t)
+		f.useNFS()
+		ctx := context.Background()
+
+		disp := &mockDispatcher{}
+		f.srv.SetDispatcher(disp)
+		broker := &store.RuntimeBroker{ID: tid("broker-leaf-real"), Slug: "leaf-real-broker", Name: "Leaf Real Broker", Status: store.BrokerStatusOnline}
+		require.NoError(t, f.s.CreateRuntimeBroker(ctx, broker))
+		f.srv.SetEmbeddedBrokerID(broker.ID)
+
+		project := &store.Project{ID: tid("project-leaf-real"), Slug: "leaf-real", Name: "Leaf Real"}
+		require.NoError(t, f.s.CreateProject(ctx, project))
+
+		// Site 1: createSharedDirLeaf via POST /shared-dirs.
+		rec := doRequest(t, f.srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/shared-dirs", project.ID),
+			map[string]interface{}{"name": "outputs"})
+		require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
+		wantSharedDir := filepath.Join(f.shareBase, "projects", project.ID, "shared-dirs", "outputs")
+		assert.DirExists(t, wantSharedDir)
+
+		// Site 2: openSharedDirRoot(createIfMissing=true) recreates a missing leaf.
+		require.NoError(t, os.Remove(wantSharedDir))
+		require.NoDirExists(t, wantSharedDir)
+		updatedProject, err := f.s.GetProject(ctx, project.ID)
+		require.NoError(t, err)
+		res, err := f.srv.resolveSharedDirPath(ctx, updatedProject, "outputs")
+		require.NoError(t, err)
+		root, err := f.srv.openSharedDirRoot(res, true)
+		require.NoError(t, err)
+		require.NoError(t, root.Close())
+		assert.DirExists(t, wantSharedDir)
+
+		// Site 3: agent create on shared workspace with embedded broker.
+		wantWorkspace := filepath.Join(f.shareBase, "projects", project.ID, "workspace")
+		require.NoDirExists(t, wantWorkspace)
+		rec = doRequest(t, f.srv, http.MethodPost, "/api/v1/agents", map[string]interface{}{
+			"name": "leaf-real-agent", "projectId": project.ID, "runtimeBrokerId": broker.ID,
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
+		assert.DirExists(t, wantWorkspace)
+		require.Len(t, disp.dispatchedAgents, 1)
+		assert.Equal(t, wantWorkspace, disp.dispatchedAgents[0].AppliedConfig.Workspace)
+	})
 }

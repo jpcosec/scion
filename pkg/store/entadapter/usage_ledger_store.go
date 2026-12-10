@@ -21,6 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,9 +35,11 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/meterhealth"
+	entproject "github.com/GoogleCloudPlatform/scion/pkg/ent/project"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/runattribution"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/user"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 )
 
 // defaultRunAttributionBackfillPageSize bounds each paged batch in
@@ -84,15 +90,65 @@ func (s *AgentStore) RunAttributionConfigInstalled() bool {
 	return s.runAttribution.load() != nil
 }
 
+// trajectoryCaptureStateSlot holds the Hub-provided TrajectoryCaptureStateFunc
+// atomically so AgentStore and UsageLedgerStore can stamp capture_policy and
+// notice_version on newly created run_attribution rows without locking or
+// querying the outer store pool inside a transaction.
+type trajectoryCaptureStateSlot struct {
+	v atomic.Pointer[store.TrajectoryCaptureStateFunc]
+}
+
+func newTrajectoryCaptureStateSlot() *trajectoryCaptureStateSlot {
+	return &trajectoryCaptureStateSlot{}
+}
+
+func (slot *trajectoryCaptureStateSlot) load() store.TrajectoryCaptureStateFunc {
+	if slot == nil {
+		return nil
+	}
+	fn := slot.v.Load()
+	if fn == nil {
+		return nil
+	}
+	return *fn
+}
+
+func (slot *trajectoryCaptureStateSlot) store(fn store.TrajectoryCaptureStateFunc) {
+	if slot == nil {
+		return
+	}
+	if fn == nil {
+		slot.v.Store(nil)
+		return
+	}
+	cp := fn
+	slot.v.Store(&cp)
+}
+
+// SetTrajectoryCaptureState installs (non-nil) or clears (nil) the Hub state
+// reader used to stamp capture_policy and notice_version on new run_attribution
+// rows. Shared between AgentStore and UsageLedgerStore on CompositeStore.
+func (c *CompositeStore) SetTrajectoryCaptureState(fn store.TrajectoryCaptureStateFunc) {
+	c.AgentStore.trajectoryCapture.store(fn)
+}
+
 // UsageLedgerStore implements store.UsageLedgerStore using the Ent ORM.
 type UsageLedgerStore struct {
-	client *ent.Client
-	inTx   bool
+	client                 *ent.Client
+	inTx                   bool
+	hourlyCoverageRecorded *atomic.Bool
+	legacyBackfillMu       *sync.Mutex
+	trajectoryCapture      *trajectoryCaptureStateSlot
 }
 
 // NewUsageLedgerStore creates a new Ent-backed UsageLedgerStore.
 func NewUsageLedgerStore(client *ent.Client) *UsageLedgerStore {
-	return &UsageLedgerStore{client: client}
+	return &UsageLedgerStore{
+		client:                 client,
+		hourlyCoverageRecorded: &atomic.Bool{},
+		legacyBackfillMu:       &sync.Mutex{},
+		trajectoryCapture:      newTrajectoryCaptureStateSlot(),
+	}
 }
 
 var _ store.UsageLedgerStore = (*UsageLedgerStore)(nil)
@@ -254,21 +310,24 @@ func (s *UsageLedgerStore) ListRunAttributionsByAgent(ctx context.Context, agent
 }
 
 // FillRunAttributionDigests implements store.UsageLedgerStore.FillRunAttributionDigests.
-// Each non-empty field in upd is filled at most once (WHERE col IS NULL).
-// An identical retry is a no-op; a conflicting value returns
-// store.ErrRunAttributionDigestConflict and logs a warning without overwriting.
+// Each non-empty field in upd is evaluated independently and filled at most once
+// (WHERE col IS NULL OR col = ”). An identical retry is a no-op. If one or more
+// fields conflict with already-populated values, non-conflicting unset fields are
+// still written and committed, conflicting fields are left unchanged, and a
+// *store.RunAttributionDigestConflictError (wrapping store.ErrRunAttributionDigestConflict)
+// is returned after commit.
 func (s *UsageLedgerStore) FillRunAttributionDigests(ctx context.Context, runID string, upd store.RunAttributionDigestUpdate) error {
 	if runID == "" {
 		return store.ErrNotFound
 	}
-	run := func(client *ent.Client) error {
+	run := func(client *ent.Client) ([]string, error) {
 		q := client.RunAttribution.Query().Where(runattribution.IDEQ(runID))
 		if s.usesRowLocks() {
 			q = q.ForUpdate()
 		}
 		row, err := q.Only(ctx)
 		if err != nil {
-			return mapError(err)
+			return nil, mapError(err)
 		}
 
 		var conflictFields []string
@@ -289,43 +348,86 @@ func (s *UsageLedgerStore) FillRunAttributionDigests(ctx context.Context, runID 
 		setTD := checkField("template_digest", row.TemplateDigest, upd.TemplateDigest)
 		setHB := checkField("harness_build", row.HarnessBuild, upd.HarnessBuild)
 
-		if len(conflictFields) > 0 {
-			slog.Warn("run_attribution: quarantined conflicting resolved-config digest update",
-				"run_id", runID, "fields", conflictFields)
-			return fmt.Errorf("%w: run %s conflicting fields %v", store.ErrRunAttributionDigestConflict, runID, conflictFields)
+		if setHCD || setTD || setHB {
+			u := client.RunAttribution.Update().Where(runattribution.IDEQ(runID))
+			if setHCD {
+				u = u.Where(runattribution.Or(
+					runattribution.HarnessConfigDigestIsNil(),
+					runattribution.HarnessConfigDigestEQ(""),
+				)).SetHarnessConfigDigest(*upd.HarnessConfigDigest)
+			}
+			if setTD {
+				u = u.Where(runattribution.Or(
+					runattribution.TemplateDigestIsNil(),
+					runattribution.TemplateDigestEQ(""),
+				)).SetTemplateDigest(*upd.TemplateDigest)
+			}
+			if setHB {
+				u = u.Where(runattribution.Or(
+					runattribution.HarnessBuildIsNil(),
+					runattribution.HarnessBuildEQ(""),
+				)).SetHarnessBuild(*upd.HarnessBuild)
+			}
+			if _, err := u.Save(ctx); err != nil {
+				return nil, mapError(err)
+			}
 		}
-		if !setHCD && !setTD && !setHB {
-			return nil
-		}
+		return conflictFields, nil
+	}
 
-		u := client.RunAttribution.Update().Where(runattribution.IDEQ(runID))
-		if setHCD {
-			u = u.Where(runattribution.HarnessConfigDigestIsNil()).SetHarnessConfigDigest(*upd.HarnessConfigDigest)
+	var (
+		conflictFields []string
+		err            error
+	)
+	if s.inTx {
+		conflictFields, err = run(s.client)
+		if err != nil {
+			return err
 		}
-		if setTD {
-			u = u.Where(runattribution.TemplateDigestIsNil()).SetTemplateDigest(*upd.TemplateDigest)
+	} else {
+		tx, txErr := s.client.Tx(ctx)
+		if txErr != nil {
+			return mapError(txErr)
 		}
-		if setHB {
-			u = u.Where(runattribution.HarnessBuildIsNil()).SetHarnessBuild(*upd.HarnessBuild)
+		defer func() { _ = tx.Rollback() }()
+		conflictFields, err = run(tx.Client())
+		if err != nil {
+			return err
 		}
-		if _, err := u.Save(ctx); err != nil {
+		if err := tx.Commit(); err != nil {
 			return mapError(err)
 		}
-		return nil
 	}
 
-	if s.inTx {
-		return run(s.client)
+	if len(conflictFields) > 0 {
+		slog.Warn("run_attribution: skipped conflicting resolved-config digest fields",
+			"run_id", runID, "fields", conflictFields)
+		return &store.RunAttributionDigestConflictError{
+			RunID:  runID,
+			Fields: conflictFields,
+		}
 	}
-	tx, err := s.client.Tx(ctx)
-	if err != nil {
-		return mapError(err)
+	return nil
+}
+
+// SetRunAttributionHarnessBuildIfUnset implements
+// store.UsageLedgerStore.SetRunAttributionHarnessBuildIfUnset using a single
+// conditional UPDATE that is safe across concurrent replicas.
+func (s *UsageLedgerStore) SetRunAttributionHarnessBuildIfUnset(ctx context.Context, runID, harnessBuild string) error {
+	if runID == "" || harnessBuild == "" {
+		return nil
 	}
-	defer func() { _ = tx.Rollback() }()
-	if err := run(tx.Client()); err != nil {
-		return err
-	}
-	return mapError(tx.Commit())
+	_, err := s.client.RunAttribution.Update().
+		Where(
+			runattribution.IDEQ(runID),
+			runattribution.Or(
+				runattribution.HarnessBuildIsNil(),
+				runattribution.HarnessBuildEQ(""),
+			),
+		).
+		SetHarnessBuild(harnessBuild).
+		Save(ctx)
+	return mapError(err)
 }
 
 // ResolveBillingUserID implements store.UsageLedgerStore.ResolveBillingUserID.
@@ -391,11 +493,50 @@ func resolveBillingUserIDTx(ctx context.Context, client *ent.Client, ownerID, cr
 	return nil, nil
 }
 
+// resolveRunAttributionCaptureFields resolves (capture_policy, notice_version)
+// for a newly created run_attribution row inside client's active transaction.
+// When trajectory capture is disabled (stateFn nil or enabled == false), both
+// values are empty. When enabled, capture_policy is the effective policy for
+// projectID ("full", "metadata_only", or "off"), and notice_version is stamped
+// with telemetrycontract.TrajectoryNoticeVersion iff capture is effective
+// (policy != "off").
+func resolveRunAttributionCaptureFields(ctx context.Context, client *ent.Client, projectID uuid.UUID, stateFn store.TrajectoryCaptureStateFunc) (string, string) {
+	if stateFn == nil {
+		return "", ""
+	}
+	enabled, allowProjectOptOut := stateFn()
+	if !enabled {
+		return "", ""
+	}
+	var annotation string
+	if allowProjectOptOut && projectID != uuid.Nil {
+		proj, err := client.Project.Query().
+			Where(entproject.IDEQ(projectID)).
+			Select(entproject.FieldAnnotations).
+			Only(ctx)
+		if err != nil {
+			// Never attest full/v1 when the project's capture policy could not
+			// be read: a project annotated "off" or "metadata_only" must not
+			// receive a permanent immutable "full"/"v1" row.
+			return "", ""
+		}
+		if proj != nil && proj.Annotations != nil {
+			annotation = proj.Annotations[telemetrycontract.TrajectoryCaptureProjectAnnotation]
+		}
+	}
+	status := telemetrycontract.ResolveTrajectoryCapturePolicy(allowProjectOptOut, annotation)
+	noticeVersion := ""
+	if telemetrycontract.IsTrajectoryCaptureEffective(status.Policy) {
+		noticeVersion = telemetrycontract.TrajectoryNoticeVersion
+	}
+	return status.Policy, noticeVersion
+}
+
 // buildRunAttributionFromAgentRow constructs the immutable run_attribution
 // snapshot for runID from an Ent Agent row inside the caller's transaction.
 // overrideLaunchID, when non-empty (e.g. from SettleLaunchedRun's fence),
 // takes precedence over the row's launch_id match.
-func buildRunAttributionFromAgentRow(ctx context.Context, client *ent.Client, row *ent.Agent, runID, priorRunID, hubID, overrideLaunchID string) (*store.RunAttribution, error) {
+func buildRunAttributionFromAgentRow(ctx context.Context, client *ent.Client, row *ent.Agent, runID, priorRunID, hubID, overrideLaunchID string, captureState store.TrajectoryCaptureStateFunc) (*store.RunAttribution, error) {
 	var ownerIDStr, createdByStr string
 	var ownerIDPtr, createdByPtr *string
 	if row.OwnerID != nil {
@@ -438,6 +579,8 @@ func buildRunAttributionFromAgentRow(ctx context.Context, client *ent.Client, ro
 		gen = 1
 	}
 
+	capturePolicy, noticeVersion := resolveRunAttributionCaptureFields(ctx, client, row.ProjectID, captureState)
+
 	return &store.RunAttribution{
 		RunID:         runID,
 		LaunchID:      launchID,
@@ -454,6 +597,8 @@ func buildRunAttributionFromAgentRow(ctx context.Context, client *ent.Client, ro
 		Harness:       harness,
 		HarnessConfig: harnessConfig,
 		Template:      row.Template,
+		CapturePolicy: capturePolicy,
+		NoticeVersion: noticeVersion,
 		LabelsAtLaunch: func() map[string]string {
 			if len(row.Labels) == 0 {
 				return nil
@@ -470,7 +615,7 @@ func buildRunAttributionFromAgentRow(ctx context.Context, client *ent.Client, ro
 
 // ensureRunAttributionForAgentTx reads the agent row in client's transaction
 // and inserts an immutable run_attribution row for runID via ON CONFLICT DO NOTHING.
-func ensureRunAttributionForAgentTx(ctx context.Context, client *ent.Client, uid uuid.UUID, runID, priorRunID, hubID, overrideLaunchID string, beforeInsert func(ctx context.Context, runID string) error) error {
+func ensureRunAttributionForAgentTx(ctx context.Context, client *ent.Client, uid uuid.UUID, runID, priorRunID, hubID, overrideLaunchID string, captureState store.TrajectoryCaptureStateFunc, beforeInsert func(ctx context.Context, runID string) error) error {
 	if runID == "" {
 		return nil
 	}
@@ -481,7 +626,7 @@ func ensureRunAttributionForAgentTx(ctx context.Context, client *ent.Client, uid
 	if err != nil {
 		return mapError(err)
 	}
-	attr, err := buildRunAttributionFromAgentRow(ctx, client, row, runID, priorRunID, hubID, overrideLaunchID)
+	attr, err := buildRunAttributionFromAgentRow(ctx, client, row, runID, priorRunID, hubID, overrideLaunchID, captureState)
 	if err != nil {
 		return err
 	}
@@ -526,6 +671,121 @@ func fillRunAttributionLaunchIDTx(ctx context.Context, client *ent.Client, runID
 		SetLaunchID(launchID).
 		Save(ctx)
 	return mapError(err)
+}
+
+// fillRunAttributionUsageLiveSourcesTx stamps run_attribution.usage_live_source
+// fill-once (WHERE usage_live_source = ” OR usage_live_source IS NULL) for each
+// distinct run_id present in newly inserted non-legacy Track 1 usage events,
+// iterating run_ids in canonical sorted order.
+//
+// First-wins semantics: if usage_live_source is already populated with a
+// different value (or if the same batch contains events with conflicting live
+// sources for the same run_id), the first value is preserved and a warning is
+// logged without overwriting.
+func fillRunAttributionUsageLiveSourcesTx(ctx context.Context, client *ent.Client, events []*store.UsageEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+
+	type runLiveSourceCandidates struct {
+		first     string
+		conflicts []string
+	}
+	byRun := make(map[string]*runLiveSourceCandidates)
+	for _, ev := range events {
+		if ev == nil || ev.RunID == "" {
+			continue
+		}
+		src := strings.TrimSpace(ev.UsageSource)
+		if src == "" || src == store.UsageSourceLegacySessionMetrics {
+			continue
+		}
+		cand, ok := byRun[ev.RunID]
+		if !ok {
+			byRun[ev.RunID] = &runLiveSourceCandidates{first: src}
+			continue
+		}
+		if src != cand.first && !slices.Contains(cand.conflicts, src) {
+			cand.conflicts = append(cand.conflicts, src)
+		}
+	}
+	if len(byRun) == 0 {
+		return nil
+	}
+
+	runIDs := make([]string, 0, len(byRun))
+	for runID := range byRun {
+		runIDs = append(runIDs, runID)
+	}
+	sort.Strings(runIDs)
+
+	rows, err := client.RunAttribution.Query().
+		Where(runattribution.IDIn(runIDs...)).
+		Select(runattribution.FieldID, runattribution.FieldUsageLiveSource).
+		All(ctx)
+	if err != nil {
+		return mapError(err)
+	}
+	existingByRun := make(map[string]string, len(rows))
+	hasRow := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		existingByRun[row.ID] = row.UsageLiveSource
+		hasRow[row.ID] = true
+	}
+
+	for _, runID := range runIDs {
+		if !hasRow[runID] {
+			continue
+		}
+		cand := byRun[runID]
+		existing := existingByRun[runID]
+
+		if existing == "" {
+			n, err := client.RunAttribution.Update().
+				Where(
+					runattribution.IDEQ(runID),
+					runattribution.Or(
+						runattribution.UsageLiveSourceEQ(""),
+						runattribution.UsageLiveSourceIsNil(),
+					),
+				).
+				SetUsageLiveSource(cand.first).
+				Save(ctx)
+			if err != nil {
+				return mapError(err)
+			}
+			if n > 0 {
+				existing = cand.first
+			} else {
+				// Another concurrent transaction won the fill-once race;
+				// re-read the winning value so we can log a warning if our
+				// candidate conflicts with it.
+				row, err := client.RunAttribution.Query().
+					Where(runattribution.IDEQ(runID)).
+					Select(runattribution.FieldUsageLiveSource).
+					Only(ctx)
+				if err != nil {
+					if ent.IsNotFound(err) {
+						continue
+					}
+					return mapError(err)
+				}
+				existing = row.UsageLiveSource
+			}
+		}
+
+		if existing != "" && existing != cand.first {
+			slog.Warn("run_attribution: ignoring conflicting usage_live_source update",
+				"run_id", runID, "existing", existing, "incoming", cand.first)
+		}
+		for _, conflict := range cand.conflicts {
+			if existing != "" && existing != conflict {
+				slog.Warn("run_attribution: ignoring conflicting usage_live_source update",
+					"run_id", runID, "existing", existing, "incoming", conflict)
+			}
+		}
+	}
+	return nil
 }
 
 // runAttributionNotExists filters agents to those whose current run_id does
@@ -587,7 +847,10 @@ func (s *UsageLedgerStore) backfillActiveRunAttributionsPaged(ctx context.Contex
 			if err := ctx.Err(); err != nil {
 				return inserted, err
 			}
-			attr, err := buildRunAttributionFromAgentRow(ctx, s.client, row, row.RunID, "", hubID, "")
+			// Pass nil for captureState on backfill: runs already active when the
+			// ledger is enabled predate the notice, so backfill must not attest
+			// notice_version (or retroactively stamp live capture_policy).
+			attr, err := buildRunAttributionFromAgentRow(ctx, s.client, row, row.RunID, "", hubID, "", nil)
 			if err != nil {
 				slog.Warn("run_attribution backfill: failed to build attribution for agent",
 					"agent_id", row.ID.String(), "run_id", row.RunID, "error", err)
@@ -614,16 +877,23 @@ func (s *UsageLedgerStore) backfillActiveRunAttributionsPaged(ctx context.Contex
 
 // upsertMeterHealthTx performs a race-safe monotonic upsert of meter_health
 // inside IngestUsageBatch's transaction. The Hub is the sole authority on
-// sequence gaps and contiguity: (existingMax, maxSeq] minus receivedSeqs is
-// always added to missing_ranges, and last_contiguous_seq advances strictly
-// through receivedSeqs.
+// sequence gaps and contiguity: (existingMax, maxSeq] minus
+// (receivedSeqs ∪ rejectedSeqs) is added to missing_ranges, rejectedSeqs are
+// tracked separately in rejected_ranges/rejected_count so Hub-rejected events
+// are never misclassified as lost data gaps, and last_contiguous_seq advances
+// strictly through accounted (received or rejected) sequences.
+//
+// Returns the merged (supportedSignals, schemaDriftDetected) state for this
+// (agent_id, run_id, producer_epoch) so scope-counter accounting in the same
+// transaction can evaluate companion token-metering state without an extra query.
 func (s *UsageLedgerStore) upsertMeterHealthTx(
 	ctx context.Context,
 	client *ent.Client,
 	mh *store.MeterHealth,
 	anomalousDelta int64,
 	receivedSeqs []int64,
-) error {
+	rejectedSeqs []int64,
+) ([]string, bool, error) {
 	lastReceipt := mh.LastReceiptAt
 	if lastReceipt.IsZero() {
 		lastReceipt = time.Now()
@@ -658,13 +928,20 @@ func (s *UsageLedgerStore) upsertMeterHealthTx(
 
 	existing, err := queryExisting()
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 
 	if existing == nil {
-		initContig, initMax, initMissing, coalesced := advanceIngestSeqState(0, 0, nil, mh.MaxSeqSeen, receivedSeqs)
-		if coalesced {
+		initContig, initMax, initMissing, initRejCount, initRejRanges, missingCoalesced, rejectedCoalesced := advanceIngestSeqState(
+			0, 0, nil, 0, nil, mh.MaxSeqSeen, receivedSeqs, rejectedSeqs,
+		)
+		if missingCoalesced {
 			slog.Warn("meter_health: missing_ranges exceeded cap; conservatively coalesced adjacent gaps",
+				"agent_id", mh.AgentID, "run_id", mh.RunID, "producer_epoch", mh.ProducerEpoch,
+				"cap", maxMeterHealthMissingRanges, "max_seq_seen", initMax)
+		}
+		if rejectedCoalesced {
+			slog.Warn("meter_health: rejected_ranges exceeded cap; coalesced adjacent ranges",
 				"agent_id", mh.AgentID, "run_id", mh.RunID, "producer_epoch", mh.ProducerEpoch,
 				"cap", maxMeterHealthMissingRanges, "max_seq_seen", initMax)
 		}
@@ -677,13 +954,19 @@ func (s *UsageLedgerStore) upsertMeterHealthTx(
 			SetLastReceiptAt(lastReceipt).
 			SetLastContiguousSeq(initContig).
 			SetMaxSeqSeen(initMax).
+			SetRejectedCount(initRejCount).
 			SetNillableLastSourceActivityAt(lastSourceActivity).
 			SetAnomalousCount(anomalousDelta).
 			SetSchemaDriftDetected(mh.SchemaDriftDetected).
+			SetRelocatedUndelivered(mh.RelocatedUndelivered).
+			SetRelocatedHubCount(mh.RelocatedHubCount).
 			SetFinalState(finalState).
 			SetUpdatedAt(now)
 		if len(initMissing) > 0 {
 			b = b.SetMissingRanges(initMissing)
+		}
+		if len(initRejRanges) > 0 {
+			b = b.SetRejectedRanges(initRejRanges)
 		}
 		if len(mh.SupportedSignals) > 0 {
 			b = b.SetSupportedSignals(mh.SupportedSignals)
@@ -692,7 +975,7 @@ func (s *UsageLedgerStore) upsertMeterHealthTx(
 			OnConflictColumns(meterhealth.FieldAgentID, meterhealth.FieldRunID, meterhealth.FieldProducerEpoch).
 			DoNothing().
 			Exec(ctx); err != nil {
-			return mapError(err)
+			return nil, false, mapError(err)
 		}
 
 		// Check whether our insert won the first-insert race. If another
@@ -701,10 +984,10 @@ func (s *UsageLedgerStore) upsertMeterHealthTx(
 		// or anomaly count is silently lost (P1.1 review O6).
 		row, err := queryExisting()
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if row == nil || row.ID == newID {
-			return nil
+			return mh.SupportedSignals, mh.SchemaDriftDetected, nil
 		}
 		existing = row
 	}
@@ -713,12 +996,18 @@ func (s *UsageLedgerStore) upsertMeterHealthTx(
 	if lastReceipt.After(nextReceipt) {
 		nextReceipt = lastReceipt
 	}
-	nextContig, nextMax, nextMissing, coalesced := advanceIngestSeqState(
+	nextContig, nextMax, nextMissing, nextRejCount, nextRejRanges, missingCoalesced, rejectedCoalesced := advanceIngestSeqState(
 		existing.LastContiguousSeq, existing.MaxSeqSeen, existing.MissingRanges,
-		mh.MaxSeqSeen, receivedSeqs,
+		existing.RejectedCount, existing.RejectedRanges,
+		mh.MaxSeqSeen, receivedSeqs, rejectedSeqs,
 	)
-	if coalesced {
+	if missingCoalesced {
 		slog.Warn("meter_health: missing_ranges exceeded cap; conservatively coalesced adjacent gaps",
+			"agent_id", mh.AgentID, "run_id", mh.RunID, "producer_epoch", mh.ProducerEpoch,
+			"cap", maxMeterHealthMissingRanges, "max_seq_seen", nextMax)
+	}
+	if rejectedCoalesced {
+		slog.Warn("meter_health: rejected_ranges exceeded cap; coalesced adjacent ranges",
 			"agent_id", mh.AgentID, "run_id", mh.RunID, "producer_epoch", mh.ProducerEpoch,
 			"cap", maxMeterHealthMissingRanges, "max_seq_seen", nextMax)
 	}
@@ -731,12 +1020,20 @@ func (s *UsageLedgerStore) upsertMeterHealthTx(
 		nextFinal = finalState
 	}
 
+	effectiveSignals := existing.SupportedSignals
+	if len(mh.SupportedSignals) > 0 {
+		effectiveSignals = mh.SupportedSignals
+	}
+
 	u := client.MeterHealth.UpdateOneID(existing.ID).
 		SetLastReceiptAt(nextReceipt).
 		SetLastContiguousSeq(nextContig).
 		SetMaxSeqSeen(nextMax).
+		SetRejectedCount(nextRejCount).
 		SetAnomalousCount(nextAnomalous).
 		SetSchemaDriftDetected(nextDrift).
+		SetRelocatedUndelivered(mh.RelocatedUndelivered).
+		SetRelocatedHubCount(mh.RelocatedHubCount).
 		SetFinalState(nextFinal).
 		SetUpdatedAt(now)
 
@@ -753,9 +1050,15 @@ func (s *UsageLedgerStore) upsertMeterHealthTx(
 	} else if len(existing.MissingRanges) > 0 {
 		u = u.SetMissingRanges([]store.SeqRange{})
 	}
+	if nextRejRanges != nil {
+		u = u.SetRejectedRanges(nextRejRanges)
+	}
 
 	_, err = u.Save(ctx)
-	return mapError(err)
+	if err != nil {
+		return nil, false, mapError(err)
+	}
+	return effectiveSignals, nextDrift, nil
 }
 
 // GetMeterHealth implements store.UsageLedgerStore.GetMeterHealth.
@@ -821,10 +1124,14 @@ func entMeterHealthToStore(r *ent.MeterHealth) *store.MeterHealth {
 		LastContiguousSeq:    r.LastContiguousSeq,
 		MaxSeqSeen:           r.MaxSeqSeen,
 		MissingRanges:        append([]store.SeqRange(nil), r.MissingRanges...),
+		RejectedCount:        r.RejectedCount,
+		RejectedRanges:       append([]store.SeqRange(nil), r.RejectedRanges...),
 		LastSourceActivityAt: copyTimePtr(r.LastSourceActivityAt),
 		SupportedSignals:     append([]string(nil), r.SupportedSignals...),
 		AnomalousCount:       r.AnomalousCount,
 		SchemaDriftDetected:  r.SchemaDriftDetected,
+		RelocatedUndelivered: r.RelocatedUndelivered,
+		RelocatedHubCount:    r.RelocatedHubCount,
 		FinalState:           r.FinalState,
 		UpdatedAt:            r.UpdatedAt.UTC(),
 	}

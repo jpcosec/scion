@@ -34,6 +34,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 )
 
 // Annotation keys for project settings stored in project annotations.
@@ -47,6 +48,7 @@ const (
 	projectSettingDefaultModel           = "scion.io/default-model"
 	projectSettingDefaultThinkingLevel   = "scion.io/default-thinking-level"
 	projectSettingTelemetryEnabled       = "scion.io/telemetry-enabled"
+	projectSettingTrajectoryCapture      = "scion.io/trajectory-capture"
 	projectSettingAutoExposePortsEnabled = "scion.io/auto-expose-ports-enabled"
 	projectSettingActiveProfile          = "scion.io/active-profile"
 
@@ -71,8 +73,33 @@ const (
 	projectSettingDefaultResourcesDisk   = "scion.io/default-resources-disk"
 
 	// Agent authorization
-	projectSettingMaxAgentRole     = "scion.io/max-agent-role"
-	projectSettingDefaultAgentRole = "scion.io/default-agent-role"
+	projectSettingMaxAgentRole                 = "scion.io/max-agent-role"
+	projectSettingDefaultAgentRole             = "scion.io/default-agent-role"
+	projectSettingDefaultInstallationAgentRole = "scion.io/default-installation-agent-role"
+
+	// Usage / token budget policy
+	projectSettingUsageUnmeasuredPolicy = "scion.io/usage-unmeasured-policy"
+
+	// Standalone System One evaluation opt-in (ptone/scion#10138)
+	projectSettingSystemOneEvaluation                = "scion.io/system-one-evaluation"
+	projectSettingSystemOneEvaluationInstances       = "scion.io/system-one-evaluation-instances"
+	projectSettingSystemOneEvaluationDefaultInstance = "scion.io/system-one-evaluation-default-instance"
+)
+
+// Valid values for projectSettingSystemOneEvaluation (design §4.6).
+const (
+	SystemOneEvaluationModeOff            = "off"
+	SystemOneEvaluationModeUsers          = "users"
+	SystemOneEvaluationModeUsersAndAgents = "users_and_agents"
+)
+
+// Valid values for projectSettingUsageUnmeasuredPolicy (usage.unmeasured_policy).
+// When set to "deny" and an active non-zero raw-token cap applies, launches
+// whose harness reports no live token counts (unmeasured, unknown, or
+// calls_only per usage.yaml) are refused with 403 budget_unmeasured.
+const (
+	UsageUnmeasuredPolicyAllow = "allow"
+	UsageUnmeasuredPolicyDeny  = "deny"
 )
 
 // projectSettingKeys is the authoritative list of scion.io/* annotation keys
@@ -145,6 +172,7 @@ var projectSettingKeys = []string{
 	projectSettingDefaultModel,
 	projectSettingDefaultThinkingLevel,
 	projectSettingTelemetryEnabled,
+	projectSettingTrajectoryCapture,
 	projectSettingAutoExposePortsEnabled,
 	projectSettingActiveProfile,
 
@@ -169,6 +197,15 @@ var projectSettingKeys = []string{
 	// Agent authorization
 	projectSettingMaxAgentRole,
 	projectSettingDefaultAgentRole,
+	projectSettingDefaultInstallationAgentRole,
+
+	// Usage / token budget policy
+	projectSettingUsageUnmeasuredPolicy,
+
+	// Standalone System One evaluation opt-in
+	projectSettingSystemOneEvaluation,
+	projectSettingSystemOneEvaluationInstances,
+	projectSettingSystemOneEvaluationDefaultInstance,
 }
 
 // handleProjectSettings handles GET/PUT on /api/v1/projects/{projectId}/settings.
@@ -209,7 +246,15 @@ func (s *Server) handleProjectSettings(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 
-		writeJSON(w, http.StatusOK, projectSettingsFromAnnotations(project))
+		resp := projectSettingsWithWarnings{
+			ProjectSettings: s.projectSettingsForResponse(project),
+			Revision:        project.SettingsRevision,
+		}
+		if s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
+			status := s.resolveTrajectoryCapturePolicy(ctx, project)
+			resp.TrajectoryCapture = &status
+		}
+		writeJSON(w, http.StatusOK, resp)
 
 	case http.MethodPut:
 		if userIdent, ok := identity.(UserIdentity); ok {
@@ -241,6 +286,13 @@ func (s *Server) handleProjectSettings(w http.ResponseWriter, r *http.Request, p
 		// but are never stored at the project layer.
 		if msg := projectSettingsNotStoredFieldError(body); msg != "" {
 			BadRequest(w, msg)
+			return
+		}
+		var revReq struct {
+			ExpectedRevision *int64 `json:"expected_revision"`
+		}
+		if err := json.Unmarshal(body, &revReq); err != nil {
+			BadRequest(w, "Invalid request body: "+err.Error())
 			return
 		}
 		stored := projectSettingsFromAnnotations(project)
@@ -277,6 +329,37 @@ func (s *Server) handleProjectSettings(w http.ResponseWriter, r *http.Request, p
 				return
 			}
 		}
+		if present[projectSettingsFieldMaxDuration] {
+			if err := api.ValidateDurationLimit(projectSettingsFieldMaxDuration, merged.DefaultMaxDuration); err != nil {
+				writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError,
+					err.Error(),
+					map[string]interface{}{"field": projectSettingsFieldMaxDuration})
+				return
+			}
+		}
+
+		if ceilings := s.agentLimitCeilings(); !ceilings.IsEmpty() {
+			var turns, calls *int
+			var dur string
+			if present[projectSettingsFieldMaxTurns] {
+				turns = merged.DefaultMaxTurns
+			}
+			if present[projectSettingsFieldMaxModelCalls] {
+				calls = merged.DefaultMaxModelCalls
+			}
+			if present[projectSettingsFieldMaxDuration] {
+				dur = merged.DefaultMaxDuration
+			}
+			if v := validateLimitsAgainstCeilings(
+				projectSettingsFieldMaxTurns, turns,
+				projectSettingsFieldMaxModelCalls, calls,
+				projectSettingsFieldMaxDuration, dur,
+				ceilings,
+			); v != nil {
+				writeLimitCeilingRefusal(w, v)
+				return
+			}
+		}
 
 		if present[projectSettingsFieldMaxAgentRole] && merged.MaxAgentRole != "" && !ValidAgentRole(AgentRole(merged.MaxAgentRole)) {
 			BadRequest(w, "maxAgentRole must be one of none, readonly, baseline, full")
@@ -288,11 +371,56 @@ func (s *Server) handleProjectSettings(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 
-		if present[projectSettingsFieldTelemetryEnabled] && merged.TelemetryEnabled != nil && !*merged.TelemetryEnabled && s.telemetryEnforced() {
+		if present[projectSettingsFieldDefaultInstallationAgentRole] && merged.DefaultInstallationAgentRole != "" && !ValidAgentRole(AgentRole(merged.DefaultInstallationAgentRole)) {
+			BadRequest(w, "defaultInstallationAgentRole must be one of none, readonly, baseline, full")
+			return
+		}
+
+		if present[projectSettingsFieldUsageUnmeasuredPolicy] {
+			storedPolicy := ""
+			if stored != nil {
+				storedPolicy = stored.UsageUnmeasuredPolicy
+			}
+			if !s.tokenBudgetsEnabled() {
+				if merged.UsageUnmeasuredPolicy != storedPolicy {
+					writeRuntimeTargetRefusal(w, experimentDisabledRefusal(experiments.TokenomicsTokenBudgets))
+					return
+				}
+			} else if merged.UsageUnmeasuredPolicy != "" &&
+				merged.UsageUnmeasuredPolicy != UsageUnmeasuredPolicyAllow &&
+				merged.UsageUnmeasuredPolicy != UsageUnmeasuredPolicyDeny {
+				BadRequest(w, "usageUnmeasuredPolicy must be one of allow, deny")
+				return
+			}
+		}
+
+		alreadyStoredFalse := stored != nil && stored.TelemetryEnabled != nil && !*stored.TelemetryEnabled
+		if present[projectSettingsFieldTelemetryEnabled] && merged.TelemetryEnabled != nil && !*merged.TelemetryEnabled && !alreadyStoredFalse && s.telemetryEnforced() {
 			writeError(w, http.StatusConflict, ErrCodeTelemetryEnforcedByHub,
 				"telemetry is enforced by the hub operator and cannot be disabled at the project level",
 				map[string]interface{}{"field": projectSettingsFieldTelemetryEnabled})
 			return
+		}
+
+		if present[projectSettingsFieldTrajectoryCapture] {
+			if !s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
+				writeTrajectoryCaptureExperimentDisabled(w, projectSettingsFieldTrajectoryCapture)
+				return
+			}
+			if merged.TrajectoryCapture != "" && !telemetrycontract.IsValidTrajectoryCapturePolicy(merged.TrajectoryCapture) {
+				BadRequest(w, "trajectoryCapture must be one of full, metadata_only, off")
+				return
+			}
+			alreadyStoredSame := stored != nil && stored.TrajectoryCapture == merged.TrajectoryCapture
+			if (merged.TrajectoryCapture == telemetrycontract.TrajectoryCapturePolicyMetadataOnly ||
+				merged.TrajectoryCapture == telemetrycontract.TrajectoryCapturePolicyOff) &&
+				!alreadyStoredSame &&
+				!s.trajectoryAllowProjectOptOut() {
+				writeError(w, http.StatusForbidden, telemetrycontract.TrajectoryErrCaptureOptOutDisallowed,
+					"trajectory capture opt-out is disallowed by Hub policy",
+					map[string]interface{}{"field": projectSettingsFieldTrajectoryCapture})
+				return
+			}
 		}
 
 		// changedProfileDefaults holds the per-profile entries this request
@@ -303,12 +431,33 @@ func (s *Server) handleProjectSettings(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 
+		if !s.validateSystemOneEvaluationSettings(w, ctx, identity, project, merged, present) {
+			return
+		}
+
 		applyProjectSettingsToAnnotations(project, merged)
 
-		if err := s.store.UpdateProject(ctx, project); err != nil {
+		updated, err := s.store.UpdateProjectSettings(ctx, project.ID, project.Annotations, revReq.ExpectedRevision)
+		if err != nil {
+			if errors.Is(err, store.ErrRevisionConflict) {
+				currentRev := project.SettingsRevision
+				if fresh, getErr := s.store.GetProject(ctx, project.ID); getErr == nil && fresh != nil {
+					currentRev = fresh.SettingsRevision
+				}
+				var expectedRev int64
+				if revReq.ExpectedRevision != nil {
+					expectedRev = *revReq.ExpectedRevision
+				}
+				writeSettingsRevisionConflict(w,
+					"Project settings changed concurrently; reload and save again.",
+					[]map[string]interface{}{settingsConflictEntry("project_settings", expectedRev, currentRev)},
+					nil)
+				return
+			}
 			writeErrorFromErr(w, err, "")
 			return
 		}
+		project = updated
 
 		s.events.PublishProjectUpdated(ctx, project)
 		if present[projectSettingsFieldActiveProfile] {
@@ -317,10 +466,16 @@ func (s *Server) handleProjectSettings(w http.ResponseWriter, r *http.Request, p
 		unlimitedSet := s.recordProjectUnlimitedLimits(ctx, project, stored, merged)
 		warnings := s.profileDefaultSAWarnings(ctx, project.ID, changedProfileDefaults)
 		warnings = append(warnings, s.projectUnlimitedBrokerWarnings(ctx, project.ID, unlimitedSet)...)
-		writeJSON(w, http.StatusOK, projectSettingsWithWarnings{
-			ProjectSettings: projectSettingsFromAnnotations(project),
+		resp := projectSettingsWithWarnings{
+			ProjectSettings: s.projectSettingsForResponse(project),
+			Revision:        project.SettingsRevision,
 			Warnings:        warnings,
-		})
+		}
+		if s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
+			status := s.resolveTrajectoryCapturePolicy(ctx, project)
+			resp.TrajectoryCapture = &status
+		}
+		writeJSON(w, http.StatusOK, resp)
 
 	default:
 		MethodNotAllowed(w, http.MethodGet, http.MethodPut)
@@ -598,48 +753,6 @@ func changedProfileDefaultSAIDs(stored, next map[string]string) map[string]strin
 	return changed
 }
 
-// profileDefaultSAIDsFromAnnotations decodes the per-profile default service
-// account annotation. A missing, empty or malformed value yields nil (the
-// annotation is written only by setProfileDefaultSAIDsAnnotation, so a
-// malformed value means a hand edit; it is logged and ignored).
-func profileDefaultSAIDsFromAnnotations(annotations map[string]string) map[string]string {
-	raw := annotations[projectSettingDefaultGCPIdentitySAIDByProfile]
-	if raw == "" {
-		return nil
-	}
-	var m map[string]string
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		slog.Warn("ignoring malformed per-profile default GCP service account annotation",
-			"annotation", projectSettingDefaultGCPIdentitySAIDByProfile, "error", err)
-		return nil
-	}
-	if len(m) == 0 {
-		return nil
-	}
-	return m
-}
-
-// setProfileDefaultSAIDsAnnotation stores m as the per-profile default
-// service account annotation, or deletes the annotation when m is empty.
-func setProfileDefaultSAIDsAnnotation(annotations map[string]string, m map[string]string) {
-	if annotations == nil {
-		// Callers initialize the map; nothing can be stored without one.
-		return
-	}
-	if len(m) == 0 {
-		delete(annotations, projectSettingDefaultGCPIdentitySAIDByProfile)
-		return
-	}
-	// encoding/json sorts map keys, so the stored value is stable.
-	b, err := json.Marshal(m)
-	if err != nil {
-		// A map[string]string always marshals; keep the stored value rather
-		// than writing a partial one.
-		return
-	}
-	annotations[projectSettingDefaultGCPIdentitySAIDByProfile] = string(b)
-}
-
 const maxBrokerDefaultSAEntries = maxProfileDefaultSAEntries
 
 func defaultBrokerLabel(broker *store.RuntimeBroker) string {
@@ -709,86 +822,29 @@ func (s *Server) validateBrokerDefaultSAIDs(w http.ResponseWriter, ctx context.C
 	return true
 }
 
-// brokerDefaultSAIDsFromAnnotations decodes the per-broker default service
-// account annotation. A missing, empty or malformed value yields nil.
-func brokerDefaultSAIDsFromAnnotations(annotations map[string]string) map[string]string {
-	raw := annotations[projectSettingDefaultGCPIdentitySAIDByBroker]
-	if raw == "" {
-		return nil
-	}
-	var m map[string]string
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		slog.Warn("ignoring malformed per-broker default GCP service account annotation",
-			"annotation", projectSettingDefaultGCPIdentitySAIDByBroker, "error", err)
-		return nil
-	}
-	if len(m) == 0 {
-		return nil
-	}
-	return m
-}
-
-// setBrokerDefaultSAIDsAnnotation stores m as the per-broker default service
-// account annotation, or deletes the annotation when m is empty.
-func setBrokerDefaultSAIDsAnnotation(annotations map[string]string, m map[string]string) {
-	if annotations == nil {
-		return
-	}
-	if len(m) == 0 {
-		delete(annotations, projectSettingDefaultGCPIdentitySAIDByBroker)
-		return
-	}
-	b, err := json.Marshal(m)
-	if err != nil {
-		return
-	}
-	annotations[projectSettingDefaultGCPIdentitySAIDByBroker] = string(b)
-}
-
-// isKubernetesRuntimeType reports whether a BrokerProfile.Type names the
-// Kubernetes runtime, under any spelling the runtime factory accepts
-// (pkg/runtime/factory.go): "kubernetes" itself, the "k8s" alias, and
-// "remote" (normalized to "kubernetes" before dispatch). Phase 1
-// (pkg/runtimebroker/start_context.go, ptone/scion#2338) classifies by this
-// same string set, checked against the resolved runtime's Name() rather than
-// a stored profile field, so the two cannot drift on which spellings count.
-//
-// A profile's Type is the profile's resolved runtime type: the explicit
-// `type:` of the runtime entry the profile's `runtime:` field references,
-// else that entry's key (cmd/broker.go buildBrokerProfiles and
-// cmd/server_broker.go buildStoreBrokerProfiles, the same rule as the
-// broker's /info in pkg/runtimebroker/handlers.go). So `runtimes.gke-prod:
-// {type: kubernetes}` referenced by `runtime: gke-prod` reports Type
-// "kubernetes", and a key spelled "docker" with `type: kubernetes` reports
-// "kubernetes" too. Profile names are never inspected. A record registered
-// by an older broker, or by a broker that could not load its settings,
-// still carries the runtime key as Type and is classified by that key, as
-// before, until the broker registers again.
-func isKubernetesRuntimeType(t string) bool {
-	switch t {
-	case "kubernetes", "k8s", "remote":
-		return true
-	default:
-		return false
-	}
-}
-
 // JSON field names of hubclient.ProjectSettings that the PUT handler refers
 // to by name. TestMergeProjectSettingsPut_EveryField checks them against the
 // struct tags.
 const (
-	projectSettingsFieldThinkingLevel            = "defaultThinkingLevel"
-	projectSettingsFieldMaxTurns                 = "defaultMaxTurns"
-	projectSettingsFieldMaxModelCalls            = "defaultMaxModelCalls"
-	projectSettingsFieldTelemetryEnabled         = "telemetryEnabled"
-	projectSettingsFieldAutoExposePortsEnabled   = "autoExposePortsEnabled"
-	projectSettingsFieldMaxAgentRole             = "maxAgentRole"
-	projectSettingsFieldDefaultAgentRole         = "defaultAgentRole"
-	projectSettingsFieldGCPIdentityMode          = "defaultGCPIdentityMode"
-	projectSettingsFieldGCPIdentitySAID          = "defaultGCPIdentityServiceAccountID"
-	projectSettingsFieldGCPIdentitySAIDByProfile = "defaultGCPIdentityServiceAccountIDByProfile"
-	projectSettingsFieldGCPIdentitySAIDByBroker  = "defaultGCPIdentityServiceAccountIDByBroker"
-	projectSettingsFieldActiveProfile            = "activeProfile"
+	projectSettingsFieldThinkingLevel                = "defaultThinkingLevel"
+	projectSettingsFieldMaxTurns                     = "defaultMaxTurns"
+	projectSettingsFieldMaxModelCalls                = "defaultMaxModelCalls"
+	projectSettingsFieldMaxDuration                  = "defaultMaxDuration"
+	projectSettingsFieldTelemetryEnabled             = "telemetryEnabled"
+	projectSettingsFieldTrajectoryCapture            = "trajectoryCapture"
+	projectSettingsFieldAutoExposePortsEnabled       = "autoExposePortsEnabled"
+	projectSettingsFieldMaxAgentRole                 = "maxAgentRole"
+	projectSettingsFieldDefaultAgentRole             = "defaultAgentRole"
+	projectSettingsFieldDefaultInstallationAgentRole = "defaultInstallationAgentRole"
+	projectSettingsFieldUsageUnmeasuredPolicy        = "usageUnmeasuredPolicy"
+	projectSettingsFieldGCPIdentityMode              = "defaultGCPIdentityMode"
+	projectSettingsFieldGCPIdentitySAID              = "defaultGCPIdentityServiceAccountID"
+	projectSettingsFieldGCPIdentitySAIDByProfile     = "defaultGCPIdentityServiceAccountIDByProfile"
+	projectSettingsFieldGCPIdentitySAIDByBroker      = "defaultGCPIdentityServiceAccountIDByBroker"
+	projectSettingsFieldActiveProfile                = "activeProfile"
+	projectSettingsFieldSystemOneEvaluation          = "systemOneEvaluation"
+	projectSettingsFieldSystemOneEvalInstances       = "systemOneEvaluationInstances"
+	projectSettingsFieldSystemOneEvalDefaultInst     = "systemOneEvaluationDefaultInstance"
 )
 
 // projectSettingsNullClearsFields are the fields for which JSON null clears
@@ -962,6 +1018,21 @@ func serializedJSONFieldName(f reflect.StructField) string {
 	return f.Name
 }
 
+// projectSettingsForResponse returns projectSettingsFromAnnotations(project)
+// with experiment-gated fields blanked when their experiment is disabled, so
+// GET /settings, PUT /settings, and GET /settings/resolved all stay
+// byte-for-byte unchanged while the experiment is off.
+func (s *Server) projectSettingsForResponse(project *store.Project) *hubclient.ProjectSettings {
+	settings := projectSettingsFromAnnotations(project)
+	if !s.tokenBudgetsEnabled() {
+		settings.UsageUnmeasuredPolicy = ""
+	}
+	if s == nil || !s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
+		settings.TrajectoryCapture = ""
+	}
+	return settings
+}
+
 // projectSettingsFromAnnotations reads project settings from the project's annotations map.
 func projectSettingsFromAnnotations(project *store.Project) *hubclient.ProjectSettings {
 	settings := &hubclient.ProjectSettings{}
@@ -992,6 +1063,10 @@ func projectSettingsFromAnnotations(project *store.Project) *hubclient.ProjectSe
 		}
 	}
 
+	if val := strings.TrimSpace(project.Annotations[projectSettingTrajectoryCapture]); telemetrycontract.IsValidTrajectoryCapturePolicy(val) {
+		settings.TrajectoryCapture = val
+	}
+
 	if val, ok := project.Annotations[projectSettingAutoExposePortsEnabled]; ok {
 		if b, err := strconv.ParseBool(val); err == nil {
 			settings.AutoExposePortsEnabled = &b
@@ -1018,6 +1093,15 @@ func projectSettingsFromAnnotations(project *store.Project) *hubclient.ProjectSe
 	// Agent authorization
 	settings.MaxAgentRole = project.Annotations[projectSettingMaxAgentRole]
 	settings.DefaultAgentRole = project.Annotations[projectSettingDefaultAgentRole]
+	settings.DefaultInstallationAgentRole = project.Annotations[projectSettingDefaultInstallationAgentRole]
+
+	// Usage / token budget policy
+	settings.UsageUnmeasuredPolicy = project.Annotations[projectSettingUsageUnmeasuredPolicy]
+
+	// Standalone System One evaluation opt-in
+	settings.SystemOneEvaluation = project.Annotations[projectSettingSystemOneEvaluation]
+	settings.SystemOneEvaluationInstances = systemOneEvaluationInstancesFromAnnotations(project.Annotations)
+	settings.SystemOneEvaluationDefaultInstance = project.Annotations[projectSettingSystemOneEvaluationDefaultInstance]
 
 	return settings
 }
@@ -1077,6 +1161,8 @@ func applyProjectSettingsToAnnotations(project *store.Project, settings *hubclie
 		delete(project.Annotations, projectSettingTelemetryEnabled)
 	}
 
+	setOrDelete(project.Annotations, projectSettingTrajectoryCapture, settings.TrajectoryCapture)
+
 	if settings.AutoExposePortsEnabled != nil {
 		project.Annotations[projectSettingAutoExposePortsEnabled] = strconv.FormatBool(*settings.AutoExposePortsEnabled)
 	} else {
@@ -1104,6 +1190,15 @@ func applyProjectSettingsToAnnotations(project *store.Project, settings *hubclie
 	// Agent authorization
 	setOrDelete(project.Annotations, projectSettingMaxAgentRole, settings.MaxAgentRole)
 	setOrDelete(project.Annotations, projectSettingDefaultAgentRole, settings.DefaultAgentRole)
+	setOrDelete(project.Annotations, projectSettingDefaultInstallationAgentRole, settings.DefaultInstallationAgentRole)
+
+	// Usage / token budget policy
+	setOrDelete(project.Annotations, projectSettingUsageUnmeasuredPolicy, settings.UsageUnmeasuredPolicy)
+
+	// Standalone System One evaluation opt-in
+	setOrDelete(project.Annotations, projectSettingSystemOneEvaluation, settings.SystemOneEvaluation)
+	setSystemOneEvaluationInstancesAnnotation(project.Annotations, settings.SystemOneEvaluationInstances)
+	setOrDelete(project.Annotations, projectSettingSystemOneEvaluationDefaultInstance, settings.SystemOneEvaluationDefaultInstance)
 
 	// Default resources (flat keys)
 	if settings.DefaultResources != nil {

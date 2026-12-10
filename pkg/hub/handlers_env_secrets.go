@@ -417,6 +417,9 @@ func (s *Server) listEnvVars(w http.ResponseWriter, r *http.Request) {
 		scopeID = s.hubID
 		includeSecretMeta = false
 	} else {
+		if scope == store.ScopeProject && !checkAgentReadScope(w, r) {
+			return
+		}
 		resolved, ok := s.resolveEnvSecretAccess(w, r, scope, query.Get("scopeId"), false)
 		if !ok {
 			return
@@ -500,6 +503,10 @@ func (s *Server) getEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 
 	if query.Has("includePending") {
 		BadRequest(w, "includePending is only valid on the secret list (GET /api/v1/secrets)")
+		return
+	}
+
+	if scope == store.ScopeProject && !checkAgentReadScope(w, r) {
 		return
 	}
 
@@ -603,6 +610,9 @@ func (s *Server) setEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 	if rejectSystemOneReservedSecretWrite(w, key) {
 		return
 	}
+	if req.Secret && !s.validateReservedTelemetrySecret(w, scope, key, store.SecretTypeEnvironment, key) {
+		return
+	}
 
 	// allowProgeny is only valid on user-scoped env vars/secrets.
 	// Plain env vars additionally require injection_mode=always;
@@ -650,6 +660,16 @@ func (s *Server) setEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 		if rejectWebhookEndpointReservedSecretWrite(w, key) {
 			return
 		}
+		if rejectJiraReservedSecretWrite(w, key) {
+			return
+		}
+		if scope == store.ScopeProject {
+			if existing, err := s.store.GetEnvVar(ctx, key, scope, scopeID); err == nil && existing != nil {
+				if refuseAppManaged(w, existing.ManagedBy) {
+					return
+				}
+			}
+		}
 
 		input := &secret.SetSecretInput{
 			Name:          key,
@@ -689,6 +709,9 @@ func (s *Server) setEnvVar(w http.ResponseWriter, r *http.Request, key string) {
 
 	// Plain env var write
 	if rejectWebhookEndpointReservedSecretWrite(w, key) {
+		return
+	}
+	if rejectJiraReservedSecretWrite(w, key) {
 		return
 	}
 	injectionMode := req.InjectionMode
@@ -751,6 +774,13 @@ func (s *Server) deleteEnvVar(w http.ResponseWriter, r *http.Request, key string
 	if isSystemOneReservedSecretKey(key) {
 		writeErrorFromErr(w, store.ErrNotFound, "")
 		return
+	}
+	if scope == store.ScopeProject {
+		if existing, err := s.store.GetEnvVar(ctx, key, scope, scopeID); err == nil && existing != nil {
+			if refuseAppManaged(w, existing.ManagedBy) {
+				return
+			}
+		}
 	}
 
 	if err := s.store.DeleteEnvVar(ctx, key, scope, scopeID); err != nil {
@@ -882,11 +912,18 @@ func (s *Server) mergeEnvironmentSecrets(ctx context.Context, envVars []store.En
 	return mergeEnvironmentSecretMetadata(envVars, metas)
 }
 
-// rejectSystemOneReservedSecretWrite rejects writes to the reserved
-// "systemone.instance." secret namespace through generic secret and env
-// endpoints so provider credentials are managed exclusively through the System
-// One instance admin endpoints.
+// rejectSystemOneReservedSecretWrite rejects writes to reserved internal
+// secret names/prefixes (the "systemone.instance." namespace and
+// SCION_GIT_SSH_KEY) through generic secret, env, and secret-request endpoints
+// so those credentials are managed exclusively through their dedicated APIs.
 func rejectSystemOneReservedSecretWrite(w http.ResponseWriter, key string) bool {
+	if strings.EqualFold(strings.TrimSpace(key), store.ProjectGitSSHKeySecretName) {
+		ValidationError(w, "secret key \"SCION_GIT_SSH_KEY\" is reserved for project Git SSH keys; manage it via the project git ssh-key API", map[string]interface{}{
+			"field": "key",
+			"value": key,
+		})
+		return true
+	}
 	if !isSystemOneReservedSecretKey(key) {
 		return false
 	}
@@ -1223,6 +1260,38 @@ func validateEnvSecretTarget(w http.ResponseWriter, secretType, target string) b
 	return false
 }
 
+// validateReservedTelemetrySecret rejects a non-hub-scope secret in hosted
+// mode (!s.config.Workstation) when either:
+//   - its key is the reserved telemetry credential name
+//     (scion-telemetry-gcp-credentials), of any type (including on_demand); or
+//   - it is a file-type secret whose normalized target resolves
+//     case-insensitively to .scion/telemetry-gcp-credentials.json.
+//
+// In workstation mode the user is the operator, so non-hub secrets are
+// unchanged. On rejection it writes HTTP 400 with error code reserved_target
+// and returns false.
+func (s *Server) validateReservedTelemetrySecret(w http.ResponseWriter, scope, key, secretType, target string) bool {
+	if s.config.Workstation {
+		return true
+	}
+	if !secret.IsReservedNonHubSecret(scope, key, secretType, target) {
+		return true
+	}
+	field := "target"
+	value := target
+	msg := "target path is reserved for hub-scoped telemetry credentials in hosted mode"
+	if secret.IsReservedTelemetryCredentialSecretName(key) {
+		field = "key"
+		value = key
+		msg = "secret name scion-telemetry-gcp-credentials is reserved for hub-scoped telemetry credentials in hosted mode"
+	}
+	writeError(w, http.StatusBadRequest, ErrCodeReservedTarget, msg, map[string]interface{}{
+		"field": field,
+		"value": value,
+	})
+	return false
+}
+
 const retiredVariableSecretTypeMessage = "type \"variable\" was removed; use \"on_demand\" instead"
 
 // validateSecretTypeInput validates a non-empty secret type supplied to a
@@ -1362,6 +1431,9 @@ func (s *Server) setSecret(w http.ResponseWriter, r *http.Request, key string) {
 	if !validateEnvSecretTarget(w, secretType, target) {
 		return
 	}
+	if !s.validateReservedTelemetrySecret(w, scope, key, secretType, target) {
+		return
+	}
 
 	// Validate file-specific constraints
 	if secretType == store.SecretTypeFile {
@@ -1393,6 +1465,9 @@ func (s *Server) setSecret(w http.ResponseWriter, r *http.Request, key string) {
 		return
 	}
 	if rejectWebhookEndpointReservedSecretWrite(w, key) {
+		return
+	}
+	if rejectJiraReservedSecretWrite(w, key) {
 		return
 	}
 
@@ -1502,6 +1577,9 @@ func (s *Server) patchSecretValidateAndUpdate(w http.ResponseWriter, r *http.Req
 	if rejectWebhookEndpointReservedSecretWrite(w, key) {
 		return
 	}
+	if rejectJiraReservedSecretWrite(w, key) {
+		return
+	}
 
 	// Determine the effective secret type for target and on_demand validation.
 	// Also fetch existing metadata when changing type at a disallowed scope so
@@ -1565,6 +1643,9 @@ func (s *Server) patchSecretValidateAndUpdate(w http.ResponseWriter, r *http.Req
 		}
 	}
 	if !validateEnvSecretTarget(w, effectiveType, effectiveTarget) {
+		return
+	}
+	if !s.validateReservedTelemetrySecret(w, scope, key, effectiveType, effectiveTarget) {
 		return
 	}
 
@@ -1944,6 +2025,9 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 		if !validateEnvSecretTarget(w, secretType, target) {
 			return
 		}
+		if !s.validateReservedTelemetrySecret(w, scope, key, secretType, target) {
+			return
+		}
 
 		// Validate file-specific constraints for project/user scopes.
 		if secretType == store.SecretTypeFile {
@@ -1978,6 +2062,9 @@ func (s *Server) handleAgentSecrets(w http.ResponseWriter, r *http.Request, agen
 			return
 		}
 		if rejectWebhookEndpointReservedSecretWrite(w, key) {
+			return
+		}
+		if rejectJiraReservedSecretWrite(w, key) {
 			return
 		}
 	}
@@ -2636,6 +2723,9 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 		if rejectSystemOneReservedSecretWrite(w, key) {
 			return
 		}
+		if req.Secret && !s.validateReservedTelemetrySecret(w, scope, key, store.SecretTypeEnvironment, key) {
+			return
+		}
 
 		var createdBy string
 		if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
@@ -2654,6 +2744,16 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 			}
 			if rejectWebhookEndpointReservedSecretWrite(w, key) {
 				return
+			}
+			if rejectJiraReservedSecretWrite(w, key) {
+				return
+			}
+			if scope == store.ScopeProject {
+				if existing, err := s.store.GetEnvVar(ctx, key, scope, scopeID); err == nil && existing != nil {
+					if refuseAppManaged(w, existing.ManagedBy) {
+						return
+					}
+				}
 			}
 			input := &secret.SetSecretInput{
 				Name:          key,
@@ -2685,6 +2785,9 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 		}
 
 		if rejectWebhookEndpointReservedSecretWrite(w, key) {
+			return
+		}
+		if rejectJiraReservedSecretWrite(w, key) {
 			return
 		}
 		injectionMode := req.InjectionMode
@@ -2722,6 +2825,13 @@ func (s *Server) handleScopedEnvVarByKey(w http.ResponseWriter, r *http.Request,
 		if isSystemOneReservedSecretKey(key) {
 			writeErrorFromErr(w, store.ErrNotFound, "")
 			return
+		}
+		if scope == store.ScopeProject {
+			if existing, err := s.store.GetEnvVar(ctx, key, scope, scopeID); err == nil && existing != nil {
+				if refuseAppManaged(w, existing.ManagedBy) {
+					return
+				}
+			}
 		}
 		if err := s.store.DeleteEnvVar(ctx, key, scope, scopeID); err != nil {
 			if errors.Is(err, store.ErrNotFound) && s.secretBackend != nil {
@@ -2984,6 +3094,9 @@ func (s *Server) handleScopedSecretByKey(w http.ResponseWriter, r *http.Request,
 		if !validateEnvSecretTarget(w, secretType, target) {
 			return
 		}
+		if !s.validateReservedTelemetrySecret(w, scope, key, secretType, target) {
+			return
+		}
 		if secretType == store.SecretTypeFile {
 			if strings.Contains(target, "..") {
 				BadRequest(w, "target path must not contain '..'")
@@ -3002,6 +3115,9 @@ func (s *Server) handleScopedSecretByKey(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if rejectWebhookEndpointReservedSecretWrite(w, key) {
+			return
+		}
+		if rejectJiraReservedSecretWrite(w, key) {
 			return
 		}
 		input := &secret.SetSecretInput{

@@ -17,12 +17,16 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
@@ -140,10 +144,21 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 // handleMessageRoutes handles requests under /api/v1/messages/.
 // Routes:
-//   - GET  /api/v1/messages/{id}        — Get a single message
-//   - POST /api/v1/messages/{id}/read   — Mark a message as read
-//   - POST /api/v1/messages/read-all    — Mark all messages as read
+//   - GET  /api/v1/messages/{id}          — Get a single message
+//   - GET  /api/v1/messages/{id}/delivery — Get body-free delivery status (experiment-gated)
+//   - POST /api/v1/messages/{id}/read     — Mark a message as read
+//   - POST /api/v1/messages/read-all      — Mark all messages as read
 func (s *Server) handleMessageRoutes(w http.ResponseWriter, r *http.Request) {
+	id, action := extractAction(r, "/api/v1/messages")
+
+	// GET /api/v1/messages/{id}/delivery (experiment-gated; user and agent tokens allowed).
+	if action == "delivery" {
+		s.requireExperiment(experiments.MessageDeliveryStatus, func(w http.ResponseWriter, r *http.Request) {
+			s.handleGetMessageDelivery(w, r, id)
+		})(w, r)
+		return
+	}
+
 	user := GetUserIdentityFromContext(r.Context())
 	if user == nil {
 		Forbidden(w)
@@ -154,8 +169,6 @@ func (s *Server) handleMessageRoutes(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
-	id, action := extractAction(r, "/api/v1/messages")
 
 	// POST /api/v1/messages/read-all
 	if id == "read-all" && action == "" && r.Method == http.MethodPost {
@@ -194,7 +207,7 @@ func (s *Server) handleMessageRoutes(w http.ResponseWriter, r *http.Request) {
 		// Verify the message is addressed to this user before marking read.
 		msg, err := s.store.GetMessage(r.Context(), id)
 		if err != nil {
-			writeErrorFromErr(w, err, "Message")
+			writeStoreErr(w, err, "Message")
 			return
 		}
 		if msg.RecipientID != user.ID() {
@@ -205,7 +218,7 @@ func (s *Server) handleMessageRoutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.store.MarkMessageRead(r.Context(), id); err != nil {
-			writeErrorFromErr(w, err, "Message")
+			writeStoreErr(w, err, "Message")
 			return
 		}
 		slog.Info("Message marked as read", "messageID", id, "userID", user.ID())
@@ -217,7 +230,7 @@ func (s *Server) handleMessageRoutes(w http.ResponseWriter, r *http.Request) {
 	if action == "" && r.Method == http.MethodGet {
 		msg, err := s.store.GetMessage(r.Context(), id)
 		if err != nil {
-			writeErrorFromErr(w, err, "Message")
+			writeStoreErr(w, err, "Message")
 			return
 		}
 		// Only allow access to messages addressed to this user.
@@ -228,6 +241,10 @@ func (s *Server) handleMessageRoutes(w http.ResponseWriter, r *http.Request) {
 		if cls == inboxCredentialToken && !s.authorizeSelfScoped(w, r, permInboxRead, msg.ProjectID) {
 			return
 		}
+		items := []store.Message{*msg}
+		s.noteMessageAttachments(r.Context(), items)
+		s.appendLegacyMessageAttachments(r.Context(), items)
+		*msg = items[0]
 		writeJSON(w, http.StatusOK, msg)
 		return
 	}
@@ -237,6 +254,209 @@ func (s *Server) handleMessageRoutes(w http.ResponseWriter, r *http.Request) {
 	} else {
 		MethodNotAllowed(w, http.MethodGet)
 	}
+}
+
+// appendLegacyMessageAttachments appends any attachments linked to each message
+// in items in the legacy WebChatStore that are not already present on
+// item.Attachments (ptone/scion#3672). Legacy entries leave SHA256 and Ref
+// empty because they are not backed by the artifact service (not downloadable
+// via the conversation attachment download route and not resolvable by
+// `scion artifact publish`). Lookup errors are logged and do not fail the read.
+func (s *Server) appendLegacyMessageAttachments(ctx context.Context, items []store.Message) {
+	if len(items) == 0 {
+		return
+	}
+	s.mu.RLock()
+	wcs := s.webChatStore
+	s.mu.RUnlock()
+	if wcs == nil {
+		return
+	}
+	ids := make([]string, 0, len(items))
+	for i := range items {
+		if items[i].ID != "" {
+			ids = append(ids, items[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	byMsg, err := wcs.GetAttachmentsByMessages(ctx, ids)
+	if err != nil {
+		s.messageLog.Error("Failed to list legacy message attachments", "error", err)
+		return
+	}
+	if len(byMsg) == 0 {
+		return
+	}
+	for i := range items {
+		atts := byMsg[items[i].ID]
+		if len(atts) == 0 {
+			continue
+		}
+		seen := make(map[string]struct{}, len(items[i].Attachments))
+		for _, existing := range items[i].Attachments {
+			seen[existing.ID] = struct{}{}
+		}
+		for _, a := range atts {
+			if _, dup := seen[a.ID]; dup {
+				continue
+			}
+			if _, dup := seen[artifacts.BackfillAttachmentArtifactID(a.ID, items[i].ID)]; dup {
+				continue
+			}
+			items[i].Attachments = append(items[i].Attachments, store.MessageAttachment{
+				ID:          a.ID,
+				Name:        a.Filename,
+				Size:        a.Size,
+				ContentType: a.MimeType,
+				Source:      "legacy",
+			})
+		}
+	}
+}
+
+// messageDeliveryStatusResponse is the body-free projection returned by
+// GET /api/v1/messages/{id}/delivery (design §3.7).
+type messageDeliveryStatusResponse struct {
+	ID             string                 `json:"id"`
+	ConversationID string                 `json:"conversationId,omitempty"`
+	RecipientID    string                 `json:"recipientId,omitempty"`
+	RecipientKind  string                 `json:"recipientKind,omitempty"`
+	DeliveryStatus string                 `json:"deliveryStatus"`
+	DispatchState  string                 `json:"dispatchState"`
+	Verified       *bool                  `json:"verified,omitempty"`
+	AcceptedAt     time.Time              `json:"acceptedAt"`
+	DispatchedAt   *time.Time             `json:"dispatchedAt,omitempty"`
+	DeliveredAt    *time.Time             `json:"deliveredAt,omitempty"`
+	Outcome        *store.DeliveryOutcome `json:"outcome,omitempty"`
+	FailureReason  *string                `json:"failureReason"`
+	Held           bool                   `json:"held"`
+}
+
+// handleGetMessageDelivery handles GET /api/v1/messages/{id}/delivery.
+// Gated by experiments.MessageDeliveryStatus. Allows user and agent tokens.
+// Authorized for the message's sender, recipient, or a reader of the message's
+// conversation; any other caller receives 404 so message IDs are not leaked.
+func (s *Server) handleGetMessageDelivery(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodGet {
+		MethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if id == "" {
+		NotFound(w, "Message")
+		return
+	}
+
+	ctx := r.Context()
+	identity := GetIdentityFromContext(ctx)
+	if identity == nil {
+		Forbidden(w)
+		return
+	}
+	cls, token, ok := requireInboxCredential(w, r)
+	if !ok {
+		return
+	}
+	var scopedToken *ScopedUserIdentity
+	if cls == inboxCredentialToken {
+		scopedToken = token
+	}
+
+	msg, err := s.store.GetMessage(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
+			NotFound(w, "Message")
+			return
+		}
+		writeStoreErr(w, err, "Message")
+		return
+	}
+
+	if !s.canReadMessageDelivery(ctx, identity, scopedToken, msg) {
+		NotFound(w, "Message")
+		return
+	}
+
+	recipientKind := ""
+	switch {
+	case strings.HasPrefix(msg.Recipient, "agent:"):
+		recipientKind = "agent"
+	case strings.HasPrefix(msg.Recipient, "user:"):
+		recipientKind = "user"
+	}
+
+	var verified *bool
+	if msg.DeliveryOutcome != nil && msg.DeliveryOutcome.Verified != nil {
+		v := *msg.DeliveryOutcome.Verified
+		verified = &v
+	}
+
+	status := msg.DeliveryStatus
+	if status == "" {
+		status = store.DeriveMessageDeliveryStatus(msg.Type, msg.DispatchState)
+	}
+
+	resp := messageDeliveryStatusResponse{
+		ID:             msg.ID,
+		ConversationID: msg.ConversationID,
+		RecipientID:    msg.RecipientID,
+		RecipientKind:  recipientKind,
+		DeliveryStatus: status,
+		DispatchState:  msg.DispatchState,
+		Verified:       verified,
+		AcceptedAt:     msg.CreatedAt,
+		DispatchedAt:   msg.DispatchedAt,
+		DeliveredAt:    msg.DeliveredAt,
+		Outcome:        msg.DeliveryOutcome,
+		FailureReason:  msg.DispatchFailureReason,
+		Held:           msg.DispatchState == store.MessageDispatchAwaitingSession,
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) canReadMessageDelivery(ctx context.Context, identity Identity, token *ScopedUserIdentity, msg *store.Message) bool {
+	if identity == nil || msg == nil {
+		return false
+	}
+	callerID := identity.ID()
+	isParticipant := (msg.SenderID != "" && msg.SenderID == callerID) ||
+		(msg.RecipientID != "" && msg.RecipientID == callerID)
+
+	if isParticipant {
+		if token != nil {
+			ok, _ := s.newSelfScopeCheck(ctx, token, permInboxRead).Decide(msg.ProjectID)
+			return ok
+		}
+		return true
+	}
+
+	if msg.ConversationID == "" {
+		return false
+	}
+	conv, err := s.store.GetConversation(ctx, msg.ConversationID)
+	if err != nil || conv == nil {
+		return false
+	}
+	if conv.Kind == "direct" {
+		if !authorizeDMRead(conv, identity.Type(), callerID) {
+			return false
+		}
+		if err := s.checkCrossProjectReadGate(ctx, conv, msg); err != nil {
+			return false
+		}
+	} else {
+		if err := s.checkGroupConversationAccess(ctx, identity, conv, ActionRead); err != nil {
+			return false
+		}
+	}
+	if token != nil {
+		ok, err := s.tokenMayReadConversation(ctx, token, s.newSelfScopeCheck(ctx, token, permInboxRead), conv)
+		if err != nil || !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // markVisibleMessagesReadPageSize is the page size markVisibleMessagesRead
@@ -376,7 +596,7 @@ func (s *Server) handleAgentMessages(w http.ResponseWriter, r *http.Request, age
 			readOpts = append(readOpts, messaging.WithReadTopicLookup(s.webChatStore))
 		}
 		if channel != "" {
-			readOpts = append(readOpts, messaging.WithReadSurface(messaging.ChannelToSurface(channel, s.messageLog)))
+			readOpts = append(readOpts, messaging.WithReadSurface(s.channelToSurface(channel, s.messageLog)))
 		}
 		convResult := messaging.ResolveThreadConversationForRead(ctx, s.store, s.messageLog, threadID, agent.ProjectID, readOpts...)
 		if convResult != nil {
@@ -532,8 +752,9 @@ func (s *Server) handleAgentMessagesStream(w http.ResponseWriter, r *http.Reques
 
 	// Install the message subscription before flushing headers, as the web
 	// events stream does: a client that publishes as soon as it sees the
-	// stream open must not race the subscribe.
-	ch, unsubscribe := ep.Subscribe("agent." + agent.ID + ".message")
+	// stream open must not race the subscribe. Opt into stalled-subscriber
+	// eviction so a hung SSE reader is closed and can reconnect.
+	ch, _, unsubscribe := subscribeEvictable(ep, "agent."+agent.ID+".message")
 	defer unsubscribe()
 
 	w.Header().Set("Content-Type", "text/event-stream")

@@ -42,80 +42,6 @@ const (
 	DefaultAgentTokenDuration = 10 * time.Hour
 )
 
-// Agent token scope values. The AgentTokenScope type itself is declared with
-// the principal types in identity.go.
-const (
-	// ScopeAgentStatusUpdate allows the agent to update its own status.
-	ScopeAgentStatusUpdate AgentTokenScope = "agent:status:update"
-	// ScopeAgentLogAppend names agent log append. Its permission,
-	// agent.log_append, is Reserved: no handler checks it, so the scope
-	// grants nothing and is not in DefaultFederationScopes.
-	ScopeAgentLogAppend AgentTokenScope = "agent:log:append"
-	// ScopeProjectSecretRead allows the agent to read project secrets.
-	ScopeProjectSecretRead AgentTokenScope = "project:secret:read"
-	// ScopeAgentCreate allows the agent to create sub-agents within the same project.
-	ScopeAgentCreate AgentTokenScope = "project:agent:create"
-	// ScopeAgentSAAssign allows the agent to assign a GCP service account to
-	// an agent within the same project. Split from ScopeAgentCreate
-	// (ptone/scion#2339) so the two permissions are granted and checked
-	// independently. A JWT minted with the combined ScopeAgentCreate before
-	// the split keeps authorizing gcp_service_account.assign until it next
-	// refreshes onto the split scopes — see effectiveAgentScopes (authz.go)
-	// and CurrentAgentScopeSchema.
-	ScopeAgentSAAssign AgentTokenScope = "project:agent:sa_assign"
-	// ScopeAgentLifecycle allows the agent to start/stop/restart agents within the same project.
-	ScopeAgentLifecycle AgentTokenScope = "project:agent:lifecycle"
-	// ScopeAgentNotify allows the agent to create notification subscriptions within the same project.
-	ScopeAgentNotify AgentTokenScope = "project:agent:notify"
-	// ScopeAgentTokenRefresh allows the agent to refresh its own token before expiry.
-	ScopeAgentTokenRefresh AgentTokenScope = "agent:token:refresh"
-	// ScopeAgentPortForward allows the agent to register ports and hold port-forward tunnels.
-	ScopeAgentPortForward AgentTokenScope = "agent:port:forward"
-	// ScopeIdentityToken grants the ability to request OIDC identity tokens.
-	ScopeIdentityToken AgentTokenScope = "agent:identity:token"
-	// ScopeProjectRead grants read access to project resources (agents, templates,
-	// skills, harness configs, projects). Enforced by checkAgentReadScope().
-	ScopeProjectRead AgentTokenScope = "project:read"
-	// ScopeProjectTemplateWrite allows the agent to create and update templates
-	// within its own project. Deliberately excludes deletion: publishing a
-	// template is recoverable, removing one another agent depends on is not.
-	//
-	// Granted only to agent-role-full, whose holders can already create agents.
-	// An agent that can spawn progeny can already determine what those agents
-	// do; being able to publish the template it spawns them from is the same
-	// authority expressed once instead of per-agent.
-	ScopeProjectTemplateWrite AgentTokenScope = "project:template:write"
-	// ScopeProjectSkillWrite allows the agent to create and update (publish
-	// versions of) skills within its own project (skill.create, skill.update).
-	// On the Hub, skill.update also authorizes project-skill metadata edits and
-	// version deprecation, even though the CLI agent-mode allowlist only exposes
-	// `skills publish`. Deliberately excludes deletion and global/user scopes.
-	// Ceiling-optional (ceilingOptionalRoleScopes) so existing UAT ceilings
-	// and project-member creators still fit agent-role-full; tokens minted
-	// under ceilings that allow skill.create and skill.update carry it.
-	ScopeProjectSkillWrite AgentTokenScope = "project:skill:write"
-	// ScopeProjectArtifactRead allows the agent to use the artifact service
-	// to read artifacts (artifact.read). It is a ceiling-optional role scope
-	// (ceilingOptionalRoleScopes): readonly, baseline and full carry it, but
-	// a mint drops it when the source ceiling lacks artifact.read, so tokens
-	// issued under ceilings that predate artifacts do not gain it.
-	// The hub's artifacts.Host does not serve an agent whose token lacks it,
-	// whatever artifact grants exist.
-	ScopeProjectArtifactRead AgentTokenScope = "project:artifact:read"
-	// ScopeProjectArtifactWrite allows the agent to publish artifacts, and
-	// new versions of them, homed in its own project (artifact.create).
-	// Deliberately excludes deletion and grant management, and carries no
-	// reserved permission (artifact.update is Reserved: nothing checks it).
-	// Minted for the baseline and full agent roles (ScopesForRole).
-	ScopeProjectArtifactWrite AgentTokenScope = "project:artifact:write"
-	// ScopeAgentSetMessageMode allows the agent to change message mode
-	// for agents within the same project.
-	ScopeAgentSetMessageMode AgentTokenScope = "project:agent:set_message_mode"
-	// ScopeGCPTokenPrefix is the prefix for GCP token scopes.
-	// Full scope format: "project:gcp:token:<sa-id>"
-	ScopeGCPTokenPrefix = "project:gcp:token:"
-)
-
 // CurrentAgentScopeSchema is stamped onto every agent JWT this hub mints or
 // refreshes (AgentTokenClaims.ScopeSchema), so a verified token's wire form
 // records which scope vocabulary it was minted under. It increments only
@@ -256,6 +182,11 @@ var errAgentCredentialNotFound = errors.New("agent credential not found")
 // errAgentCredentialEmptyJTI is returned when an agent token carries no JTI.
 var errAgentCredentialEmptyJTI = errors.New("agent token has no jti")
 
+// errAgentCredentialSubjectMismatch is returned by
+// evaluateAgentCredentialStatus when the recorded credential belongs to a
+// different agent than the token's subject (or either agent ID is empty).
+var errAgentCredentialSubjectMismatch = errors.New("agent credential subject mismatch")
+
 // errAgentCredentialMissing is returned by evaluateAgentCredentialStatus when
 // the credential store reports success but returns no credential record.
 // Callers treat it like any other store failure (retryable, not
@@ -267,12 +198,16 @@ var errAgentCredentialMissing = errors.New("credential store returned no credent
 var errAgentCredentialStoreUnavailable = errors.New("agent credential store not configured")
 
 // evaluateAgentCredentialStatus performs the credential-status lookup that
-// agent-token authentication requires: given the JTI carried by a validated
-// agent token, it looks up the corresponding credential record in credStore
-// and classifies the result. The result is one of five outcomes:
+// agent-token authentication requires: given the JTI and subject (agentID)
+// carried by a validated agent token, it looks up the corresponding credential
+// record in credStore and classifies the result. The result is one of six
+// outcomes:
 //
 //   - Empty JTI: nil credential and errAgentCredentialEmptyJTI.
-//   - Found and active: the credential is returned with a nil error.
+//   - Found and active with matching AgentID: the credential is returned with
+//     a nil error.
+//   - Found, but agentID is empty or does not match cred.AgentID: a nil
+//     credential and errAgentCredentialSubjectMismatch (test with errors.Is).
 //   - Found and revoked: a nil credential and errAgentCredentialRevoked (test
 //     with errors.Is).
 //   - Not found (store.ErrNotFound): a nil credential and
@@ -284,7 +219,7 @@ var errAgentCredentialStoreUnavailable = errors.New("agent credential store not 
 // A nil credential with a nil store error is classified as a store failure
 // and reported as errAgentCredentialMissing, so it follows the same
 // retryable path as any other store error.
-func evaluateAgentCredentialStatus(ctx context.Context, credStore store.AgentCredentialStore, jti string) (*store.AgentCredential, error) {
+func evaluateAgentCredentialStatus(ctx context.Context, credStore store.AgentCredentialStore, jti, agentID string) (*store.AgentCredential, error) {
 	if jti == "" {
 		return nil, errAgentCredentialEmptyJTI
 	}
@@ -296,6 +231,9 @@ func evaluateAgentCredentialStatus(ctx context.Context, credStore store.AgentCre
 	case err == nil:
 		if cred == nil {
 			return nil, errAgentCredentialMissing
+		}
+		if agentID == "" || cred.AgentID != agentID {
+			return nil, errAgentCredentialSubjectMismatch
 		}
 		if cred.RevokedAt != nil {
 			return nil, errAgentCredentialRevoked
@@ -460,11 +398,6 @@ func (c *AgentTokenClaims) HasScopePrefix(prefix string) bool {
 		}
 	}
 	return false
-}
-
-// GCPTokenScopeForSA returns the full GCP token scope string for a given service account ID.
-func GCPTokenScopeForSA(saID string) AgentTokenScope {
-	return AgentTokenScope(ScopeGCPTokenPrefix + saID)
 }
 
 // generateTokenID generates a unique token ID.

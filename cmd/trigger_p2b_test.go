@@ -53,7 +53,7 @@ func TestBuildCreateTriggerRequest_MessageOfflineAndTemplateAllow(t *testing.T) 
 	}
 	t.Cleanup(reset)
 
-	t.Run("derives untrustedVars and sets offline queue + queue-ttl", func(t *testing.T) {
+	t.Run("omits untrustedVars for Hub derivation and sets offline queue + queue-ttl", func(t *testing.T) {
 		reset()
 		triggerOffline = "queue"
 		triggerQueueTTL = "30m"
@@ -63,8 +63,8 @@ func TestBuildCreateTriggerRequest_MessageOfflineAndTemplateAllow(t *testing.T) 
 		assert.Equal(t, "message", req.Action.Type)
 		assert.Equal(t, "queue", req.Action.Offline)
 		assert.Equal(t, 1800, req.Action.QueueTTLSeconds)
-		assert.Equal(t, []string{"event.attributes.env", "event.payload.sha"}, derived)
-		assert.Equal(t, []string{"event.attributes.env", "event.payload.sha"}, req.Action.UntrustedVars)
+		assert.Nil(t, derived)
+		assert.Nil(t, req.Action.UntrustedVars)
 	})
 
 	t.Run("explicit --allow overrides derivation", func(t *testing.T) {
@@ -104,6 +104,28 @@ func TestBuildCreateTriggerRequest_MessageOfflineAndTemplateAllow(t *testing.T) 
 		_, _, err := buildCreateTriggerRequestWithAllow(false)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid --offline")
+	})
+
+	t.Run("offline start requires template", func(t *testing.T) {
+		reset()
+		triggerOffline = "start"
+
+		_, _, err := buildCreateTriggerRequestWithAllow(false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--template is required when --offline start is set")
+	})
+
+	t.Run("offline start with template succeeds", func(t *testing.T) {
+		reset()
+		triggerOffline = "start"
+		triggerDispatch.template = "triage-worker"
+		triggerDispatch.agentRole = "baseline"
+
+		req, _, err := buildCreateTriggerRequestWithAllow(false)
+		require.NoError(t, err)
+		assert.Equal(t, "start", req.Action.Offline)
+		assert.Equal(t, "triage-worker", req.Action.Template)
+		assert.Equal(t, "baseline", req.Action.AgentRole)
 	})
 }
 
@@ -153,12 +175,12 @@ func TestTriggerHistory_ShowsWaitingExpiredAndWaitUntil(t *testing.T) {
 	require.NoError(t, err)
 
 	origFn := triggerHubContextFn
-	origJSON := triggerOutputJSON
+	origJSON := outputJSONFlag
 	t.Cleanup(func() {
 		triggerHubContextFn = origFn
-		triggerOutputJSON = origJSON
+		outputJSONFlag = origJSON
 	})
-	triggerOutputJSON = false
+	outputJSONFlag = false
 	triggerHubContextFn = func() (*HubContext, string, context.Context, context.CancelFunc, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		return &HubContext{Client: client, Endpoint: srv.URL}, "proj-1", ctx, cancel, nil

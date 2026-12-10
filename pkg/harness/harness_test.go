@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
@@ -86,20 +87,41 @@ func TestGeminiCLIDefaultModel_ResolvesThroughAliases(t *testing.T) {
 	assert.NotEqual(t, "medium", resolved)
 }
 
-// TestAntigravityDefaultModelAlias_ResolvesToConcreteModel guards ptone/scion#9153:
-// harnesses/antigravity/provision.py falls back to model_aliases["medium"] when
-// no explicit model or AGY_MODEL override is set, so the embedded config.yaml
-// must define a concrete, non-empty "medium" alias.
+// TestAntigravityDefaultModelAlias_ResolvesToConcreteModel guards ptone/scion#9153
+// and ptone/scion#9679: the embedded antigravity config.yaml must declare the
+// "medium" default tier so the broker passes --model <concrete> on argv (agy
+// 1.5.18's settings.json "model" field only matches display labels, whereas
+// --model accepts model IDs), and that tier must resolve through model_aliases
+// to a concrete, non-empty model.
 func TestAntigravityDefaultModelAlias_ResolvesToConcreteModel(t *testing.T) {
 	data, err := fs.ReadFile(HarnessesFS(), "antigravity/config.yaml")
 	require.NoError(t, err)
 	entry, err := config.ParseHarnessConfigYAML(data)
 	require.NoError(t, err)
+	assert.Equal(t, "medium", entry.Model)
+	resolved := config.ResolveModelAlias(entry.Model, entry.ModelAliases)
 	medium := entry.ModelAliases["medium"]
+	assert.Equal(t, medium, resolved)
 	assert.NotEmpty(t, medium)
 	assert.NotEqual(t, "medium", medium)
 	assert.NotContains(t, entry.ModelAliases, medium,
 		"medium alias %q must map to a concrete model, not another alias", medium)
+}
+
+// TestOpenCodeDefaultModelAliases_UseProviderModelForm guards ptone/scion#2706:
+// opencode 1.x parses model IDs as provider/model, so every bundled size alias
+// in harnesses/opencode/config.yaml must carry a non-empty provider and model.
+func TestOpenCodeDefaultModelAliases_UseProviderModelForm(t *testing.T) {
+	aliases := DefaultModelAliases("opencode")
+	require.NotEmpty(t, aliases)
+	for _, tier := range []string{"small", "medium", "large", "extra-large"} {
+		model, ok := aliases[tier]
+		require.True(t, ok, "missing opencode alias %q", tier)
+		provider, id, hasSlash := strings.Cut(model, "/")
+		assert.True(t, hasSlash, "opencode alias %q = %q must be in provider/model form", tier, model)
+		assert.NotEmpty(t, provider, "opencode alias %q = %q has empty provider", tier, model)
+		assert.NotEmpty(t, id, "opencode alias %q = %q has empty model ID", tier, model)
+	}
 }
 
 // TestDefaultModelAliases_UnknownOrEmptyHarnessReturnsNil is the "nil/empty

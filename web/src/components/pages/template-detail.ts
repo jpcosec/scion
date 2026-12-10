@@ -27,8 +27,8 @@ import { customElement, property, state } from 'lit/decorators.js';
 import type { PageData, Template } from '../../shared/types.js';
 import { can } from '../../shared/types.js';
 import {
+  commitTreeUrl,
   describeSourceUrl,
-  githubCommitTreeUrl,
   isTemplateSourceRefreshable,
 } from '../../shared/source-url.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
@@ -100,6 +100,9 @@ export class ScionPageTemplateDetail extends LitElement {
   private reimportStatus = '';
 
   @state()
+  private reimportWarning = '';
+
+  @state()
   private reimportError = '';
 
   private fileBrowserDataSource: FileBrowserDataSource | null = null;
@@ -149,6 +152,9 @@ export class ScionPageTemplateDetail extends LitElement {
     }
     .reimport-status.success {
       color: var(--sl-color-success-700);
+    }
+    .reimport-status.warning {
+      color: var(--sl-color-warning-700);
     }
     .reimport-status.error {
       color: var(--sl-color-danger-700);
@@ -440,6 +446,9 @@ export class ScionPageTemplateDetail extends LitElement {
         ${this.reimportStatus
           ? html`<p slot="meta" class="reimport-status success">${this.reimportStatus}</p>`
           : ''}
+        ${this.reimportWarning
+          ? html`<p slot="meta" class="reimport-status warning">${this.reimportWarning}</p>`
+          : ''}
         ${this.reimportError
           ? html`<p slot="meta" class="reimport-status error">${this.reimportError}</p>`
           : ''}
@@ -481,7 +490,7 @@ export class ScionPageTemplateDetail extends LitElement {
     sourceCommit: string | undefined
   ): unknown {
     if (sourceCommit) {
-      const href = githubCommitTreeUrl(sourceUrl, sourceCommit) ?? '';
+      const href = commitTreeUrl(sourceUrl, sourceCommit) ?? '';
       return html`<span class="hash-meta source-commit-meta"
         >Source commit:
         <scion-hash-display
@@ -506,6 +515,7 @@ export class ScionPageTemplateDetail extends LitElement {
     if (!this.template?.id || this.reimportRunning) return;
     this.reimportRunning = true;
     this.reimportStatus = '';
+    this.reimportWarning = '';
     this.reimportError = '';
 
     try {
@@ -524,10 +534,20 @@ export class ScionPageTemplateDetail extends LitElement {
         count?: number;
         templates?: string[];
         failed?: Array<{ name: string; reason: string }>;
+        status?: string;
+        reason?: string;
+        keptCommit?: string;
+        retryAfterSeconds?: number;
       };
       const failed = result?.failed ?? [];
       if (failed.length > 0) {
         this.reimportError = `Refresh failed:\n${failed.map((f) => `${f.name}: ${f.reason}`).join('\n')}`;
+      } else if (result?.status === 'not_refreshed') {
+        this.reimportWarning =
+          result.reason ||
+          (result.keptCommit
+            ? `Not refreshed, keeping ${result.keptCommit.slice(0, 7)}.`
+            : 'Not refreshed (rate limited).');
       } else {
         this.reimportStatus = 'Refreshed from source.';
       }

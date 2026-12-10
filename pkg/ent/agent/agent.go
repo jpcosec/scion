@@ -186,6 +186,10 @@ const (
 	FieldDeletionPrior = "deletion_prior"
 	// FieldDeletionRequest holds the string denoting the deletion_request field in the database.
 	FieldDeletionRequest = "deletion_request"
+	// FieldDeletionRetryCount holds the string denoting the deletion_retry_count field in the database.
+	FieldDeletionRetryCount = "deletion_retry_count"
+	// FieldDeletionNextRetryAt holds the string denoting the deletion_next_retry_at field in the database.
+	FieldDeletionNextRetryAt = "deletion_next_retry_at"
 	// FieldRunIntent holds the string denoting the run_intent field in the database.
 	FieldRunIntent = "run_intent"
 	// FieldRunIntentAt holds the string denoting the run_intent_at field in the database.
@@ -218,8 +222,12 @@ const (
 	FieldActivitySince = "activity_since"
 	// FieldLastDeliveryAt holds the string denoting the last_delivery_at field in the database.
 	FieldLastDeliveryAt = "last_delivery_at"
+	// FieldLastAttachedAt holds the string denoting the last_attached_at field in the database.
+	FieldLastAttachedAt = "last_attached_at"
 	// FieldIdleSuspendClaimUntil holds the string denoting the idle_suspend_claim_until field in the database.
 	FieldIdleSuspendClaimUntil = "idle_suspend_claim_until"
+	// FieldAutoSuspendClaimReason holds the string denoting the auto_suspend_claim_reason field in the database.
+	FieldAutoSuspendClaimReason = "auto_suspend_claim_reason"
 	// EdgeProject holds the string denoting the project edge name in mutations.
 	EdgeProject = "project"
 	// EdgeMemberships holds the string denoting the memberships edge name in mutations.
@@ -366,6 +374,8 @@ var Columns = []string{
 	FieldDeletionError,
 	FieldDeletionPrior,
 	FieldDeletionRequest,
+	FieldDeletionRetryCount,
+	FieldDeletionNextRetryAt,
 	FieldRunIntent,
 	FieldRunIntentAt,
 	FieldRunIntentMarkedAt,
@@ -382,7 +392,9 @@ var Columns = []string{
 	FieldSoftDeleteOpID,
 	FieldActivitySince,
 	FieldLastDeliveryAt,
+	FieldLastAttachedAt,
 	FieldIdleSuspendClaimUntil,
+	FieldAutoSuspendClaimReason,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -468,6 +480,8 @@ var (
 	DefaultDeletionPrior string
 	// DefaultDeletionRequest holds the default value on creation for the "deletion_request" field.
 	DefaultDeletionRequest string
+	// DefaultDeletionRetryCount holds the default value on creation for the "deletion_retry_count" field.
+	DefaultDeletionRetryCount int
 	// DefaultStartClaimKind holds the default value on creation for the "start_claim_kind" field.
 	DefaultStartClaimKind string
 	// DefaultStartClaimState holds the default value on creation for the "start_claim_state" field.
@@ -979,6 +993,16 @@ func ByDeletionRequest(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldDeletionRequest, opts...).ToFunc()
 }
 
+// ByDeletionRetryCount orders the results by the deletion_retry_count field.
+func ByDeletionRetryCount(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeletionRetryCount, opts...).ToFunc()
+}
+
+// ByDeletionNextRetryAt orders the results by the deletion_next_retry_at field.
+func ByDeletionNextRetryAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeletionNextRetryAt, opts...).ToFunc()
+}
+
 // ByRunIntent orders the results by the run_intent field.
 func ByRunIntent(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldRunIntent, opts...).ToFunc()
@@ -1059,9 +1083,19 @@ func ByLastDeliveryAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldLastDeliveryAt, opts...).ToFunc()
 }
 
+// ByLastAttachedAt orders the results by the last_attached_at field.
+func ByLastAttachedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldLastAttachedAt, opts...).ToFunc()
+}
+
 // ByIdleSuspendClaimUntil orders the results by the idle_suspend_claim_until field.
 func ByIdleSuspendClaimUntil(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldIdleSuspendClaimUntil, opts...).ToFunc()
+}
+
+// ByAutoSuspendClaimReason orders the results by the auto_suspend_claim_reason field.
+func ByAutoSuspendClaimReason(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAutoSuspendClaimReason, opts...).ToFunc()
 }
 
 // ByProjectField orders the results by project field.

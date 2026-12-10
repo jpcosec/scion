@@ -15,8 +15,11 @@
 package cmd
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/GoogleCloudPlatform/scion/pkg/version"
@@ -41,12 +44,7 @@ var versionCmd = &cobra.Command{
 		}
 
 		if isJSONOutput() {
-			result := map[string]interface{}{
-				"version":   version.Version,
-				"commit":    version.Commit,
-				"buildTime": version.BuildTime,
-				"short":     version.Short(),
-			}
+			result := versionJSONPayload()
 
 			if checkUpdate {
 				if updateErr != nil {
@@ -85,7 +83,47 @@ var versionCmd = &cobra.Command{
 	},
 }
 
+// versionJSONPayload builds the JSON document shared by
+// `scion version --format json` and `scion --version --format json`.
+// Version remains empty on Git builds (so callers like VerifyGitBuild can
+// distinguish them from release tags), while Commit and BuildTime fall back
+// to Go VCS build info / binary mtime when ldflags were not passed.
+func versionJSONPayload() map[string]interface{} {
+	return map[string]interface{}{
+		"version":   version.Version,
+		"commit":    version.GetCommit(),
+		"buildTime": version.GetBuildTime(),
+		"short":     version.Short(),
+	}
+}
+
+// formatRootVersionOutput renders the output for `scion --version` so it
+// matches `scion version` (supporting `--format json` and agent mode).
+func formatRootVersionOutput() string {
+	if isJSONOutput() {
+		result := versionJSONPayload()
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(result); err == nil {
+			return buf.String()
+		}
+	}
+	var b strings.Builder
+	if resolveMode() != ModeAgent {
+		b.WriteString(util.ColorFor(os.Stdout, util.GetBanner()))
+		b.WriteByte('\n')
+	}
+	b.WriteString(version.Get())
+	b.WriteByte('\n')
+	return b.String()
+}
+
 func init() {
 	rootCmd.AddCommand(versionCmd)
 	versionCmd.Flags().BoolVar(&checkUpdate, "check", false, "Check for available updates")
+
+	rootCmd.Version = version.Get()
+	cobra.AddTemplateFunc("scionVersionOutput", formatRootVersionOutput)
+	rootCmd.SetVersionTemplate("{{scionVersionOutput}}")
 }

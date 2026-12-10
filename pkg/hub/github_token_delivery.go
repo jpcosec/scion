@@ -20,12 +20,86 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/source"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
+
+const githubCredentialProvider = "github"
+
+func init() {
+	RegisterCredentialInjector(githubCredentialInjector{})
+}
+
+// githubCredentialInjector adapts deliverGitHubToken to the provider-keyed
+// CredentialInjector registry (app-shaped-source-seams.md §3).
+type githubCredentialInjector struct{}
+
+func (githubCredentialInjector) Provider() string {
+	return githubCredentialProvider
+}
+
+func (githubCredentialInjector) Inject(
+	ctx context.Context,
+	d *HTTPAgentDispatcher,
+	req *CredentialInjectionRequest,
+) (source.CredentialInjectionResult, error) {
+	if d == nil || req == nil {
+		return source.CredentialInjectionResult{}, nil
+	}
+	var instID int64
+	filteredSecrets, filteredAsNeeded, ownAppToken := d.deliverGitHubToken(
+		withGitHubInstallationIDCapture(ctx, &instID),
+		req.Agent,
+		req.ResolvedEnv,
+		&req.EnvClassifications,
+		req.ResolvedSecrets,
+		req.AvailableAsNeededKeys,
+		req.Operation,
+	)
+	req.ResolvedSecrets = filteredSecrets
+	req.AvailableAsNeededKeys = filteredAsNeeded
+	res := source.CredentialInjectionResult{OwnProjectToken: ownAppToken}
+	if instID > 0 {
+		res.TokenScopes = map[string]string{
+			"GITHUB_TOKEN": "app:" + strconv.FormatInt(instID, 10),
+		}
+	}
+	return res, nil
+}
+
+type githubInstallationIDCaptureKey struct{}
+
+// withGitHubInstallationIDCapture attaches a receiver pointer to ctx so
+// deliverGitHubToken can report the minted GitHub App installation ID back to
+// githubCredentialInjector.Inject without re-resolving the mint project
+// (which would duplicate store/authz lookups and cross-project debug logs).
+func withGitHubInstallationIDCapture(ctx context.Context, dst *int64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, githubInstallationIDCaptureKey{}, dst)
+}
+
+// githubInstallationIDFromInjection extracts the GitHub App installation ID
+// reported by githubCredentialInjector via CredentialInjectionRunResult.
+func githubInstallationIDFromInjection(res CredentialInjectionRunResult) int64 {
+	scope := res.TokenScope("GITHUB_TOKEN")
+	idStr, ok := strings.CutPrefix(scope, "app:")
+	if !ok || idStr == "" {
+		return 0
+	}
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
 
 // GitHub token delivery policy (Stage 2 design §5.1a).
 //
@@ -165,14 +239,24 @@ import (
 //     agentHasInstallationGitHubTokenPreference (tri-state; fails closed with
 //     HTTP 503 on store lookup error, inherits "installation" otherwise).
 //   - Descendants (headless / trigger-dispatched create):
-//     Server.createAgentHeadless (agent_create_headless.go) and
-//     fireTriggerDispatchAgent (action_dispatch_agent.go) ->
-//     parentAgentUsesInstallationGitHubToken (tri-state; fails closed with
-//     errAgentCreatorUnreadable on store lookup error, forces "installation"
-//     otherwise).
+//     dispatchAgentAction.Authorize (action_dispatch_agent.go) calls
+//     parentAgentUsesInstallationGitHubToken once (tri-state; fails closed with
+//     errAgentCreatorUnreadable on store lookup error) and carries the decision
+//     on headlessResolvedRole.parentUsesInst into fireTriggerDispatchAgent and
+//     Server.createAgentHeadless (agent_create_headless.go), which uses the
+//     carried decision without re-reading the store (falling back to
+//     parentAgentUsesInstallationGitHubToken only when parentInstDecided is
+//     false) and fails closed on inconsistency.
 //   - Reincarnation:
 //     Server.reincarnateConfig (reincarnate_config.go) -> sticky: preserves
 //     "installation" if either AppliedConfig or CreateInputs carries it.
+//   - Pull (lazy extra-read repository token: POST /api/v1/agents/{id}/refresh-token
+//     with scope.purpose == "extra_read"):
+//     Server.handleAgentGitHubTokenRefresh (handlers_agent_messaging.go) ->
+//     extra-read mint path (handlers_github_extra_repos.go); returns a
+//     read-only GitHub App installation token over HTTP directly to
+//     sciontool credential-helper (never written to env, files, or logs, and
+//     never a PAT; compatible with installation-only agents).
 //
 // Scope limits (documented by design):
 //   - Credential redirection via ~/.gitconfig or ~/.config/git/config
@@ -477,7 +561,7 @@ func (s *Server) hasGitHubMintProjectForHeadless(
 		return false
 	}
 	disp, ok := s.GetDispatcher().(*HTTPAgentDispatcher)
-	if !ok || disp == nil || disp.githubAppMinter == nil {
+	if !ok || disp == nil || !isGitHubAppMinterConfigured(disp.githubAppMinter) {
 		return false
 	}
 	ownerID, ancestry, err := s.resolveHeadlessOwnerAndAncestry(ctx, HeadlessCreate{Authority: auth})
@@ -589,7 +673,7 @@ func (d *HTTPAgentDispatcher) deliverGitHubToken(
 		)
 	}
 
-	if d.githubAppMinter == nil || agent == nil || agent.ProjectID == "" {
+	if !isGitHubAppMinterConfigured(d.githubAppMinter) || agent == nil || agent.ProjectID == "" {
 		return resolvedSecrets, asNeededKeys, ""
 	}
 
@@ -638,11 +722,18 @@ func (d *HTTPAgentDispatcher) deliverGitHubToken(
 		classifyEnv(envClassifications, "SCION_GITHUB_TOKEN_EXPIRY", api.EnvKindPlain)
 		resolvedEnv["SCION_GITHUB_TOKEN_PATH"] = "/tmp/.github-token"
 		classifyEnv(envClassifications, "SCION_GITHUB_TOKEN_PATH", api.EnvKindPlain)
-		if d.debug && mintProject.GitHubInstallationID != nil {
-			d.log.Debug(operation+": injected GitHub App token",
-				"project_id", agent.ProjectID,
-				"installationID", *mintProject.GitHubInstallationID,
-				"expiry", expiry)
+		if mintProject.GitHubInstallationID != nil {
+			if ctx != nil && *mintProject.GitHubInstallationID > 0 {
+				if dst, ok := ctx.Value(githubInstallationIDCaptureKey{}).(*int64); ok && dst != nil {
+					*dst = *mintProject.GitHubInstallationID
+				}
+			}
+			if d.debug {
+				d.log.Debug(operation+": injected GitHub App token",
+					"project_id", agent.ProjectID,
+					"installationID", *mintProject.GitHubInstallationID,
+					"expiry", expiry)
+			}
 		}
 	}
 

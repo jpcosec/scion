@@ -14,7 +14,7 @@ scion harness-config install harnesses/hermes
 Or directly from GitHub:
 
 ```sh
-scion harness-config install github.com/GoogleCloudPlatform/scion/tree/main/harnesses/hermes
+scion harness-config install https://github.com/GoogleCloudPlatform/scion/harnesses/hermes
 ```
 
 ## Auth Modes
@@ -35,6 +35,10 @@ hermes/
   Dockerfile         # Image build (FROM scion-base)
   cloudbuild.yaml    # Cloud Build configuration
 ```
+
+## Known Limitations
+
+- **Initial / Resume Prompts**: `hermes-agent` `0.19.0` (`hermes chat`) has no interactive initial-prompt CLI flag or positional prompt argument (`-q`/`--query` runs a single non-interactive query and exits, and `-c` treats a trailing positional token as a session name). Scion refuses starting or resuming a Hermes agent with an initial task/prompt; start or resume without a task and send prompts with `scion message`.
 
 ## Build the Image
 

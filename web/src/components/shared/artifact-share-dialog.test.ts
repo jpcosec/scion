@@ -25,7 +25,12 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { resetPrincipalNames } from '../../client/principal-names.js';
-import type { Artifact, ArtifactGrant, ShareLink } from '../../client/artifacts.js';
+import type {
+  Artifact,
+  ArtifactGrant,
+  ReviewRequestResult,
+  ShareLink,
+} from '../../client/artifacts.js';
 import {
   expiryWarning,
   retentionExpiry,
@@ -105,6 +110,15 @@ interface Server {
   createError?: { status: number; code: string; message: string };
   /** When set, POST /links answers with this shareUrl (a hub with a content host). */
   shareUrl?: string;
+  /** When set, POST /review-requests returns these per-reviewer results. */
+  reviewRequestResults?: ReviewRequestResult[];
+  /** When set, POST /review-requests answers this HTTP error. */
+  reviewRequestError?: { status: number; code: string; message: string };
+  /** When set, POST /review-requests waits until the test calls releaseReviewRequest(). */
+  holdReviewRequest?: boolean;
+  releaseReviewRequest?: () => void;
+  /** Optional custom users list returned by GET /api/v1/users?search=. */
+  users?: Array<{ id: string; email: string; displayName?: string }>;
   release?: () => void;
 }
 
@@ -198,9 +212,32 @@ function mockServer(init: Partial<Server> = {}): Server {
         const b = body as { expiresAt: string | null };
         return json({ artifact: artifact(b.expiresAt ? { expiresAt: b.expiresAt } : {}) });
       }
+      if (url === `${BASE}/review-requests` && method === 'POST') {
+        const answer = (): Promise<Response> => {
+          if (s.reviewRequestError) {
+            const { status, code, message } = s.reviewRequestError;
+            return json({ error: { code, message } }, status);
+          }
+          const b = body as { reviewers: string[] };
+          const requests: ReviewRequestResult[] =
+            s.reviewRequestResults ??
+            b.reviewers.map((reviewer) => ({
+              reviewer,
+              outcome: 'created' as const,
+              notified: true,
+            }));
+          return json({ requests }, 200);
+        };
+        if (s.holdReviewRequest) {
+          return new Promise<Response>((resolve) => {
+            s.releaseReviewRequest = (): void => void answer().then(resolve);
+          });
+        }
+        return answer();
+      }
       if (url.startsWith('/api/v1/users?search=')) {
         return json({
-          users: [
+          users: s.users ?? [
             { id: 'user-alex', email: 'alex@example.com', displayName: 'Alex Reviewer' },
             { id: 'user-priya', email: 'priya@example.com', displayName: 'Priya Shah' },
           ],
@@ -903,7 +940,7 @@ describe('share dialog, manage mode (Manage access, ptone/scion#7107)', () => {
       )
       .map((c) => c.url);
 
-  it('R1/R2 manager: every section editable, Can manage offered, Create link present', async () => {
+  it('R1/R2 manager: every section editable, all 4 levels offered (default Can view), Create link present', async () => {
     const s = mockServer({ links: [link('l-1', 7), link('l-2', 2)], grants: [HOME, PRIYA] });
     const el = await mountManage(MANAGER, artifact());
     expect($(el, 'sl-dialog')!.getAttribute('label')).toBe('Manage access: “Q3 rollout plan”');
@@ -911,9 +948,12 @@ describe('share dialog, manage mode (Manage access, ptone/scion#7107)', () => {
     expect($(el, '.authority')).toBeNull();
     expect(button(el, 'Create link')).toBeTruthy();
     expect($(el, '#ttl')).not.toBeNull();
-    // The full people section: the add row offers Can manage.
-    const addSelect = $(el, '.row sl-select[aria-label="Permission"]')!;
-    expect(optionValues(addSelect)).toContain('admin');
+    // The full people section: Add row defaults to Can view and offers all 4 levels.
+    const addSelect = $(el, '.row sl-select[aria-label="Permission"]') as HTMLElement & {
+      value: string;
+    };
+    expect(addSelect.value).toBe('read');
+    expect(optionValues(addSelect)).toEqual(['read', 'review', 'write', 'admin']);
     expect($$(el, '.grant sl-select').length).toBeGreaterThan(0);
     expect($(el, '#retention')).not.toBeNull();
     expect(text(el)).toContain(
@@ -924,24 +964,32 @@ describe('share dialog, manage mode (Manage access, ptone/scion#7107)', () => {
     expect(button(el, 'Done')).toBeTruthy();
   });
 
-  it('R3 steward (project owner): the clause note, review add row, grant list with Remove, Create link', async () => {
+  it('R3 steward (project owner): clause note, permission selector without Can manage (default Can view), editable grants, Create link', async () => {
     mockServer({ links: [link('l-1', 7)], grants: [HOME, PRIYA] });
     const el = await mountManage(STEWARD_OWNER);
     expect(headings(el)).toEqual(['People and access', 'Link sharing', 'Retention']);
     expect($(el, '.authority')!.textContent!.replace(/\s+/g, ' ').trim()).toBe(
       "You can manage access because you are an owner of web-frontend, the home project of this agent's artifact. You cannot give Can manage or move it."
     );
-    expect(text(el)).toContain(
-      "You can give review access here and remove anyone's access. To give Can view or Can edit, use scion artifact grants for now."
-    );
-    // Review add row: the permission is fixed to review; no permission menu.
-    expect(text(el)).toContain('Permission: Can review');
-    expect($$(el, 'sl-select[aria-label="Permission"]')).toHaveLength(0);
-    // The grant list: the home grant shown and not removable; others removable.
+    expect(text(el)).not.toContain('scion artifact grants');
+    // Add row: permission selector defaults to Can view and offers read, review, write (never admin).
+    const addSelect = $(el, '.row sl-select[aria-label="Permission"]') as HTMLElement & {
+      value: string;
+    };
+    expect(addSelect).not.toBeNull();
+    expect(addSelect.value).toBe('read');
+    expect(optionValues(addSelect)).toEqual(['read', 'review', 'write']);
+    // The grant list: home grant editable (read/write) and not removable; user grant editable without admin and removable.
     const grants = $$(el, '.grant');
     expect(grants).toHaveLength(2);
     expect(grants[0]!.textContent).toContain('(home project)');
     expect(grants[0]!.querySelector('sl-button')).toBeNull();
+    expect(optionValues(grants[0]!.querySelector('sl-select')!)).toEqual(['read', 'write']);
+    expect(optionValues(grants[1]!.querySelector('sl-select')!)).toEqual([
+      'read',
+      'review',
+      'write',
+    ]);
     expect(grants[1]!.querySelector('sl-button')!.textContent!.trim()).toBe('Remove');
     // Links (phase 2): the lifetime picker, Create link and Revoke, with no
     // CLI hint for links.
@@ -953,6 +1001,95 @@ describe('share dialog, manage mode (Manage access, ptone/scion#7107)', () => {
     expect(text(el)).toContain('1 active link; the latest expires');
     // Retention editable.
     expect($(el, '#retention')).not.toBeNull();
+  });
+
+  it('steward sees an existing Can manage grant as read-only text (removable) and never sees admin in any menu', async () => {
+    const ADMIN_GRANTEE: ArtifactGrant = {
+      id: 'g-admin',
+      subjectKind: 'principal',
+      subjectRef: 'user:user-priya',
+      permission: 'admin',
+      createdAt: '2026-10-02T12:00:00Z',
+    };
+    mockServer({ grants: [HOME, ADMIN_GRANTEE] });
+    const el = await mountManage(STEWARD_DELEGATOR);
+    const grants = $$(el, '.grant');
+    expect(grants).toHaveLength(2);
+    expect(grants[1]!.querySelector('sl-select')).toBeNull();
+    expect(grants[1]!.querySelector('.permission')?.textContent?.trim()).toBe('Can manage');
+    expect(button(el, 'Remove', grants[1]!)).toBeTruthy();
+    for (const sel of $$(el, 'sl-select[aria-label="Permission"]')) {
+      expect(optionValues(sel)).not.toContain('admin');
+    }
+  });
+
+  it('finds an active non-member hub user and grants Can view by default (ptone/scion#7732)', async () => {
+    const s = mockServer({
+      grants: [HOME],
+      users: [{ id: 'user-outside', email: 'outside@example.com', displayName: 'Outside User' }],
+    });
+    const el = await mountManage(STEWARD_OWNER);
+    await searchFor(el, 'out');
+    const searchCall = s.calls.find((c) => c.url.startsWith('/api/v1/users?search='));
+    expect(searchCall?.url).toBe('/api/v1/users?search=out&limit=5&status=active');
+    $$(el, '.suggestions button')[0]!.click();
+    await settle(el);
+    button(el, 'Add').click();
+    await settle(el);
+    const posts = s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/grants`);
+    expect(posts.map((c) => c.body)).toEqual([
+      { subjectKind: 'principal', subjectRef: 'user:user-outside', permission: 'read' },
+    ]);
+    const grants = $$(el, '.grant');
+    expect(grants).toHaveLength(2);
+    expect(grants[1]!.textContent).toContain('Outside User');
+    expect((grants[1]!.querySelector('sl-select') as HTMLElement & { value: string }).value).toBe(
+      'read'
+    );
+  });
+
+  it('omits review and resets to read when a project scope is picked in Manage access', async () => {
+    const s = mockServer({ grants: [HOME], cross: true, users: [] });
+    const el = await mountManage(MANAGER, artifact());
+    const addSelect = $(el, '.row sl-select[aria-label="Permission"]') as HTMLElement & {
+      value: string;
+    };
+    choose(addSelect, 'review');
+    await settle(el);
+    await searchFor(el, 'pl');
+    $$(el, '.suggestions button')[0]!.click();
+    await settle(el);
+    expect(optionValues(addSelect)).toEqual(['read', 'write', 'admin']);
+    expect(addSelect.value).toBe('read');
+    button(el, 'Add').click();
+    await settle(el);
+    const post = s.calls.find((c) => c.method === 'POST' && c.url === `${BASE}/grants`)!;
+    expect(post.body).toEqual({ subjectKind: 'scope', subjectRef: 'proj-2', permission: 'read' });
+  });
+
+  it('changes an existing person’s level as an ordinary level change via the grant route', async () => {
+    const REVIEWER: ArtifactGrant = {
+      id: 'g-alex',
+      subjectKind: 'principal',
+      subjectRef: 'user:user-alex',
+      permission: 'read',
+      createdAt: '2026-10-03T12:00:00Z',
+    };
+    const s = mockServer({ grants: [HOME, REVIEWER] });
+    const el = await mountManage(STEWARD_OWNER);
+    const select = $$(el, '.grant')[1]!.querySelector('sl-select') as HTMLElement & {
+      value: string;
+    };
+    expect(optionValues(select)).toEqual(['read', 'review', 'write']);
+    choose(select, 'review');
+    await settle(el);
+    choose(select, 'write');
+    await settle(el);
+    const posts = s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/grants`);
+    expect(posts.map((c) => c.body)).toEqual([
+      { subjectKind: 'principal', subjectRef: 'user:user-alex', permission: 'review' },
+      { subjectKind: 'principal', subjectRef: 'user:user-alex', permission: 'write' },
+    ]);
   });
 
   it('R4 steward (delegator): the delegator clause note', async () => {
@@ -1090,24 +1227,15 @@ describe('share dialog, manage mode (Manage access, ptone/scion#7107)', () => {
     );
   });
 
-  it('a steward who gives review access sees the grant list reload with the new grant', async () => {
+  it('a steward who gives review access sees the new grant in the list', async () => {
     const s = mockServer({ grants: [HOME] });
     const el = await mountManage(STEWARD_OWNER);
     expect($$(el, '.grant')).toHaveLength(1);
-    const before = accessGets(s).filter((u) => u === `${BASE}/grants`).length;
-    s.grants = [
-      HOME,
-      {
-        id: 'g-new',
-        subjectKind: 'principal',
-        subjectRef: 'user:user-alex',
-        permission: 'review',
-        createdAt: '2026-10-08T12:00:00Z',
-      },
-    ];
     await searchFor(el, 're');
     expect(s.calls.some((c) => c.url.startsWith('/api/v1/projects?search='))).toBe(false);
     $$(el, '.suggestions button')[0]!.click();
+    await settle(el);
+    choose($(el, '.row sl-select[aria-label="Permission"]')!, 'review');
     await settle(el);
     button(el, 'Add').click();
     await settle(el);
@@ -1115,11 +1243,12 @@ describe('share dialog, manage mode (Manage access, ptone/scion#7107)', () => {
     expect(posts.map((c) => c.body)).toEqual([
       { subjectKind: 'principal', subjectRef: 'user:user-alex', permission: 'review' },
     ]);
-    expect(accessGets(s).filter((u) => u === `${BASE}/grants`).length).toBe(before + 1);
     const grants = $$(el, '.grant');
     expect(grants).toHaveLength(2);
-    expect(grants[1]!.textContent).toContain('Can review');
-    expect($$(el, '.granted')).toHaveLength(1);
+    expect(grants[1]!.textContent).toContain('Alex Reviewer');
+    expect((grants[1]!.querySelector('sl-select') as HTMLElement & { value: string }).value).toBe(
+      'review'
+    );
   });
 
   it('a steward sees a refused review grant inline', async () => {
@@ -1159,5 +1288,665 @@ describe('share dialog, manage mode (Manage access, ptone/scion#7107)', () => {
     expect($(el, '.authority')).toBeNull();
     expect($(el, '.picker')).toBeNull();
     expect(s.calls.filter((c) => c.url.startsWith(BASE))).toEqual([]);
+  });
+
+  it('labels bounded review grants with requesting agent slug and keeps sponsor grants plain Can review, both removable (ptone/scion#5550)', async () => {
+    const bounded: ArtifactGrant = {
+      id: 'g-bounded',
+      subjectKind: 'principal',
+      subjectRef: 'user:user-priya',
+      permission: 'review',
+      createdAt: '2026-10-08T12:00:00Z',
+      createdBy: 'system:review_request',
+    };
+    const sponsor: ArtifactGrant = {
+      id: 'g-sponsor',
+      subjectKind: 'principal',
+      subjectRef: 'user:user-alex',
+      permission: 'review',
+      createdAt: '2026-10-08T12:00:00Z',
+      createdBy: 'system:sponsor_review',
+    };
+
+    // Manager (edit) mode
+    const s1 = mockServer({ grants: [HOME, bounded, sponsor] });
+    const el1 = await mountManage(MANAGER, agentOwned());
+    const rows1 = $$(el1, '.grant');
+    expect(rows1).toHaveLength(3);
+    expect(rows1[1]!.querySelector('.grant-bounded')?.textContent?.trim()).toBe(
+      'Can review · requested by agent report-bot · while they have a project role'
+    );
+    expect(rows1[1]!.querySelector('sl-button')?.textContent?.trim()).toBe('Remove');
+    expect(rows1[2]!.querySelector('.grant-bounded')).toBeNull();
+    expect(rows1[2]!.textContent).toContain('Can review');
+    expect(rows1[2]!.querySelector('sl-button')?.textContent?.trim()).toBe('Remove');
+
+    // Removing the bounded grant hits the existing DELETE /grants/{id} endpoint.
+    (rows1[1]!.querySelector('sl-button') as HTMLElement).click();
+    await settle(el1);
+    expect(
+      s1.calls.some((c) => c.method === 'DELETE' && c.url === `${BASE}/grants/g-bounded`)
+    ).toBe(true);
+    expect($$(el1, '.grant')).toHaveLength(2);
+    el1.remove();
+
+    // Steward (bounded) mode
+    mockServer({ grants: [HOME, bounded, sponsor] });
+    const el2 = await mountManage(STEWARD_OWNER, agentOwned());
+    const rows2 = $$(el2, '.grant');
+    expect(rows2).toHaveLength(3);
+    expect(rows2[1]!.querySelector('.grant-bounded')?.textContent?.trim()).toBe(
+      'Can review · requested by agent report-bot · while they have a project role'
+    );
+    expect(rows2[1]!.querySelector('sl-button')?.textContent?.trim()).toBe('Remove');
+    expect(rows2[2]!.querySelector('.grant-bounded')).toBeNull();
+    expect((rows2[2]!.querySelector('sl-select') as HTMLElement & { value: string }).value).toBe(
+      'review'
+    );
+    expect(optionValues(rows2[2]!.querySelector('sl-select')!)).toEqual([
+      'read',
+      'review',
+      'write',
+    ]);
+  });
+
+  it('drops the owner slug on bounded grants created before a transfer and keeps it for grants created after', async () => {
+    const transferredAt = '2026-10-10T00:00:00Z';
+    const beforeTransfer: ArtifactGrant = {
+      id: 'g-bounded-old',
+      subjectKind: 'principal',
+      subjectRef: 'user:user-priya',
+      permission: 'review',
+      createdAt: '2026-10-08T12:00:00Z',
+      createdBy: 'system:review_request',
+    };
+    const afterTransfer: ArtifactGrant = {
+      id: 'g-bounded-new',
+      subjectKind: 'principal',
+      subjectRef: 'user:user-alex',
+      permission: 'review',
+      createdAt: '2026-10-12T12:00:00Z',
+      createdBy: 'system:review_request',
+    };
+    const transferredArt = agentOwned({
+      formerOwnerKind: 'agent',
+      formerOwnerRef: 'agent-old',
+      transferredAt,
+    });
+
+    // Only a pre-transfer bounded grant: slug-less label, and no owner-agent name prefetch.
+    const s1 = mockServer({ grants: [HOME, beforeTransfer] });
+    const el1 = await mountManage(MANAGER, transferredArt);
+    const rows1 = $$(el1, '.grant');
+    expect(rows1[1]!.querySelector('.grant-bounded')?.textContent?.trim()).toBe(
+      'Can review · requested by agent · while they have a project role'
+    );
+    expect(rows1[1]!.textContent).not.toContain('report-bot');
+    expect(rows1[1]!.textContent).not.toContain('agent-old');
+    expect(s1.calls.some((c) => c.url === '/api/v1/agents/agent-1')).toBe(false);
+    el1.remove();
+
+    // Post-transfer bounded grant: shows the current owner's slug.
+    mockServer({ grants: [HOME, beforeTransfer, afterTransfer] });
+    const el2 = await mountManage(MANAGER, transferredArt);
+    const rows2 = $$(el2, '.grant');
+    expect(rows2[1]!.querySelector('.grant-bounded')?.textContent?.trim()).toBe(
+      'Can review · requested by agent · while they have a project role'
+    );
+    expect(rows2[2]!.querySelector('.grant-bounded')?.textContent?.trim()).toBe(
+      'Can review · requested by agent report-bot · while they have a project role'
+    );
+  });
+
+  describe('post-grant review-request confirmation (ptone/scion#11304)', () => {
+    async function mountWithGate(
+      capabilities: AccessCapabilities,
+      canRequestReview: boolean,
+      a: Artifact = agentOwned()
+    ): Promise<ScionArtifactShareDialog> {
+      const el = document.createElement('scion-artifact-share-dialog') as ScionArtifactShareDialog;
+      el.artifact = a;
+      el.currentUserId = 'user-me';
+      el.mode = 'manage';
+      el.capabilities = capabilities;
+      el.canRequestReview = canRequestReview;
+      document.body.appendChild(el);
+      el.open = true;
+      await settle(el);
+      return el;
+    }
+
+    async function addFirstSuggestion(
+      el: ScionArtifactShareDialog,
+      q = 're',
+      perm: 'read' | 'review' | 'write' | 'admin' | null = 'review'
+    ): Promise<void> {
+      if (perm) {
+        const select = $(el, '.row sl-select[aria-label="Permission"]');
+        if (select) {
+          choose(select, perm);
+          await settle(el);
+        }
+      }
+      await searchFor(el, q);
+      $$(el, '.suggestions button')[0]!.click();
+      await settle(el);
+      button(el, 'Add').click();
+      await settle(el);
+    }
+
+    it('offers Send review request / Just share access after Can review grant when gate is open', async () => {
+      const s = mockServer({ grants: [HOME] });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      // Grant succeeded and no review request has been sent yet.
+      expect(s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/grants`)).toHaveLength(
+        1
+      );
+      expect(
+        s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/review-requests`)
+      ).toHaveLength(0);
+
+      const offer = $(el, '.review-offer');
+      expect(offer).not.toBeNull();
+      expect(offer!.textContent).toContain('Alex Reviewer');
+      expect(button(el, 'Send review request', offer!)).toBeTruthy();
+      expect(button(el, 'Just share access', offer!)).toBeTruthy();
+    });
+
+    it('does NOT offer the prompt when canRequestReview gate is closed', async () => {
+      const s = mockServer({ grants: [HOME] });
+      const el = await mountWithGate(STEWARD_OWNER, false);
+      await addFirstSuggestion(el);
+
+      expect(s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/grants`)).toHaveLength(
+        1
+      );
+      expect($(el, '.review-offer')).toBeNull();
+      expect($$(el, '.grant')).toHaveLength(2);
+    });
+
+    it('does NOT offer the prompt when artifact has no published version (currentSeq === 0)', async () => {
+      mockServer({ grants: [HOME] });
+      const el = await mountWithGate(STEWARD_OWNER, true, agentOwned({ currentSeq: 0 }));
+      await addFirstSuggestion(el);
+
+      expect($(el, '.review-offer')).toBeNull();
+      expect($$(el, '.grant')).toHaveLength(2);
+    });
+
+    it('does NOT offer the prompt when granting Can review to the signed-in user (self)', async () => {
+      mockServer({
+        grants: [HOME],
+        users: [{ id: 'user-me', email: 'me@example.com', displayName: 'Me Myself' }],
+      });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el, 'me');
+
+      expect($(el, '.review-offer')).toBeNull();
+      expect($$(el, '.grant')).toHaveLength(2);
+    });
+
+    it('does NOT offer the prompt for Can view (read) grant even when gate is open', async () => {
+      for (const [capsRole, art] of [
+        [MANAGER, artifact()],
+        [STEWARD_OWNER, agentOwned()],
+      ] as const) {
+        const s = mockServer({ grants: [HOME] });
+        const el = await mountWithGate(capsRole, true, art);
+        await addFirstSuggestion(el, 're', 'read');
+
+        expect(
+          s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/grants`)
+        ).toHaveLength(1);
+        expect($(el, '.review-offer')).toBeNull();
+        el.remove();
+      }
+    });
+
+    for (const perm of ['review', 'write', 'admin'] as const) {
+      it(`offers the prompt for manager ${perm} grant when gate is open`, async () => {
+        const s = mockServer({ grants: [HOME] });
+        const el = await mountWithGate(MANAGER, true, artifact());
+        await addFirstSuggestion(el, 're', perm);
+
+        expect(
+          s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/grants`)
+        ).toHaveLength(1);
+        expect($(el, '.review-offer')).not.toBeNull();
+        expect($(el, '.review-offer')!.textContent).toContain('Alex Reviewer');
+      });
+    }
+
+    it('offers the prompt when changing an existing user from Can view to a review-capable level, and clears it on downgrade to Can view', async () => {
+      const ALEX_READ: ArtifactGrant = {
+        id: 'g-alex',
+        subjectKind: 'principal',
+        subjectRef: 'user:user-alex',
+        permission: 'read',
+        createdAt: '2026-10-03T12:00:00Z',
+      };
+      mockServer({ grants: [HOME, ALEX_READ] });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      const select = $$(el, '.grant')[1]!.querySelector('sl-select')!;
+      choose(select, 'write');
+      await settle(el);
+      expect($(el, '.review-offer')).not.toBeNull();
+
+      // Downgrading the same user back to Can view clears the open offer.
+      choose(select, 'read');
+      await settle(el);
+      expect($(el, '.review-offer')).toBeNull();
+    });
+
+    it('does NOT offer the prompt for a project scope grant even when gate is open', async () => {
+      const s = mockServer({ grants: [HOME], cross: true, users: [] });
+      const el = await mountWithGate(MANAGER, true, artifact());
+      await addFirstSuggestion(el, 'pl', 'write');
+
+      expect(s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/grants`)).toHaveLength(
+        1
+      );
+      expect($(el, '.review-offer')).toBeNull();
+    });
+
+    it('Send review request posts to /review-requests, dispatches event, announces result, and prevents double-send', async () => {
+      const s = mockServer({ grants: [HOME], holdReviewRequest: true });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      const requested: CustomEvent[] = [];
+      el.addEventListener('artifact-review-requested', (e) => requested.push(e as CustomEvent));
+
+      await addFirstSuggestion(el);
+      const offer = $(el, '.review-offer')!;
+      const sendBtn = button(el, 'Send review request', offer);
+      const skipBtn = button(el, 'Just share access', offer);
+
+      // Click twice while in flight: must send only once.
+      sendBtn.click();
+      await el.updateComplete;
+      expect(sendBtn.hasAttribute('loading')).toBe(true);
+      expect(skipBtn.hasAttribute('disabled')).toBe(true);
+      sendBtn.click();
+      await el.updateComplete;
+
+      const reqPosts = s.calls.filter(
+        (c) => c.method === 'POST' && c.url === `${BASE}/review-requests`
+      );
+      expect(reqPosts).toHaveLength(1);
+      expect(reqPosts[0]!.body).toEqual({ reviewers: ['user:user-alex'] });
+
+      s.releaseReviewRequest!();
+      await settle(el);
+
+      expect(requested).toHaveLength(1);
+      expect($(el, '.review-offer-status')!.getAttribute('role')).toBe('status');
+      expect($(el, '.review-offer-status')!.textContent).toContain(
+        'Review request sent to Alex Reviewer'
+      );
+      // Action buttons removed after completion so it cannot be double-sent.
+      expect($(el, '.review-offer')).toBeNull();
+    });
+
+    it('Just share access dismisses the prompt without calling /review-requests and keeps the grant', async () => {
+      const s = mockServer({ grants: [HOME] });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      const offer = $(el, '.review-offer')!;
+      button(el, 'Just share access', offer).click();
+      await settle(el);
+
+      expect($(el, '.review-offer')).toBeNull();
+      expect(
+        s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/review-requests`)
+      ).toHaveLength(0);
+      expect($$(el, '.grant')).toHaveLength(2);
+    });
+
+    it('handles duplicate pending review request (outcome: unchanged) cleanly without error', async () => {
+      mockServer({
+        grants: [HOME],
+        reviewRequestResults: [
+          { reviewer: 'user:user-alex', outcome: 'unchanged', notified: false },
+        ],
+      });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await settle(el);
+
+      expect($(el, '.review-offer')).toBeNull();
+      expect($(el, '.review-offer-status')!.textContent).toContain(
+        'already open for Alex Reviewer'
+      );
+      expect($(el, 'sl-alert[variant="danger"]')).toBeNull();
+    });
+
+    it('handles reminder outcome (outcome: reminded) cleanly', async () => {
+      mockServer({
+        grants: [HOME],
+        reviewRequestResults: [{ reviewer: 'user:user-alex', outcome: 'reminded', notified: true }],
+      });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await settle(el);
+
+      expect($(el, '.review-offer')).toBeNull();
+      expect($(el, '.review-offer-status')!.textContent).toContain(
+        'Reminder sent to Alex Reviewer'
+      );
+    });
+
+    it('keeps grant and shows clear error on HTTP failure, allowing retry without double-send', async () => {
+      const s = mockServer({
+        grants: [HOME],
+        reviewRequestError: { status: 503, code: 'unavailable', message: 'service unavailable' },
+      });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await settle(el);
+
+      // Grant is preserved.
+      expect($$(el, '.grant')).toHaveLength(2);
+      // Error is shown clearly in the offer.
+      const offer = $(el, '.review-offer')!;
+      expect(offer).not.toBeNull();
+      expect(offer.textContent).toContain('service unavailable');
+      expect(offer.textContent).toContain('Access was granted');
+      expect(button(el, 'Retry', offer)).toBeTruthy();
+      expect(button(el, 'Just share access', offer)).toBeTruthy();
+
+      // Retry succeeds and does not re-POST /grants.
+      s.reviewRequestError = undefined;
+      button(el, 'Retry', offer).click();
+      await settle(el);
+
+      expect(s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/grants`)).toHaveLength(
+        1
+      );
+      expect(
+        s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/review-requests`)
+      ).toHaveLength(2);
+      expect($(el, '.review-offer')).toBeNull();
+      expect($(el, '.review-offer-status')!.textContent).toContain(
+        'Review request sent to Alex Reviewer'
+      );
+    });
+
+    it('keeps grant and shows refusal message on per-reviewer refusal (terminal vs retryable)', async () => {
+      const s = mockServer({
+        grants: [HOME],
+        reviewRequestResults: [
+          {
+            reviewer: 'user:user-alex',
+            outcome: 'refused',
+            code: 'reviewer_unavailable',
+            notified: false,
+          },
+        ],
+      });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await settle(el);
+
+      expect($$(el, '.grant')).toHaveLength(2);
+      const offer = $(el, '.review-offer')!;
+      expect(offer.textContent).toContain('Reviewer unavailable');
+      // Terminal refusal: no Retry button, only Dismiss.
+      expect(
+        Array.from(offer.querySelectorAll('sl-button')).map((b) => b.textContent!.trim())
+      ).toEqual(['Dismiss']);
+
+      button(el, 'Dismiss', offer).click();
+      await settle(el);
+      expect($(el, '.review-offer')).toBeNull();
+      expect(
+        s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/review-requests`)
+      ).toHaveLength(1);
+    });
+
+    it('offers Retry on transient per-reviewer refusal (code: unavailable) and succeeds on retry', async () => {
+      const s = mockServer({
+        grants: [HOME],
+        reviewRequestResults: [
+          {
+            reviewer: 'user:user-alex',
+            outcome: 'refused',
+            code: 'unavailable',
+            notified: false,
+          },
+        ],
+      });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await settle(el);
+
+      const offer = $(el, '.review-offer')!;
+      expect(offer.textContent).toContain('Temporarily unavailable');
+      expect(button(el, 'Retry', offer)).toBeTruthy();
+
+      s.reviewRequestResults = undefined;
+      button(el, 'Retry', offer).click();
+      await settle(el);
+
+      expect($(el, '.review-offer')).toBeNull();
+      expect($(el, '.review-offer-status')!.textContent).toContain(
+        'Review request sent to Alex Reviewer'
+      );
+      expect(
+        s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/review-requests`)
+      ).toHaveLength(2);
+    });
+
+    it('moves focus to Send review request when the confirmation appears', async () => {
+      mockServer({ grants: [HOME] });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      const sendBtn = $(el, '.review-offer-send');
+      expect(sendBtn).not.toBeNull();
+      expect(el.shadowRoot!.activeElement).toBe(sendBtn);
+    });
+
+    it('resets any pending offer on dialog close and ignores stale in-flight response', async () => {
+      const s = mockServer({ grants: [HOME], holdReviewRequest: true });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      const requested: Event[] = [];
+      el.addEventListener('artifact-review-requested', (e) => requested.push(e));
+
+      await addFirstSuggestion(el);
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await el.updateComplete;
+
+      // Close while in-flight.
+      el.open = false;
+      await settle(el);
+
+      // Resolve after close.
+      s.releaseReviewRequest!();
+      await settle(el);
+      expect(requested).toHaveLength(0);
+
+      // Reopen: clean state, no stale offer or status.
+      el.open = true;
+      await settle(el);
+      expect($(el, '.review-offer')).toBeNull();
+      expect($(el, '.review-offer-status')).toBeNull();
+    });
+
+    it('clears the open offer when the matching grant is removed, but keeps it when another grant is removed', async () => {
+      const otherGrant: ArtifactGrant = {
+        id: 'g-priya',
+        subjectKind: 'principal',
+        subjectRef: 'user:user-priya',
+        permission: 'review',
+        createdAt: '2026-10-08T12:00:00Z',
+      };
+      const alexGrant: ArtifactGrant = {
+        id: 'g-alex',
+        subjectKind: 'principal',
+        subjectRef: 'user:user-alex',
+        permission: 'review',
+        createdAt: '2026-10-08T12:01:00Z',
+      };
+      const s = mockServer({ grants: [HOME, otherGrant] });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+
+      // Simulate grant list reload returning the newly added grant alongside the existing one.
+      s.grants = [HOME, otherGrant, alexGrant];
+      await addFirstSuggestion(el);
+      expect($(el, '.review-offer')).not.toBeNull();
+      expect($$(el, '.grant')).toHaveLength(3);
+
+      // Removing a different principal's grant keeps the open offer.
+      const priyaRow = $$(el, '.grant')[1]!;
+      (priyaRow.querySelector('sl-button') as HTMLElement).click();
+      await settle(el);
+      expect($(el, '.review-offer')).not.toBeNull();
+
+      // Removing the matching principal's grant dismisses the open offer so no request can be sent.
+      const alexRow = $$(el, '.grant')[1]!;
+      (alexRow.querySelector('sl-button') as HTMLElement).click();
+      await settle(el);
+      expect($(el, '.review-offer')).toBeNull();
+      expect(
+        s.calls.filter((c) => c.method === 'POST' && c.url === `${BASE}/review-requests`)
+      ).toHaveLength(0);
+    });
+
+    it('clears the open offer on artifact version change or gate close, but keeps it on metadata-only update', async () => {
+      mockServer({ grants: [HOME] });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+      expect($(el, '.review-offer')).not.toBeNull();
+
+      // Metadata-only update (same id and currentSeq, e.g. retention save) keeps the offer.
+      el.artifact = { ...el.artifact!, expiresAt: '2026-12-31T00:00:00Z' };
+      await settle(el);
+      expect($(el, '.review-offer')).not.toBeNull();
+
+      // Version change invalidates the offer.
+      el.artifact = { ...el.artifact!, currentSeq: (el.artifact!.currentSeq ?? 0) + 1 };
+      await settle(el);
+      expect($(el, '.review-offer')).toBeNull();
+
+      // Re-add and verify switching artifact id invalidates the offer.
+      await addFirstSuggestion(el);
+      expect($(el, '.review-offer')).not.toBeNull();
+      el.artifact = { ...el.artifact!, id: 'art-other' };
+      await settle(el);
+      expect($(el, '.review-offer')).toBeNull();
+
+      // Re-add and verify closing the gate while open invalidates the offer.
+      el.artifact = agentOwned();
+      await settle(el);
+      await addFirstSuggestion(el);
+      expect($(el, '.review-offer')).not.toBeNull();
+      el.canRequestReview = false;
+      await settle(el);
+      expect($(el, '.review-offer')).toBeNull();
+    });
+
+    it('does NOT dispatch artifact-review-requested on per-reviewer refusal', async () => {
+      mockServer({
+        grants: [HOME],
+        reviewRequestResults: [
+          {
+            reviewer: 'user:user-alex',
+            outcome: 'refused',
+            code: 'reviewer_unavailable',
+            notified: false,
+          },
+        ],
+      });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      const requested: Event[] = [];
+      el.addEventListener('artifact-review-requested', (e) => requested.push(e));
+
+      await addFirstSuggestion(el);
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await settle(el);
+
+      expect(requested).toHaveLength(0);
+    });
+
+    it('restores focus to Retry/Dismiss on error and to the search input on dismissal and completion', async () => {
+      const s = mockServer({
+        grants: [HOME],
+        reviewRequestError: { status: 503, code: 'unavailable', message: 'service unavailable' },
+      });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      // Retryable HTTP error -> focuses Retry.
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await settle(el);
+      const retryBtn = button(el, 'Retry', $(el, '.review-offer')!);
+      expect(el.shadowRoot!.activeElement).toBe(retryBtn);
+
+      // Terminal refusal -> focuses Dismiss.
+      s.reviewRequestError = undefined;
+      s.reviewRequestResults = [
+        {
+          reviewer: 'user:user-alex',
+          outcome: 'refused',
+          code: 'reviewer_unavailable',
+          notified: false,
+        },
+      ];
+      retryBtn.click();
+      await settle(el);
+      const dismissBtn = button(el, 'Dismiss', $(el, '.review-offer')!);
+      expect(el.shadowRoot!.activeElement).toBe(dismissBtn);
+
+      // Dismissal -> restores focus to the people search input.
+      dismissBtn.click();
+      await settle(el);
+      const searchInput = $(el, '.picker sl-input');
+      expect(searchInput).not.toBeNull();
+      expect(el.shadowRoot!.activeElement).toBe(searchInput);
+
+      // Completion -> restores focus to the people search input.
+      s.reviewRequestResults = undefined;
+      await addFirstSuggestion(el);
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await settle(el);
+      expect($(el, '.review-offer')).toBeNull();
+      expect(el.shadowRoot!.activeElement).toBe($(el, '.picker sl-input'));
+    });
+
+    it('reports reminder recorded (notification skipped) when outcome is reminded with notifySkipped', async () => {
+      mockServer({
+        grants: [HOME],
+        reviewRequestResults: [
+          {
+            reviewer: 'user:user-alex',
+            outcome: 'reminded',
+            notified: false,
+            notifySkipped: 'rate_limited',
+          },
+        ],
+      });
+      const el = await mountWithGate(STEWARD_OWNER, true);
+      await addFirstSuggestion(el);
+
+      button(el, 'Send review request', $(el, '.review-offer')!).click();
+      await settle(el);
+
+      expect($(el, '.review-offer')).toBeNull();
+      const statusText = $(el, '.review-offer-status')!.textContent!;
+      expect(statusText).toContain('Reminder recorded for Alex Reviewer (notification skipped)');
+      expect(statusText).not.toContain('Reminder sent');
+    });
   });
 });

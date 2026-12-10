@@ -29,7 +29,11 @@ package hub
 // start_delivery_user_secret_ceiling_test.go.
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -46,7 +50,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -90,7 +96,7 @@ func TestUATIntrinsic_HopCeiling(t *testing.T) {
 		stored := store.EffectCeiling{Kind: store.EffectCeilingBounded, Version: v, PermissionIDs: []string{"project.read", "agent.create"}}
 		require.True(t, uatRecordedHop(store.DelegationPrincipalUser, owner, prov, stored))
 		hop := uatHopEffectCeiling(store.DelegationPrincipalUser, owner, prov, stored)
-		for _, p := range uatIntrinsicPermissionIDs {
+		for _, p := range authz.UatIntrinsicPermissionIDs {
 			assert.False(t, EffectCeilingAllows(stored, p, false), "version %d: the stored list lacks %s", v, p)
 			assert.True(t, EffectCeilingAllows(hop, p, false), "version %d: %s is intrinsic", v, p)
 			assert.True(t, uatIntrinsicDecides(store.DelegationPrincipalUser, owner, prov, stored, p), "version %d: %s", v, p)
@@ -104,7 +110,7 @@ func TestUATIntrinsic_HopCeiling(t *testing.T) {
 	}
 
 	unknown := store.EffectCeiling{Kind: store.EffectCeilingBounded, Version: permissions.CeilingVersion(99), PermissionIDs: []string{"project.read"}}
-	for _, p := range append([]string{"project.read"}, uatIntrinsicPermissionIDs...) {
+	for _, p := range append([]string{"project.read"}, authz.UatIntrinsicPermissionIDs...) {
 		assert.False(t, EffectCeilingAllows(uatHopEffectCeiling(store.DelegationPrincipalUser, owner, prov, unknown), p, false), "an uninterpreted version still denies %s", p)
 	}
 
@@ -120,12 +126,12 @@ func TestUATIntrinsic_HopCeiling(t *testing.T) {
 		assert.Equal(t, consistent, uatHopEffectCeiling(d[0], d[1], prov, consistent), name)
 	}
 
-	assert.ElementsMatch(t, []string{"secret.deliver", "env_var.deliver", "skill_injection.deliver", "secret.use"}, uatIntrinsicPermissionIDs)
+	assert.ElementsMatch(t, []string{"secret.deliver", "env_var.deliver", "skill_injection.deliver", "secret.use"}, authz.UatIntrinsicPermissionIDs)
 	for _, p := range []string{"project.secret_read", "agent.identity_token", "gcp_service_account.use", "gcp_service_account.assign"} {
-		assert.False(t, uatIntrinsicPermissionSet[p], "%s is not intrinsic", p)
+		assert.False(t, authz.UatIntrinsicPermissionSet[p], "%s is not intrinsic", p)
 	}
-	for _, p := range uatIntrinsicPermissionIDs {
-		assert.False(t, selfOperationSet[p], "%s stays out of the self-operation set", p)
+	for _, p := range authz.UatIntrinsicPermissionIDs {
+		assert.False(t, authz.SelfOperationSet[p], "%s stays out of the self-operation set", p)
 		_, ok := registryPermission(p)
 		assert.True(t, ok, "%s is a registry permission", p)
 	}
@@ -148,7 +154,7 @@ func TestUATIntrinsic_NotOtherHops(t *testing.T) {
 		prov := schedulerProv(store.DelegationPrincipalUser, user, store.InitiatorCredentialKindUAT)
 		require.True(t, uatRecordedHop(store.DelegationPrincipalUser, user, prov, bounded))
 		hop := uatHopEffectCeiling(store.DelegationPrincipalUser, user, prov, bounded)
-		for _, p := range uatIntrinsicPermissionIDs {
+		for _, p := range authz.UatIntrinsicPermissionIDs {
 			assert.True(t, EffectCeilingAllows(hop, p, false), p)
 			assert.True(t, uatIntrinsicDecides(store.DelegationPrincipalUser, user, prov, bounded, p), p)
 			edge := &store.DelegationEdge{
@@ -232,7 +238,7 @@ func TestUATIntrinsic_NotOtherHops(t *testing.T) {
 			assert.False(t, uatRecordedHop(tc.prov.SourcePrincipalKind, tc.prov.SourcePrincipalID, tc.prov, tc.c))
 			assert.Equal(t, tc.c, uatHopEffectCeiling(tc.prov.SourcePrincipalKind, tc.prov.SourcePrincipalID, tc.prov, tc.c), "the ceiling is returned unchanged")
 			if tc.c.Kind == store.EffectCeilingBounded {
-				for _, p := range uatIntrinsicPermissionIDs {
+				for _, p := range authz.UatIntrinsicPermissionIDs {
 					assert.False(t, EffectCeilingAllows(uatHopEffectCeiling(tc.prov.SourcePrincipalKind, tc.prov.SourcePrincipalID, tc.prov, tc.c), p, false), p)
 					edge := &store.DelegationEdge{DelegatorType: store.DelegationPrincipalUser, DelegatorID: tc.prov.SourcePrincipalID,
 						AuthorityProvenance: tc.prov, EffectCeiling: tc.c}
@@ -260,7 +266,7 @@ func TestUATIntrinsic_RegistryTableNotWidened(t *testing.T) {
 	}()}, 0)
 	checked := 0
 	for _, perm := range permissions.Registry {
-		inSet := uatIntrinsicPermissionSet[perm.ID]
+		inSet := authz.UatIntrinsicPermissionSet[perm.ID]
 		inList := slices.Contains(uiTokenList, perm.ID)
 		hop := uatHopEffectCeiling(store.DelegationPrincipalUser, user, prov, stored)
 		cause, _ := hopEffectCeilingDeny(edge, perm.ID, Resource{Type: "project"}, "", true)
@@ -288,81 +294,150 @@ func TestUATIntrinsic_RegistryTableNotWidened(t *testing.T) {
 func TestUATIntrinsic_CeilingReadersUseHopCeiling(t *testing.T) {
 	allowed := map[string]map[string]bool{
 		"EffectCeilingAllows": {
-			"uatIntrinsicDecides":        true, // compares the stored and the hop ceiling
-			"deliverIDsAllowedByChain":   true, // a chain fold
-			"authorizeMessageFire":       true, // scheduler/deferred ceiling: not a token hop
-			"authorizeScheduledWake":     true, // scheduler ceiling: not a token hop
-			"authorizeExecFire":          true, // scheduler/deferred ceiling: not a token hop
-			"authorizeGitHubCommentFire": true, // deferred trigger ceiling: not a token hop
+			"UatIntrinsicDecides":                          true, // compares the stored and the hop ceiling
+			"DeliverIDsAllowedByChain":                     true, // a chain fold
+			"FilterScopes":                                 true, // a chain fold (sc.Chain.Ceiling, its projection, or foldWithChain), as in ceilingAllowsScope
+			"authorizeMessageFire":                         true, // scheduler/deferred ceiling: not a token hop
+			"authorizeScheduledWake":                       true, // scheduler ceiling: not a token hop
+			"authorizeExecFire":                            true, // scheduler/deferred ceiling: not a token hop
+			"authorizeProviderFire":                        true, // deferred trigger ceiling: not a token hop
+			"checkRecordedTriggerCreateAuthorityWithStore": true, // deferred trigger ceiling: not a token hop (M1 pre-egress)
 		},
 		"childRoleWithinCeiling": {
-			"planAgentDelegatorReissue": true, // an agent parent's ceiling (agentRowEffectCeiling)
+			"planAgentDelegatorReissue":             true, // an agent parent's ceiling (agentRowEffectCeiling)
+			"BackfillInstallationTriggerAgentRoles": true, // deferred trigger ceiling (tr.AuthorityCeiling): not a token hop; only lowers: min(stored/requested, recorded ceiling, live caps), never raises (proved by the §4.2/O2 cap tests)
+			"effectiveDispatchAgentRole":            true, // deferred trigger ceiling (tr.AuthorityCeiling): not a token hop; only lowers: min(stored/requested, recorded ceiling, live caps), never raises (proved by the §4.2/O2 cap tests)
+		},
+		"ChildRoleWithinCeiling": {
+			"planAgentDelegatorReissue":             true,
+			"BackfillInstallationTriggerAgentRoles": true,
+			"effectiveDispatchAgentRole":            true,
 		},
 		// No exceptions: every caller passes uatHopEffectCeiling inline, so
 		// missingRoleSelectors (below) always reads a hop ceiling.
-		"noUsableRoleMessage": {},
+		"noUsableRoleMessage":      {},
+		"NoUsableRoleMessage":      {"noUsableRoleMessage": true},
+		"roleCeilingDenialMessage": {},
+		"RoleCeilingDenialMessage": {"roleCeilingDenialMessage": true},
+		"roleCapWarning":           {},
+		"RoleCapWarning":           {"roleCapWarning": true},
 	}
 	// Functions whose .Frozen() receiver is a parameter (its callers pass a
 	// hop ceiling or a fold), a fold, or a scheduler or agent-row ceiling.
 	frozenAllowed := map[string]bool{
-		"EffectCeilingAllows":     true, // c: the callers pass uatHopEffectCeiling or a fold
-		"ceilingAllowsScope":      true, // c: a chain fold
-		"childEffectCeiling":      true, // source: agentRowEffectCeiling passes uatHopEffectCeiling
-		"foldWithChain":           true, // chain.Ceiling is a fold; the edge is wrapped
+		"EffectCeilingAllows":     true, // c: the callers pass UatHopEffectCeiling or a fold
+		"CeilingAllowsScope":      true, // c: a chain fold
+		"ChildEffectCeiling":      true, // source: AgentRowEffectCeiling passes UatHopEffectCeiling
+		"FoldWithChain":           true, // chain.Ceiling is a fold; the edge is wrapped
 		"intersectEffectCeilings": true, // scheduler revision and agent-row ceilings: not token hops
-		"missingRoleSelectors":    true, // c: noUsableRoleMessage passes it through; its callers pass uatHopEffectCeiling inline (checked above)
+		"MissingRoleSelectors":    true, // c: NoUsableRoleMessage, RoleCeilingDenialMessage, and RoleCapWarning pass it through; their callers pass UatHopEffectCeiling inline (checked above)
 	}
-	_, files := parseHubProduction(t)
-	seen := map[string]int{}
-	var bad []string
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			ast.Inspect(fn, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
+	callName := func(fun ast.Expr) string {
+		switch f := fun.(type) {
+		case *ast.Ident:
+			return f.Name
+		case *ast.SelectorExpr:
+			return f.Sel.Name
+		}
+		return ""
+	}
+	isHopWrapper := func(e ast.Expr) bool {
+		inner, ok := e.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		name := callName(inner.Fun)
+		return name == "uatHopEffectCeiling" || name == "UatHopEffectCeiling"
+	}
+	scan := func(fs []*ast.File) ([]string, map[string]int) {
+		seen := map[string]int{}
+		var bad []string
+		for _, file := range fs {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
 				if !ok {
-					return true
+					continue
 				}
-				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Frozen" && len(call.Args) == 0 {
-					seen["Frozen"]++
-					if inner, ok := sel.X.(*ast.CallExpr); ok {
-						if innerID, ok := inner.Fun.(*ast.Ident); ok && innerID.Name == "uatHopEffectCeiling" {
-							return true
-						}
-					}
-					if !frozenAllowed[fn.Name.Name] {
-						bad = append(bad, "Frozen in "+fn.Name.Name)
-					}
-					return true
-				}
-				if len(call.Args) == 0 {
-					return true
-				}
-				id, ok := call.Fun.(*ast.Ident)
-				if !ok || allowed[id.Name] == nil {
-					return true
-				}
-				seen[id.Name]++
-				if inner, ok := call.Args[0].(*ast.CallExpr); ok {
-					if innerID, ok := inner.Fun.(*ast.Ident); ok && innerID.Name == "uatHopEffectCeiling" {
+				ast.Inspect(fn, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
 						return true
 					}
-				}
-				if !allowed[id.Name][fn.Name.Name] {
-					bad = append(bad, id.Name+" in "+fn.Name.Name)
-				}
-				return true
-			})
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Frozen" && len(call.Args) == 0 {
+						seen["Frozen"]++
+						if isHopWrapper(sel.X) {
+							return true
+						}
+						if !frozenAllowed[fn.Name.Name] {
+							bad = append(bad, "Frozen in "+fn.Name.Name)
+						}
+						return true
+					}
+					if len(call.Args) == 0 {
+						return true
+					}
+					name := callName(call.Fun)
+					if name == "" || allowed[name] == nil {
+						return true
+					}
+					seen[name]++
+					if isHopWrapper(call.Args[0]) {
+						return true
+					}
+					if !allowed[name][fn.Name.Name] {
+						bad = append(bad, name+" in "+fn.Name.Name)
+					}
+					return true
+				})
+			}
 		}
+		sort.Strings(bad)
+		return bad, seen
 	}
-	sort.Strings(bad)
+	_, files := parseHubProduction(t)
+	bad, seen := scan(files)
 	assert.Empty(t, bad, "these calls read a hop ceiling without uatHopEffectCeiling; wrap them or list the exception with its reason")
 	assert.GreaterOrEqual(t, seen["EffectCeilingAllows"], 8, "control: the scan finds the call sites")
-	assert.GreaterOrEqual(t, seen["childRoleWithinCeiling"], 5, "control: the scan finds the call sites")
+	assert.GreaterOrEqual(t, seen["childRoleWithinCeiling"]+seen["ChildRoleWithinCeiling"], 5, "control: the scan finds the call sites")
+	assert.GreaterOrEqual(t, seen["noUsableRoleMessage"], 1, "control: the scan finds hub noUsableRoleMessage call sites")
+	assert.GreaterOrEqual(t, seen["roleCeilingDenialMessage"], 2, "control: the scan finds hub roleCeilingDenialMessage call sites")
+	assert.GreaterOrEqual(t, seen["roleCapWarning"], 1, "control: the scan finds hub roleCapWarning call sites")
 	assert.GreaterOrEqual(t, seen["Frozen"], 8, "control: the scan finds the .Frozen() folds")
+
+	// Planted self-test: hub alias and authz.* selector calls without UatHopEffectCeiling are caught.
+	planted, err := parser.ParseFile(token.NewFileSet(), "zz_planted.go",
+		`package hub
+`+
+			`func rogueAlias(c store.EffectCeiling) { _ = noUsableRoleMessage(c) }
+`+
+			`func rogueSelMsg(c store.EffectCeiling) { _ = authz.NoUsableRoleMessage(c) }
+`+
+			`func rogueDenialAlias(c store.EffectCeiling) { _, _ = roleCeilingDenialMessage(c, AgentRoleFull, "agent role") }
+`+
+			`func rogueDenialSel(c store.EffectCeiling) { _, _ = authz.RoleCeilingDenialMessage(c, AgentRoleFull, "agent role") }
+`+
+			`func rogueCapAlias(c store.EffectCeiling) { _, _ = roleCapWarning(c, AgentRoleFull, AgentRoleBaseline) }
+`+
+			`func rogueCapSel(c store.EffectCeiling) { _, _ = authz.RoleCapWarning(c, AgentRoleFull, AgentRoleBaseline) }
+`+
+			`func rogueSelAllow(c store.EffectCeiling) { _ = authz.EffectCeilingAllows(c, "agent:read", false) }
+`+
+			`func rogueSelRole(c store.EffectCeiling) { _, _, _ = authz.ChildRoleWithinCeiling(c, AgentRoleReadOnly, false) }
+`+
+			`func okWrapped(c store.EffectCeiling) { _ = authz.EffectCeilingAllows(authz.UatHopEffectCeiling("", "", store.AuthorityProvenance{}, c), "agent:read", false) }
+`, 0)
+	require.NoError(t, err)
+	plantedBad, _ := scan([]*ast.File{planted})
+	assert.ElementsMatch(t, []string{
+		"noUsableRoleMessage in rogueAlias",
+		"NoUsableRoleMessage in rogueSelMsg",
+		"roleCeilingDenialMessage in rogueDenialAlias",
+		"RoleCeilingDenialMessage in rogueDenialSel",
+		"roleCapWarning in rogueCapAlias",
+		"RoleCapWarning in rogueCapSel",
+		"EffectCeilingAllows in rogueSelAllow",
+		"ChildRoleWithinCeiling in rogueSelRole",
+	}, plantedBad)
 }
 
 // identRefsIn returns, per enclosing function (receiver-qualified, as
@@ -396,20 +471,31 @@ func identRefsIn(files []*ast.File, name string) map[string]int {
 // TestMissingRoleSelectorsSingleCaller pins the condition behind the
 // frozenAllowed exception for missingRoleSelectors in
 // TestUATIntrinsic_CeilingReadersUseHopCeiling: its ceiling parameter is
-// a hop ceiling only because noUsableRoleMessage, whose calls that test
-// pins to an inline uatHopEffectCeiling, is its one and only reference in
-// the package sources. A planted second caller must be caught.
+// a hop ceiling only because NoUsableRoleMessage, RoleCeilingDenialMessage,
+// and RoleCapWarning — whose callers that test pins to an inline
+// uatHopEffectCeiling — are its only references in the package sources.
+// A planted extra caller must be caught.
 func TestMissingRoleSelectorsSingleCaller(t *testing.T) {
 	_, files := parseHubProduction(t)
-	assert.Equal(t, map[string]int{"noUsableRoleMessage": 1}, identRefsIn(files, "missingRoleSelectors"),
-		"missingRoleSelectors must be referenced only by noUsableRoleMessage")
+	want := map[string]int{
+		"NoUsableRoleMessage":      1,
+		"RoleCeilingDenialMessage": 1,
+		"RoleCapWarning":           1,
+	}
+	assert.Equal(t, want, identRefsIn(files, "MissingRoleSelectors"),
+		"MissingRoleSelectors must be referenced only by NoUsableRoleMessage, RoleCeilingDenialMessage, and RoleCapWarning")
 
 	// Control: a planted caller and a planted function-value use are found.
 	planted, err := parser.ParseFile(token.NewFileSet(), "zz_planted.go",
-		"package hub\nfunc plantedCaller() { _ = missingRoleSelectors(store.EffectCeiling{}, AgentRoleReadOnly) }\nvar plantedValue = missingRoleSelectors\n", 0)
+		"package hub\nfunc plantedCaller() { _ = MissingRoleSelectors(store.EffectCeiling{}, AgentRoleReadOnly) }\nvar plantedValue = MissingRoleSelectors\n", 0)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]int{"noUsableRoleMessage": 1, "plantedCaller": 1, "<package scope>": 1},
-		identRefsIn(append(append([]*ast.File{}, files...), planted), "missingRoleSelectors"))
+	assert.Equal(t, map[string]int{
+		"NoUsableRoleMessage":      1,
+		"RoleCeilingDenialMessage": 1,
+		"RoleCapWarning":           1,
+		"plantedCaller":            1,
+		"<package scope>":          1,
+	}, identRefsIn(append(append([]*ast.File{}, files...), planted), "MissingRoleSelectors"))
 }
 
 // ---- owner shared secrets (ported from miller79/scion#199) --------------------
@@ -445,8 +531,8 @@ func TestUATIntrinsic_DeliversOwnerSharedSecrets(t *testing.T) {
 
 	d := f.ceiling(t, id, sdAlwaysKey)
 	require.True(t, d.Allowed, "S3c passes at the token hop; reason %q", d.Reason)
-	assert.True(t, d.uatIntrinsic)
-	assert.Nil(t, d.legacyFallback, "no fallback cohort: the rule is not an exception")
+	assert.True(t, d.UATIntrinsic())
+	assert.Nil(t, d.LegacyFallback(), "no fallback cohort: the rule is not an exception")
 
 	ctx := context.Background()
 	agent, err := f.Store.GetAgent(ctx, id)
@@ -454,7 +540,7 @@ func TestUATIntrinsic_DeliversOwnerSharedSecrets(t *testing.T) {
 	meta, err := f.Server.secretBackend.GetMeta(ctx, sdAlwaysKey, store.ScopeUser, f.UserID)
 	require.NoError(t, err)
 	var steps []DecisionStep
-	ed, _ := f.Server.authzService.evaluateUserSecretParentCeiling(ctx,
+	ed, _ := f.Server.authzService.EvaluateUserSecretParentCeilingDetail(ctx,
 		newFullAgentIdentity(id, f.ProjectID, agent.Ancestry, []AgentTokenScope{ScopeProjectSecretRead}),
 		userSecretResource(meta.ID, meta.ScopeID), &steps)
 	require.True(t, ed.Allowed)
@@ -560,7 +646,7 @@ func TestUATIntrinsic_OtherClausesStillApply(t *testing.T) {
 			if tc.want.cause != "" {
 				assert.Equal(t, tc.want.cause, d.DenyCause, "reason %q", d.Reason)
 			}
-			assert.False(t, d.uatIntrinsic, "the intrinsic rule decided nothing here")
+			assert.False(t, d.UATIntrinsic(), "the intrinsic rule decided nothing here")
 			got := sdStartDelivery(t, f.disp, f.Store, id)
 			assert.Equal(t, tc.want.allowed, got.always, "start agrees with the ceiling")
 		})
@@ -632,13 +718,13 @@ func TestUATIntrinsic_LaunchMaterialStrictWalk(t *testing.T) {
 	ctx := context.Background()
 
 	h := hdIdentity(t, m.authz, m.agent.ID)
-	for _, p := range LaunchDeliveryCensusPermissions {
-		o := m.authz.hubDeliveryChainAdmission(ctx, h, p, m.agent.ID, nil)
-		assert.True(t, o.ok, "%s passes the strict admission: %s", p, o.reason)
-		assert.True(t, o.uatIntrinsic, p)
-		assert.Empty(t, o.legacyCohort, p)
+	for _, p := range LaunchDeliveryCensusPermissionIDs() {
+		o := m.authz.HubDeliveryChainAdmission(ctx, h, p, m.agent.ID, nil)
+		assert.True(t, o.OK(), "%s passes the strict admission: %s", p, o.Reason())
+		assert.True(t, o.UATIntrinsic(), p)
+		assert.Empty(t, o.LegacyCohort(), p)
 		var steps []DecisionStep
-		m.authz.hubDeliveryChainAdmission(ctx, h, p, m.agent.ID, &steps)
+		m.authz.HubDeliveryChainAdmission(ctx, h, p, m.agent.ID, &steps)
 		assert.True(t, slices.ContainsFunc(steps, func(s DecisionStep) bool { return s.Step == "delegation_ceiling_delivery_uat_intrinsic" }),
 			"%s: the explain output names the intrinsic rule: %+v", p, steps)
 	}
@@ -688,10 +774,10 @@ func TestUATIntrinsic_RootNotAdmittedWithheld(t *testing.T) {
 			ctx := context.Background()
 
 			h := hdIdentity(t, m.authz, m.agent.ID)
-			o := m.authz.hubDeliveryChainAdmission(ctx, h, "env_var.deliver", m.agent.ID, nil)
-			require.False(t, o.ok)
-			assert.Equal(t, DenyCauseCeilingDelegatorLacksPermission, o.cause)
-			assert.True(t, strings.HasPrefix(o.reason, deliveryRootNotAdmittedReason), "reason %q", o.reason)
+			o := m.authz.HubDeliveryChainAdmission(ctx, h, "env_var.deliver", m.agent.ID, nil)
+			require.False(t, o.OK())
+			assert.Equal(t, DenyCauseCeilingDelegatorLacksPermission, o.Cause())
+			assert.True(t, strings.HasPrefix(o.Reason(), deliveryRootNotAdmittedReason), "reason %q", o.Reason())
 
 			require.NoError(t, m.d.DispatchAgentRestart(ctx, m.agent))
 			assert.Empty(t, m.client.lastRestartResolvedEnv["UI_ROOT_ENV"], "withheld")
@@ -728,19 +814,19 @@ func TestUATIntrinsic_PreExistingDescendantWithheld(t *testing.T) {
 	m.env(t, "UI_PRE_ENV", "ui-pre-value", store.ScopeProject, m.agent.ProjectID, false)
 	ctx := context.Background()
 
-	parent := m.authz.hubDeliveryChainAdmission(ctx, hdIdentity(t, m.authz, p), "env_var.deliver", p, nil)
-	require.True(t, parent.ok, "control: the token-created parent is delivered; reason %q", parent.reason)
+	parent := m.authz.HubDeliveryChainAdmission(ctx, hdIdentity(t, m.authz, p), "env_var.deliver", p, nil)
+	require.True(t, parent.OK(), "control: the token-created parent is delivered; reason %q", parent.Reason())
 
-	for _, perm := range LaunchDeliveryCensusPermissions {
-		strict := m.authz.hubDeliveryChainAdmission(ctx, hdIdentity(t, m.authz, m.agent.ID), perm, m.agent.ID, nil)
-		require.False(t, strict.ok, "%s", perm)
-		assert.Equal(t, DenyCauseCeilingEffectExceeded, strict.cause, "%s: reason %q", perm, strict.reason)
-		lh := hdIdentity(t, m.authz, m.agent.ID)
-		lh.legacyFallback = true
-		o := m.authz.hubDeliveryAdmissionOutcomeFor(ctx, lh, perm, m.agent.ID, nil)
-		assert.False(t, o.ok, "%s: the fallback does not serve it; reason %q", perm, o.reason)
-		assert.Empty(t, o.legacyCohort, perm)
-		assert.Equal(t, strict.cause, o.cause, "%s: the fallback returns the strict deny", perm)
+	for _, perm := range LaunchDeliveryCensusPermissionIDs() {
+		strict := m.authz.HubDeliveryChainAdmission(ctx, hdIdentity(t, m.authz, m.agent.ID), perm, m.agent.ID, nil)
+		require.False(t, strict.OK(), "%s", perm)
+		assert.Equal(t, DenyCauseCeilingEffectExceeded, strict.Cause(), "%s: reason %q", perm, strict.Reason())
+		lh, err := m.authz.NewLaunchDeliveryIdentity(ctx, m.agent.ID, true)
+		require.NoError(t, err)
+		o := m.authz.HubDeliveryAdmissionOutcomeFor(ctx, lh, perm, m.agent.ID, nil)
+		assert.False(t, o.OK(), "%s: the fallback does not serve it; reason %q", perm, o.Reason())
+		assert.Empty(t, o.LegacyCohort(), perm)
+		assert.Equal(t, strict.Cause(), o.Cause(), "%s: the fallback returns the strict deny", perm)
 	}
 
 	buf := lgLogger(m)
@@ -757,9 +843,9 @@ func TestUATIntrinsic_PreExistingDescendantWithheld(t *testing.T) {
 	hdAgent(t, m.store, fresh, m.agent.ProjectID, []string{m.projectOwnerID, p})
 	hdEdge(t, m.store, store.DelegationPrincipalAgent, p, fresh, m.agent.ProjectID,
 		withBoundedCeiling("agent.read", "secret.deliver", "env_var.deliver", "skill_injection.deliver"))
-	for _, perm := range LaunchDeliveryCensusPermissions {
-		o := m.authz.hubDeliveryChainAdmission(ctx, hdIdentity(t, m.authz, fresh), perm, fresh, nil)
-		assert.True(t, o.ok, "%s: an edge that carries deliver is delivered; reason %q", perm, o.reason)
+	for _, perm := range LaunchDeliveryCensusPermissionIDs() {
+		o := m.authz.HubDeliveryChainAdmission(ctx, hdIdentity(t, m.authz, fresh), perm, fresh, nil)
+		assert.True(t, o.OK(), "%s: an edge that carries deliver is delivered; reason %q", perm, o.Reason())
 	}
 }
 
@@ -786,18 +872,18 @@ func TestUATIntrinsic_InconsistentEdgeGetsNoIntrinsic(t *testing.T) {
 	// The fold: no deliver permission, so a child's edge carries none.
 	agent, err := f.Store.GetAgent(ctx, id)
 	require.NoError(t, err)
-	deliver, err := f.Server.authzService.parentDeliverEligibility(ctx, agent)
+	deliver, err := f.Server.authzService.ParentDeliverEligibility(ctx, agent)
 	require.NoError(t, err)
 	assert.Empty(t, deliver)
 
 	// The hub delivery walk: the strict walk refuses, and no fallback cohort
 	// serves it.
-	h := hdIdentity(t, f.Server.authzService, id)
-	h.legacyFallback = true
-	o := f.Server.authzService.hubDeliveryAdmissionOutcomeFor(ctx, h, "env_var.deliver", id, nil)
-	assert.False(t, o.ok, "reason %q", o.reason)
-	assert.Equal(t, DenyCauseCeilingEffectExceeded, o.cause)
-	assert.Empty(t, o.legacyCohort)
+	h, err := f.Server.authzService.NewLaunchDeliveryIdentity(ctx, id, true)
+	require.NoError(t, err)
+	o := f.Server.authzService.HubDeliveryAdmissionOutcomeFor(ctx, h, "env_var.deliver", id, nil)
+	assert.False(t, o.OK(), "reason %q", o.Reason())
+	assert.Equal(t, DenyCauseCeilingEffectExceeded, o.Cause())
+	assert.Empty(t, o.LegacyCohort())
 
 	// The role cap: the ceiling it reads is the stored one.
 	assert.Equal(t, edge.EffectCeiling, uatHopEffectCeiling(edge.DelegatorType, edge.DelegatorID, edge.AuthorityProvenance, edge.EffectCeiling))
@@ -805,48 +891,392 @@ func TestUATIntrinsic_InconsistentEdgeGetsNoIntrinsic(t *testing.T) {
 		"a requester other than the token's user gets the stored ceiling")
 }
 
-// ---- not unlocked ---------------------------------------------------------------
+// ---- not unlocked / experiment-gated project:secret_read ------------------------
 
-// TestUATIntrinsic_NotUnlocked: the rule does not open the runtime read or
-// the full role. A token holding every selector still cannot request the
-// full role, a defaulted role is still capped, the minted scopes never
-// carry project:secret:read (so the runtime read and list stop at check 4),
-// even after the stored role is raised to full.
+// setUATSecretReadExperiment toggles hub.uat_secret_read_selector on srv by
+// replacing its experiment registry while preserving other experiment defaults.
+func setUATSecretReadExperiment(t *testing.T, srv *Server, on bool) {
+	t.Helper()
+	cur := srv.experimentRegistry()
+	var active []experiments.Experiment
+	for _, e := range cur.All() {
+		if e.Name == experiments.UATSecretReadSelector {
+			e.Default = on
+		}
+		active = append(active, e)
+	}
+	reg, err := experiments.NewRegistry(active, cur.Retired())
+	require.NoError(t, err)
+	srv.setExperimentRegistry(reg)
+	require.Equal(t, on, srv.experimentEnabled(experiments.UATSecretReadSelector))
+}
+
+func mintUATSessionCtx(user *store.User) context.Context {
+	ctx := contextWithIdentity(context.Background(), authUser(user))
+	return contextWithCredentialContext(ctx, CredentialContext{Kind: CredentialKindInteractive})
+}
+
+// TestUATSecretReadSelector_ProductionServerWiring verifies that Server
+// construction wires permissionGateOff onto UserAccessTokenService so E1 and
+// E3 enforce hub.uat_secret_read_selector in production.
+func TestUATSecretReadSelector_ProductionServerWiring(t *testing.T) {
+	f := newUATCreateFixture(t, "ui-wiring")
+	require.NotNil(t, f.srv.uatService)
+	require.NotNil(t, f.srv.uatService.permissionGateOff, "Server must wire permissionGateOff on UserAccessTokenService")
+
+	// Default off: project.secret_read is gated off; ungated permissions are not.
+	assert.True(t, f.srv.uatService.permissionGateOff("project.secret_read"))
+	assert.False(t, f.srv.uatService.permissionGateOff("project.read"))
+
+	// Toggled on: project.secret_read is no longer gated off.
+	setUATSecretReadExperiment(t, f.srv, true)
+	assert.False(t, f.srv.uatService.permissionGateOff("project.secret_read"))
+	assert.False(t, f.srv.uatService.permissionGateOff("project.read"))
+}
+
+// TestUATIntrinsic_NotUnlocked covers both states of hub.uat_secret_read_selector:
+//   - Flag off (default, AC1): minting project:secret_read fails with 400
+//     invalid scope; explicit full create and reincarnate still return 403
+//     delegation_ceiling; defaulted role is capped to baseline; minted scopes
+//     never carry project:secret:read.
+//   - Flag on (AC2–AC6): owner/admin can mint on a project boundary; member
+//     and hub boundary are refused; a UAT carrying the derived full selector
+//     set creates (explicit and defaulted) and reincarnates full agents with
+//     project.secret_read on the edge and project:secret:read in the JWT;
+//     runtime project-secret read and list succeed until issuer demotion; and
+//     flipping the kill switch off blocks new full creates while preserving
+//     already-created agents.
 func TestUATIntrinsic_NotUnlocked(t *testing.T) {
-	f := newUATCreateFixture(t, "ui-locked")
-	f.setProjectAnnotation(t, projectSettingDefaultAgentRole, string(AgentRoleFull))
-	// Every per-permission selector (aliases expand to these).
-	var all []string
-	for _, p := range permissions.Registry {
-		if p.UATScope != "" {
-			all = append(all, p.UATScope)
+	t.Run("flag off (default)", func(t *testing.T) {
+		f := newUATCreateFixture(t, "ui-locked")
+		f.setProjectAnnotation(t, projectSettingDefaultAgentRole, string(AgentRoleFull))
+
+		// Grant creator owner role so mint refusal proves E1 gate, not lack of role.
+		owner := hubMemberUser(t, f.store, "ui-locked-owner")
+		grantFixtureRole(t, f.bypassAgentsFixture, owner.ID, store.ProjectRoleOwner)
+
+		// E1 (service): minting project:secret_read returns ErrInvalidUATScope.
+		_, _, err := f.srv.uatService.CreateTokenWithParams(mintUATSessionCtx(owner), CreateTokenParams{
+			UserID:   owner.ID,
+			Name:     "off-mint",
+			Boundary: TokenBoundary{Kind: BoundaryKindProject, ProjectID: f.proj.ID},
+			Scopes:   []string{permissions.UATScopeProjectSecretRead},
+		})
+		require.ErrorIs(t, err, ErrInvalidUATScope, "flag off: minting project:secret_read must return ErrInvalidUATScope")
+
+		// E1 (HTTP): POST /api/v1/auth/tokens returns 400 invalid scope.
+		mintBody, err := json.Marshal(map[string]any{
+			"name":      "off-mint-http",
+			"projectId": f.proj.ID,
+			"scopes":    []string{permissions.UATScopeProjectSecretRead},
+		})
+		require.NoError(t, err)
+		mintReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/tokens", bytes.NewReader(mintBody))
+		mintReq.Header.Set("Content-Type", "application/json")
+		mintReq = mintReq.WithContext(mintUATSessionCtx(owner))
+		mintRec := httptest.NewRecorder()
+		f.srv.mux.ServeHTTP(mintRec, mintReq)
+		require.Equal(t, http.StatusBadRequest, mintRec.Code, mintRec.Body.String())
+		assert.Contains(t, strings.ToLower(mintRec.Body.String()), "invalid")
+
+		// Every non-gated per-permission selector (aliases expand to these).
+		var allNonGated []string
+		for _, p := range permissions.Registry {
+			if p.UATScope != "" && p.UATScope != permissions.UATScopeProjectSecretRead {
+				allNonGated = append(allNonGated, p.UATScope)
+			}
+		}
+		allNonGated = sortedUniqueIDs(allNonGated)
+		tokenCeiling := uatCeilingFromSelectors(t, allNonGated...)
+		require.NotContains(t, tokenCeiling.PermissionIDs, "project.secret_read")
+
+		// Explicit full: refused at the delegation ceiling.
+		rec := f.create(t, f.uat(t, allNonGated...), CreateAgentRequest{Name: "ui-locked-full", AgentRole: string(AgentRoleFull)})
+		assert.Contains(t, assertCeilingDenial(t, rec), `agent role "full"`)
+		assertCreateWroteNothing(t, f.store, f.proj.ID, "ui-locked-full", f.creator.ID)
+
+		// Defaulted full: capped below full.
+		rec = f.create(t, f.uat(t, allNonGated...), CreateAgentRequest{Name: "ui-locked-default"})
+		agent, edge := f.createdAgent(t, rec, "ui-locked-default")
+		assert.Equal(t, string(AgentRoleBaseline), agent.AppliedConfig.AgentRole, "a defaulted role is still capped")
+		require.True(t, uatRecordedHop(edge.DelegatorType, edge.DelegatorID, edge.AuthorityProvenance, edge.EffectCeiling))
+		assert.Equal(t, tokenCeiling.PermissionIDs, edge.PermissionIDs, "the stored edge is the token's list verbatim")
+
+		// A stored role raised to full still mints without project:secret:read.
+		ctx := context.Background()
+		agent.AppliedConfig.AgentRole = string(AgentRoleFull)
+		require.NoError(t, f.store.UpdateAgent(ctx, agent))
+		f.srv.setTestMintDevAuthOverride(false)
+		scopes, err := f.srv.authzService.CeilingFilteredAgentScopes(ctx, agent, f.srv.authzService.MintCandidateScopes(agent))
+		require.NoError(t, err)
+		assert.NotContains(t, scopes, ScopeProjectSecretRead, "check 4 still refuses the runtime read and list")
+		assert.Contains(t, scopes, ScopeProjectRead, "control: the filter issues the token's scopes")
+
+		// Reincarnating a full agent with a UAT while flag is off returns 403 delegation_ceiling.
+		rSrv, rStore, rProj, rAgent := reincarnateAuthzFixture(t)
+		seedAgentEdge(t, rStore, rAgent.OwnerID, rAgent)
+		rUser := newReincarnateAuthzUser(t, rStore, "ui-locked-reinc-user")
+		grantProjectRole(t, rStore, rUser.ID, rProj.ID, store.ProjectRoleOwner)
+		grantAgentLifecycleAtProject(t, rStore, rUser.ID, rProj.ID)
+		grantAgentDelegationAtProject(t, rStore, rUser.ID, rProj.ID)
+		grantPermissionViaRoleBinding(t, rStore, rUser.ID, "agent.update", store.RoleScopeProject, rProj.ID)
+		rIdent := scopedIdentityFor(rUser, rProj.ID, allNonGated)
+		rRec := httptest.NewRecorder()
+		rSrv.handleReincarnateAgent(rRec, reincarnateRequest(t, rAgent.ID, rIdent,
+			ReincarnateAgentRequest{Handoff: "h", Role: string(AgentRoleFull)}), rAgent.ID)
+		require.Equal(t, http.StatusForbidden, rRec.Code, rRec.Body.String())
+		assert.Contains(t, rRec.Body.String(), "delegation_ceiling")
+	})
+
+	t.Run("flag on", func(t *testing.T) {
+		f := newUATCreateFixture(t, "ui-unlocked")
+		f.setProjectAnnotation(t, projectSettingDefaultAgentRole, string(AgentRoleFull))
+		setUATSecretReadExperiment(t, f.srv, true)
+		ctx := context.Background()
+
+		owner := hubMemberUser(t, f.store, "ui-unlocked-owner")
+		grantFixtureRole(t, f.bypassAgentsFixture, owner.ID, store.ProjectRoleOwner)
+
+		admin := hubMemberUser(t, f.store, "ui-unlocked-admin")
+		grantFixtureRole(t, f.bypassAgentsFixture, admin.ID, store.ProjectRoleAdmin)
+
+		member := hubMemberUser(t, f.store, "ui-unlocked-member")
+		grantFixtureRole(t, f.bypassAgentsFixture, member.ID, store.ProjectRoleMember)
+
+		projBoundary := TokenBoundary{Kind: BoundaryKindProject, ProjectID: f.proj.ID}
+		hubBoundary := TokenBoundary{Kind: BoundaryKindHub}
+
+		// AC2: owner and admin can mint project:secret_read on a project boundary.
+		_, _, err := f.srv.uatService.CreateTokenWithParams(mintUATSessionCtx(owner), CreateTokenParams{
+			UserID:   owner.ID,
+			Name:     "owner-secret-read",
+			Boundary: projBoundary,
+			Scopes:   []string{permissions.UATScopeProjectSecretRead},
+		})
+		require.NoError(t, err, "project-owner should mint project:secret_read on project boundary")
+
+		_, _, err = f.srv.uatService.CreateTokenWithParams(mintUATSessionCtx(admin), CreateTokenParams{
+			UserID:   admin.ID,
+			Name:     "admin-secret-read",
+			Boundary: projBoundary,
+			Scopes:   []string{permissions.UATScopeProjectSecretRead},
+		})
+		require.NoError(t, err, "project-admin should mint project:secret_read on project boundary")
+
+		// AC2: project-member is refused with UATScopeViolationError.
+		_, _, err = f.srv.uatService.CreateTokenWithParams(mintUATSessionCtx(member), CreateTokenParams{
+			UserID:   member.ID,
+			Name:     "member-secret-read",
+			Boundary: projBoundary,
+			Scopes:   []string{permissions.UATScopeProjectSecretRead},
+		})
+		var scopeErr *UATScopeViolationError
+		require.ErrorAs(t, err, &scopeErr, "project-member must be refused project:secret_read")
+		assert.Equal(t, permissions.UATScopeProjectSecretRead, scopeErr.Selector)
+
+		// AC2: hub boundary gets boundary_not_allowed.
+		_, _, err = f.srv.uatService.CreateTokenWithParams(mintUATSessionCtx(owner), CreateTokenParams{
+			UserID:   owner.ID,
+			Name:     "hub-secret-read",
+			Boundary: hubBoundary,
+			Scopes:   []string{permissions.UATScopeProjectSecretRead},
+		})
+		var hubErr *UATScopeViolationError
+		require.ErrorAs(t, err, &hubErr, "hub boundary must be refused project:secret_read")
+		assert.Equal(t, permissions.UATScopeProjectSecretRead, hubErr.Selector)
+		assert.Equal(t, MintDenialBoundaryNotAllowed, hubErr.Reason)
+
+		// AC3: Derive the complete full selector set from MissingRoleSelectors (not hand-copied).
+		emptyHop := uatHopEffectCeiling(store.DelegationPrincipalUser, owner.ID, uiProv(owner.ID), boundedCeiling())
+		fullSelectors := missingRoleSelectors(emptyHop, AgentRoleFull)
+		require.NotEmpty(t, fullSelectors, "MissingRoleSelectors(emptyHop, full) must return the full selector set")
+		require.Contains(t, fullSelectors, permissions.UATScopeProjectSecretRead)
+		t.Logf("MissingRoleSelectors(emptyHop, full) = %q", fullSelectors)
+
+		// Mint a real UAT for owner with the derived full selector set and validate it.
+		rawFullToken, _, err := f.srv.uatService.CreateTokenWithParams(mintUATSessionCtx(owner), CreateTokenParams{
+			UserID:   owner.ID,
+			Name:     "owner-full-role",
+			Boundary: projBoundary,
+			Scopes:   fullSelectors,
+		})
+		require.NoError(t, err)
+
+		fullIdent, err := f.srv.uatService.ValidateToken(ctx, rawFullToken)
+		require.NoError(t, err)
+
+		// AC3: Explicit agentRole: full create returns 201 with appliedConfig.agentRole == full.
+		rec := f.create(t, fullIdent, CreateAgentRequest{Name: "ui-full-explicit", AgentRole: string(AgentRoleFull)})
+		explicitAgent, explicitEdge := f.createdAgent(t, rec, "ui-full-explicit")
+		assert.Equal(t, string(AgentRoleFull), explicitAgent.AppliedConfig.AgentRole)
+		assert.Contains(t, explicitEdge.PermissionIDs, "project.secret_read")
+
+		// AC3: Omitted role returns full (when project default is full).
+		rec = f.create(t, fullIdent, CreateAgentRequest{Name: "ui-full-default"})
+		defaultAgent, defaultEdge := f.createdAgent(t, rec, "ui-full-default")
+		assert.Equal(t, string(AgentRoleFull), defaultAgent.AppliedConfig.AgentRole)
+		assert.Contains(t, defaultEdge.PermissionIDs, "project.secret_read")
+
+		// AC3: Minted agent JWT contains project:secret:read.
+		f.srv.setTestMintDevAuthOverride(false)
+		mintedScopes, err := f.srv.authzService.CeilingFilteredAgentScopes(ctx, explicitAgent, f.srv.authzService.MintCandidateScopes(explicitAgent))
+		require.NoError(t, err)
+		require.Contains(t, mintedScopes, ScopeProjectSecretRead)
+		agentJWT := mintRecordedMaterialToken(t, f.srv, f.store, explicitAgent.ID, f.proj.ID, mintedScopes, explicitAgent.Ancestry)
+		parsedAgentIdent, err := f.srv.agentTokenService.ValidateAgentToken(agentJWT)
+		require.NoError(t, err)
+		assert.True(t, parsedAgentIdent.HasScope(ScopeProjectSecretRead), "minted agent JWT must contain project:secret:read")
+
+		// AC4: Reincarnating a full agent with the UAT returns 202.
+		rSrv, rStore, rProj, rAgent := reincarnateAuthzFixture(t)
+		setUATSecretReadExperiment(t, rSrv, true)
+		seedAgentEdge(t, rStore, rAgent.OwnerID, rAgent)
+		rUser := newReincarnateAuthzUser(t, rStore, "ui-unlocked-reinc-user")
+		grantProjectRole(t, rStore, rUser.ID, rProj.ID, store.ProjectRoleOwner)
+		grantAgentLifecycleAtProject(t, rStore, rUser.ID, rProj.ID)
+		grantAgentDelegationAtProject(t, rStore, rUser.ID, rProj.ID)
+		grantPermissionViaRoleBinding(t, rStore, rUser.ID, "agent.update", store.RoleScopeProject, rProj.ID)
+		reincSelectors := append(append([]string{}, fullSelectors...), "agent:update")
+		rawReincToken, _, err := rSrv.uatService.CreateTokenWithParams(mintUATSessionCtx(rUser), CreateTokenParams{
+			UserID:   rUser.ID,
+			Name:     "owner-reinc-full",
+			Boundary: TokenBoundary{Kind: BoundaryKindProject, ProjectID: rProj.ID},
+			Scopes:   reincSelectors,
+		})
+		require.NoError(t, err)
+		reincIdent, err := rSrv.uatService.ValidateToken(ctx, rawReincToken)
+		require.NoError(t, err)
+		rRec := httptest.NewRecorder()
+		rSrv.handleReincarnateAgent(rRec, reincarnateRequest(t, rAgent.ID, reincIdent,
+			ReincarnateAgentRequest{Handoff: "h", Role: string(AgentRoleFull)}), rAgent.ID)
+		require.Equal(t, http.StatusAccepted, rRec.Code, rRec.Body.String())
+		waitForReincarnationSettled(t, rStore, rAgent.ID)
+
+		// AC5: Runtime project-secret read and list succeed for the UAT-created full agent.
+		backend := secret.NewLocalBackend(f.store, "test-hub-id", "test-secret")
+		f.srv.SetSecretBackend(backend)
+		_, _, err = backend.Set(ctx, &secret.SetSecretInput{
+			Name:       "PROJ_API_KEY",
+			Value:      "s3cr3t-val",
+			Scope:      secret.ScopeProject,
+			ScopeID:    f.proj.ID,
+			SecretType: secret.TypeEnvironment,
+		})
+		require.NoError(t, err)
+
+		readRec := doRequestWithAgentToken(t, f.srv, http.MethodGet,
+			"/api/v1/agents/"+explicitAgent.ID+"/secrets/PROJ_API_KEY?scope=project", nil, agentJWT)
+		require.Equal(t, http.StatusOK, readRec.Code, "runtime project-secret read must succeed: %s", readRec.Body.String())
+		var readResp struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		}
+		require.NoError(t, json.Unmarshal(readRec.Body.Bytes(), &readResp))
+		decodedVal, err := base64.StdEncoding.DecodeString(readResp.Value)
+		require.NoError(t, err)
+		assert.Equal(t, "s3cr3t-val", string(decodedVal))
+
+		listRec := doRequestWithAgentToken(t, f.srv, http.MethodGet,
+			"/api/v1/agents/"+explicitAgent.ID+"/secrets?scope=project", nil, agentJWT)
+		require.Equal(t, http.StatusOK, listRec.Code, "runtime project-secret list must succeed: %s", listRec.Body.String())
+		var listResp AgentListSecretsResponse
+		require.NoError(t, json.Unmarshal(listRec.Body.Bytes(), &listResp))
+		var listKeys []string
+		for _, item := range listResp.Secrets {
+			listKeys = append(listKeys, item.Key)
+		}
+		assert.Contains(t, listKeys, "PROJ_API_KEY")
+
+		// AC5: After demoting the issuer to project-member, runtime project-secret read is refused
+		// (oracle-resistant 404 not_found with no secret value returned; check 7 denies on project.secret_read).
+		_, err = f.store.DeleteRoleBindingsForPrincipal(ctx, store.RoleBindingPrincipalUser, owner.ID)
+		require.NoError(t, err)
+		grantFixtureRole(t, f.bypassAgentsFixture, owner.ID, store.ProjectRoleMember)
+		demotedReadRec := doRequestWithAgentToken(t, f.srv, http.MethodGet,
+			"/api/v1/agents/"+explicitAgent.ID+"/secrets/PROJ_API_KEY?scope=project", nil, agentJWT)
+		assert.Equal(t, http.StatusNotFound, demotedReadRec.Code,
+			"demoting issuer to project-member must refuse runtime project-secret read: %s", demotedReadRec.Body.String())
+		assert.NotContains(t, demotedReadRec.Body.String(), base64.StdEncoding.EncodeToString([]byte("s3cr3t-val")))
+
+		// Restore owner role before AC6 kill-switch check so 403 proves E3, not role demotion.
+		_, err = f.store.DeleteRoleBindingsForPrincipal(ctx, store.RoleBindingPrincipalUser, owner.ID)
+		require.NoError(t, err)
+		grantFixtureRole(t, f.bypassAgentsFixture, owner.ID, store.ProjectRoleOwner)
+
+		// AC6 (kill switch): with the token minted while flag was on, turning the flag off
+		// makes ValidateToken strip project.secret_read so explicit full create returns 403,
+		// while an already-created agent keeps its edge and scopes.
+		setUATSecretReadExperiment(t, f.srv, false)
+		strippedIdent, err := f.srv.uatService.ValidateToken(ctx, rawFullToken)
+		require.NoError(t, err)
+		assert.NotContains(t, strippedIdent.Ceiling().PermissionIDs, "project.secret_read",
+			"E3 must strip project.secret_read from the validated identity ceiling when flag is off")
+		assert.Contains(t, strippedIdent.ScopedScopes(), permissions.UATScopeProjectSecretRead,
+			"E3 leaves descriptive token.Scopes untouched")
+
+		killRec := f.create(t, strippedIdent, CreateAgentRequest{Name: "ui-full-after-kill", AgentRole: string(AgentRoleFull)})
+		assert.Contains(t, assertCeilingDenial(t, killRec), `agent role "full"`)
+		_, err = f.store.GetAgentBySlug(ctx, f.proj.ID, "ui-full-after-kill")
+		assert.ErrorIs(t, err, store.ErrNotFound, "denied create after kill switch must not write an agent row")
+
+		// Already-created agent keeps project.secret_read on its edge and project:secret:read in its scopes.
+		keptEdges := activeEdgesFor(t, f.store, explicitAgent.ID)
+		require.Len(t, keptEdges, 1)
+		assert.Contains(t, keptEdges[0].PermissionIDs, "project.secret_read")
+		keptScopes, err := f.srv.authzService.CeilingFilteredAgentScopes(ctx, explicitAgent, f.srv.authzService.MintCandidateScopes(explicitAgent))
+		require.NoError(t, err)
+		assert.Contains(t, keptScopes, ScopeProjectSecretRead, "already-created agent keeps its scopes after kill switch flips off")
+
+		// Verify error helper isn't unused (sentinel check).
+		assert.True(t, errors.Is(scopeErr, ErrUATScopeViolation))
+	})
+}
+
+// TestUATReincarnateDiagnostics_MissingSelectors verifies AC7 for reincarnate:
+// explicit-role 403s name the missing selectors in the message and in
+// details.missingSelectors, include the gate-off hint when
+// hub.uat_secret_read_selector is off, and omit the hint when it is on.
+func TestUATReincarnateDiagnostics_MissingSelectors(t *testing.T) {
+	rSrv, rStore, rProj, rAgent := reincarnateAuthzFixture(t)
+	seedAgentEdge(t, rStore, rAgent.OwnerID, rAgent)
+	rUser := newReincarnateAuthzUser(t, rStore, "ui-reinc-diag-user")
+	grantProjectRole(t, rStore, rUser.ID, rProj.ID, store.ProjectRoleOwner)
+	grantAgentLifecycleAtProject(t, rStore, rUser.ID, rProj.ID)
+	grantAgentDelegationAtProject(t, rStore, rUser.ID, rProj.ID)
+	grantPermissionViaRoleBinding(t, rStore, rUser.ID, "agent.update", store.RoleScopeProject, rProj.ID)
+
+	emptyHop := uatHopEffectCeiling(store.DelegationPrincipalUser, rUser.ID, uiProv(rUser.ID), boundedCeiling())
+	allButSecretRead := []string{"agent:update"}
+	for _, sel := range missingRoleSelectors(emptyHop, AgentRoleFull) {
+		if sel != permissions.UATScopeProjectSecretRead {
+			allButSecretRead = append(allButSecretRead, sel)
 		}
 	}
-	all = sortedUniqueIDs(all)
-	tokenCeiling := uatCeilingFromSelectors(t, all...)
-	require.NotContains(t, tokenCeiling.PermissionIDs, "project.secret_read", "no selector maps project.secret_read")
+	rIdent := scopedIdentityFor(rUser, rProj.ID, allButSecretRead)
 
-	// Explicit full: refused at the delegation ceiling.
-	rec := f.create(t, f.uat(t, all...), CreateAgentRequest{Name: "ui-locked-full", AgentRole: string(AgentRoleFull)})
-	assert.Contains(t, assertCeilingDenial(t, rec), `agent role "full"`)
-	assertCreateWroteNothing(t, f.store, f.proj.ID, "ui-locked-full", f.creator.ID)
+	// Flag off: includes missing selector, details.missingSelectors, and gate-off hint.
+	recOff := httptest.NewRecorder()
+	rSrv.handleReincarnateAgent(recOff, reincarnateRequest(t, rAgent.ID, rIdent,
+		ReincarnateAgentRequest{Handoff: "h", Role: string(AgentRoleFull)}), rAgent.ID)
+	msgOff := assertCeilingDenial(t, recOff)
+	assert.Equal(t,
+		`the credential's scopes do not cover the agent's role "full"; it also needs the selectors project:secret_read; add them, request a role the token covers, request role=none explicitly, or create from a session; project:secret_read is not enabled on this hub (experiment hub.uat_secret_read_selector)`,
+		msgOff)
+	errOff := decodeTargetAPIError(t, recOff)
+	assert.Equal(t, []interface{}{permissions.UATScopeProjectSecretRead}, errOff.Details["missingSelectors"])
 
-	// Defaulted full: capped below full.
-	rec = f.create(t, f.uat(t, all...), CreateAgentRequest{Name: "ui-locked-default"})
-	agent, edge := f.createdAgent(t, rec, "ui-locked-default")
-	assert.Equal(t, string(AgentRoleBaseline), agent.AppliedConfig.AgentRole, "a defaulted role is still capped")
-	require.True(t, uatRecordedHop(edge.DelegatorType, edge.DelegatorID, edge.AuthorityProvenance, edge.EffectCeiling))
-	assert.Equal(t, tokenCeiling.PermissionIDs, edge.PermissionIDs, "the stored edge is the token's list verbatim")
-
-	// A stored role raised to full still mints without project:secret:read.
-	ctx := context.Background()
-	agent.AppliedConfig.AgentRole = string(AgentRoleFull)
-	require.NoError(t, f.store.UpdateAgent(ctx, agent))
-	f.srv.authzService.mintDevAuthOverride = false
-	scopes, err := f.srv.authzService.ceilingFilteredAgentScopes(ctx, agent, f.srv.authzService.mintCandidateScopes(agent))
-	require.NoError(t, err)
-	assert.NotContains(t, scopes, ScopeProjectSecretRead, "check 4 still refuses the runtime read and list")
-	assert.Contains(t, scopes, ScopeProjectRead, "control: the filter issues the token's scopes")
+	// Flag on: includes missing selector and details.missingSelectors, omits gate-off hint.
+	setUATSecretReadExperiment(t, rSrv, true)
+	recOn := httptest.NewRecorder()
+	rSrv.handleReincarnateAgent(recOn, reincarnateRequest(t, rAgent.ID, rIdent,
+		ReincarnateAgentRequest{Handoff: "h", Role: string(AgentRoleFull)}), rAgent.ID)
+	msgOn := assertCeilingDenial(t, recOn)
+	assert.Equal(t,
+		`the credential's scopes do not cover the agent's role "full"; it also needs the selectors project:secret_read; add them, request a role the token covers, request role=none explicitly, or create from a session`,
+		msgOn)
+	assert.NotContains(t, msgOn, "is not enabled on this hub")
+	errOn := decodeTargetAPIError(t, recOn)
+	assert.Equal(t, []interface{}{permissions.UATScopeProjectSecretRead}, errOn.Details["missingSelectors"])
 }
 
 // TestUATIntrinsic_RuntimeReadRefused: with the token the hub actually
@@ -858,7 +1288,7 @@ func TestUATIntrinsic_RuntimeReadRefused(t *testing.T) {
 	ctx := context.Background()
 	agent, err := f.Store.GetAgent(ctx, id)
 	require.NoError(t, err)
-	scopes, err := f.Server.authzService.ceilingFilteredAgentScopes(ctx, agent, f.Server.authzService.mintCandidateScopes(agent))
+	scopes, err := f.Server.authzService.CeilingFilteredAgentScopes(ctx, agent, f.Server.authzService.MintCandidateScopes(agent))
 	require.NoError(t, err)
 	require.NotContains(t, scopes, ScopeProjectSecretRead)
 	token := mintRecordedMaterialToken(t, f.Server, f.Store, id, f.ProjectID, scopes, agent.Ancestry)
@@ -881,7 +1311,7 @@ func TestUATIntrinsic_ProgenyPathStillRefused(t *testing.T) {
 	ctx := context.Background()
 	parent, err := f.Store.GetAgent(ctx, p)
 	require.NoError(t, err)
-	ceiling, err := f.Server.authzService.agentRowEffectCeiling(ctx, parent)
+	ceiling, err := f.Server.authzService.AgentRowEffectCeiling(ctx, parent)
 	require.NoError(t, err)
 	f.recordEdge(t, store.DelegationPrincipalAgent, p, c, ceiling, func(e *store.DelegationEdge) { e.Role = string(AgentRoleBaseline) })
 	assert.Equal(t, sdDelivery{}, sdStartDelivery(t, f.disp, f.Store, c), "the progeny path stays refused")
@@ -962,14 +1392,14 @@ func TestUATIntrinsic_LegacyData(t *testing.T) {
 		require.Len(t, edges, 1)
 		require.Equal(t, user.ID, edges[0].DelegatorID)
 		require.True(t, uatRecordedHop(edges[0].DelegatorType, edges[0].DelegatorID, edges[0].AuthorityProvenance, edges[0].EffectCeiling), "the re-recorded edge is a token hop")
-		for _, p := range uatIntrinsicPermissionIDs {
+		for _, p := range authz.UatIntrinsicPermissionIDs {
 			assert.False(t, EffectCeilingAllows(edges[0].EffectCeiling, p, false), "the stored edge stays the token's list (%s)", p)
 		}
 		reincarnated, err := s.GetAgent(context.Background(), agent.ID)
 		require.NoError(t, err)
-		deliver, err := srv.authzService.parentDeliverEligibility(context.Background(), reincarnated)
+		deliver, err := srv.authzService.ParentDeliverEligibility(context.Background(), reincarnated)
 		require.NoError(t, err)
-		assert.ElementsMatch(t, hubDeliveryPermissionList, deliver, "the set applies to the re-recorded hop")
+		assert.ElementsMatch(t, authz.HubDeliveryPermissionList, deliver, "the set applies to the re-recorded hop")
 	})
 	t.Run("agent created by a token before 2355: adopted edge, not uat", func(t *testing.T) {
 		f := newSDFixture(t, "ui-legacy-adopted")
@@ -980,7 +1410,7 @@ func TestUATIntrinsic_LegacyData(t *testing.T) {
 		edge := activeEdgesFor(t, f.Store, id)[0]
 		assert.False(t, uatRecordedHop(edge.DelegatorType, edge.DelegatorID, edge.AuthorityProvenance, edge.EffectCeiling))
 		d := f.ceiling(t, id, sdAlwaysKey)
-		assert.False(t, d.uatIntrinsic, "its own cohort decides; reason %q", d.Reason)
+		assert.False(t, d.UATIntrinsic(), "its own cohort decides; reason %q", d.Reason)
 	})
 }
 
@@ -993,12 +1423,12 @@ func TestUATIntrinsic_NewChildEdgesCarryDeliver(t *testing.T) {
 	ctx := context.Background()
 	parent, err := f.Store.GetAgent(ctx, p)
 	require.NoError(t, err)
-	deliver, err := f.Server.authzService.parentDeliverEligibility(ctx, parent)
+	deliver, err := f.Server.authzService.ParentDeliverEligibility(ctx, parent)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, hubDeliveryPermissionList, deliver)
-	ceiling, err := f.Server.authzService.agentRowEffectCeiling(ctx, parent)
+	assert.ElementsMatch(t, authz.HubDeliveryPermissionList, deliver)
+	ceiling, err := f.Server.authzService.AgentRowEffectCeiling(ctx, parent)
 	require.NoError(t, err)
-	for _, d := range hubDeliveryPermissionList {
+	for _, d := range authz.HubDeliveryPermissionList {
 		assert.Contains(t, ceiling.PermissionIDs, d)
 	}
 	assert.NotContains(t, ceiling.PermissionIDs, "secret.use", "secret.use reaches a child only through the parent's coverage")

@@ -222,7 +222,7 @@ func TestTriggerStore_TriggerAttributionCASAndCounters(t *testing.T) {
 
 	// Stale revision fails with ErrRevisionConflict.
 	tr.Description = "updated"
-	err = cs.UpdateTrigger(ctx, tr, store.TriggerFieldMask{Description: true}, 99, true, nil)
+	err = cs.UpdateTrigger(ctx, tr, store.TriggerFieldMask{Description: true}, 99, nil)
 	require.ErrorIs(t, err, store.ErrRevisionConflict)
 
 	// Matching revision succeeds; re-attribution updates revision atomically.
@@ -236,7 +236,7 @@ func TestTriggerStore_TriggerAttributionCASAndCounters(t *testing.T) {
 	}
 	tr.AuthorityCeiling = store.EffectCeiling{Kind: store.EffectCeilingPrincipal}
 	tr.MatchTypes = []string{"webhook.received"}
-	require.NoError(t, cs.UpdateTrigger(ctx, tr, store.TriggerFieldMask{Description: true, MatchTypes: true}, 1, true, &newAttr))
+	require.NoError(t, cs.UpdateTrigger(ctx, tr, store.TriggerFieldMask{Description: true, MatchTypes: true}, 1, &newAttr))
 
 	got2, err := cs.GetTrigger(ctx, tr.ID)
 	require.NoError(t, err)
@@ -377,7 +377,7 @@ func TestTriggerStore_EventsFiresVisibilityAndReaper(t *testing.T) {
 	require.NotNil(t, existing2)
 	assert.Equal(t, fire.ID, existing2.ID)
 
-	live, err := cs.HasLiveTriggerFireForSubject(ctx, trAgentA.ID, evtUserFired.Subject, now.Add(time.Minute))
+	live, err := cs.HasLiveTriggerFireForSubject(ctx, trAgentA.ID, 0, evtUserFired.Subject, now.Add(time.Minute))
 	require.NoError(t, err)
 	assert.True(t, live)
 
@@ -1208,7 +1208,7 @@ func TestTriggerStore_OrderedMatchRulesRoundTripAndEmptyScalars(t *testing.T) {
 	got.MatchRules = reordered
 	newAttr := got.InitiatorAttribution
 	newAttr.AuthorizationRevision = 2
-	require.NoError(t, cs.UpdateTrigger(ctx, got, store.TriggerFieldMask{MatchRules: true}, 1, true, &newAttr))
+	require.NoError(t, cs.UpdateTrigger(ctx, got, store.TriggerFieldMask{MatchRules: true}, 1, &newAttr))
 
 	got2, err := cs.GetTrigger(ctx, tr.ID)
 	require.NoError(t, err)
@@ -1220,7 +1220,7 @@ func TestTriggerStore_OrderedMatchRulesRoundTripAndEmptyScalars(t *testing.T) {
 	// Clear MatchRules back to empty (Types-only).
 	got2.MatchRules = nil
 	newAttr.AuthorizationRevision = 3
-	require.NoError(t, cs.UpdateTrigger(ctx, got2, store.TriggerFieldMask{MatchRules: true}, 2, true, &newAttr))
+	require.NoError(t, cs.UpdateTrigger(ctx, got2, store.TriggerFieldMask{MatchRules: true}, 2, &newAttr))
 
 	got3, err := cs.GetTrigger(ctx, tr.ID)
 	require.NoError(t, err)
@@ -1259,7 +1259,7 @@ func TestTriggerStore_OrderedMatchRulesRoundTripAndEmptyScalars(t *testing.T) {
 	require.True(t, corruptToRepair.MatchRulesCorrupt)
 	corruptToRepair.MatchRules = []store.TriggerMatchRule{{Dialect: "cel", Expr: "true"}}
 	newAttr.AuthorizationRevision = 4
-	require.NoError(t, cs.UpdateTrigger(ctx, corruptToRepair, store.TriggerFieldMask{MatchRules: true}, 3, true, &newAttr))
+	require.NoError(t, cs.UpdateTrigger(ctx, corruptToRepair, store.TriggerFieldMask{MatchRules: true}, 3, &newAttr))
 	assert.False(t, corruptToRepair.MatchRulesCorrupt)
 	repaired, err := cs.GetTrigger(ctx, tr.ID)
 	require.NoError(t, err)
@@ -1331,6 +1331,72 @@ func TestTriggerFire_RuleEvalMetadataRoundTrip(t *testing.T) {
 	assert.Equal(t, "2/2", listed.Items[0].MatchedThrough)
 	assert.Equal(t, "cel", listed.Items[0].DecidedDialect)
 	assert.Equal(t, traceJSON, listed.Items[0].RuleTrace)
+}
+
+func TestTriggerStore_DeliveredViaClosedSet(t *testing.T) {
+	ctx := context.Background()
+	cs := newTestCompositeStore(t)
+	projID := uuid.NewString()
+	trID := uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	claimNew := func(tag string) *store.TriggerFire {
+		evID := uuid.NewString()
+		f := &store.TriggerFire{
+			ID:           uuid.NewString(),
+			ProjectID:    projID,
+			TriggerID:    trID,
+			EventID:      evID,
+			Subject:      "subj:" + tag,
+			ActionType:   store.TriggerActionMessage,
+			Status:       store.TriggerFireStatusFiring,
+			ExecutorKind: "trigger_drainer",
+			ExecutorID:   "trigger_event:" + evID,
+			LeaseUntil:   now.Add(10 * time.Minute),
+			StartedAt:    now,
+			CreatedAt:    now,
+		}
+		ok, _, err := cs.ClaimTriggerFire(ctx, f)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return f
+	}
+
+	// Reject unknown delivered_via at FinishClaimedTriggerFire boundary.
+	fBad := claimNew("bad-claimed")
+	ok, err := cs.FinishClaimedTriggerFire(ctx, fBad.ID, store.TriggerFireStatusFired, "ref-1", "", "", now.Add(time.Second), 0, "bogus")
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+	assert.False(t, ok)
+
+	// Accept closed-set values: "message", "dispatch_agent", and "".
+	for _, dv := range []string{store.TriggerFireDeliveredViaMessage, store.TriggerFireDeliveredViaDispatchAgent, ""} {
+		f := claimNew("ok-" + dv)
+		ok, err := cs.FinishClaimedTriggerFire(ctx, f.ID, store.TriggerFireStatusFired, "ref-ok", "", "", now.Add(time.Second), 0, dv)
+		require.NoError(t, err)
+		require.True(t, ok)
+		got, err := cs.GetTriggerFire(ctx, f.ID)
+		require.NoError(t, err)
+		assert.Equal(t, dv, got.DeliveredVia)
+	}
+
+	// Reject unknown delivered_via at FinishWaitingTriggerFire boundary.
+	fWait := claimNew("bad-waiting")
+	targetID := uuid.NewString()
+	parked, capExc, err := cs.ParkTriggerFireWaiting(ctx, fWait.ID, projID, targetID, "target not running", now.Add(time.Hour), 100, 1000)
+	require.NoError(t, err)
+	require.True(t, parked)
+	require.False(t, capExc)
+
+	ok, err = cs.FinishWaitingTriggerFire(ctx, fWait.ID, store.TriggerFireStatusFired, "ref-w", targetID, "", now.Add(2*time.Second), 1, "unknown_via")
+	assert.ErrorIs(t, err, store.ErrInvalidInput)
+	assert.False(t, ok)
+
+	ok, err = cs.FinishWaitingTriggerFire(ctx, fWait.ID, store.TriggerFireStatusFired, "ref-w", targetID, "", now.Add(2*time.Second), 1, store.TriggerFireDeliveredViaMessage)
+	require.NoError(t, err)
+	require.True(t, ok)
+	gotWait, err := cs.GetTriggerFire(ctx, fWait.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerFireDeliveredViaMessage, gotWait.DeliveredVia)
 }
 
 func TestListTriggers_SourceIDsFilterForGitHubAndWebhookIsolation(t *testing.T) {
@@ -1638,7 +1704,7 @@ func TestTriggerStore_MatchFormRoundTripAndClear(t *testing.T) {
 
 	// Updating name without MatchForm mask preserves MatchForm.
 	got.Name = "preset-renamed"
-	require.NoError(t, cs.UpdateTrigger(ctx, got, store.TriggerFieldMask{Name: true}, 1, true, nil))
+	require.NoError(t, cs.UpdateTrigger(ctx, got, store.TriggerFieldMask{Name: true}, 1, nil))
 	afterRename, err := cs.GetTrigger(ctx, trID)
 	require.NoError(t, err)
 	assert.Equal(t, "preset-renamed", afterRename.Name)
@@ -1646,7 +1712,7 @@ func TestTriggerStore_MatchFormRoundTripAndClear(t *testing.T) {
 
 	// Clearing MatchForm with MatchForm: true removes it.
 	afterRename.MatchForm = ""
-	require.NoError(t, cs.UpdateTrigger(ctx, afterRename, store.TriggerFieldMask{MatchForm: true}, 1, true, nil))
+	require.NoError(t, cs.UpdateTrigger(ctx, afterRename, store.TriggerFieldMask{MatchForm: true}, afterRename.Revision, nil))
 	assert.Empty(t, afterRename.MatchForm)
 	afterClear, err := cs.GetTrigger(ctx, trID)
 	require.NoError(t, err)
@@ -1766,7 +1832,7 @@ func TestTriggerStore_CoalesceWindowAndCoalescingLifecycle(t *testing.T) {
 
 	// Update CoalesceWindowSeconds via UpdateTrigger.
 	got.CoalesceWindowSeconds = 45
-	require.NoError(t, cs.UpdateTrigger(ctx, got, store.TriggerFieldMask{CoalesceWindowSeconds: true}, 1, true, nil))
+	require.NoError(t, cs.UpdateTrigger(ctx, got, store.TriggerFieldMask{CoalesceWindowSeconds: true}, 1, nil))
 	got2, err := cs.GetTrigger(ctx, trID)
 	require.NoError(t, err)
 	assert.Equal(t, 45, got2.CoalesceWindowSeconds)
@@ -1800,10 +1866,10 @@ func TestTriggerStore_CoalesceWindowAndCoalescingLifecycle(t *testing.T) {
 	assert.Equal(t, nb1, f1.NotBefore.UTC())
 
 	// Coalescing row counts as live for subjectLive / HasLiveTriggerFireForSubjectExcluding.
-	liveAll, err := cs.HasLiveTriggerFireForSubject(ctx, trID, subject, base.Add(5*time.Second))
+	liveAll, err := cs.HasLiveTriggerFireForSubject(ctx, trID, 0, subject, base.Add(5*time.Second))
 	require.NoError(t, err)
 	assert.True(t, liveAll)
-	liveExclSelf, err := cs.HasLiveTriggerFireForSubjectExcluding(ctx, trID, subject, f1.ID, true, base.Add(5*time.Second))
+	liveExclSelf, err := cs.HasLiveTriggerFireForSubjectExcluding(ctx, trID, 0, subject, f1.ID, true, base.Add(5*time.Second))
 	require.NoError(t, err)
 	assert.False(t, liveExclSelf)
 

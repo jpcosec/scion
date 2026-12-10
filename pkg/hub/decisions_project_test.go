@@ -117,7 +117,7 @@ func TestProjectDecisions_TokenAndCallerAuthz(t *testing.T) {
 	require.NoError(t, err)
 	topicMsg := &store.Message{
 		ID: api.NewUUID(), ProjectID: f.projA, Sender: "agent:" + f.agentA.Slug, SenderID: f.agentA.ID,
-		Recipient: "chat", ThreadID: f.topicA, Channel: "web", CreatedAt: time.Now().UTC().Add(-2 * time.Minute),
+		Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.s, f.projA, f.topicA), Channel: "web", CreatedAt: time.Now().UTC().Add(-2 * time.Minute),
 	}
 	_, err = f.s.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: topicMsg, Intro: "Topic intro", AskerAgentID: f.agentA.ID, AskerAgentName: f.agentA.Slug, Decisions: decsTopic,
@@ -129,7 +129,7 @@ func TestProjectDecisions_TokenAndCallerAuthz(t *testing.T) {
 	require.NoError(t, err)
 	dmMsg := &store.Message{
 		ID: api.NewUUID(), ProjectID: f.projA, Sender: "agent:" + f.agentA.Slug, SenderID: f.agentA.ID,
-		Recipient: "user:" + f.member, ThreadID: dmKey, Channel: "web", CreatedAt: time.Now().UTC().Add(-time.Minute),
+		Recipient: "user:" + f.member, ConversationID: testEnsureConvForKey(t, f.s, f.projA, dmKey), Channel: "web", CreatedAt: time.Now().UTC().Add(-time.Minute),
 	}
 	_, err = f.s.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: dmMsg, Intro: "DM intro", AskerAgentID: f.agentA.ID, AskerAgentName: f.agentA.Slug, Decisions: decsDM,
@@ -243,7 +243,7 @@ func TestProjectDecisions_DMPrivacyAcrossTabsCountsAndFacets(t *testing.T) {
 	require.NoError(t, err)
 	dmMsg := &store.Message{
 		ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + dmOnlyAgent.Slug, SenderID: dmOnlyAgent.ID,
-		Recipient: "user:" + f.bob.ID, ThreadID: dmBobKey, Channel: "web", CreatedAt: time.Now().UTC(),
+		Recipient: "user:" + f.bob.ID, ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, dmBobKey), Channel: "web", CreatedAt: time.Now().UTC(),
 	}
 	dmRes, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: dmMsg, Intro: "Private DM", AskerAgentID: dmOnlyAgent.ID, AskerAgentName: dmOnlyAgent.Name, Decisions: decsDM,
@@ -318,7 +318,7 @@ func TestProjectDecisions_WaitingClassificationPaginationAndValidation(t *testin
 	require.NoError(t, err)
 	mSilent := &store.Message{
 		ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + silentBot.Slug, SenderID: silentBot.ID,
-		Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web",
+		Recipient: "chat", ConversationID: conv.ID, Channel: "web",
 		CreatedAt: time.Now().UTC().Add(-3 * time.Minute),
 	}
 	_, err = f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
@@ -332,7 +332,7 @@ func TestProjectDecisions_WaitingClassificationPaginationAndValidation(t *testin
 	srcAlice := api.NewUUID()
 	require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
 		ID: srcAlice, ProjectID: f.project.ID, Sender: "user:" + f.alice.ID, SenderID: f.alice.ID,
-		Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "D234: yes", CreatedAt: time.Now().UTC(),
+		Recipient: "chat", ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "D234: yes", CreatedAt: time.Now().UTC(),
 	}))
 	_, err = f.store.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 		InterpretedByAgentID: f.agent.ID, SourceMessageID: srcAlice,
@@ -341,7 +341,7 @@ func TestProjectDecisions_WaitingClassificationPaginationAndValidation(t *testin
 		Answers: []store.InterpretedAnswerPair{{DecisionRowID: resMixed.Decisions[0].RowID, ChoiceID: "1"}},
 		ResponseMessage: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		FormatMessage: func(_ []store.InterpretedFormattedItem) string { return "recorded alice" },
 	})
@@ -350,7 +350,7 @@ func TestProjectDecisions_WaitingClassificationPaginationAndValidation(t *testin
 	srcBob := api.NewUUID()
 	require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
 		ID: srcBob, ProjectID: f.project.ID, Sender: "user:" + f.bob.ID, SenderID: f.bob.ID,
-		Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "2: a", CreatedAt: time.Now().UTC(),
+		Recipient: "chat", ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "2: a", CreatedAt: time.Now().UTC(),
 	}))
 	_, err = f.store.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 		InterpretedByAgentID: f.agent.ID, SourceMessageID: srcBob,
@@ -359,7 +359,7 @@ func TestProjectDecisions_WaitingClassificationPaginationAndValidation(t *testin
 		Answers: []store.InterpretedAnswerPair{{DecisionRowID: resMixed.Decisions[1].RowID, ChoiceID: "a"}},
 		ResponseMessage: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		FormatMessage: func(_ []store.InterpretedFormattedItem) string { return "recorded bob" },
 	})
@@ -610,7 +610,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 	srcMsgID := api.NewUUID()
 	require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
 		ID: srcMsgID, ProjectID: f.project.ID, Sender: "user:" + f.alice.ID, SenderID: f.alice.ID,
-		Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Type: messages.TypeChat, Channel: "slack", Msg: "D9: yes", CreatedAt: time.Now().UTC(),
+		Recipient: "chat", ConversationID: conv.ID, Type: messages.TypeChat, Channel: "slack", Msg: "D9: yes", CreatedAt: time.Now().UTC(),
 	}))
 	_, err = f.store.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 		InterpretedByAgentID: f.agent.ID, SourceMessageID: srcMsgID,
@@ -619,7 +619,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 		Answers: []store.InterpretedAnswerPair{{DecisionRowID: resD9.Decisions[0].RowID, ChoiceID: "1"}},
 		ResponseMessage: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		FormatMessage: func(_ []store.InterpretedFormattedItem) string { return "interpreted D9 yes" },
 	})
@@ -640,7 +640,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 	srcConfID := api.NewUUID()
 	require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
 		ID: srcConfID, ProjectID: f.project.ID, Sender: "user:" + f.bob.ID, SenderID: f.bob.ID,
-		Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "d-conf: yes", CreatedAt: time.Now().UTC(),
+		Recipient: "chat", ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "d-conf: yes", CreatedAt: time.Now().UTC(),
 	}))
 	_, err = f.store.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 		InterpretedByAgentID: f.agent.ID, SourceMessageID: srcConfID,
@@ -649,7 +649,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 		Answers: []store.InterpretedAnswerPair{{DecisionRowID: resConf.Decisions[0].RowID, ChoiceID: "1"}},
 		ResponseMessage: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		FormatMessage: func(_ []store.InterpretedFormattedItem) string { return "interpreted d-conf yes" },
 	})
@@ -666,7 +666,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 	require.NoError(t, err)
 	dmTempMsg := &store.Message{
 		ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + tempBot.Slug, SenderID: tempBot.ID,
-		Recipient: "user:" + f.bob.ID, ThreadID: dmTempKey, Channel: "web", CreatedAt: time.Now().UTC(),
+		Recipient: "user:" + f.bob.ID, ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, dmTempKey), Channel: "web", CreatedAt: time.Now().UTC(),
 	}
 	resTemp, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: dmTempMsg, Intro: "From tempBot", AskerAgentID: tempBot.ID, AskerAgentName: tempBot.Name, Decisions: decsTemp,
@@ -689,7 +689,9 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 	require.NotNil(t, gonePrompt)
 	assert.Equal(t, "Ephemeral Bot", gonePrompt.AskerAgentName)
 	assert.Equal(t, "DM with Ephemeral Bot", gonePrompt.ConversationLabel)
-	assert.False(t, gonePrompt.ConversationAvailable, "hard-deleted DM peer agent marks conversationAvailable=false")
+	assert.True(t, gonePrompt.ConversationAvailable, "hard-deleted DM peer agent keeps conversationAvailable=true for the DM participant")
+	assert.Equal(t, http.StatusOK, doRequestAsUser(t, f.srv, f.bob, http.MethodGet, "/api/v1/chat/conversations/"+dmTempKey+"/messages", nil).Code, "DM participant can still open deleted-agent DM in chat")
+	assert.Equal(t, http.StatusNotFound, doRequestAsUser(t, f.srv, f.alice, http.MethodGet, "/api/v1/chat/conversations/"+dmTempKey+"/messages", nil).Code, "non-participant cannot open deleted-agent DM in chat")
 	assert.Equal(t, http.StatusOK, doRequestAsUser(t, f.srv, f.bob, http.MethodGet, "/api/v1/decisions/"+resTemp.Decisions[0].RowID, nil).Code)
 
 	rrGoneDM := f.answer(t, f.bob, resTemp.Decisions[0].RowID, map[string]interface{}{
@@ -705,7 +707,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 	srcUnconfSoftID := api.NewUUID()
 	require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
 		ID: srcUnconfSoftID, ProjectID: f.project.ID, Sender: "user:" + f.alice.ID, SenderID: f.alice.ID,
-		Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Type: messages.TypeChat, Channel: "slack", Msg: "d-unconf-soft: yes", CreatedAt: time.Now().UTC(),
+		Recipient: "chat", ConversationID: conv.ID, Type: messages.TypeChat, Channel: "slack", Msg: "d-unconf-soft: yes", CreatedAt: time.Now().UTC(),
 	}))
 	_, err = f.store.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 		InterpretedByAgentID: f.agent.ID, SourceMessageID: srcUnconfSoftID,
@@ -714,7 +716,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 		Answers: []store.InterpretedAnswerPair{{DecisionRowID: resUnconfSoft.Decisions[0].RowID, ChoiceID: "1"}},
 		ResponseMessage: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		FormatMessage: func(_ []store.InterpretedFormattedItem) string { return "interpreted d-unconf-soft yes" },
 	})
@@ -725,7 +727,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 	srcUnconfPurgeID := api.NewUUID()
 	require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
 		ID: srcUnconfPurgeID, ProjectID: f.project.ID, Sender: "user:" + f.bob.ID, SenderID: f.bob.ID,
-		Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "d-unconf-purge: yes", CreatedAt: time.Now().UTC(),
+		Recipient: "chat", ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "d-unconf-purge: yes", CreatedAt: time.Now().UTC(),
 	}))
 	_, err = f.store.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 		InterpretedByAgentID: f.agent.ID, SourceMessageID: srcUnconfPurgeID,
@@ -734,7 +736,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 		Answers: []store.InterpretedAnswerPair{{DecisionRowID: resUnconfPurge.Decisions[0].RowID, ChoiceID: "1"}},
 		ResponseMessage: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		FormatMessage: func(_ []store.InterpretedFormattedItem) string { return "interpreted d-unconf-purge yes" },
 	})
@@ -782,7 +784,7 @@ func TestProjectDecisions_MadeLogFiltersPaginationAndDeletedPrincipals(t *testin
 	require.Len(t, allEntries[2].Decision.Choices, 2)
 	assert.False(t, allEntries[2].AwaitingConfirmation)
 	assert.Nil(t, allEntries[2].InterpretedAnswer)
-	assert.False(t, allEntries[2].ConversationAvailable)
+	assert.True(t, allEntries[2].ConversationAvailable, "hard-deleted DM peer agent keeps conversationAvailable=true for the DM participant on tab=made")
 
 	// Entry 3: d-conf confirmed once, carrying folded InterpretedAnswer!
 	assert.Equal(t, "d-conf", allEntries[3].Decision.Key)
@@ -915,7 +917,7 @@ func TestProjectDecisions_DeletedTopicPreservesAuditLog(t *testing.T) {
 		require.NoError(t, err)
 		msg := &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "chat", ThreadID: incTopicID, ConversationID: incConvID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: incConvID, Channel: "web", CreatedAt: time.Now().UTC(),
 		}
 		res, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 			Message: msg, Intro: "Incidents", AskerAgentID: f.agent.ID, AskerAgentName: f.agent.Name, Decisions: decs,
@@ -994,7 +996,7 @@ func TestProjectDecisions_LiveDMAgentAuthzAndSoftDeletedAsker(t *testing.T) {
 		require.NoError(t, err)
 		msg := &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "user:" + dave.ID, ThreadID: dmDaveKey, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "user:" + dave.ID, ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, dmDaveKey), Channel: "web", CreatedAt: time.Now().UTC(),
 		}
 		res, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 			Message: msg, Intro: "DM to Dave", AskerAgentID: f.agent.ID, AskerAgentName: f.agent.Name, Decisions: decs,
@@ -1011,7 +1013,7 @@ func TestProjectDecisions_LiveDMAgentAuthzAndSoftDeletedAsker(t *testing.T) {
 		srcID := api.NewUUID()
 		require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
 			ID: srcID, ProjectID: f.project.ID, Sender: "user:" + dave.ID, SenderID: dave.ID,
-			Recipient: "agent:" + f.agent.Slug, ThreadID: dmDaveKey, Type: messages.TypeChat, Channel: "web", Msg: "yes", CreatedAt: time.Now().UTC(),
+			Recipient: "agent:" + f.agent.Slug, ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, dmDaveKey), Type: messages.TypeChat, Channel: "web", Msg: "yes", CreatedAt: time.Now().UTC(),
 		}))
 		_, err := f.store.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 			InterpretedByAgentID: f.agent.ID, SourceMessageID: srcID,
@@ -1020,7 +1022,7 @@ func TestProjectDecisions_LiveDMAgentAuthzAndSoftDeletedAsker(t *testing.T) {
 			Answers: []store.InterpretedAnswerPair{{DecisionRowID: res.Decisions[0].RowID, ChoiceID: "1"}},
 			ResponseMessage: &store.Message{
 				ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-				Recipient: "user:" + dave.ID, ThreadID: dmDaveKey, Channel: "web", CreatedAt: time.Now().UTC(),
+				Recipient: "user:" + dave.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 			},
 			FormatMessage: func(_ []store.InterpretedFormattedItem) string { return "interpreted yes" },
 		})
@@ -1070,7 +1072,7 @@ func TestProjectDecisions_LiveDMAgentAuthzAndSoftDeletedAsker(t *testing.T) {
 	softRes, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + softBot.Slug, SenderID: softBot.ID,
-			Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		Intro: "Soft bot", AskerAgentID: softBot.ID, AskerAgentName: softBot.Name, Decisions: decsSoft,
 	})
@@ -1294,7 +1296,7 @@ func TestProjectDecisions_BatchAgentLookupsNoNPlusOne(t *testing.T) {
 	srcMsgID := api.NewUUID()
 	require.NoError(t, f.store.CreateMessage(ctx, &store.Message{
 		ID: srcMsgID, ProjectID: f.project.ID, Sender: "user:" + f.bob.ID, SenderID: f.bob.ID,
-		Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "yes", CreatedAt: time.Now().UTC(),
+		Recipient: "chat", ConversationID: conv.ID, Type: messages.TypeChat, Channel: "web", Msg: "yes", CreatedAt: time.Now().UTC(),
 	}))
 	interpRes, err := f.store.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 		InterpretedByAgentID: f.agent.ID,
@@ -1306,7 +1308,7 @@ func TestProjectDecisions_BatchAgentLookupsNoNPlusOne(t *testing.T) {
 		Answers:              []store.InterpretedAnswerPair{{DecisionRowID: resLive.Decisions[0].RowID, ChoiceID: "1"}},
 		ResponseMessage: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
-			Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		FormatMessage: func(_ []store.InterpretedFormattedItem) string { return "interpreted" },
 	})
@@ -1323,7 +1325,7 @@ func TestProjectDecisions_BatchAgentLookupsNoNPlusOne(t *testing.T) {
 	_, err = f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + softAsker.Slug, SenderID: softAsker.ID,
-			Recipient: "chat", ThreadID: f.topicID, ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: conv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		Intro: "Soft", AskerAgentID: softAsker.ID, AskerAgentName: "", Decisions: decsSoft,
 	})
@@ -1340,7 +1342,7 @@ func TestProjectDecisions_BatchAgentLookupsNoNPlusOne(t *testing.T) {
 	_, err = f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + hardAsker.Slug, SenderID: hardAsker.ID,
-			Recipient: "user:" + f.bob.ID, ThreadID: dmHardKey, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "user:" + f.bob.ID, ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, dmHardKey), Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		Intro: "Hard", AskerAgentID: hardAsker.ID, AskerAgentName: hardAsker.Name, Decisions: decsHard,
 	})
@@ -1369,7 +1371,7 @@ func TestProjectDecisions_BatchAgentLookupsNoNPlusOne(t *testing.T) {
 	assert.Equal(t, "Soft Asker Live Name", byKey["b-soft"].AskerAgentName, "soft-deleted agent resolves name via GetAgentsByIDsIncludingDeleted")
 	assert.True(t, byKey["b-soft"].CanAnswer, "soft-deleted restrictive asker is treated as gone/answerable")
 	assert.Equal(t, "Hard Asker Stored", byKey["b-hard"].AskerAgentName, "hard-deleted agent falls back to stored asker_agent_name")
-	assert.False(t, byKey["b-hard"].ConversationAvailable, "hard-deleted DM agent marks conversationAvailable=false")
+	assert.True(t, byKey["b-hard"].ConversationAvailable, "hard-deleted DM agent keeps conversationAvailable=true for the DM participant")
 
 	// 3. tab=made: 0 GetAgent/GetDecision/GetDecisionRowsByIDs calls, 2 batch agent calls, resolving InterpretedByAgentName + AwaitingConfirmation!
 	counting.getAgentCalls.Store(0)
@@ -1594,4 +1596,114 @@ func TestProjectDecisions_MadeOtherOptionAndText(t *testing.T) {
 	plain := byKey["plain-yn"]
 	assert.Nil(t, plain.Decision.Other)
 	assert.Empty(t, plain.OtherText)
+}
+
+func TestDecisions_LiveDisplayNameOverlay(t *testing.T) {
+	f := newDecisionsFixture(t)
+	ctx := context.Background()
+
+	// Seed two decisions: Bob answers k-renamed, Alice answers k-snapshot.
+	prompt1Msg, res1 := f.topicPrompt(t, `[{"id":"k-renamed","question":"Rename test?","choices":["yes","no"]}]`, false)
+	ans1RR := f.answer(t, f.bob, res1.Decisions[0].RowID, map[string]interface{}{"choice_id": "1"})
+	require.Equal(t, http.StatusOK, ans1RR.Code, ans1RR.Body.String())
+
+	prompt2Msg, res2 := f.topicPrompt(t, `[{"id":"k-snapshot","question":"Snapshot test?","choices":["yes","no"]}]`, false)
+	ans2RR := f.answer(t, f.alice, res2.Decisions[0].RowID, map[string]interface{}{"choice_id": "1"})
+	require.Equal(t, http.StatusOK, ans2RR.Code, ans2RR.Body.String())
+
+	aliceSnapshot := f.alice.DisplayName
+	require.NotEmpty(t, aliceSnapshot)
+
+	// Rename Bob and clear Alice's live display name to empty.
+	f.bob.DisplayName = "Robert Renamed"
+	require.NoError(t, f.store.UpdateUser(ctx, f.bob))
+	f.alice.DisplayName = ""
+	require.NoError(t, f.store.UpdateUser(ctx, f.alice))
+
+	assertAllSurfaces := func(phase string, aliceInFacets bool) {
+		t.Helper()
+
+		// 1. Decision prompt views (chat decision cards) and decision response views.
+		promptViews := f.srv.decisionPromptViews(ctx, []*store.Message{prompt1Msg, prompt2Msg})
+		require.Contains(t, promptViews, prompt1Msg.ID, phase)
+		require.Contains(t, promptViews, prompt2Msg.ID, phase)
+		require.NotNil(t, promptViews[prompt1Msg.ID].Decisions[0].Decision, phase)
+		require.NotNil(t, promptViews[prompt2Msg.ID].Decisions[0].Decision, phase)
+		assert.Equal(t, "Robert Renamed", promptViews[prompt1Msg.ID].Decisions[0].Decision.AnsweredByName, phase)
+		assert.Equal(t, aliceSnapshot, promptViews[prompt2Msg.ID].Decisions[0].Decision.AnsweredByName, phase)
+
+		resp1MsgID := promptViews[prompt1Msg.ID].Decisions[0].Decision.ResponseMessageID
+		resp2MsgID := promptViews[prompt2Msg.ID].Decisions[0].Decision.ResponseMessageID
+		respMsg1, err := f.store.GetMessage(ctx, resp1MsgID)
+		require.NoError(t, err)
+		respMsg2, err := f.store.GetMessage(ctx, resp2MsgID)
+		require.NoError(t, err)
+		respViews, _ := f.srv.decisionResponseViews(ctx, []*store.Message{respMsg1, respMsg2})
+		assert.Equal(t, "Robert Renamed", respViews[resp1MsgID].AnsweredByName, phase)
+		assert.Equal(t, aliceSnapshot, respViews[resp2MsgID].AnsweredByName, phase)
+
+		// 2. Project decisions (made) and answerer facets.
+		projPath := "/api/v1/projects/" + f.project.ID + "/decisions?tab=made"
+		made := decodeMadeDecisions(t, doRequestAsUser(t, f.srv, f.bob, http.MethodGet, projPath, nil))
+		byKey := map[string]ProjectDecisionLogEntryView{}
+		for _, e := range made.Entries {
+			byKey[e.Decision.Key] = e
+		}
+		assert.Equal(t, "Robert Renamed", byKey["k-renamed"].AnsweredByName, phase)
+		assert.Equal(t, aliceSnapshot, byKey["k-snapshot"].AnsweredByName, phase)
+
+		facetByID := map[string]string{}
+		for _, a := range made.Answerers {
+			facetByID[a.ID] = a.Name
+		}
+		assert.Equal(t, "Robert Renamed", facetByID[f.bob.ID], phase)
+		if aliceInFacets {
+			assert.Equal(t, aliceSnapshot, facetByID[f.alice.ID], phase)
+		}
+
+		// 3. Profile decisions (made) and answerer facets.
+		profRR := doRequestAsUser(t, f.srv, f.bob, http.MethodGet, userMeDecisionsPath+"?tab=made", nil)
+		require.Equal(t, http.StatusOK, profRR.Code, "%s: %s", phase, profRR.Body.String())
+		var profMade ProfileMadeDecisionsResponse
+		require.NoError(t, json.Unmarshal(profRR.Body.Bytes(), &profMade))
+		profByKey := map[string]ProjectDecisionLogEntryView{}
+		for _, e := range profMade.Entries {
+			profByKey[e.Decision.Key] = e
+		}
+		assert.Equal(t, "Robert Renamed", profByKey["k-renamed"].AnsweredByName, phase)
+		assert.Equal(t, aliceSnapshot, profByKey["k-snapshot"].AnsweredByName, phase)
+
+		profFacetByID := map[string]string{}
+		for _, a := range profMade.Answerers {
+			profFacetByID[a.ID] = a.Name
+		}
+		assert.Equal(t, "Robert Renamed", profFacetByID[f.bob.ID], phase)
+		if aliceInFacets {
+			assert.Equal(t, aliceSnapshot, profFacetByID[f.alice.ID], phase)
+		}
+	}
+
+	assertAllSurfaces("after rename and empty live display name", true)
+
+	// Delete Alice completely and verify snapshot fallback still holds across all surfaces.
+	// Note: DeleteUser clears Alice's actor_id from decision_facet_entries, while
+	// decision answers retain the stored answered_by_name snapshot.
+	require.NoError(t, f.store.DeleteUser(ctx, f.alice.ID))
+	assertAllSurfaces("after deleting alice", false)
+
+	// Verify facet live-name overlay falls back to stored snapshot for a missing user ID.
+	facetViews, _ := decisionAnswererFacetViewsWithLiveNames(
+		[]store.ProjectDecisionActor{
+			{ID: f.bob.ID, Name: "Bob Old", Email: f.bob.Email},
+			{ID: "missing-user-id", Name: "Deleted Snapshot", Email: "gone@example.com"},
+		},
+		map[string]string{f.bob.ID: "Robert Renamed"},
+		false,
+	)
+	gotFacets := map[string]string{}
+	for _, v := range facetViews {
+		gotFacets[v.ID] = v.Name
+	}
+	assert.Equal(t, "Robert Renamed", gotFacets[f.bob.ID])
+	assert.Equal(t, "Deleted Snapshot", gotFacets["missing-user-id"])
 }

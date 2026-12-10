@@ -269,7 +269,7 @@ The `gcloud-adc` secret automatically writes the ADC file to the well-known GCP 
 :::
 
 :::tip[Claude Vertex AI Translation]
-For the Claude harness in `vertex-ai` mode, Scion sets `CLAUDE_CODE_USE_VERTEX=1` and translates `GOOGLE_CLOUD_PROJECT` to `ANTHROPIC_VERTEX_PROJECT_ID` and the resolved region (`GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_REGION`, or `CLOUD_ML_REGION`) to `CLOUD_ML_REGION` during container provisioning (including on Cloud Run, where the resolved values override the harness bundle's `${GOOGLE_CLOUD_PROJECT}` and `${GOOGLE_CLOUD_LOCATION}` environment placeholders). This ensures that Claude Code's native Vertex AI client authenticates and operates against the intended project and region without manual environment adjustments.
+For the Claude harness in `vertex-ai` mode, the container-side provisioner sets `CLAUDE_CODE_USE_VERTEX=1` and translates `GOOGLE_CLOUD_PROJECT` to `ANTHROPIC_VERTEX_PROJECT_ID` and the resolved region (`GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_REGION`, or `CLOUD_ML_REGION`) to `CLOUD_ML_REGION` during container provisioning (including on Cloud Run, where Scion forwards the resolved `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and `GOOGLE_CLOUD_REGION` values to the container). This ensures that Claude Code's native Vertex AI client authenticates and operates against the intended project and region without manual environment adjustments.
 :::
 
 :::tip[Antigravity Vertex AI & ADC]
@@ -332,10 +332,14 @@ This lets you launch an agent, log in to the harness interactively (e.g. `claude
 (see below). Every bundle declares `no_auth.behavior: drop-to-shell` along with a message, and
 optionally a login command to run first. Copilot runs no command: it starts a shell with sign-in
 instructions. A harness-config can add environment variables for no-auth mode only, in a
-`no-auth-env.yaml` file next to its `config.yaml` with one `env` map. Copilot's sets
-`DBUS_SESSION_BUS_ADDRESS: unix:path=/home/scion/.scion/harness/no-session-bus`, so in that mode
-it runs with no session bus and keeps its sign-in in `~/.copilot/config.json`. Starts with
-credentials never get these variables.
+`no-auth-env.yaml` file next to its `config.yaml` with one `env` map; an entry never replaces a
+value already set, including one from the harness config's own `env`. Starts with credentials
+never get these variables. Copilot's `config.yaml` sets `DBUS_SESSION_BUS_ADDRESS: "disabled:"`
+by default for every start, so it runs with no session bus in every mode and keeps its sign-in in
+`~/.copilot/config.json`; its `no-auth-env.yaml` (a missing bus path) is only a fallback if that
+entry is removed. A value set for the agent, for example in
+`profiles.<profile>.harness_overrides.copilot.env`, replaces the default (see
+`harnesses/copilot/README.md`).
 
 The fallback applies only to **automatic** resolution. If you selected an auth type via the
 [Explicit Path](#the-explicit-path), the fallback is disabled — the required credentials must be
@@ -379,7 +383,7 @@ Credential capture supports scoping captured credentials to either the **project
     ```
 
 **Hub admins can restrict this to user scope only.** If the "Restrict agent-written secrets to
-profile scope" setting is on (Admin > Server Config, `agent_secrets.user_scope_only`), the hub
+profile scope" setting is on (Admin > Access Settings > Agent & Broker Access, `agent_secrets.user_scope_only`), the hub
 rejects any project-scope write an agent attempts — capture included — with a 403, whatever
 harness, flag, or `--force` is used. In the Web UI, the Project option in the Capture Auth dialog
 is disabled with an explanation and Profile is preselected while the setting is on; retrying a

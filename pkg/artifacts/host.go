@@ -179,6 +179,23 @@ type MessageScopeHost interface {
 	PermitsUploadRead(ctx context.Context) bool
 }
 
+// SourceMessageRoute identifies the web chat route for a message an artifact
+// version was published from (ptone/scion#4599).
+type SourceMessageRoute struct {
+	// ConversationKey is the chat conversation key: a topic/thread id for a
+	// project thread, or "dm:<kind>:<id>:<kind>:<id>" for a direct message.
+	ConversationKey string
+	// ProjectID is the owning project id for a project thread; empty for a DM.
+	ProjectID string
+}
+
+// MessageRouteHost is an optional extension of Host (ptone/scion#4599) that
+// resolves a source message to its chat conversation route. The service only
+// calls it after confirming the viewer may read the message.
+type MessageRouteHost interface {
+	MessageRoute(ctx context.Context, messageID string) (SourceMessageRoute, bool)
+}
+
 // ScopeExplainer is an optional extension of Host. When a credential
 // lacks a scope that publishing needs, the service asks it which one, so
 // the caller gets a 403 naming the scope instead of an answer that looks
@@ -228,6 +245,17 @@ type PrincipalChecker interface {
 	// soft-deleted, or an active user. A ref missing from the answer
 	// counts as live. An error means nothing about any ref.
 	PrincipalsExist(ctx context.Context, refs []string) (map[string]bool, error)
+}
+
+// OwnerSuccessorResolver is an optional extension of PrincipalChecker
+// (ptone/scion#9846). When the owner liveness reconciler sees a gone agent
+// owner with unmarked artifacts, it asks for a live, eligible ancestor agent
+// to inherit the artifacts before marking any remaining rows orphaned.
+// ok=false means no successor qualifies (mark orphaned as before).
+// A non-nil error leaves the owner unchanged for this pass so the next pass
+// retries.
+type OwnerSuccessorResolver interface {
+	ResolveOwnerSuccessor(ctx context.Context, agentID string) (Succession, bool, error)
 }
 
 // ScopeAdministrator is an optional extension of Host (ptone/scion#4529).
@@ -297,6 +325,11 @@ type InboxNotifier interface {
 // review requests (ptone/scion#9296). A host without it sends no notifications
 // and reports notifySkipped "unavailable" (fail closed).
 type ReviewRequestNotifier interface {
+	// IsInteractiveSession reports whether the caller in ctx holds an
+	// interactive, unscoped user session. Used at the route level before
+	// charging rate limits or entering the per-reviewer loop.
+	IsInteractiveSession(ctx context.Context) bool
+
 	// MayNotifyReviewer checks whether the calling user may see and notify
 	// reviewerUserID (anti-spam user visibility). ok=false, err=nil means the
 	// reviewer is unavailable/not visible; err != nil means a lookup fault.
@@ -310,6 +343,30 @@ type ReviewRequestNotifier interface {
 	// to the requester (and artifact owner if different) after a request is
 	// dismissed. Best effort.
 	NotifyRequestDismissed(ctx context.Context, n ReviewRequestDismissNotice) error
+
+	// RequestClosed best-effort acknowledges the reviewer's unacknowledged
+	// ARTIFACT_REVIEW_REQUESTED notifications for artifactID when a request
+	// is closed (withdrawn, expired, fulfilled, or when the artifact is
+	// deleted or swept on expiry).
+	RequestClosed(ctx context.Context, artifactID, reviewerUserID string)
+}
+
+// FeatureGate is an optional extension of Host. The service asks it
+// whether a server-side experiment is on, so code in this package can be
+// gated without knowing how the host stores experiments. A host without it
+// has every gated feature off (fail closed).
+type FeatureGate interface {
+	// FeatureEnabled reports whether the experiment name is on now. It
+	// answers false for a name the host does not know. Callers pass only
+	// the Feature constants of this package, never a name from a request.
+	FeatureEnabled(ctx context.Context, name string) bool
+}
+
+// featureEnabled asks the host whether name is on, and answers false when
+// the host has no FeatureGate.
+func (s *Service) featureEnabled(ctx context.Context, name string) bool {
+	g, ok := s.host.(FeatureGate)
+	return ok && g.FeatureEnabled(ctx, name)
 }
 
 // ReviewRequestNotice describes a committed review request or reminder.

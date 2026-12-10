@@ -179,7 +179,7 @@ the render. What could not be verified is the half that matters — that the
 kubelet actually refuses the pod.
 
 Point the chart at a root image on purpose, for example the published
-`scion-hub` artifact, and install it.
+`scion-hub-dev` artifact, and install it.
 
     kubectl describe pod <hub-pod>
 
@@ -426,10 +426,10 @@ to supply `S` — every connection a replica holds that is not in the ent pool.
 **The chart does not default `S`, does not estimate it, and no one on this phase
 measured it.** The value shipped is an operator input for exactly that reason.
 
-`NOTES.txt` also prints a **structural maximum**, `S_max = 2 * max(4, NumCPU) + 2`,
-derived by reading pgx v5.9.2 (`pgxpool/pool.go`, `defaultMaxConns = 4`,
-raised to `runtime.NumCPU()` when larger) against the hub's two pool
-constructions. **That is a ceiling read out of source, not an overhead observed
+`NOTES.txt` also prints a **structural maximum**, `S_max = event_pool_max_conns + command_bus_max_conns + 2`
+(`8` with the defaults of `4` and `2`, plus the two dedicated `LISTEN`
+connections), derived from the hub's two `pgxpool` constructions and listeners.
+**That is a ceiling read out of source, not an overhead observed
 in a process**, and the two must not be confused: a ceiling tells you what the
 code cannot exceed, not what it typically holds. Sizing a Cloud SQL instance
 from `S_max` will over-provision; sizing it from an unmeasured guess will
@@ -454,7 +454,7 @@ of that verification the thing that would set `database.auth`'s default.
 
 **The verification could not be performed. It is UNRUN.** Measured
 `2026-08-17T10:24:24Z`, principal
-`scion-my-grove@deploy-demo-test.iam.gserviceaccount.com`:
+`<service-account>@<gcp-project>.iam.gserviceaccount.com`:
 
 ```
 $ kubectl config get-contexts
@@ -463,15 +463,15 @@ CURRENT   NAME   CLUSTER   AUTHINFO   NAMESPACE
 
 $ gcloud container clusters list
 ERROR: (gcloud.container.clusters.list) ResponseError: code=403, message=Required
-"container.clusters.list" permission(s) for "projects/deploy-demo-test". This command
-is authenticated as scion-my-grove@deploy-demo-test.iam.gserviceaccount.com which is
+"container.clusters.list" permission(s) for "projects/<gcp-project>". This command
+is authenticated as <service-account>@<gcp-project>.iam.gserviceaccount.com which is
 the active account specified by the [core/account] property.
 
 $ gcloud sql instances list
-ERROR: (gcloud.sql.instances.list) [scion-my-grove@deploy-demo-test.iam.gserviceaccount.com]
-does not have permission to access projects instance [deploy-demo-test] (or it may not
+ERROR: (gcloud.sql.instances.list) [<service-account>@<gcp-project>.iam.gserviceaccount.com]
+does not have permission to access projects instance [<gcp-project>] (or it may not
 exist): The client is not authorized to make this request. This command is authenticated
-as scion-my-grove@deploy-demo-test.iam.gserviceaccount.com which is the active account
+as <service-account>@<gcp-project>.iam.gserviceaccount.com which is the active account
 specified by the [core/account] property.
 ```
 

@@ -26,6 +26,7 @@ import { customElement, state } from 'lit/decorators.js';
 import { ifDefined } from 'lit/directives/if-defined.js';
 
 import {
+  can,
   canLifecycle,
   isAgentLaunching,
   isIncompleteCreate,
@@ -54,6 +55,17 @@ import {
 import { apiFetch, extractApiError } from '../../client/api.js';
 import { projectDisplayName } from '../../client/project-label.js';
 import { getPublicSettings, invalidatePublicSettings } from '../../client/server-feature-flags.js';
+import {
+  getUploadLimits,
+  legacyWorkspaceMaxFileSize,
+  validateWorkspaceUploadFiles,
+} from '../../client/upload-limits.js';
+import {
+  UploadCancelledError,
+  UploadHttpError,
+  uploadWorkspaceFiles,
+  type WorkspaceUploadEntry,
+} from '../../client/chunked-upload.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
 import { dragAxis, wheelNotches } from '../../shared/terminal-wheel.js';
 import type { TerminalAgentMetadata } from '../../client/terminal-metadata.js';
@@ -73,7 +85,7 @@ import {
   TERMINAL_PANE_DIALOG_OPEN_EVENT,
   TERMINAL_PANE_MENU_EVENT,
 } from '../../client/terminal-workspace-events.js';
-import { navigateTo } from '../../client/navigation.js';
+import { navigateTo, openInNewTab } from '../../client/navigation.js';
 import { TouchPrimaryController } from '../../utils/input-modality.js';
 import { deepActiveElement } from '../shared/deep-active-element.js';
 import {
@@ -85,6 +97,7 @@ import {
   type Modifiers,
   type TerminalBarKey,
 } from './terminal-keys.js';
+import { detectTmuxCopyMode } from './tmux-copy-mode.js';
 
 /**
  * Reads the clipboard text for a paste, resolving `null` instead of throwing
@@ -289,6 +302,9 @@ export class ScionTerminalPane extends LitElement {
   @state()
   private captureAuthScopeDialogOpen = false;
 
+  @state()
+  private helpDialogOpen = false;
+
   /** Remembers the scope chosen in the scope dialog so force-update reuses it. */
   @state()
   private captureAuthSelectedScope: CaptureAuthScope = 'project';
@@ -328,6 +344,10 @@ export class ScionTerminalPane extends LitElement {
   @state() private isDragOver = false;
   @state() private isUploading = false;
   @state() private uploadStatus = ''; // progress/error message in overlay
+  private _uploadAbortController: AbortController | null = null;
+
+  /** True while tmux copy-mode is detected on the active terminal buffer. */
+  @state() private inCopyMode = false;
 
   // --- Touch key bar state ---
   /** The key bar shows only where the primary pointer is touch; see input-modality.ts. */
@@ -372,6 +392,7 @@ export class ScionTerminalPane extends LitElement {
   private _windowDrop: ((e: DragEvent) => void) | null = null;
   /** Aborts the touch-scroll listeners installed on the xterm element. */
   private _touchScrollAbort: AbortController | null = null;
+  private _writeParsedDisposable: { dispose(): void } | null = null;
 
   // Theme: the pane chrome (toolbar, buttons, dialogs, loading/error states)
   // follows the app theme through --scion-* tokens. The terminal viewport and
@@ -417,6 +438,29 @@ export class ScionTerminalPane extends LitElement {
       align-items: center;
       gap: 0.75rem;
       flex-shrink: 0;
+    }
+
+    /* Compact header (ptone/scion#4430): tighten horizontal spacing and button
+       sizing so 4-up panes at ~582-616px (viewport <=1600px) do not clip the
+       trailing controls without shrinking the agent name. */
+    .toolbar.compact:not(.phone) {
+      gap: 0.375rem;
+      padding-inline: 0.5rem;
+    }
+
+    .toolbar.compact:not(.phone) .toolbar-tail {
+      gap: 0.375rem;
+    }
+
+    .toolbar.compact:not(.phone) .back-link.compact,
+    .toolbar.compact:not(.phone) .pane-action-btn {
+      width: 28px;
+      height: 28px;
+    }
+
+    .toolbar.compact:not(.phone) .toggle-group button {
+      width: 32px;
+      height: 28px;
     }
 
     .toolbar-status-badge {
@@ -748,6 +792,72 @@ export class ScionTerminalPane extends LitElement {
       --sl-panel-border-color: var(--scion-border, #e2e8f0);
     }
 
+    .terminal-help-dialog {
+      --width: 34rem;
+    }
+
+    .help-section {
+      margin-bottom: 1rem;
+    }
+
+    .help-section:last-child {
+      margin-bottom: 0;
+    }
+
+    .help-section h3 {
+      margin: 0 0 0.375rem;
+      font-size: var(--scion-font-size-sm, 0.875rem);
+      font-weight: 600;
+      color: var(--scion-text);
+    }
+
+    .help-section p {
+      margin: 0 0 0.375rem;
+      font-size: var(--scion-font-size-sm, 0.875rem);
+      line-height: 1.5;
+      color: var(--scion-text-secondary);
+    }
+
+    .help-section p:last-child {
+      margin-bottom: 0;
+    }
+
+    .help-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 0.375rem;
+      font-size: var(--scion-font-size-sm, 0.875rem);
+      color: var(--scion-text-secondary);
+    }
+
+    .help-list li {
+      display: flex;
+      align-items: baseline;
+      gap: 0.5rem;
+      line-height: 1.45;
+    }
+
+    .help-keys {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      white-space: nowrap;
+    }
+
+    .terminal-help-dialog kbd {
+      font-family: var(--scion-font-mono);
+      font-size: var(--scion-font-size-xs, 0.75rem);
+      padding: 0.1rem 0.35rem;
+      border-radius: var(--scion-radius-sm);
+      background: var(--scion-bg-subtle);
+      border: 1px solid var(--scion-border);
+      color: var(--scion-text);
+    }
+
     .terminal-wrapper {
       flex: 1;
       position: relative;
@@ -936,6 +1046,53 @@ export class ScionTerminalPane extends LitElement {
 
     .drop-overlay sl-icon {
       font-size: 2rem;
+    }
+
+    .drop-overlay .upload-cancel-btn {
+      pointer-events: auto;
+    }
+
+    /* Floating jump-to-live pill shown while tmux copy-mode is active. */
+    .copy-mode-banner {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0.75rem;
+      display: flex;
+      justify-content: center;
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    .jump-to-live-btn {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.375rem;
+      padding: 0.375rem 0.75rem;
+      background: var(--scion-primary, #3b82f6);
+      color: var(--scion-primary-text, #ffffff);
+      border: 1px solid var(--scion-primary-hover, #2563eb);
+      border-radius: var(--scion-radius-full);
+      font-size: 0.8125rem;
+      font-weight: 500;
+      line-height: 1.25;
+      cursor: pointer;
+      box-shadow: var(--scion-shadow-md, 0 4px 6px -1px rgb(0 0 0 / 0.1));
+      transition: background 0.15s;
+    }
+
+    .jump-to-live-btn:hover {
+      background: var(--scion-primary-hover, #2563eb);
+    }
+
+    .jump-to-live-btn:focus-visible {
+      outline: 2px solid var(--scion-primary-text, #ffffff);
+      outline-offset: 2px;
+    }
+
+    .jump-to-live-btn sl-icon {
+      font-size: 0.875rem;
     }
 
     .loading-state,
@@ -1320,15 +1477,20 @@ export class ScionTerminalPane extends LitElement {
   }
 
   /**
-   * Announces each capture-auth dialog as it opens, with
+   * Announces each pane dialog as it opens, with
    * TERMINAL_PANE_DIALOG_OPEN_EVENT. The dialogs render already open, so
    * they fire no `sl-show` a surface outside the pane could observe.
    */
   protected override updated(changed: PropertyValues): void {
     super.updated(changed);
-    const opened = (key: 'captureAuthConflicts' | 'captureAuthScopeDialogOpen'): boolean =>
-      changed.has(key) && !changed.get(key) && Boolean(this[key]);
-    if (opened('captureAuthConflicts') || opened('captureAuthScopeDialogOpen')) {
+    const opened = (
+      key: 'captureAuthConflicts' | 'captureAuthScopeDialogOpen' | 'helpDialogOpen'
+    ): boolean => changed.has(key) && !changed.get(key) && Boolean(this[key]);
+    if (
+      opened('captureAuthConflicts') ||
+      opened('captureAuthScopeDialogOpen') ||
+      opened('helpDialogOpen')
+    ) {
       this.dispatchEvent(
         new CustomEvent(TERMINAL_PANE_DIALOG_OPEN_EVENT, { bubbles: true, composed: true })
       );
@@ -1539,6 +1701,7 @@ export class ScionTerminalPane extends LitElement {
     if (this.disposed) return;
     const newlyConnected = !this.connected && state.connection === 'connected';
     this.connected = state.connection === 'connected';
+    if (!this.connected) this.inCopyMode = false;
     this.error = this.metadataError ?? state.error;
     this.disconnectReason = state.disconnectReason;
     this.reconnectInProgress = this.ownedSession?.reconnecting ?? false;
@@ -1573,7 +1736,9 @@ export class ScionTerminalPane extends LitElement {
       if (this.measurable()) {
         this.fitAddon?.fit();
         this.sendResize();
-        if (this.shouldAutoFocusTerminal()) this.terminal?.focus();
+        if (this.shouldAutoFocusTerminal()) {
+          this.terminal?.focus();
+        }
       }
     }
   }
@@ -1609,6 +1774,7 @@ export class ScionTerminalPane extends LitElement {
       value.availability === 'deleted' || value.availability === 'unavailable'
         ? []
         : (agent.exposedPorts ?? []);
+    if (!this.canOpenPorts) this.closePortDropdown();
     if (previousName !== agent.name)
       dispatchPageTitle(this, 'Terminal', agent.name || this.agentId);
     if (this.projectId && previousProject !== this.projectId) void this.resolveUploadTarget();
@@ -1951,9 +2117,18 @@ export class ScionTerminalPane extends LitElement {
       this.sendData(data);
     });
 
+    this._writeParsedDisposable?.dispose();
+    this._writeParsedDisposable = this.terminal.onWriteParsed(() => {
+      if (!this.connected || this.disposed || !this.terminal) return;
+      this.inCopyMode = detectTmuxCopyMode(this.terminal) !== null;
+    });
+
     return {
       write: (bytes) => terminal.write(bytes),
-      reset: () => terminal.reset(),
+      reset: () => {
+        this.inCopyMode = false;
+        terminal.reset();
+      },
       size: () => ({ cols: terminal.cols, rows: terminal.rows }),
       dispose: () => {
         xtermStyle.remove();
@@ -2364,21 +2539,23 @@ export class ScionTerminalPane extends LitElement {
     await this._handleFileDrop(e.dataTransfer.files);
   }
 
+  private _cancelUpload(): void {
+    this._uploadAbortController?.abort();
+  }
+
   private async _handleFileDrop(files: FileList): Promise<void> {
-    // Client-side size validation
-    const MAX_FILE = 50 * 1024 * 1024; // 50MB
-    const MAX_TOTAL = 100 * 1024 * 1024; // 100MB
-    let total = 0;
-    for (const f of files) {
-      if (f.size > MAX_FILE) {
-        this._showUploadError(`File "${f.name}" exceeds 50MB limit`);
+    const useChunked = isFeatureEnabled('hub.large_uploads');
+    if (!useChunked) {
+      // Client-side size validation using hub-published limits (clamped to legacy 100 MiB cap).
+      const limits = await getUploadLimits();
+      const sizeErr = validateWorkspaceUploadFiles(
+        files,
+        legacyWorkspaceMaxFileSize(limits.maxWorkspaceFileSize)
+      );
+      if (sizeErr) {
+        this._showUploadError(sizeErr);
         return;
       }
-      total += f.size;
-    }
-    if (total > MAX_TOTAL) {
-      this._showUploadError('Total upload exceeds 100MB limit');
-      return;
     }
 
     this.isUploading = true;
@@ -2389,32 +2566,49 @@ export class ScionTerminalPane extends LitElement {
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : Math.random().toString(36).substring(2, 15) + Date.now().toString(36);
-    const formData = new FormData();
+    const entries: WorkspaceUploadEntry[] = [];
     const paths: string[] = [];
 
     for (const file of files) {
       const relPath = `.attachments/_web/${batchId}/${file.name}`;
-      formData.append(relPath, file);
+      entries.push({ path: relPath, file });
       paths.push(`${this.uploadBasePath}/.attachments/_web/${batchId}/${file.name}`);
     }
 
     this.uploadStatus = `Uploading ${files.length} file${files.length > 1 ? 's' : ''}...`;
+    const controller = new AbortController();
+    this._uploadAbortController = controller;
+
+    const encodedDir = encodeURIComponent(this.uploadTargetDir);
+    const filesUrl = `/api/v1/projects/${this.projectId}/shared-dirs/${encodedDir}/files`;
+    const uploadsUrl = `/api/v1/projects/${this.projectId}/shared-dirs/${encodedDir}/uploads`;
 
     try {
-      const resp = await apiFetch(
-        `/api/v1/projects/${this.projectId}/shared-dirs/${this.uploadTargetDir}/files`,
-        { method: 'POST', body: formData }
-      );
-      if (!resp.ok) {
-        if (resp.status === 409) {
-          this._showUploadError('File upload requires a co-located runtime broker');
-          this.uploadEnabled = false;
-          this.uploadDisabledReason = 'File upload requires a co-located runtime broker';
+      if (useChunked) {
+        await uploadWorkspaceFiles(filesUrl, uploadsUrl, entries, {
+          onProgress: (sent, total) => {
+            const pct = total > 0 ? Math.min(100, Math.floor((sent / total) * 100)) : 100;
+            this.uploadStatus = `Uploading ${pct}%`;
+          },
+          signal: controller.signal,
+        });
+      } else {
+        const formData = new FormData();
+        for (const entry of entries) {
+          formData.append(entry.path, entry.file);
+        }
+        const resp = await apiFetch(filesUrl, { method: 'POST', body: formData });
+        if (!resp.ok) {
+          if (resp.status === 409) {
+            this._showUploadError('File upload requires a co-located runtime broker');
+            this.uploadEnabled = false;
+            this.uploadDisabledReason = 'File upload requires a co-located runtime broker';
+            return;
+          }
+          const err = await extractApiError(resp, 'Upload failed');
+          this._showUploadError(err);
           return;
         }
-        const err = await extractApiError(resp, 'Upload failed');
-        this._showUploadError(err);
-        return;
       }
 
       // Guard: do not inject paths if pane lost focus, was hidden, disposed
@@ -2431,10 +2625,30 @@ export class ScionTerminalPane extends LitElement {
       const quoted = paths.map((p) => this._quoteForShell(p));
       this.sendData(quoted.join(' ') + ' ');
       this.terminal?.focus();
-    } catch {
+    } catch (err) {
+      if (err instanceof UploadCancelledError) {
+        return;
+      }
+      if (err instanceof UploadHttpError) {
+        if (err.code === 'experiment_disabled') {
+          this._showUploadError('Large uploads were disabled.');
+          return;
+        }
+        if (err.status === 409 && (err.code === 'conflict' || !err.code)) {
+          this._showUploadError('File upload requires a co-located runtime broker');
+          this.uploadEnabled = false;
+          this.uploadDisabledReason = 'File upload requires a co-located runtime broker';
+          return;
+        }
+        this._showUploadError(err.message);
+        return;
+      }
       this._showUploadError('Upload failed: network error');
     } finally {
-      // Only clear on success — error paths use _showUploadError which manages its own state
+      if (this._uploadAbortController === controller) {
+        this._uploadAbortController = null;
+      }
+      // Only clear on success or cancel — error paths use _showUploadError which manages its own state
       if (this.isUploading) {
         this.isUploading = false;
         this.uploadStatus = '';
@@ -2462,6 +2676,8 @@ export class ScionTerminalPane extends LitElement {
   private cleanup(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this._uploadAbortController?.abort();
+    this._uploadAbortController = null;
     this.resumeRequestSeq++;
     this.resumeState = 'idle';
     this.resumeSawTransition = false;
@@ -2508,6 +2724,9 @@ export class ScionTerminalPane extends LitElement {
   private disposeTerminal(): void {
     this._touchScrollAbort?.abort();
     this._touchScrollAbort = null;
+    this._writeParsedDisposable?.dispose();
+    this._writeParsedDisposable = null;
+    this.inCopyMode = false;
     this.terminalStyle?.remove();
     this.terminalStyle = null;
     if (this.terminal) {
@@ -2528,6 +2747,19 @@ export class ScionTerminalPane extends LitElement {
     }
     this.fitAddon = null;
     this.wasConnected = false;
+  }
+
+  /**
+   * Exits tmux copy-mode (`q`) and jumps back to live output.
+   */
+  private exitCopyMode(): void {
+    if (!this.connected || !this.terminal || !this.inCopyMode) return;
+    this.inCopyMode = false;
+    if (detectTmuxCopyMode(this.terminal) === null) return;
+    this.sendData('q');
+    if (!this.touchPrimary.isTouch || this.typingFocusIsElsewhere()) {
+      this.terminal.focus();
+    }
   }
 
   /**
@@ -2558,8 +2790,12 @@ export class ScionTerminalPane extends LitElement {
     this.portDropdownClose = null;
   }
 
+  private get canOpenPorts(): boolean {
+    return can(this.agent?._capabilities, 'port_access');
+  }
+
   private renderPortButtons() {
-    if (this.exposedPorts.length === 0) return nothing;
+    if (this.exposedPorts.length === 0 || !this.canOpenPorts) return nothing;
 
     if (this.exposedPorts.length <= 3) {
       return this.exposedPorts.map(
@@ -3107,12 +3343,13 @@ export class ScionTerminalPane extends LitElement {
       if (!this.captureAuthLoading) void this.openCaptureAuthScopeDialog();
     } else if (value === 'reconnect') {
       if (!this.reconnectDisabled) this.handleReconnect();
+    } else if (value === 'help') {
+      this.helpDialogOpen = true;
     } else if (value.startsWith('port:')) {
+      if (!this.canOpenPorts) return;
       const port = value.slice('port:'.length);
-      window.open(
-        `/api/v1/agents/${encodeURIComponent(this.agentId)}/ports/${encodeURIComponent(port)}/proxy/`,
-        '_blank',
-        'noopener'
+      openInNewTab(
+        `/api/v1/agents/${encodeURIComponent(this.agentId)}/ports/${encodeURIComponent(port)}/proxy/`
       );
     }
   }
@@ -3172,13 +3409,15 @@ export class ScionTerminalPane extends LitElement {
                 Open in chat
               </sl-menu-item>`
             : nothing}
-          ${this.exposedPorts.map(
-            (p) =>
-              html`<sl-menu-item value=${`port:${p.port}`}>
-                <sl-icon slot="prefix" name="box-arrow-up-right" aria-hidden="true"></sl-icon>
-                Open :${p.port}${p.label ? ` — ${p.label}` : ''}
-              </sl-menu-item>`
-          )}
+          ${this.canOpenPorts
+            ? this.exposedPorts.map(
+                (p) =>
+                  html`<sl-menu-item value=${`port:${p.port}`}>
+                    <sl-icon slot="prefix" name="box-arrow-up-right" aria-hidden="true"></sl-icon>
+                    Open :${p.port}${p.label ? ` — ${p.label}` : ''}
+                  </sl-menu-item>`
+              )
+            : nothing}
           ${this.showCaptureAuth
             ? html`<sl-menu-item value="capture-auth" ?disabled=${this.captureAuthLoading}>
                 <sl-icon slot="prefix" name="key" aria-hidden="true"></sl-icon>
@@ -3191,6 +3430,10 @@ export class ScionTerminalPane extends LitElement {
                 ${this.attempting ? 'Reconnecting...' : 'Reconnect'}
               </sl-menu-item>`
             : nothing}
+          <sl-menu-item value="help">
+            <sl-icon slot="prefix" name="question-circle" aria-hidden="true"></sl-icon>
+            Terminal help
+          </sl-menu-item>
         </sl-menu>
       </sl-dropdown>
     `;
@@ -3203,11 +3446,15 @@ export class ScionTerminalPane extends LitElement {
     >`;
   }
 
+  private get toolbarClass(): string {
+    return `toolbar${this.phoneChrome ? ' phone' : ''}${this.compactHeader ? ' compact' : ''}`;
+  }
+
   override render() {
     if (this.loading) {
       return html`
         <div class="toolbar-container">
-          <div class="toolbar ${this.phoneChrome ? 'phone' : ''}">
+          <div class=${this.toolbarClass}>
             ${this.renderMenuButton()} ${this.renderBackLinks()}
             ${this.phoneChrome && this.agentId
               ? html`<div class="toolbar-tail">${this.renderToolbarOverflow()}</div>`
@@ -3218,6 +3465,7 @@ export class ScionTerminalPane extends LitElement {
           <div class="spinner"></div>
           <p>Connecting to agent...</p>
         </div>
+        ${this.renderHelpDialog()}
       `;
     }
 
@@ -3227,7 +3475,7 @@ export class ScionTerminalPane extends LitElement {
         this.isSuspended && this.agent ? suspendReasonHint(this.agent) : undefined;
       return html`
         <div class="toolbar-container">
-          <div class="toolbar ${this.phoneChrome ? 'phone' : ''}">
+          <div class=${this.toolbarClass}>
             ${this.renderMenuButton()} ${this.renderBackLinks()}
             ${this.agentName
               ? html`
@@ -3317,13 +3565,14 @@ export class ScionTerminalPane extends LitElement {
                     `}
               `}
         </div>
+        ${this.renderHelpDialog()}
       `;
     }
 
     // prettier-ignore
     return html`
       <div class="toolbar-container">
-      <div class="toolbar ${this.phoneChrome ? 'phone' : ''}">
+      <div class=${this.toolbarClass}>
         ${this.renderMenuButton()}
         ${this.renderBackLinks()}
         <div class="separator"></div>
@@ -3416,6 +3665,19 @@ export class ScionTerminalPane extends LitElement {
                 </button>
               `
             : ''}
+          <button
+            type="button"
+            class="pane-action-btn"
+            data-testid="terminal-help-btn"
+            title="Terminal help"
+            aria-label="Terminal help"
+            aria-haspopup="dialog"
+            @click=${() => {
+              this.helpDialogOpen = true;
+            }}
+          >
+            <sl-icon name="question-circle" aria-hidden="true"></sl-icon>
+          </button>
           ${this.renderToolbarOverflow()}
         </div>
       </div>
@@ -3443,6 +3705,24 @@ export class ScionTerminalPane extends LitElement {
         @drop=${(e: DragEvent) => this._onDrop(e)}
       >
         <div class="terminal-container"></div>
+        <div class="copy-mode-banner" role="status" aria-live="polite">
+          ${this.connected && this.inCopyMode
+            ? html`
+                <button
+                  type="button"
+                  class="jump-to-live-btn"
+                  data-testid="terminal-jump-to-live"
+                  title="Exit tmux copy-mode and jump to live output (q)"
+                  aria-label="Jump to live — exit tmux copy-mode"
+                  @mousedown=${this.keepFocus}
+                  @click=${() => this.exitCopyMode()}
+                >
+                  <sl-icon name="arrow-down" aria-hidden="true"></sl-icon>
+                  <span>Jump to live</span>
+                </button>
+              `
+            : nothing}
+        </div>
         ${this.idle
           ? html`<div class="idle-overlay">
               <span class="overlay-title">Not connected.</span>
@@ -3538,7 +3818,15 @@ export class ScionTerminalPane extends LitElement {
             : ''}"
         >
           ${this.isUploading
-            ? html`<sl-spinner></sl-spinner><span>${this.uploadStatus}</span>`
+            ? html`<sl-spinner></sl-spinner><span>${this.uploadStatus}</span>
+                <sl-button
+                  class="upload-cancel-btn"
+                  size="small"
+                  variant="default"
+                  @click=${() => this._cancelUpload()}
+                >
+                  Cancel
+                </sl-button>`
             : this.uploadStatus
               ? html`<sl-icon name="x-circle"></sl-icon><span>${this.uploadStatus}</span>`
               : this.uploadEnabled
@@ -3548,7 +3836,104 @@ export class ScionTerminalPane extends LitElement {
         </div>
       </div>
       ${this.renderKeyBar()} ${this.renderCaptureAuthConflictDialog()}
-      ${this.renderCaptureAuthScopeDialog()}
+      ${this.renderCaptureAuthScopeDialog()} ${this.renderHelpDialog()}
+    `;
+  }
+
+  private closeHelpDialog(): void {
+    this.helpDialogOpen = false;
+    this.terminal?.focus();
+  }
+
+  private renderHelpDialog() {
+    if (!this.helpDialogOpen) return nothing;
+    return html`
+      <sl-dialog
+        class="terminal-help-dialog"
+        label="Terminal Help"
+        open
+        @sl-request-close=${(e: Event) => {
+          if (e.target !== e.currentTarget) return;
+          this.closeHelpDialog();
+        }}
+      >
+        <section class="help-section">
+          <h3>Switching views &amp; windows</h3>
+          <ul class="help-list">
+            <li>
+              <span class="help-keys"><kbd>Ctrl+B A</kbd> / <kbd>Ctrl+B S</kbd></span>
+              <span
+                >Switch between the <strong>Agent</strong> tmux window (running harness) and the
+                <strong>Shell</strong> window (or use the toolbar toggle).</span
+              >
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></span>
+              <span
+                >Switch between Console, Chat, and Terminals views (<kbd>Cmd</kbd> on macOS).</span
+              >
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+K</kbd> / <kbd>Cmd+K</kbd></span>
+              <span
+                >Open the Jump to agent palette (<kbd>Cmd+K</kbd> works from inside a pane on macOS;
+                <kbd>Ctrl+K</kbd> works when focus is outside a pane).</span
+              >
+            </li>
+          </ul>
+        </section>
+
+        <section class="help-section">
+          <h3>Text selection &amp; tmux copy-mode</h3>
+          <p>
+            tmux runs with mouse mode enabled so scrolling and pane clicks work natively. Hold
+            <kbd>Shift</kbd> while dragging (or <kbd>Option</kbd> on macOS) to bypass tmux mouse
+            reporting and select text in the browser.
+          </p>
+          <ul class="help-list">
+            <li>
+              <span class="help-keys"><kbd>Ctrl+B [</kbd></span>
+              <span
+                >Enter tmux copy-mode to scroll through terminal history (press <kbd>q</kbd> or
+                <kbd>Esc</kbd> to exit).</span
+              >
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+B m</kbd> / <kbd>Ctrl+B M</kbd></span>
+              <span>Turn tmux mouse mode off or back on for plain drag selection.</span>
+            </li>
+          </ul>
+        </section>
+
+        <section class="help-section">
+          <h3>Keyboard shortcuts</h3>
+          <ul class="help-list">
+            <li>
+              <span class="help-keys"><kbd>Shift+Enter</kbd></span>
+              <span>Insert a newline in agent CLIs without submitting.</span>
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+C</kbd> / <kbd>Cmd+C</kbd></span>
+              <span
+                >Copy selected text (<kbd>Ctrl+C</kbd> sends interrupt / SIGINT when nothing is
+                selected).</span
+              >
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+V</kbd> / <kbd>Cmd+V</kbd></span>
+              <span>Paste from clipboard into the terminal.</span>
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+Shift+C</kbd> / <kbd>Ctrl+Shift+V</kbd></span>
+              <span>Always copy selection / always paste.</span>
+            </li>
+          </ul>
+        </section>
+
+        <sl-button slot="footer" variant="primary" @click=${() => this.closeHelpDialog()}>
+          Close
+        </sl-button>
+      </sl-dialog>
     `;
   }
 

@@ -362,7 +362,6 @@ describe('scion-chat-thread agent recipient reconciliation', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'Please help',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -460,7 +459,6 @@ describe('scion-chat-thread reply send payload (nc-reply-recipient)', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'thanks!',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -510,7 +508,6 @@ describe('scion-chat-thread interrupt send payload', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'stop and look at this',
-          plain: false,
           interrupt,
           onSuccess: vi.fn(),
           mentions: [],
@@ -603,7 +600,6 @@ describe('scion-chat-thread wake on send', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'please pick this up',
-          plain: false,
           interrupt: false,
           mentions: [],
           attachmentIds: [],
@@ -1072,7 +1068,6 @@ describe('scion-chat-thread wake on send', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hi @a @b',
-          plain: false,
           interrupt: false,
           mentions: ['a', 'b', 'a'],
           attachmentIds: [],
@@ -1181,7 +1176,6 @@ describe('scion-chat-thread wake on send', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text: 'replying',
-            plain: false,
             interrupt: false,
             mentions: [],
             attachmentIds: [],
@@ -1401,7 +1395,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -1436,7 +1429,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -1474,7 +1466,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -1553,7 +1544,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -1771,7 +1761,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'wake up please',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -1868,7 +1857,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text: 'hello',
-            plain: false,
             interrupt: false,
             onSuccess: vi.fn(),
             mentions: [],
@@ -1956,7 +1944,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'old hub send',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -2044,7 +2031,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello mid-dispatch',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -2340,7 +2326,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text: 'hello',
-            plain: false,
             interrupt: false,
             onSuccess: vi.fn(),
             mentions: [],
@@ -2404,7 +2389,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text: 'hello',
-            plain: false,
             interrupt: false,
             onSuccess: vi.fn(),
             mentions: [],
@@ -2466,7 +2450,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -2537,7 +2520,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'thanks',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -2681,7 +2663,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'approved',
-          plain: false,
           interrupt: false,
           replyToId: 'orig-agent-msg',
           onSuccess: vi.fn(),
@@ -2702,7 +2683,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'approved',
-          plain: false,
           interrupt: false,
           replyToId: 'orig-agent-msg',
           onSuccess: vi.fn(),
@@ -2736,7 +2716,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           onError: vi.fn(),
@@ -2781,7 +2760,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'answer',
-          plain: false,
           interrupt: false,
           replyToId: 'reply-target-msg',
           onSuccess: vi.fn(),
@@ -2888,7 +2866,6 @@ describe('scion-chat-thread stale send and the sending state', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text,
-            plain: false,
             interrupt: false,
             onSuccess: vi.fn(),
             onError: vi.fn(),
@@ -3197,7 +3174,6 @@ describe('scion-chat-thread read watermark', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text: 'hello',
-            plain: false,
             interrupt: false,
             onSuccess: vi.fn(),
             mentions: [],
@@ -3480,7 +3456,6 @@ describe('scion-chat-thread mark-unread auto-advance suppression', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -6269,6 +6244,39 @@ describe('scion-chat-thread touch tap-to-open context menu', () => {
     expect(el.shadowRoot?.querySelector('.context-menu')).toBeNull();
   });
 
+  it('ignores taps and contextmenu events originating inside an sl-dialog overlay', async () => {
+    mockHoverCapability(true);
+    const { el, bubble } = await mountWithMessage();
+
+    const dialog = document.createElement('sl-dialog');
+    const checkbox = document.createElement('sl-checkbox');
+    dialog.appendChild(checkbox);
+    bubble.shadowRoot!.querySelector('.bubble')!.appendChild(dialog);
+
+    const clickEv = new MouseEvent('click', {
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      clientX: 10,
+      clientY: 20,
+    });
+    checkbox.dispatchEvent(clickEv);
+    expect(clickEv.defaultPrevented).toBe(false);
+
+    const ctxEv = new MouseEvent('contextmenu', {
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      clientX: 10,
+      clientY: 20,
+    });
+    dialog.dispatchEvent(ctxEv);
+    expect(ctxEv.defaultPrevented).toBe(false);
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.querySelector('.context-menu')).toBeNull();
+  });
+
   it('shows actions for a newly tapped message and hides the previous one', async () => {
     mockHoverCapability(true);
     apiFetch.mockReset();
@@ -7161,6 +7169,162 @@ describe('scion-chat-thread deliveryStateFor visibility (O1, p2a-r3 review)', ()
   });
 });
 
+describe('scion-chat-thread no_recipient notice deduplication (ptone/scion#10880)', () => {
+  type ThreadMessageInternals = {
+    messages: Message[];
+  };
+
+  const BASE_MS = Date.parse('2026-06-01T10:00:00.000Z');
+
+  function makeThreadMessage(
+    id: string,
+    minuteOffset: number,
+    overrides: Partial<Message> = {}
+  ): Message {
+    return {
+      id,
+      projectId: 'proj-1',
+      sender: 'user:alice@example.com',
+      senderId: 'user-alice',
+      recipient: '',
+      recipientId: '',
+      msg: `message ${id}`,
+      type: 'chat',
+      agentId: '',
+      createdAt: new Date(BASE_MS + minuteOffset * 60 * 1000).toISOString(),
+      dispatchState: 'no_recipient',
+      ...overrides,
+    };
+  }
+
+  async function mountThread(
+    conversationKey: string,
+    currentUserId: string,
+    messages: Message[]
+  ): Promise<ScionChatThread> {
+    const el = document.createElement('scion-chat-thread') as ScionChatThread;
+    el.conversationKey = conversationKey;
+    el.currentUserId = currentUserId;
+    (el as unknown as ThreadMessageInternals).messages = messages;
+    document.body.appendChild(el);
+    await el.updateComplete;
+    return el;
+  }
+
+  function renderedMessages(el: ScionChatThread): Array<
+    HTMLElement & {
+      messageId: string;
+      dispatchState: string;
+      suppressNoRecipientNotice: boolean;
+    }
+  > {
+    return Array.from(el.shadowRoot?.querySelectorAll('scion-chat-message') ?? []) as Array<
+      HTMLElement & {
+        messageId: string;
+        dispatchState: string;
+        suppressNoRecipientNotice: boolean;
+      }
+    >;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    document.body.innerHTML = '';
+  });
+
+  it('shows the inline notice on the first unmentioned message and suppresses subsequent ones within 30 minutes', async () => {
+    const m1 = makeThreadMessage('m1', 0);
+    const el = await mountThread('thread-1', 'user-alice', [m1]);
+
+    let rows = renderedMessages(el);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].dispatchState).toBe('no_recipient');
+    expect(rows[0].suppressNoRecipientNotice).toBe(false);
+
+    // Second unmentioned message 5 minutes later: still no_recipient, but inline notice suppressed.
+    const m2 = makeThreadMessage('m2', 5);
+    (el as unknown as ThreadMessageInternals).messages = [m1, m2];
+    await el.updateComplete;
+
+    rows = renderedMessages(el);
+    expect(rows).toHaveLength(2);
+    expect(rows[1].messageId).toBe('m2');
+    expect(rows[1].dispatchState).toBe('no_recipient');
+    expect(rows[1].suppressNoRecipientNotice).toBe(true);
+  });
+
+  it('shows the inline notice again after the 30-minute window expires', async () => {
+    const m1 = makeThreadMessage('m1', 0);
+    const m2 = makeThreadMessage('m2', 10);
+    const m3 = makeThreadMessage('m3', 31);
+    const el = await mountThread('thread-2', 'user-alice', [m1, m2, m3]);
+
+    const rows = renderedMessages(el);
+    const last = rows[rows.length - 1];
+    expect(last.messageId).toBe('m3');
+    expect(last.dispatchState).toBe('no_recipient');
+    expect(last.suppressNoRecipientNotice).toBe(false);
+  });
+
+  it('resets the suppression window when the user mentions an agent', async () => {
+    const m1 = makeThreadMessage('m1', 0);
+    const m2 = makeThreadMessage('m2', 4, {
+      dispatchState: 'dispatched',
+      recipient: 'agent:coder',
+    });
+    const m3 = makeThreadMessage('m3', 7);
+    const el = await mountThread('thread-3', 'user-alice', [m1, m2, m3]);
+
+    const rows = renderedMessages(el);
+    const last = rows[rows.length - 1];
+    expect(last.messageId).toBe('m3');
+    expect(last.dispatchState).toBe('no_recipient');
+    expect(last.suppressNoRecipientNotice).toBe(false);
+  });
+
+  it('scopes suppression independently per user and per conversation', async () => {
+    const alice1 = makeThreadMessage('a1', 0, { senderId: 'user-alice' });
+    const bob1 = makeThreadMessage('b1', 2, {
+      sender: 'user:bob@example.com',
+      senderId: 'user-bob',
+    });
+
+    // Alice sees full notice in thread-a, persisting her window.
+    await mountThread('thread-a', 'user-alice', [alice1]);
+
+    // Bob's first unmentioned message in the same thread still shows the full notice.
+    const bobEl = await mountThread('thread-a', 'user-bob', [alice1, bob1]);
+    const bobRows = renderedMessages(bobEl);
+    expect(bobRows[1].dispatchState).toBe('no_recipient');
+    expect(bobRows[1].suppressNoRecipientNotice).toBe(false);
+
+    // Alice's first unmentioned message in a different thread also shows the full notice.
+    const aliceOtherThread = makeThreadMessage('a-other', 3, { senderId: 'user-alice' });
+    const otherEl = await mountThread('thread-b', 'user-alice', [aliceOtherThread]);
+    const otherRows = renderedMessages(otherEl);
+    expect(otherRows[0].dispatchState).toBe('no_recipient');
+    expect(otherRows[0].suppressNoRecipientNotice).toBe(false);
+  });
+
+  it('preserves suppression across reload when the opening message is paginated out', async () => {
+    const m1 = makeThreadMessage('m1', 0);
+    const el1 = await mountThread('thread-reload', 'user-alice', [m1]);
+    expect(renderedMessages(el1)[0].suppressNoRecipientNotice).toBe(false);
+    el1.remove();
+
+    // Simulate reload where m1 is no longer in the loaded message page, only m2 (10m later).
+    const m2 = makeThreadMessage('m2', 10);
+    const el2 = await mountThread('thread-reload', 'user-alice', [m2]);
+    const rows = renderedMessages(el2);
+    expect(rows[0].dispatchState).toBe('no_recipient');
+    expect(rows[0].suppressNoRecipientNotice).toBe(true);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Recent-files capture hooks
 // ---------------------------------------------------------------------------
@@ -7202,7 +7366,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'see /workspace/a.md',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -7253,7 +7416,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'see /workspace/a.md',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -7306,7 +7468,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'see /workspace/a.md',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -7352,7 +7513,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -7382,7 +7542,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           onError: vi.fn(),
@@ -7407,7 +7566,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           onError: vi.fn(),
@@ -9293,7 +9451,6 @@ describe('scion-chat-thread work finishing after a conversation switch', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hi',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           onError: vi.fn(),
@@ -10178,7 +10335,6 @@ describe('scion-chat-thread default agent stored by ID', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'Please help',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -10205,7 +10361,6 @@ describe('scion-chat-thread default agent stored by ID', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'Please help',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -10553,6 +10708,7 @@ describe('scion-chat-thread stopStream listener cleanup', () => {
         'chat-read-state-updated',
         'chat-message-edited',
         'chat-message-deleted',
+        'chat-message-reactions',
       ])
     );
     expect(unsubSpy).toHaveBeenCalledTimes(1);
@@ -10560,5 +10716,324 @@ describe('scion-chat-thread stopStream listener cleanup', () => {
       (el as unknown as { _unsubscribeDecisionUpdated: (() => void) | null })
         ._unsubscribeDecisionUpdated
     ).toBeNull();
+  });
+});
+
+describe('scion-chat-thread P5d wire cleanup', () => {
+  it('routes SSE UserMessageEvent on threadId without copying threadId onto Message', async () => {
+    apiFetch.mockResolvedValue(emptyHistory());
+    const el = await mount();
+
+    // Unrelated threadId is ignored.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-other',
+            threadId: 'other-conv-key',
+            msg: 'ignore me',
+            sender: 'user:bob',
+            senderId: 'u-bob',
+            type: 'chat',
+            createdAt: '2026-11-29T10:00:00Z',
+          },
+        },
+      })
+    );
+    await el.updateComplete;
+
+    // Matching threadId is routed into this conversation, but Message carries no threadId field.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-match',
+            threadId: CONVERSATION_KEY,
+            msg: 'routed by projection key',
+            sender: 'user:alice',
+            senderId: 'u-alice',
+            type: 'chat',
+            createdAt: '2026-11-29T10:01:00Z',
+          },
+        },
+      })
+    );
+    await el.updateComplete;
+
+    const messages = (el as unknown as { messages: Record<string, unknown>[] }).messages;
+    expect(messages.map((m) => m.id)).toEqual(['msg-match']);
+    expect('threadId' in messages[0]!).toBe(false);
+  });
+
+  it('sends legacy agentId message body without plain field', async () => {
+    apiFetch.mockResolvedValue(new Response('{}', { status: 200 }));
+    const el = document.createElement('scion-chat-thread') as ScionChatThread;
+    el.agentId = 'agent-legacy-1';
+    document.body.appendChild(el);
+    await el.updateComplete;
+    apiFetch.mockClear();
+
+    const internals = el as unknown as {
+      handleChatSend(e: CustomEvent<ChatSendDetail>): Promise<void>;
+    };
+    const onSuccess = vi.fn();
+    await internals.handleChatSend(
+      new CustomEvent<ChatSendDetail>('chat-send', {
+        detail: {
+          text: 'hello legacy',
+          interrupt: false,
+          mentions: [],
+          attachmentIds: [],
+          onSuccess,
+        },
+      })
+    );
+
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = apiFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/v1/agents/agent-legacy-1/message');
+    const body = JSON.parse(init.body as string) as {
+      structured_message: Record<string, unknown>;
+      interrupt: boolean;
+    };
+    expect(body).toMatchObject({
+      structured_message: { msg: 'hello legacy' },
+      interrupt: false,
+    });
+    expect(body.structured_message).toEqual({ msg: 'hello legacy' });
+    expect('plain' in body.structured_message).toBe(false);
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('scion-chat-thread live reactions & reconnect', () => {
+  const jsonResponse = (body: unknown): Response =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  beforeEach(() => {
+    apiFetch.mockReset();
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> })
+      .__SCION_FEATURES__;
+  });
+
+  it('applies live chat-message-reactions SSE events (add, mine resolution, clear) and ignores stale revs', async () => {
+    (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> }).__SCION_FEATURES__ = {
+      'web.chat_reactions': true,
+    };
+    const msg = {
+      id: 'msg-react-1',
+      conversationId: 'conv-uuid-react',
+      projectId: 'proj-1',
+      sender: 'user:alice@test.com',
+      senderId: 'user-alice',
+      recipient: `thread:${CONVERSATION_KEY}`,
+      msg: 'ship it',
+      type: 'chat',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+    apiFetch.mockImplementation((url: string) => {
+      if (url.includes('/messages?')) {
+        return Promise.resolve(
+          jsonResponse({
+            messages: [msg],
+            canPost: true,
+            _capabilities: { actions: ['read', 'post', 'react'] },
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+    const el = await mount();
+    el.currentUserId = 'user-alice';
+    await el.updateComplete;
+    const reactionsStore = (el as unknown as { reactionsStore: { get(id: string): unknown } })
+      .reactionsStore;
+
+    // Live add from Bob at rev 1.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-reactions', {
+        detail: {
+          data: {
+            conversationKey: CONVERSATION_KEY,
+            conversationId: 'conv-uuid-react',
+            messageId: 'msg-react-1',
+            rev: 1,
+            op: 'add',
+            emoji: '👍',
+            actor: { kind: 'user', id: 'user-bob', name: 'Bob' },
+            reactions: {
+              rev: 1,
+              items: [
+                {
+                  emoji: '👍',
+                  name: '+1',
+                  count: 1,
+                  actors: [
+                    {
+                      kind: 'user',
+                      id: 'user-bob',
+                      name: 'Bob',
+                      reactedAt: '2026-12-01T10:00:01Z',
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      })
+    );
+    await el.updateComplete;
+    const atRev1 = reactionsStore.get('msg-react-1');
+    expect(atRev1).toMatchObject({
+      rev: 1,
+      items: [{ emoji: '👍', count: 1, mine: false }],
+    });
+
+    // Same-rev replay preserves object identity.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-reactions', {
+        detail: {
+          data: {
+            conversationKey: CONVERSATION_KEY,
+            messageId: 'msg-react-1',
+            rev: 1,
+            op: 'add',
+            emoji: '👍',
+            actor: { kind: 'user', id: 'user-bob', name: 'Bob' },
+            reactions: { rev: 1, items: [] },
+          },
+        },
+      })
+    );
+    expect(reactionsStore.get('msg-react-1')).toBe(atRev1);
+
+    // Self reacts from another tab at rev 2 -> mine becomes true.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-reactions', {
+        detail: {
+          data: {
+            conversationKey: CONVERSATION_KEY,
+            messageId: 'msg-react-1',
+            rev: 2,
+            op: 'add',
+            emoji: '👍',
+            actor: { kind: 'user', id: 'user-alice', name: 'Alice' },
+            reactions: {
+              rev: 2,
+              items: [
+                {
+                  emoji: '👍',
+                  name: '+1',
+                  count: 2,
+                  actors: [
+                    {
+                      kind: 'user',
+                      id: 'user-bob',
+                      name: 'Bob',
+                      reactedAt: '2026-12-01T10:00:01Z',
+                    },
+                    {
+                      kind: 'user',
+                      id: 'user-alice',
+                      name: 'Alice',
+                      reactedAt: '2026-12-01T10:00:02Z',
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      })
+    );
+    expect(reactionsStore.get('msg-react-1')).toMatchObject({
+      rev: 2,
+      items: [{ emoji: '👍', count: 2, mine: true }],
+    });
+
+    // Soft-delete op=clear at rev 3 clears chips live.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-reactions', {
+        detail: {
+          data: {
+            conversationKey: CONVERSATION_KEY,
+            messageId: 'msg-react-1',
+            rev: 3,
+            op: 'clear',
+            reactions: { rev: 3, items: [] },
+          },
+        },
+      })
+    );
+    expect(reactionsStore.get('msg-react-1')).toEqual({ rev: 3, items: [] });
+  });
+
+  it('re-seeds reactions on SSE reconnect, including the empty {rev, items: []} case', async () => {
+    (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> }).__SCION_FEATURES__ = {
+      'web.chat_reactions': true,
+    };
+    const msg = {
+      id: 'msg-reconn-1',
+      conversationId: 'conv-uuid-reconn',
+      projectId: 'proj-1',
+      sender: 'user:alice@test.com',
+      senderId: 'user-alice',
+      recipient: `thread:${CONVERSATION_KEY}`,
+      msg: 'hello reconnect',
+      type: 'chat',
+      createdAt: '2026-12-01T10:00:00Z',
+      reactions: {
+        rev: 1,
+        items: [
+          {
+            emoji: '👍',
+            name: '+1',
+            count: 1,
+            mine: false,
+            actors: [
+              { kind: 'user', id: 'user-bob', name: 'Bob', reactedAt: '2026-12-01T10:00:01Z' },
+            ],
+          },
+        ],
+      },
+    };
+    let historyFetchCount = 0;
+    apiFetch.mockImplementation((url: string) => {
+      if (url.includes('/messages?')) {
+        historyFetchCount += 1;
+        if (historyFetchCount === 1) {
+          return Promise.resolve(jsonResponse({ messages: [msg] }));
+        }
+        return Promise.resolve(
+          jsonResponse({ messages: [{ ...msg, reactions: { rev: 2, items: [] } }] })
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+    const el = await mount();
+    el.currentUserId = 'user-alice';
+    await el.updateComplete;
+    const reactionsStore = (el as unknown as { reactionsStore: { get(id: string): unknown } })
+      .reactionsStore;
+    expect(reactionsStore.get('msg-reconn-1')).toMatchObject({
+      rev: 1,
+      items: [{ emoji: '👍', count: 1 }],
+    });
+
+    // Simulate initial SSE connect (marks _sawSseConnect = true), then a
+    // reconnect whose history fetch returns { rev: 2, items: [] }.
+    fakeStateManager.dispatchEvent(new CustomEvent('connected'));
+    fakeStateManager.dispatchEvent(new CustomEvent('connected'));
+    await vi.waitFor(() => {
+      expect(reactionsStore.get('msg-reconn-1')).toEqual({ rev: 2, items: [] });
+    });
   });
 });

@@ -29,6 +29,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/registry"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/relay"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	conduitv1 "github.com/GoogleCloudPlatform/scion/proto/conduit/v1"
 )
@@ -138,7 +139,7 @@ func (s *Server) recheckRelayAdmission(ctx context.Context, c conduitAdmissionCl
 		if cs == nil {
 			return unavailable("agent credential store not configured")
 		}
-		if _, err := evaluateAgentCredentialStatus(ctx, cs, c.CredentialID); err != nil {
+		if _, err := evaluateAgentCredentialStatus(ctx, cs, c.CredentialID, c.ID); err != nil {
 			switch {
 			case errors.Is(err, errAgentCredentialRevoked):
 				return deny(conduit.CloseUnauthenticated, "agent credential revoked")
@@ -146,6 +147,8 @@ func (s *Server) recheckRelayAdmission(ctx context.Context, c conduitAdmissionCl
 				return deny(conduit.CloseUnauthenticated, "agent credential not recorded")
 			case errors.Is(err, errAgentCredentialEmptyJTI):
 				return deny(conduit.CloseUnauthenticated, "agent credential missing jti")
+			case errors.Is(err, errAgentCredentialSubjectMismatch):
+				return deny(conduit.CloseUnauthenticated, "agent credential subject mismatch")
 			default:
 				return unavailable("agent credential lookup failed")
 			}
@@ -160,7 +163,7 @@ func (s *Server) recheckRelayAdmission(ctx context.Context, c conduitAdmissionCl
 			}
 		}
 		if err := s.agentStanding(ctx, c.ID); err != nil {
-			if errors.Is(err, errAgentNotInStanding) {
+			if errors.Is(err, authz.ErrAgentNotInStanding) {
 				return deny(conduit.CloseUnauthenticated, "agent not in good standing")
 			}
 			return unavailable("agent standing lookup failed")
@@ -235,7 +238,7 @@ func (s *Server) relayUserIdentity(ctx context.Context, c conduitAdmissionClaims
 		return nil, conduitAuthzDenied, "access token owner does not match"
 	}
 	boundary := TokenBoundary{Kind: BoundaryKind(tok.BoundaryKind), ProjectID: tok.ProjectID}
-	return NewScopedUserIdentityWithBoundary(base, boundary, tok.Scopes, tok.ID, tok.NormalizedCeiling()), conduitAuthzAllowed, ""
+	return NewScopedUserIdentityWithBoundary(base, boundary, tok.Scopes, tok.ID, s.effectiveUATCeiling(tok)), conduitAuthzAllowed, ""
 }
 
 // writeRelayDenied answers an operation whose re-check denied the session:

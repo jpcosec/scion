@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"strings"
 	"testing"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
 )
 
@@ -391,14 +393,25 @@ func TestReadySpecFromEmbeddedConfig(t *testing.T) {
 			want = state.DefaultReadySpec(state.ReadyStrategyHook)
 			wantMode = state.ReadyModeHook
 		}
-		if spec != want || run.Mode != wantMode || run.Spec != want {
+		wantInitRunSpec := want
+		if name == "antigravity" {
+			want.PanePattern = config.AntigravityReadyPanePattern
+			want.PaneDiagnostics = []api.PaneDiagnostic{
+				{
+					Code:    config.AntigravityComposerExtraLinesCode,
+					Pattern: config.AntigravityComposerExtraLinesPattern,
+					Clear:   true,
+				},
+			}
+		}
+		if !reflect.DeepEqual(spec, want) || run.Mode != wantMode || !reflect.DeepEqual(run.Spec, wantInitRunSpec) {
 			t.Errorf("%s: spec %+v mode %s, want %+v mode %s", name, spec, run.Mode, want, wantMode)
 		}
 	}
-	if want := (api.ReadySpec{Strategy: "hook", Settle: 1500 * time.Millisecond, Timeout: 90 * time.Second}); state.DefaultReadySpec(state.ReadyStrategyHook) != want {
+	if want := (api.ReadySpec{Strategy: "hook", Settle: 1500 * time.Millisecond, Timeout: 90 * time.Second}); !reflect.DeepEqual(state.DefaultReadySpec(state.ReadyStrategyHook), want) {
 		t.Errorf("hook defaults changed: %+v", state.DefaultReadySpec(state.ReadyStrategyHook))
 	}
-	if want := (api.ReadySpec{Strategy: "delay", Settle: 8 * time.Second}); state.DefaultReadySpec(state.ReadyStrategyDelay) != want {
+	if want := (api.ReadySpec{Strategy: "delay", Settle: 8 * time.Second}); !reflect.DeepEqual(state.DefaultReadySpec(state.ReadyStrategyDelay), want) {
 		t.Errorf("delay defaults changed: %+v", state.DefaultReadySpec(state.ReadyStrategyDelay))
 	}
 }

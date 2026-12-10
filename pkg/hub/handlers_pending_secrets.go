@@ -202,6 +202,9 @@ func (s *Server) agentWritePendingUserSecret(w http.ResponseWriter, r *http.Requ
 	if rejectWebhookEndpointReservedSecretWrite(w, key) {
 		return
 	}
+	if rejectJiraReservedSecretWrite(w, key) {
+		return
+	}
 
 	refused := &store.PendingSecret{
 		Key:          key,
@@ -556,6 +559,11 @@ func (s *Server) ownPendingSecret(w http.ResponseWriter, ctx context.Context, ow
 func (s *Server) approvePendingSecret(w http.ResponseWriter, r *http.Request, ownerID, id string) {
 	ctx := r.Context()
 
+	p, ok := s.ownPendingSecret(w, ctx, ownerID, id)
+	if !ok {
+		return
+	}
+
 	var req ApprovePendingSecretRequest
 	if r.ContentLength != 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
@@ -564,15 +572,13 @@ func (s *Server) approvePendingSecret(w http.ResponseWriter, r *http.Request, ow
 			return
 		}
 	}
-
-	p, ok := s.ownPendingSecret(w, ctx, ownerID, id)
-	if !ok {
-		return
-	}
 	if s.refuseInternalSecretMutation(w, ctx, p.Key, store.ScopeUser, ownerID) {
 		return
 	}
 	if rejectWebhookEndpointReservedSecretWrite(w, p.Key) {
+		return
+	}
+	if rejectJiraReservedSecretWrite(w, p.Key) {
 		return
 	}
 
@@ -592,6 +598,9 @@ func (s *Server) approvePendingSecret(w http.ResponseWriter, r *http.Request, ow
 			"field": "type",
 			"value": p.SecretType,
 		})
+		return
+	}
+	if !s.validateReservedTelemetrySecret(w, store.ScopeUser, p.Key, p.SecretType, p.Target) {
 		return
 	}
 

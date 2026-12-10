@@ -160,6 +160,30 @@ func TestBrokerMayReadCatalogResource_TypedNilBrokerDenied(t *testing.T) {
 	}
 }
 
+func TestBrokerMayReadUserTemplateForAgent_TypedNilBrokerDenied(t *testing.T) {
+	s := &Server{store: fakeProjectProviderStore{}}
+	var typedNil BrokerIdentity = (*brokerIdentityImpl)(nil)
+	tpl := &store.Template{ID: "tpl-1", Scope: store.TemplateScopeUser, ScopeID: "user-1"}
+
+	var result bool
+	requireNoNilDereference(t, "brokerMayReadUserTemplateForAgent must not hit a nil dereference on a typed-nil broker identity", func() {
+		result = s.brokerMayReadUserTemplateForAgent(context.Background(), typedNil, tpl, "agent-1")
+	})
+	assert.False(t, result, "a typed-nil broker identity must not be granted agent-bound template read access")
+}
+
+func TestBrokerMayReadUserHarnessConfigForAgent_TypedNilBrokerDenied(t *testing.T) {
+	s := &Server{store: fakeProjectProviderStore{}}
+	var typedNil BrokerIdentity = (*brokerIdentityImpl)(nil)
+	hc := &store.HarnessConfig{ID: "hc-1", Scope: store.HarnessConfigScopeUser, ScopeID: "user-1"}
+
+	var result bool
+	requireNoNilDereference(t, "brokerMayReadUserHarnessConfigForAgent must not hit a nil dereference on a typed-nil broker identity", func() {
+		result = s.brokerMayReadUserHarnessConfigForAgent(context.Background(), typedNil, hc, "agent-1")
+	})
+	assert.False(t, result, "a typed-nil broker identity must not be granted agent-bound harness config read access")
+}
+
 // TestAuthorizedForBrokerRotate_TypedNilBrokerIdentDoesNotShortcut
 // covers the brokerIdent.BrokerID() shortcut: a typed-nil brokerIdent must
 // not take it. With no user supplied, every other branch is already closed,

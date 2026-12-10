@@ -227,10 +227,18 @@ var legacyOnlyHubKeys = []string{"brokerId", "brokerToken", "brokerNickname", "p
 // A legacy-format file the legacy shape cannot decode (a value of the wrong
 // type) is an error, as it was for the legacy loader.
 func loadLegacySettingsLayer(k *koanf.Koanf, path string, parser koanf.Parser, st *legacyLayerState) error {
+	// Non-project layers (global ~/.scion and server --config directories, such
+	// as mounted Kubernetes Secrets/ConfigMaps) intentionally support symlinked
+	// settings.yaml files; project-tier layers are read via
+	// readProjectSettingsFileNoFollow and passed to loadLegacySettingsLayerBytes.
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
+	return loadLegacySettingsLayerBytes(k, path, data, parser, st)
+}
+
+func loadLegacySettingsLayerBytes(k *koanf.Koanf, path string, data []byte, parser koanf.Parser, st *legacyLayerState) error {
 	fk := koanf.New(".")
 	if err := fk.Load(rawbytes.Provider(data), parser); err != nil {
 		return err
@@ -511,6 +519,11 @@ func loadVersionedSettings(projectPath string, opts versionedLoadOptions) (*Vers
 	}
 	if settings.Telemetry != nil && settings.Telemetry.Cloud != nil && settings.Telemetry.Cloud.TLS != nil {
 		if err := ValidateV1TelemetryTLS(settings.Telemetry.Cloud.TLS); err != nil {
+			return nil, nil, err
+		}
+	}
+	if settings.Telemetry != nil && settings.Telemetry.Retention != nil {
+		if err := ValidateV1TelemetryRetention(settings.Telemetry.Retention); err != nil {
 			return nil, nil, err
 		}
 	}

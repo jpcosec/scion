@@ -40,6 +40,8 @@ var (
 	msgCommandDescription string
 	msgCommandWorkdir     string
 	msgCommandTimeout     string
+	msgCommandShareOutput bool
+	msgCommandApprover    string
 	msgCommandReqPayload  json.RawMessage
 )
 
@@ -57,17 +59,20 @@ func resetCommandRequestFlags() {
 	msgCommandDescription = ""
 	msgCommandWorkdir = ""
 	msgCommandTimeout = ""
+	msgCommandShareOutput = false
+	msgCommandApprover = ""
 	msgCommandReqPayload = nil
 }
 
 // validateCommandRequestFlags checks the command-request flags against each
-// other and the recipient before reading files or sending (§4.5).
-// In P1, command requests are DM-only (user:<email> or @<email>); conversation
-// targets are refused.
-func validateCommandRequestFlags(agentTarget, group, convTarget bool) error {
+// other and the recipient before reading files or sending (§4.5, D6).
+// Recipients may be a user (DM), a conv:<id> (1:1 DM defaults approver
+// server-side; group conversation requires --approver server-side), or a
+// #thread (always requires --approver, refused client-side).
+func validateCommandRequestFlags(agentTarget, group, threadTarget bool) error {
 	if !commandRequestRequested() {
-		if msgCommandInline != "" || msgCommandFile != "" || msgCommandDescription != "" || msgCommandWorkdir != "" || msgCommandTimeout != "" {
-			return newUsageError("--command, --command-file, --description, --workdir, and --timeout are valid only with --command-request")
+		if msgCommandInline != "" || msgCommandFile != "" || msgCommandDescription != "" || msgCommandWorkdir != "" || msgCommandTimeout != "" || msgCommandShareOutput || msgCommandApprover != "" {
+			return newUsageError("--command, --command-file, --description, --workdir, --timeout, --share-output, and --approver are valid only with --command-request")
 		}
 		return nil
 	}
@@ -86,8 +91,11 @@ func validateCommandRequestFlags(agentTarget, group, convTarget bool) error {
 	if msgCommandFile == "-" && msgBodyFile == "-" {
 		return newUsageError("--command-file - and --body-file - both read stdin; use a file for one of them")
 	}
-	if agentTarget || group || convTarget {
-		return errors.New("command requests can be sent only as a direct message to a user (user:<email> or @<email>), not to an agent, group, or conversation")
+	if agentTarget || group {
+		return errors.New("command requests can be sent only to a user or a conversation, not to an agent or a message group")
+	}
+	if threadTarget && strings.TrimSpace(msgCommandApprover) == "" {
+		return newUsageError("command requests sent to a conversation or thread require --approver naming one human participant")
 	}
 	for _, f := range []struct {
 		name string
@@ -141,11 +149,13 @@ func loadCommandRequestPayload() (json.RawMessage, error) {
 	}
 
 	input := &messages.CommandRequestInput{
-		Key:         strings.TrimSpace(msgCommandRequestKey),
-		Description: msgCommandDescription,
-		Script:      script,
-		Workdir:     msgCommandWorkdir,
-		TimeoutS:    timeoutS,
+		Key:                  strings.TrimSpace(msgCommandRequestKey),
+		Description:          msgCommandDescription,
+		Script:               script,
+		Workdir:              msgCommandWorkdir,
+		TimeoutS:             timeoutS,
+		ShareOutputRequested: msgCommandShareOutput,
+		Approver:             strings.TrimSpace(msgCommandApprover),
 	}
 	if _, err := messages.NormalizeCommandRequest("command_request", input); err != nil {
 		return nil, err
@@ -189,7 +199,7 @@ func formatCommandRequestSendError(recipient string, err error) error {
 	}
 	var apiErr *apiclient.APIError
 	if !errors.As(err, &apiErr) {
-		return wrapHubError(fmt.Errorf("failed to send message to %s: %w", recipient, err))
+		return outboundMessageSendError(recipient, err)
 	}
 	switch {
 	case apiErr.Code == "experiment_disabled":
@@ -201,6 +211,10 @@ func formatCommandRequestSendError(recipient string, err error) error {
 		if msg := strings.TrimSpace(apiErr.Message); msg != "" {
 			return errors.New(safeText(msg))
 		}
+	case apiErr.StatusCode == http.StatusTooManyRequests && apiErr.Code == msgaction.ConflictCmdRequestLimit:
+		if msg := strings.TrimSpace(apiErr.Message); msg != "" {
+			return errors.New(safeText(msg))
+		}
 	}
-	return wrapHubError(fmt.Errorf("failed to send message to %s: %w", recipient, err))
+	return outboundMessageSendError(recipient, err)
 }

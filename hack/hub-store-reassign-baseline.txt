@@ -15,7 +15,6 @@
 pkg/hub/agent_compact_view_test.go | 2
 pkg/hub/agent_create_chain_ceiling_test.go | 2
 pkg/hub/agent_create_stage_test.go | 3
-pkg/hub/agent_create_tx_test.go | 7
 pkg/hub/agent_created_publish_test.go | 1
 pkg/hub/agent_delete_engine_deferred_test.go | 3
 pkg/hub/agent_delete_engine_routed_test.go | 6
@@ -50,7 +49,6 @@ pkg/hub/fix_3471_dm_wake_detached_test.go | 2
 pkg/hub/fix_3557_managed_create_unrecorded_test.go | 12
 pkg/hub/fix_3746_managed_create_conflict_retry_test.go | 10
 pkg/hub/gcp_iam_settings_test.go | 2
-pkg/hub/gcs_link_test.go | 3
 pkg/hub/grant_audit_tx_test.go | 6
 pkg/hub/group_role_binding_token_test.go | 2
 pkg/hub/handlers_access_constraint_audit_history_test.go | 2
@@ -65,12 +63,11 @@ pkg/hub/handlers_chat_mention_dot_test.go | 1
 pkg/hub/handlers_chat_v2_no_recipient_test.go | 5
 pkg/hub/handlers_chat_v2_space_members_authz_test.go | 1
 pkg/hub/handlers_chat_v2_space_members_paginate_test.go | 5
-pkg/hub/handlers_chat_v2_test.go | 6
+pkg/hub/handlers_chat_v2_test.go | 5
 pkg/hub/handlers_chat_v2_unreachable_test.go | 2
 pkg/hub/handlers_chat_v2_wake_test.go | 1
 pkg/hub/handlers_conversations_test.go | 1
 pkg/hub/handlers_conversations_topic_test.go | 2
-pkg/hub/handlers_gcp_identity_mint_authz_test.go | 2
 pkg/hub/handlers_group_participants_test.go | 1
 pkg/hub/handlers_groups_member_lookup_error_test.go | 1
 pkg/hub/handlers_groups_parent_authz_test.go | 5
@@ -87,7 +84,7 @@ pkg/hub/hub_agent_defaults_ladder_test.go | 1
 pkg/hub/hub_gcp_identity_default_settings_test.go | 2
 pkg/hub/launch_reaper_handler_test.go | 4
 pkg/hub/lifecycle_landed_delete_test.go | 3
-pkg/hub/lifecycle_post_reload_delete_test.go | 5
+pkg/hub/lifecycle_post_reload_delete_test.go | 3
 pkg/hub/material_precheck_test.go | 2
 pkg/hub/material_user_scope_test.go | 1
 pkg/hub/material_value_audit_test.go | 1
@@ -101,8 +98,6 @@ pkg/hub/provider_localpath_test.go | 1
 pkg/hub/provisioned_start_test.go | 1
 pkg/hub/pty_conduit_test.go | 2
 pkg/hub/publish_guard_test.go | 4
-pkg/hub/queued_stop_delete_test.go | 1
-pkg/hub/queued_stop_test.go | 6
 pkg/hub/reincarnate_keep_edge_test.go | 1
 pkg/hub/reincarnate_move_worker_test.go | 7
 pkg/hub/reincarnation_gate_r1_test.go | 1
@@ -113,8 +108,6 @@ pkg/hub/rs2_r1_fixes_test.go | 6
 pkg/hub/run_id_stop_miss_test.go | 1
 pkg/hub/run_intent_delete_claim_test.go | 5
 pkg/hub/sa_unavailable_message_test.go | 2
-pkg/hub/schedule_cron_test.go | 2
-pkg/hub/schedule_revision_authoring_test.go | 7
 pkg/hub/scheduled_authority_test.go | 3
 pkg/hub/scheduled_message_authority_test.go | 1
 pkg/hub/start_claim_reaper_test.go | 2

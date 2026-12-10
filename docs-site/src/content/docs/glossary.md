@@ -30,6 +30,9 @@ A namespace and collection of agents and configuration, represented by a `.scion
 ### Template
 A harness-agnostic folder resource defining a generic agent — its system prompt, agent instructions, skills, services, and more — containing nothing specific to any one harness. Templates can live locally (project or global scope) or be managed as fully fledged Hub-level resources (user, project, and global scopes) with CRUD, CLI, SDK, and Web UI support. The harness-agnostic counterpart to a **Harness-config**.
 
+### Project template bundle
+A portable, versioned export artifact (`.scion-project.tgz` archive, or the same directory layout in a git folder) with a `scion-project.yaml` manifest, used to export a project or Hub project template and import it as a new project or Hub project template on any Hub. Called an *exported template* in the web UI. See [Exporting and Importing Project Templates](/scion/hosted/user/project-template-bundles/).
+
 ### Harness
 The external, vendor-supplied agent software that Scion drives, such as Claude Code, Gemini CLI, Codex, or OpenCode. Provided outside Scion; Scion only configures and runs it. A harness is **not** a plugin.
 
@@ -97,9 +100,6 @@ The directory mounted as the container user's home folder, holding that agent's 
 ### Hub
 The control plane of Scion — it owns identity, auth, project registration, and state, exposes the APIs and notifications that agents and users interact with, and dispatches commands to runtime brokers. Present in both workstation and hosted mode, not only hosted.
 
-### Hub nickname
-A short name for a Hub in the user's **hub list** (`~/.scion/context.yaml`), such as `local` or `prod`, managed with `scion hub add|list|rename|remove`. It is accepted wherever a Hub URL is (`--hub prod`). The hub list is CLI configuration only: logins stay keyed by the Hub URL, and servers use their own `server.*` endpoint settings. See [Working with Several Hubs](/scion/hosted/user/multiple-hubs/).
-
 ### Runtime Broker
 A service that manages the lifecycle of containerized agents on behalf of the Hub — provisioning workspaces, hydrating templates, and delegating container operations to a pluggable runtime. It is not itself a compute node. Brokers vary along two dimensions: whether they require host-level access to a container runtime (*node-bound* vs. *proxy*) and whether they run as a standalone process or are *embedded* in the Hub. See also *Managed Agent*, which bypasses the broker entirely via a direct cloud API integration.
 
@@ -141,6 +141,9 @@ A project whose workspace is a pre-existing path on a broker machine, linked to 
 
 ### Hub list
 The CLI's per-user list of Hubs, each under a nickname that `--hub` accepts, kept in `~/.scion/context.yaml` and managed with `scion hub add|list|rename|remove`. A background workstation `scion server start` (with the web server on) adds the local Hub as `local` (`--foreground` does not add it). Agent containers never read it.
+
+### Hub nickname
+A short name for a Hub in the user's **hub list** (`~/.scion/context.yaml`), such as `local` or `prod`, managed with `scion hub add|list|rename|remove`. It is accepted wherever a Hub URL is (`--hub prod`). The hub list is CLI configuration only: logins stay keyed by the Hub URL, and servers use their own `server.*` endpoint settings. See [Working with Several Hubs](/scion/hosted/user/multiple-hubs/).
 
 ### Current context
 The Hub and project selected with `scion use` (alias of `scion project use`), stored per user in `~/.scion/context.yaml`. Commands use it only when flags, environment variables and the current project directory choose nothing more specific.
@@ -277,7 +280,7 @@ The built-in default message mode (unless the operator sets `server.hub.default_
 A project-level setting (`crossProjectInbound`) that controls whether the project accepts agent messages originating from other projects. One of three values: `none` (default — reject all), `members` (accept only when the sender's originating human is a member of this project), or `any` (accept from any project on the Hub). One of three independent controls required for cross-project messaging.
 
 ### Message Group
-A set of recipients addressed by a single send, correlated by a shared `group_id`, as opposed to a direct message to one recipient or a broadcast to all agents in a project. Distinct from **Group** (Hub users) and from a **Thread Group**.
+A set of recipients addressed by a single send, correlated by a shared `group_id`, as opposed to a direct message to one recipient. Distinct from **Group** (Hub users) and from a **Thread Group**.
 
 ### Thread Group
 A named set of a project's group conversations (threads), owned by the project and shared by every project member, user or agent. A thread is in at most one thread group; adding it to another moves it. Membership is shared, while each user keeps their own sidebar order. Managed with [`scion conversation group`](/scion/reference/cli/#scion-conversation-group). Distinct from **Group** (Hub users) and from a **Message Group** (the recipients of one send).
@@ -315,7 +318,7 @@ The `harness_error` activity of a `running` agent whose harness process is alive
 A platform-set activity for a `running` agent whose heartbeat is still arriving (the process is alive) but that has produced no activity events within the stall threshold (`server.hub.stalled_threshold`, default 5 minutes; a value under 2 minutes falls back to the default). Indicates a hung agent. Agents whose activity is `blocked`, `idle`, `waiting_for_input`, `completed`, `limits_exceeded`, `harness_error` or `offline` are excluded, and so is an agent whose container reported live work (a process doing CPU work, such as a build or test run) within the threshold, or a tool call still in flight (for at most 60 minutes, and for only 10 when its processes make no progress). A stalled agent whose container then reports live work gets its previous activity back. An agent can be marked stalled while `initializing`, but auto-suspend never suspends it for that stall. Distinct from `offline`, which means no heartbeat for over 2 minutes.
 
 ### Auto-Suspend
-A Hub behavior, off by default (`server.hub.auto_suspend_stalled`), that suspends an agent when it is marked `stalled`, reclaiming its container. Agents whose harness does not support session resume are skipped, and so are agents whose container reported live work in the last 90 seconds. A message sent with wake (`scion message --wake`, or accepting the web UI's wake prompt) resumes the agent and then delivers it; a message without wake is not delivered (`scion message` gets `409 agent_not_running`).
+A Hub behavior, off by default (`server.hub.auto_suspend_stalled`), that suspends an agent when it is marked `stalled`, reclaiming its container. Agents whose harness does not support session resume are skipped, and so are agents whose container reported live work in the last 90 seconds. When `lifecycle.idle_suspend` is enabled, an incoming message automatically wakes the agent; otherwise, a message sent with wake (`scion message --wake`, or accepting the web UI's wake prompt) resumes the agent and delivers it, and a message without wake is durably queued (`held: true`) until the agent resumes (up to 100 queued messages and 24 hours by default).
 
 ### Run intent
 Whether the Hub has been asked to keep an agent running (`running`) or stopped (`stopped`). It is recorded when a lifecycle request (start, restart, wake, create-and-start, stop, suspend or delete) is accepted, before dispatch to the Runtime Broker, so it reflects the request even when the dispatch is queued or fails. Kept separately from phase and not shown in the agent's API record.
@@ -389,7 +392,25 @@ A project-scoped automation rule (`scion trigger`) attached to a **Source** that
 The Hub-executed operation a **Trigger** or **Schedule** performs when it fires (`message`, `dispatch_agent`, or `exec`), sharing one fire core and recorded-authority check. Stage 1 triggers authorize `message` actions.
 
 ### Fire (triggers / schedules)
-One execution attempt of a **Trigger** for a specific **Event** (unique per `(event_id, trigger_id)`), or one execution of a **Schedule**. Moves from `firing` to a terminal status (`fired`, `skipped`, `failed`, or `refused`), visible via `scion trigger history`.
+One execution attempt of a **Trigger** for a specific **Event** (unique per `(event_id, trigger_id, action_index)`), or one execution of a **Schedule**. Moves from `firing` (or `waiting` / `coalescing` / `deferred`) to a terminal status (`fired`, `skipped`, `failed`, `refused`, or `expired`), visible via `scion trigger history`.
+
+### GitHub command (triggers)
+An `@<app-slug> /<name> [args]` mention in an issue, pull request, or review comment (also accepting configured `command_mention_aliases`). The GitHub source parses it into `command` and `command_args` event attributes, and the **Project GitHub page**'s Commands table configures what each GitHub command does (including dispatching an [Installation agent](#installation-agent-triggers)). Avoid bare "command" (which collides with **Command request**) or "slash command".
+
+### Installation agent (triggers)
+An agent dispatched by a `dispatch_agent` trigger with `githubToken: installation` (the default for GitHub App sources) so it acts on GitHub as the App installation rather than a user PAT. When `agentRole` is omitted, its **Agent Authorization Role** defaults to `baseline` (configurable via project annotation `scion.io/default-installation-agent-role` or Hub `agent_defaults.default_installation_agent_role`, capped by `scion.io/max-agent-role`, Hub `default_max_agent_role`, and the rule author's delegation ceiling) and is stored on the rule with `agentRoleSource`. Avoid "bot agent" or "app agent".
+
+### Primary project (GitHub)
+The project a Hub admin pins (`PUT /api/v1/github-app/repo-routing/{owner}/{repo}`) to receive GitHub events for a repository when several projects share it. Without one, events fan out to every associated project. Avoid "main project" or "default project".
+
+### Extra read-only repository
+A repository in the same GitHub App installation account that a project lists (up to 20, behind `hub.github_extra_repos` and governed by `server.github_app.extra_repos_policy`) so its agents and Hub-side `gh://` skill resolution can read it with a separate read-only installation token. Avoid "sibling token" or "secondary repo".
+
+### Project GitHub page
+The per-project page (`/projects/{id}/github`) with **Automation**, **Agent access**, and **Connection** tabs. It is the only place GitHub automation is configured (GitHub rules on the project **Triggers** page are read-only and link back here). Avoid "GitHub settings card".
+
+### App-shaped source (triggers)
+A trigger **Source** backed by an installed provider app (GitHub today) that shares the `pkg/hub/trigger/source` seams: installation tenancy, a shared webhook route, and provider actions. Avoid "integration source".
 
 ## Observability
 

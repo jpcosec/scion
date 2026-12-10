@@ -87,9 +87,11 @@ func TestBuildPod_NFSAgentDir_SharedDirs(t *testing.T) {
 	cfg.SharedDirStorage = sharedDirsOnClaim("nfs", cfg.NFSPVClaimName, "projects/proj-123", "scratchpad")
 	pod, err := newNFSTestK8sRuntime().buildPod("default", cfg)
 	require.NoError(t, err)
+	assertNoDuplicatePodClaims(t, pod)
 	ic := pod.Spec.InitContainers[0]
-	sd := findVolumeMount(&corev1.Container{VolumeMounts: ic.VolumeMounts}, "shared-dir-0")
+	sd := findVolumeMountByPath(&corev1.Container{VolumeMounts: ic.VolumeMounts}, "/scion-volumes/scratchpad")
 	require.NotNil(t, sd)
+	assert.Equal(t, "workspace", sd.Name)
 	assert.Equal(t, "projects/proj-123/shared-dirs/scratchpad", sd.SubPath)
 	assert.Equal(t, "projects/proj-123/agents/agent-1", ic.VolumeMounts[0].SubPath)
 }
@@ -166,7 +168,12 @@ func TestNFSAgentDirSubPath(t *testing.T) {
 	got, err := NFSAgentDirSubPath("projects/p/workspace", "agent-1")
 	require.NoError(t, err)
 	assert.Equal(t, "projects/p/agents/agent-1", got)
-	for _, sub := range []string{"", "workspace", "/projects/p/workspace", "../p/workspace", "projects/p/other"} {
+
+	got, err = NFSAgentDirSubPath("projects/p/agents/agent-1/workspace", "agent-1")
+	require.NoError(t, err)
+	assert.Equal(t, "projects/p/agents/agent-1", got)
+
+	for _, sub := range []string{"", "workspace", "/projects/p/workspace", "../p/workspace", "projects/p/other", "projects/p/agents/other-agent/workspace"} {
 		_, err := NFSAgentDirSubPath(sub, "agent-1")
 		assert.Error(t, err, "subPath %q", sub)
 	}

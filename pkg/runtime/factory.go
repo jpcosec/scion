@@ -420,16 +420,36 @@ func NewKubernetesRuntimeFromConfig(kubeconfigPath string, rtConfig config.V1Run
 }
 
 // NewKubernetesRuntimeFromClient builds a Kubernetes runtime on an already
-// constructed client: it verifies the connection, then applies rtConfig's
+// constructed client: it verifies the connection, applies rtConfig's
 // namespace, GKE (explicit or auto-detected), listing and priority class
-// settings. Its only error is the connection check's.
+// settings, and resolves HomeStorageBackend from global settings via the
+// shared config.ResolveHomeStorage helper (so both GetRuntime and flat-host
+// callers see the same home-storage capability). Its only error is the
+// connection check's.
 func NewKubernetesRuntimeFromClient(k8sClient *k8s.Client, rtConfig config.V1RuntimeConfig) (*KubernetesRuntime, error) {
 	if err := k8sClient.Verify(); err != nil {
 		return nil, err
 	}
 	rt := NewKubernetesRuntime(k8sClient)
 	applyKubernetesRuntimeConfig(rt, rtConfig, kubernetesIsGKE(rtConfig, k8sClient))
+	rt.HomeStorageBackend = resolveKubernetesHomeStorageBackend()
 	return rt, nil
+}
+
+// resolveKubernetesHomeStorageBackend resolves the Kubernetes home storage
+// backend from global settings via config.VersionedSettings.ResolveHomeStorage
+// (which handles both server.project_storage.homes and legacy
+// server.home_storage.backend; per-profile, per-runtime, per-instance, and
+// project overrides are intentionally ignored per OQ2-A).
+func resolveKubernetesHomeStorageBackend() string {
+	gs, _, err := config.LoadGlobalSettingsWithOverlayFor(context.Background())
+	if err != nil || gs == nil {
+		return ""
+	}
+	if gs.ResolveHomeStorage().Backend == config.HomeStorageBackendNFS {
+		return HomeStorageNFS
+	}
+	return ""
 }
 
 // applyKubernetesRuntimeConfig applies rtConfig's Kubernetes-specific fields
@@ -515,10 +535,6 @@ func (e *ErrorRuntime) RemoveImage(ctx context.Context, image string) error {
 }
 
 func (e *ErrorRuntime) PullImage(ctx context.Context, image string) error {
-	return e.Err
-}
-
-func (e *ErrorRuntime) Sync(ctx context.Context, id string, direction SyncDirection) error {
 	return e.Err
 }
 

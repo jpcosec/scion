@@ -230,18 +230,15 @@ func (s *Server) relinkSharedProjectIdentityWithOwnership(ctx context.Context, p
 	if projectSlug == "" && isHubManagedProjectPath(workspace) {
 		return skip("the dispatch names no project slug for a hub-managed workspace")
 	}
-	// gitListed: a git project whose recorded ID the Hub names as an
-	// earlier ID of this project (the git rule above).
-	gitListed := false
-	if ident.Marker == nil {
-		if !previousProjectIDListed(previousIDs, ident.ID, hubProjectID) {
-			return skip("the workspace is a git project (a .scion directory) and the Hub names no matching earlier project ID")
-		}
-		if id, err := readGitProjectIDNoFollow(ident.ScionPath); err != nil || id != ident.ID {
-			return skip("the git project's project-id is not a regular file holding the recorded ID")
-		}
-		gitListed = true
+	// A .scion directory's recorded ID must be named by the Hub as an earlier
+	// ID of this project.
+	if !previousProjectIDListed(previousIDs, ident.ID, hubProjectID) {
+		return skip("the workspace has a .scion directory and the Hub names no matching earlier project ID")
 	}
+	if id, err := readGitProjectIDNoFollow(ident.ScionPath); err != nil || id != ident.ID {
+		return skip("the project's project-id is not a regular file holding the recorded ID")
+	}
+	gitListed := true
 	if !isCanonicalUUID(ident.ID) {
 		return skip("the marker's project ID is not a canonical UUID")
 	}
@@ -529,31 +526,12 @@ func previousProjectIDListed(previousIDs []string, id, hubProjectID string) bool
 	return listed
 }
 
-// readGitProjectIDNoFollow returns the project ID in scionDir's project-id
-// file. scionDir must be a directory and project-id a regular file, both
-// checked with Lstat in this helper (a symbolic link is refused), and the
-// file is read through an os.Root opened on scionDir.
+// readGitProjectIDNoFollow returns the validated project ID in scionDir's
+// project-id file via config.ReadProjectIDStrict (refusing symlinks/reparse
+// points on scionDir or project-id, non-regular files, oversize files, and
+// invalid project IDs).
 func readGitProjectIDNoFollow(scionDir string) (string, error) {
-	if info, err := os.Lstat(scionDir); err != nil {
-		return "", err
-	} else if !info.IsDir() {
-		return "", fmt.Errorf("%s is not a directory", config.DotScion)
-	}
-	root, err := os.OpenRoot(scionDir)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = root.Close() }()
-	if info, err := root.Lstat(projectkeys.ProjectIDFile); err != nil {
-		return "", err
-	} else if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("the project-id file is not a regular file")
-	}
-	data, err := root.ReadFile(projectkeys.ProjectIDFile)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(data)), nil
+	return config.ReadProjectIDStrict(scionDir)
 }
 
 // projectSettingsNames are the project settings file names, in the order
@@ -700,28 +678,14 @@ func writeWorkspaceIdentityNoFollow(ident *config.WorkspaceIdentity, slug, proje
 	defer func() { _ = root.Close() }()
 	base := "."
 
-	var dirRel, targetRel string
-	var data []byte
-	if ident.Marker == nil {
-		// A git project's project-id file, written only under the git rule
-		// in relinkSharedProjectIdentity.
-		dirRel = filepath.Join(base, filepath.Base(ident.ScionPath))
-		targetRel = filepath.Join(dirRel, projectkeys.ProjectIDFile)
-		data = []byte(projectID + "\n")
-		if info, err := root.Lstat(dirRel); err != nil {
-			return err
-		} else if !info.IsDir() {
-			return fmt.Errorf("the directory holding the project-id marker is not a directory")
-		}
-	} else {
-		updated := *ident.Marker
-		updated.ProjectID = projectID
-		updated.ProjectSlug = slug
-		if data, err = yaml.Marshal(&updated); err != nil {
-			return err
-		}
-		dirRel = base
-		targetRel = filepath.Join(base, filepath.Base(ident.ScionPath))
+	// Write the project-id file inside the .scion directory.
+	dirRel := filepath.Join(base, filepath.Base(ident.ScionPath))
+	targetRel := filepath.Join(dirRel, projectkeys.ProjectIDFile)
+	data := []byte(projectID + "\n")
+	if info, err := root.Lstat(dirRel); err != nil {
+		return err
+	} else if !info.IsDir() {
+		return fmt.Errorf("the directory holding the project-id marker is not a directory")
 	}
 	if info, err := root.Lstat(targetRel); err == nil && info.IsDir() {
 		return fmt.Errorf("the project-id marker is a directory")

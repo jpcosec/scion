@@ -28,6 +28,7 @@ var (
 	globalMode     bool
 	profile        string
 	outputFormat   string
+	outputJSONFlag bool   // --json: alias for --format json
 	hubEndpoint    string // Hub API endpoint override
 	noHub          bool   // Removed --no-hub flag (hidden; any use fails with errNoHubRemoved)
 	autoConfirm    bool   // Auto-confirm prompts (--yes flag)
@@ -88,20 +89,8 @@ return an error instead of blocking.`,
 		}
 		clitime.SetZone(loc)
 
-		if outputFormat != "" {
-			if outputFormat != "json" && outputFormat != "plain" {
-				return fmt.Errorf("invalid format: %s (allowed: json, plain)", outputFormat)
-			}
-			// Reject --format json for interactive/streaming commands
-			if outputFormat == "json" {
-				if reason, ok := interactiveOnlyCommands[cmd.CommandPath()]; ok {
-					return fmt.Errorf("--format json is not supported for '%s' because %s", cmd.CommandPath(), reason)
-				}
-				// Silently ignore --format json for commands that don't support structured output
-				if jsonNoOpCommands[cmd.CommandPath()] {
-					outputFormat = ""
-				}
-			}
+		if err := resolveOutputFormat(cmd); err != nil {
+			return err
 		}
 
 		// Invocation is now known to be well-formed: cobra has parsed the
@@ -223,10 +212,6 @@ return an error instead of blocking.`,
 					autoConfirm = true
 				}
 			}
-
-			if projectPath == "" {
-				printShadowNotice(cmd)
-			}
 		}
 
 		// Agent mode implies non-interactive: prompts that require stdin
@@ -314,6 +299,12 @@ func Execute() {
 		}
 	}
 
+	if mode == ModeAgent {
+		// Initialize Cobra's default "help" command before applyModeRestrictions
+		// so applyAgentMode can wrap it for removed command topics while keeping
+		// rootCmd non-Runnable.
+		rootCmd.InitDefaultHelpCmd()
+	}
 	applyModeRestrictions(rootCmd, mode)
 	applyPlatformRestrictions(rootCmd, runtime.GOOS)
 	// Shell completion of a command the Windows gate refused: no
@@ -326,11 +317,15 @@ func Execute() {
 	// than init(), where the mode cannot yet be resolved safely.
 	if mode == ModeAgent {
 		rootCmd.Long = ""
+		if err := agentModeGatedInvocationError(rootCmd, cliArgs); err != nil {
+			fmt.Fprint(os.Stderr, formatCLIError(os.Stderr, err))
+			os.Exit(1)
+		}
 	}
 
 	// "<group> <unknown> --help" is an unknown command, not the group's
 	// help (ptone/scion#4579). Checked after the mode restrictions, so a
-	// subcommand the mode removed is unknown too.
+	// subcommand the mode removed reports unavailable in agent mode too.
 	if err := unknownSubcommandHelpError(rootCmd, cliArgs); err != nil {
 		fmt.Fprint(os.Stderr, formatCLIError(os.Stderr, err))
 		os.Exit(1)
@@ -369,12 +364,33 @@ var plainErrorCommands = map[string]bool{
 	"vscode":     true,
 }
 
+// preformattedCLIError marks a locally-constructed CLI error message that
+// intentionally embeds ANSI styling (such as the agent-container banner).
+// Callers constructing a preformattedCLIError must sanitize any untrusted
+// values interpolated into msg.
+type preformattedCLIError struct {
+	msg string
+}
+
+func (e *preformattedCLIError) Error() string { return e.msg }
+
 // formatCLIError renders a failed command's error for f. The error banner is
 // coloured only when f is a terminal and NO_COLOR is unset; otherwise every
-// ANSI escape sequence is removed, including any carried in the error text
-// itself, so piped stderr stays plain.
+// ANSI escape sequence is removed, including any carried in a locally styled
+// banner error, so piped stderr stays plain. Error text is routed through the
+// shared CLI output sanitizer before banner formatting by default so control
+// characters, escape sequences, and Unicode bidi/format overrides cannot
+// reach the terminal even when colour is enabled.
 func formatCLIError(f *os.File, err error) string {
-	return util.ColorFor(f, fmt.Sprintf("\n%s%s%sError: %s%s\n\n", util.BgRed, util.White, util.Bold, config.RedactURLsIn(err.Error()), util.Reset))
+	return util.ColorFor(f, formatCLIErrorBanner(err))
+}
+
+func formatCLIErrorBanner(err error) string {
+	msg := config.RedactURLsIn(err.Error())
+	if _, ok := err.(*preformattedCLIError); !ok {
+		msg = safeMultilineText(msg)
+	}
+	return fmt.Sprintf("\n%s%s%sError: %s%s\n\n", util.BgRed, util.White, util.Bold, msg, util.Reset)
 }
 
 // configureDebugOutput sets up CLI debug output for one invocation. An
@@ -451,6 +467,12 @@ func showUsageForError(cmd *cobra.Command, err error, autoHelp bool) bool {
 	if isUsageError(err) {
 		return true
 	}
+	if isSilentUsageError(err) {
+		return false
+	}
+	if isAgentModeUnavailableError(err) {
+		return false
+	}
 	if isHubFailure(err) {
 		return false
 	}
@@ -487,6 +509,23 @@ func isUsageError(err error) bool {
 	return errors.As(err, &ue)
 }
 
+// silentUsageError marks an argument or flag hint error (such as a misplaced
+// flag like `scion message --to`) that already provides targeted guidance and
+// should not dump the command's full usage block.
+type silentUsageError struct{ err error }
+
+func (e *silentUsageError) Error() string { return e.err.Error() }
+func (e *silentUsageError) Unwrap() error { return e.err }
+
+func newSilentUsageError(format string, a ...any) error {
+	return &silentUsageError{err: fmt.Errorf(format, a...)}
+}
+
+func isSilentUsageError(err error) bool {
+	var se *silentUsageError
+	return errors.As(err, &se)
+}
+
 func commandInSubtree(cmd *cobra.Command, name string) bool {
 	for current := cmd; current != nil; current = current.Parent() {
 		if current.Name() == name {
@@ -503,6 +542,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVar(&globalMode, "global", false, "Use the global project (equivalent to --project global)")
 	rootCmd.PersistentFlags().StringVarP(&profile, "profile", "p", "", "Configuration profile to use (for legacy profile-based Runtime Brokers; select flat Runtime Brokers with --broker)")
 	rootCmd.PersistentFlags().StringVar(&outputFormat, "format", "", "Output format (e.g., json)")
+	rootCmd.PersistentFlags().BoolVar(&outputJSONFlag, "json", false, "Output in JSON format (alias for --format json)")
 
 	// Hub integration flags
 	rootCmd.PersistentFlags().StringVar(&hubEndpoint, "hub", "", "Hub nickname or API endpoint URL (overrides SCION_HUB_ENDPOINT)")
@@ -677,10 +717,10 @@ func checkAgentContainerContext(cmd *cobra.Command) error {
 
 	reason := "no Hub endpoint is configured"
 	if endpoint != "" {
-		reason = fmt.Sprintf("the Hub endpoint (%s) points to localhost, which is not reachable from inside this container", config.RedactURL(endpoint))
+		reason = fmt.Sprintf("the Hub endpoint (%s) points to localhost, which is not reachable from inside this container", safeText(config.RedactURL(endpoint)))
 	}
 
-	return fmt.Errorf(
+	return &preformattedCLIError{msg: fmt.Sprintf(
 		"%s%s╔══════════════════════════════════════════════════════════════════╗%s\n"+
 			"%s%s║  SCION CLI — Running inside an agent container                 ║%s\n"+
 			"%s%s╠══════════════════════════════════════════════════════════════════╣%s\n"+
@@ -707,7 +747,7 @@ func checkAgentContainerContext(cmd *cobra.Command) error {
 		util.Bold, util.Yellow, util.Reset,
 		util.Bold, util.Yellow, util.Reset,
 		util.Bold, util.Yellow, util.Reset,
-	)
+	)}
 }
 
 // usesWorktrees returns true if the given command (or its parent) creates git

@@ -68,8 +68,9 @@ func isDone(ctx context.Context) bool {
 
 // TestServerShutdownBudget_Phases: the budget comes from shutdown_grace
 // only (no default), and its phases end at S/2, 3S/4 and S after T0, with
-// S = G - 2s but at least G/2 (C3), and the exit watchdog at G - 250ms
-// (never before S).
+// S = G - 2s but at least G/2 (C3), exitWaitEnd = T0 + S + min(1s,
+// 2/3*(exitBy-teardownEnd)), and the exit watchdog at G - 250ms (never
+// before S).
 func TestServerShutdownBudget_Phases(t *testing.T) {
 	cfg := &config.GlobalConfig{}
 	assert.False(t, serverShutdownBudgetFor(cfg).set, "unset shutdown_grace gives no budget")
@@ -77,21 +78,29 @@ func TestServerShutdownBudget_Phases(t *testing.T) {
 	assert.Equal(t, serverShutdownBudget{grace: 10 * time.Second, set: true}, serverShutdownBudgetFor(cfg))
 
 	for _, tc := range []struct {
-		grace                       time.Duration
-		span, broker, drain, exitAt time.Duration
+		grace                                 time.Duration
+		span, broker, drain, exitWait, exitAt time.Duration
 	}{
-		{10 * time.Second, 8 * time.Second, 4 * time.Second, 6 * time.Second, 9750 * time.Millisecond},
-		{20 * time.Second, 18 * time.Second, 9 * time.Second, 13500 * time.Millisecond, 19750 * time.Millisecond},
-		{3 * time.Second, 1500 * time.Millisecond, 750 * time.Millisecond, 1125 * time.Millisecond, 2750 * time.Millisecond},
-		{time.Second, 500 * time.Millisecond, 250 * time.Millisecond, 375 * time.Millisecond, 750 * time.Millisecond},
-		{200 * time.Millisecond, 100 * time.Millisecond, 50 * time.Millisecond, 75 * time.Millisecond, 100 * time.Millisecond},
+		{15 * time.Second, 13 * time.Second, 6500 * time.Millisecond, 9750 * time.Millisecond, 14 * time.Second, 14750 * time.Millisecond},
+		{10 * time.Second, 8 * time.Second, 4 * time.Second, 6 * time.Second, 9 * time.Second, 9750 * time.Millisecond},
+		{20 * time.Second, 18 * time.Second, 9 * time.Second, 13500 * time.Millisecond, 19 * time.Second, 19750 * time.Millisecond},
+		{3 * time.Second, 1500 * time.Millisecond, 750 * time.Millisecond, 1125 * time.Millisecond, 1500*time.Millisecond + (1250*time.Millisecond)*2/3, 2750 * time.Millisecond},
+		{time.Second, 500 * time.Millisecond, 250 * time.Millisecond, 375 * time.Millisecond, 500*time.Millisecond + (250*time.Millisecond)*2/3, 750 * time.Millisecond},
+		{200 * time.Millisecond, 100 * time.Millisecond, 50 * time.Millisecond, 75 * time.Millisecond, 100 * time.Millisecond, 100 * time.Millisecond},
 	} {
 		b := serverShutdownBudget{grace: tc.grace, set: true}
 		assert.Equal(t, tc.span, b.span(), "span for %s", tc.grace)
 		assert.Equal(t, shutdownTestT0.Add(tc.broker), b.brokerPhaseEnd(shutdownTestT0), "broker phase for %s", tc.grace)
 		assert.Equal(t, shutdownTestT0.Add(tc.drain), b.httpDrainEnd(shutdownTestT0), "HTTP drain for %s", tc.grace)
 		assert.Equal(t, shutdownTestT0.Add(tc.span), b.teardownEnd(shutdownTestT0), "teardown for %s", tc.grace)
+		assert.Equal(t, shutdownTestT0.Add(tc.exitWait), b.exitWaitEnd(shutdownTestT0), "exitWaitEnd for %s", tc.grace)
 		assert.Equal(t, shutdownTestT0.Add(tc.exitAt), b.exitBy(shutdownTestT0), "exit watchdog for %s", tc.grace)
+		assert.False(t, b.exitWaitEnd(shutdownTestT0).After(b.exitBy(shutdownTestT0)), "exitWaitEnd must not exceed exitBy (%s)", tc.grace)
+		assert.False(t, b.exitWaitEnd(shutdownTestT0).Before(b.teardownEnd(shutdownTestT0)), "exitWaitEnd must not precede teardownEnd (%s)", tc.grace)
+		if tc.grace >= 3*time.Second {
+			// Relay closeLateFlushTimeout (500ms) fits inside the unwind window.
+			assert.GreaterOrEqual(t, b.exitWaitEnd(shutdownTestT0).Sub(b.teardownEnd(shutdownTestT0)), 500*time.Millisecond, "unwind window for %s", tc.grace)
+		}
 		assert.True(t, tc.exitAt <= tc.grace, "the process exits within the grace (%s)", tc.grace)
 	}
 }
@@ -152,27 +161,33 @@ func TestServerShutdownPlan_PhaseContexts(t *testing.T) {
 }
 
 // TestServerShutdownPlan_ExitSignal: runServerStart stops waiting for the
-// servers at T0+S with the budget set, on a force in any case, and never
-// on its own without a budget.
+// servers at exitWaitEnd (after T0+S, before exitBy) with the budget set,
+// on a force in any case, and never on its own without a budget.
 func TestServerShutdownPlan_ExitSignal(t *testing.T) {
-	t.Run("teardown deadline", func(t *testing.T) {
+	t.Run("exit wait deadline", func(t *testing.T) {
 		clk, q, p := newFakeShutdown(t, 10*time.Second, func() {})
 		done := make(chan struct{})
 		defer close(done)
 		exit := p.exitSignal(done)
 		q.begin(syscall.SIGTERM)
-		require.True(t, clk.WaitForTimer(shutdownTestWait, shutdownTestT0.Add(8*time.Second)))
-		clk.Advance(7999 * time.Millisecond)
+		require.True(t, clk.WaitForTimer(shutdownTestWait, shutdownTestT0.Add(9*time.Second)))
+		clk.Advance(8 * time.Second) // T0 + S (teardownEnd): must not fire yet
 		select {
 		case <-exit:
-			t.Fatal("exit signalled before T0+S")
+			t.Fatal("exit signalled at teardownEnd before the unwind window")
 		default:
 		}
-		clk.Advance(time.Millisecond)
+		clk.Advance(999 * time.Millisecond) // T0 + 8.999s
+		select {
+		case <-exit:
+			t.Fatal("exit signalled before exitWaitEnd")
+		default:
+		}
+		clk.Advance(time.Millisecond) // T0 + 9s (exitWaitEnd < 9.75s exitBy)
 		select {
 		case <-exit:
 		case <-time.After(shutdownTestWait):
-			t.Fatal("no exit signal at T0+S")
+			t.Fatal("no exit signal at exitWaitEnd")
 		}
 	})
 	t.Run("forced", func(t *testing.T) {
@@ -242,15 +257,15 @@ func TestShutdownExitSequence_WithinGrace(t *testing.T) {
 	}()
 
 	q.begin(syscall.SIGTERM) // T0; cancels the server context
-	require.True(t, clk.WaitForTimer(shutdownTestWait, shutdownTestT0.Add(8*time.Second)), "exit wait not armed")
-	clk.Advance(8 * time.Second) // T0 + S: stop waiting
+	require.True(t, clk.WaitForTimer(shutdownTestWait, shutdownTestT0.Add(9*time.Second)), "exit wait not armed")
+	clk.Advance(9 * time.Second) // T0 + exitWaitEnd: stop waiting
 	select {
 	case <-flushEntered:
 	case <-time.After(shutdownTestWait):
-		t.Fatal("the log flush did not start at T0+S")
+		t.Fatal("the log flush did not start at exitWaitEnd")
 	}
 	require.True(t, clk.WaitForTimer(shutdownTestWait, shutdownTestT0.Add(9750*time.Millisecond)), "close bound not armed")
-	clk.Advance(1750 * time.Millisecond) // T0 + G - 250ms
+	clk.Advance(750 * time.Millisecond) // T0 + G - 250ms
 
 	select {
 	case at := <-exits:
@@ -451,4 +466,143 @@ func TestOnceCleanups(t *testing.T) {
 	flush()
 	flush()
 	assert.Equal(t, []int{2, 1}, order, "cleanups run once, in defer order")
+}
+
+// TestShutdownBudget_LameDuckBounds verifies effectiveLameDuck() and its
+// clamp ((httpDrainEnd - T0) - 1s) across G = 15s, 35s, 10s, small G, and
+// unset G, ensuring the lame-duck window always leaves HTTP drain, the
+// 4503 flush unwind window, and the exit watchdog inside shutdown_grace.
+func TestShutdownBudget_LameDuckBounds(t *testing.T) {
+	t0 := shutdownTestT0
+	cases := []struct {
+		name      string
+		budget    serverShutdownBudget
+		wantEff   time.Duration
+		wantClamp time.Duration
+	}{
+		// G = 15s (W4): S = 13s, httpDrainEnd = 9.75s, clamp = 8.75s
+		{
+			name:      "G=15s unset lame_duck defaults to 6s",
+			budget:    serverShutdownBudget{grace: 15 * time.Second, set: true},
+			wantEff:   6 * time.Second,
+			wantClamp: 8750 * time.Millisecond,
+		},
+		{
+			name:      "G=15s explicit 8s fits under clamp",
+			budget:    serverShutdownBudget{grace: 15 * time.Second, set: true, lameDuck: 8 * time.Second, lameDuckSet: true},
+			wantEff:   8 * time.Second,
+			wantClamp: 8750 * time.Millisecond,
+		},
+		{
+			name:      "G=15s explicit 12s clamped to 8.75s",
+			budget:    serverShutdownBudget{grace: 15 * time.Second, set: true, lameDuck: 12 * time.Second, lameDuckSet: true},
+			wantEff:   8750 * time.Millisecond,
+			wantClamp: 8750 * time.Millisecond,
+		},
+		{
+			name:      "G=15s explicit 0s disables lame_duck",
+			budget:    serverShutdownBudget{grace: 15 * time.Second, set: true, lameDuck: 0, lameDuckSet: true},
+			wantEff:   0,
+			wantClamp: 8750 * time.Millisecond,
+		},
+		// G = 35s (Helm default for terminationGracePeriodSeconds=45): S = 33s, httpDrainEnd = 24.75s, clamp = 23.75s
+		{
+			name:      "G=35s unset lame_duck defaults to 6s",
+			budget:    serverShutdownBudget{grace: 35 * time.Second, set: true},
+			wantEff:   6 * time.Second,
+			wantClamp: 23750 * time.Millisecond,
+		},
+		{
+			name:      "G=35s explicit 8s fits under clamp",
+			budget:    serverShutdownBudget{grace: 35 * time.Second, set: true, lameDuck: 8 * time.Second, lameDuckSet: true},
+			wantEff:   8 * time.Second,
+			wantClamp: 23750 * time.Millisecond,
+		},
+		{
+			name:      "G=35s explicit 30s clamped to 23.75s",
+			budget:    serverShutdownBudget{grace: 35 * time.Second, set: true, lameDuck: 30 * time.Second, lameDuckSet: true},
+			wantEff:   23750 * time.Millisecond,
+			wantClamp: 23750 * time.Millisecond,
+		},
+		// G = 10s (Cloud Run): S = 8s, httpDrainEnd = 6s, clamp = 5s
+		{
+			name:      "G=10s unset lame_duck clamped to 5s",
+			budget:    serverShutdownBudget{grace: 10 * time.Second, set: true},
+			wantEff:   5 * time.Second,
+			wantClamp: 5 * time.Second,
+		},
+		{
+			name:      "G=10s explicit 8s clamped to 5s",
+			budget:    serverShutdownBudget{grace: 10 * time.Second, set: true, lameDuck: 8 * time.Second, lameDuckSet: true},
+			wantEff:   5 * time.Second,
+			wantClamp: 5 * time.Second,
+		},
+		// Small G: G = 4s (S = 2s, httpDrainEnd = 1.5s, clamp = 0.5s)
+		{
+			name:      "G=4s unset lame_duck clamped to 500ms",
+			budget:    serverShutdownBudget{grace: 4 * time.Second, set: true},
+			wantEff:   500 * time.Millisecond,
+			wantClamp: 500 * time.Millisecond,
+		},
+		{
+			name:      "G=4s explicit 8s clamped to 500ms",
+			budget:    serverShutdownBudget{grace: 4 * time.Second, set: true, lameDuck: 8 * time.Second, lameDuckSet: true},
+			wantEff:   500 * time.Millisecond,
+			wantClamp: 500 * time.Millisecond,
+		},
+		// Very small G: G = 2s (S = 1s, httpDrainEnd = 750ms, clamp = 0s)
+		{
+			name:      "G=2s clamp floors at 0s",
+			budget:    serverShutdownBudget{grace: 2 * time.Second, set: true, lameDuck: 8 * time.Second, lameDuckSet: true},
+			wantEff:   0,
+			wantClamp: 0,
+		},
+		// Very small G: G = 1s (S = 500ms, httpDrainEnd = 375ms, clamp = 0s)
+		{
+			name:      "G=1s clamp floors at 0s",
+			budget:    serverShutdownBudget{grace: time.Second, set: true},
+			wantEff:   0,
+			wantClamp: 0,
+		},
+		// Unset G: default 0s; explicit honored
+		{
+			name:      "G unset and lame_duck unset defaults to 0s",
+			budget:    serverShutdownBudget{},
+			wantEff:   0,
+			wantClamp: 0,
+		},
+		{
+			name:      "G unset and explicit 5s honored",
+			budget:    serverShutdownBudget{lameDuck: 5 * time.Second, lameDuckSet: true},
+			wantEff:   5 * time.Second,
+			wantClamp: 0,
+		},
+		{
+			name:      "G unset and explicit 0s disables",
+			budget:    serverShutdownBudget{lameDuck: 0, lameDuckSet: true},
+			wantEff:   0,
+			wantClamp: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantClamp, tc.budget.lameDuckClamp(), "lameDuckClamp")
+			assert.Equal(t, tc.wantEff, tc.budget.effectiveLameDuck(), "effectiveLameDuck")
+			if tc.budget.set {
+				ldEnd := tc.budget.lameDuckEnd(t0)
+				httpEnd := tc.budget.httpDrainEnd(t0)
+				tdEnd := tc.budget.teardownEnd(t0)
+				exitWait := tc.budget.exitWaitEnd(t0)
+				exitBy := tc.budget.exitBy(t0)
+				if tc.wantEff > 0 {
+					assert.False(t, ldEnd.After(httpEnd.Add(-lameDuckHTTPDrainMargin)),
+						"lameDuckEnd %s must leave >= %s before httpDrainEnd %s", ldEnd, lameDuckHTTPDrainMargin, httpEnd)
+				}
+				assert.False(t, httpEnd.After(tdEnd), "httpDrainEnd <= teardownEnd")
+				assert.False(t, tdEnd.After(exitWait), "teardownEnd <= exitWaitEnd")
+				assert.False(t, exitWait.After(exitBy), "exitWaitEnd <= exitBy")
+				assert.True(t, exitBy.Before(t0.Add(tc.budget.grace)), "exitBy < T0+G")
+			}
+		})
+	}
 }

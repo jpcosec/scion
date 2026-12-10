@@ -20,19 +20,24 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
-// Message action offline policy constants (Stage 2 §6.1).
+// Message action offline policy constants (Stage 2 §6.1, ptone/scion#10795).
 const (
 	MessageOfflineSkip  = "skip"
 	MessageOfflineQueue = "queue"
+	MessageOfflineStart = "start"
 )
 
 // messageAction implements FireAction and FirePayloadValidator for deferred
@@ -48,12 +53,125 @@ type messageAction struct {
 	srv *Server
 }
 
+func (*messageAction) OwnsBeforeDelivery() bool { return true }
+
 type messageAuthorized struct {
-	payload  MessageEventPayload
-	agent    *store.Agent
-	auth     FireAuthority
-	autoWake bool
-	wake     bool
+	payload      MessageEventPayload
+	agent        *store.Agent
+	auth         FireAuthority
+	autoWake     bool
+	wake         bool
+	SelfDelivery bool
+	Delegated    bool
+	offlineStart bool
+	dispatchAuth *dispatchAgentAuthorized
+}
+
+// isOfflineStartTarget reports whether agent qualifies for offline: start
+// fallback (ptone/scion#10795): only when the target is absent (nil or
+// soft-deleted) or in the stopped phase (never when suspended or under an
+// active idle-suspend claim, where wake semantics remain unchanged).
+func isOfflineStartTarget(agent *store.Agent) bool {
+	if agent == nil || !agent.DeletedAt.IsZero() {
+		return true
+	}
+	if agent.IdleSuspendClaimActive {
+		return false
+	}
+	return state.Phase(store.EffectiveRestingPhase(agent)) == state.PhaseStopped
+}
+
+func marshalOfflineStartDispatchPayload(payload MessageEventPayload, target *store.Agent) ([]byte, error) {
+	agentName := payload.AgentName
+	if target != nil && target.Slug != "" {
+		agentName = target.Slug
+	}
+	// Forward the stored, authoring-resolved AgentRole/AgentRoleSource verbatim
+	// into the wire JSON for dispatchAgentAction.Authorize at fire time.
+	return json.Marshal(struct {
+		AgentName       string   `json:"agentName,omitempty"`
+		Template        string   `json:"template"`
+		Task            string   `json:"task,omitempty"`
+		GithubToken     string   `json:"githubToken,omitempty"`
+		AgentRole       string   `json:"agentRole,omitempty"`
+		AgentRoleSource string   `json:"agentRoleSource,omitempty"`
+		NoAuth          bool     `json:"noAuth,omitempty"`
+		UntrustedVars   []string `json:"untrustedVars,omitempty"`
+	}{
+		AgentName:       agentName,
+		Template:        payload.Template,
+		Task:            payload.Message,
+		GithubToken:     payload.GithubToken,
+		AgentRole:       payload.AgentRole,
+		AgentRoleSource: payload.AgentRoleSource,
+		NoAuth:          payload.NoAuth,
+		UntrustedVars:   payload.UntrustedVars,
+	})
+}
+
+func (a *messageAction) authorizeOfflineStart(
+	ctx context.Context,
+	req hubfire.FireRequest,
+	auth FireAuthority,
+	identity Identity,
+	payload MessageEventPayload,
+	target *store.Agent,
+) (FireAuthorized, *FireRefusal, error) {
+	if strings.TrimSpace(payload.Template) == "" {
+		return nil, &FireRefusal{Reason: "dispatch_agent refused"}, nil
+	}
+	rawDispatch, err := marshalOfflineStartDispatchPayload(payload, target)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal offline start dispatch payload: %w", err)
+	}
+	dispatchReq := req
+	dispatchReq.ActionType = store.TriggerActionDispatchAgent
+	dispatchReq.Payload = string(rawDispatch)
+
+	dispatchAct := &dispatchAgentAction{srv: a.srv}
+	if preRefusal, preErr := dispatchAct.Preauthorize(ctx, dispatchReq); preErr != nil || preRefusal != nil {
+		return nil, preRefusal, preErr
+	}
+	authorized, refusal, err := dispatchAct.Authorize(ctx, dispatchReq, auth, identity)
+	if err != nil || refusal != nil {
+		return nil, refusal, err
+	}
+	da, ok := authorized.(*dispatchAgentAuthorized)
+	if !ok || da == nil {
+		return nil, nil, errors.New("message offline start: missing dispatch_agent authorized state")
+	}
+	return &messageAuthorized{
+		payload:      payload,
+		agent:        target,
+		auth:         auth,
+		offlineStart: true,
+		dispatchAuth: da,
+	}, nil, nil
+}
+
+// scheduledMessageSelfDelivery classifies a deferred message fire as
+// self-delivery strictly via its RECORDED principal (never the scheduler
+// identity, CreatedBy history, or payload contents; CLI-SH §3.7,
+// ptone/scion#9950).
+func scheduledMessageSelfDelivery(auth FireAuthority, identity Identity, target *store.Agent) bool {
+	if target == nil || target.ID == "" {
+		return false
+	}
+	if auth.PrincipalKind != store.DelegationPrincipalAgent || auth.PrincipalID == "" {
+		return false
+	}
+	if identity == nil || isDelegatedAgentIdentity(identity) {
+		return false
+	}
+	agentIdent, ok := identity.(AgentIdentity)
+	if !ok || agentIdent.ID() != auth.PrincipalID {
+		return false
+	}
+	return messaging.IsSelfDelivery(
+		messaging.AgentPrincipalRef(auth.PrincipalID),
+		messaging.AgentPrincipalRef(target.ID),
+		false,
+	)
 }
 
 func (a *messageAction) Type() string {
@@ -65,7 +183,21 @@ func (a *messageAction) Permission() string {
 }
 
 func (a *messageAction) Detaches(req hubfire.FireRequest) bool {
-	return scheduledPayloadWakes(req.Payload)
+	if req.NoWake {
+		return false
+	}
+	if scheduledPayloadWakes(req.Payload) {
+		return true
+	}
+	if a == nil || a.srv == nil || !a.srv.experimentEnabled(experiments.IdleSuspend) {
+		return false
+	}
+	// When lifecycle.idle_suspend is enabled, a wake:false message can still
+	// enter the detached wake path via hub auto-wake (at Authorize time or
+	// mid-dispatch via withSyncAutoWakeHook). Claim provisional "firing"
+	// status so shutdown abandonment cannot leave an undelivered fire "fired".
+	_, err := unmarshalMessageFirePayload(req.Payload)
+	return err == nil
 }
 
 // Validate runs the shared HTTP-free message authoring target rule in strict
@@ -138,40 +270,61 @@ func (a *messageAction) Authorize(
 	}
 	fireID := req.Authority.FireID
 
+	isOfflineStart := isDispatchedEventFire(req) && payload.Offline == MessageOfflineStart
+
 	var agent *store.Agent
 	if payload.AgentID != "" {
 		agent, err = s.store.GetAgent(ctx, payload.AgentID)
+		if isOfflineStart && payload.AgentName != "" && req.ProjectID != "" &&
+			((err != nil && errors.Is(err, store.ErrNotFound)) ||
+				(err == nil && (agent == nil || !agent.DeletedAt.IsZero()))) {
+			// Bound agent ID is absent or soft-deleted (ptone/scion#10795 R5):
+			// re-resolve by slug in the trigger's project before starting so a
+			// running agent with that slug (e.g. started by an earlier event)
+			// receives the message instead of colliding on name.
+			agent, err = s.store.GetAgentBySlug(ctx, req.ProjectID, payload.AgentName)
+		}
 	} else {
 		agent, err = s.store.GetAgentBySlug(ctx, req.ProjectID, payload.AgentName)
 	}
 	if err != nil {
+		if isOfflineStart && errors.Is(err, store.ErrNotFound) {
+			return a.authorizeOfflineStart(ctx, req, auth, identity, payload, nil)
+		}
 		// The returned refusal text is persisted on the fire record, which
 		// project readers can see. A missing target, a lookup failure, and an
 		// authorization refusal below all record errScheduledMessageRefused;
 		// the specific cause is logged here.
-		if errors.Is(err, store.ErrNotFound) {
+		if !isDryRunPreview(ctx) {
+			if errors.Is(err, store.ErrNotFound) {
+				slog.Warn("Scheduler: target agent no longer exists",
+					"eventID", fireID,
+					"agentName", payload.AgentName,
+					"agent_id", payload.AgentID,
+					"projectID", req.ProjectID,
+					"cause", "target agent deleted")
+			} else {
+				slog.Warn("Scheduler: target agent lookup failed",
+					"eventID", fireID,
+					"agentName", targetName,
+					"projectID", req.ProjectID,
+					"error", err)
+			}
+		}
+		return nil, &FireRefusal{Reason: errScheduledMessageRefused.Error()}, nil
+	}
+	if agent == nil || !agent.DeletedAt.IsZero() {
+		if isOfflineStart {
+			return a.authorizeOfflineStart(ctx, req, auth, identity, payload, nil)
+		}
+		if !isDryRunPreview(ctx) {
 			slog.Warn("Scheduler: target agent no longer exists",
 				"eventID", fireID,
 				"agentName", payload.AgentName,
 				"agent_id", payload.AgentID,
 				"projectID", req.ProjectID,
 				"cause", "target agent deleted")
-		} else {
-			slog.Warn("Scheduler: target agent lookup failed",
-				"eventID", fireID,
-				"agentName", targetName,
-				"projectID", req.ProjectID,
-				"error", err)
 		}
-		return nil, &FireRefusal{Reason: errScheduledMessageRefused.Error()}, nil
-	}
-	if agent == nil || !agent.DeletedAt.IsZero() {
-		slog.Warn("Scheduler: target agent no longer exists",
-			"eventID", fireID,
-			"agentName", payload.AgentName,
-			"agent_id", payload.AgentID,
-			"projectID", req.ProjectID,
-			"cause", "target agent deleted")
 		return nil, &FireRefusal{Reason: errScheduledMessageRefused.Error()}, nil
 	}
 
@@ -180,14 +333,16 @@ func (a *messageAction) Authorize(
 	// choke point (authorizeAgentMessage, isSystemPlane=false). No external
 	// effect occurs on denial.
 	if authErr := s.authorizeMessageFire(ctx, req.ProjectID, auth, identity, agent); authErr != nil {
-		slog.Warn("Scheduler: scheduled message refused at fire time",
-			"eventID", fireID,
-			"agent_id", agent.ID,
-			"projectID", req.ProjectID,
-			"principal_kind", auth.PrincipalKind,
-			"principal_id", auth.PrincipalID,
-			"authorization_revision", auth.Revision,
-			"error", authErr)
+		if !isDryRunPreview(ctx) {
+			slog.Warn("Scheduler: scheduled message refused at fire time",
+				"eventID", fireID,
+				"agent_id", agent.ID,
+				"projectID", req.ProjectID,
+				"principal_kind", auth.PrincipalKind,
+				"principal_id", auth.PrincipalID,
+				"authorization_revision", auth.Revision,
+				"error", authErr)
+		}
 		return nil, &FireRefusal{Reason: errScheduledMessageRefused.Error()}, nil
 	}
 	if err := s.fireStanding(ctx, auth, agent); err != nil {
@@ -209,22 +364,32 @@ func (a *messageAction) Authorize(
 		return nil, nil, fmt.Errorf("target agent is reincarnating")
 	}
 
+	// Offline start fallback (ptone/scion#10795): applies ONLY when the target
+	// is stopped or absent. A suspended target falls through to wake unchanged.
+	if isOfflineStart && isOfflineStartTarget(agent) {
+		return a.authorizeOfflineStart(ctx, req, auth, identity, payload, agent)
+	}
+
 	// Wake (ptone/scion#7734): after authorization, standing, and the migration
 	// gate, so a refused or migrating fire resumes nothing. A target the hub
 	// suspended (ptone/scion#7826) wakes without the payload's wake flag and
 	// without the wake permission: the send authorization above suffices.
-	autoWake := s.autoWakeModeOf(agent) != autoWakeNone
-	wake := payload.Wake || autoWake
+	// When req.NoWake is set (e.g. failure notifications, Stage 2 §10), all
+	// wake paths are suppressed.
+	autoWake := !req.NoWake && s.autoWakeModeOf(agent) != autoWakeNone
+	wake := !req.NoWake && (payload.Wake || autoWake)
 	if wake && !autoWake {
 		if wakeErr := s.authorizeScheduledWake(ctx, auth, identity, agent); wakeErr != nil {
-			slog.Warn("Scheduler: scheduled message wake refused at fire time",
-				"eventID", fireID,
-				"agent_id", agent.ID,
-				"projectID", req.ProjectID,
-				"principal_kind", auth.PrincipalKind,
-				"principal_id", auth.PrincipalID,
-				"authorization_revision", auth.Revision,
-				"error", wakeErr)
+			if !isDryRunPreview(ctx) {
+				slog.Warn("Scheduler: scheduled message wake refused at fire time",
+					"eventID", fireID,
+					"agent_id", agent.ID,
+					"projectID", req.ProjectID,
+					"principal_kind", auth.PrincipalKind,
+					"principal_id", auth.PrincipalID,
+					"authorization_revision", auth.Revision,
+					"error", wakeErr)
+			}
 			return nil, &FireRefusal{Reason: errScheduledMessageRefused.Error()}, nil
 		}
 	}
@@ -235,6 +400,10 @@ func (a *messageAction) Authorize(
 		auth:     auth,
 		autoWake: autoWake,
 		wake:     wake,
+		// Scheduled self-delivery: classification exposed for R4; no policy
+		// gate exists to skip on this path.
+		SelfDelivery: scheduledMessageSelfDelivery(auth, identity, agent),
+		Delegated:    identity != nil && isDelegatedAgentIdentity(identity),
 	}, nil, nil
 }
 
@@ -276,7 +445,7 @@ func (s *Server) revalidateHeldScheduledMessageAuthority(
 					return false, fmt.Errorf("scheduled author lookup: %w", gerr)
 				}
 				if creator != nil {
-					if serr := s.agentStanding(ctx, creator.ID); serr != nil && !errors.Is(serr, errAgentNotInStanding) {
+					if serr := s.agentStanding(ctx, creator.ID); serr != nil && !errors.Is(serr, authz.ErrAgentNotInStanding) {
 						return false, fmt.Errorf("scheduled author standing lookup: %w", serr)
 					}
 				}
@@ -404,6 +573,20 @@ func (s *Server) offlineQueueOutcomeForAgent(ctx context.Context, agent *store.A
 }
 
 func (s *Server) deliverMessageAction(ctx context.Context, req hubfire.FireRequest, ma *messageAuthorized) (hubfire.FireOutcome, error) {
+	if ma.offlineStart && ma.dispatchAuth != nil {
+		dispatchReq := req
+		dispatchReq.ActionType = store.TriggerActionDispatchAgent
+		dispatchAct := &dispatchAgentAction{srv: s}
+		out, err := dispatchAct.fireTriggerDispatchAgent(ctx, dispatchReq, ma.dispatchAuth, req.BeforeDelivery)
+		if err == nil && out.Status == hubfire.FireStatusFired {
+			targetID := out.TargetAgentID
+			if targetID == "" && ma.agent != nil {
+				targetID = ma.agent.ID
+			}
+			auditOfflineStartHistoryDenied(ctx, ma.payload, req, targetID)
+		}
+		return out, err
+	}
 	payload := ma.payload
 	agent := ma.agent
 	auth := ma.auth
@@ -412,14 +595,17 @@ func (s *Server) deliverMessageAction(ctx context.Context, req hubfire.FireReque
 	if req.Authority.DefinitionKind == hubfire.DefinitionKindSchedule {
 		scheduleID = req.Authority.DefinitionID
 	}
-	isEventFire := DispatchedEventUsesPhaseANoRow(req)
+	isEventFire := isDispatchedEventFire(req)
 	isOfflineQueue := isEventFire && payload.Offline == MessageOfflineQueue
 
 	// Render message-slot template for event fires before waking or queueing so
 	// template errors refuse the fire immediately without waking an offline
 	// target or parking a doomed fire (Stage 2 §5.7).
+	// Hub-authored failure notifications (ExecutorKindTriggerNotify) carry
+	// verbatim hub text (not a user-authored template) and must not be parsed
+	// as templates (ptone/scion#9804).
 	var templatedVars []string
-	if isEventFire && req.Event != nil {
+	if isEventFire && req.Event != nil && req.Executor.Kind != ExecutorKindTriggerNotify {
 		rendered, vars, refusal := renderDispatchedMessageTemplate(ctx, s, req, payload)
 		if refusal != nil {
 			refusal.TargetAgentID = agent.ID
@@ -435,6 +621,21 @@ func (s *Server) deliverMessageAction(ctx context.Context, req hubfire.FireReque
 		return hubfire.FireOutcome{}, fmt.Errorf("target agent is reincarnating")
 	}
 
+	// Q2 addendum (ptone/scion#10466, arch BINDING): a wake is an authority-bearing
+	// effect, so run the live, uncached M1/D2 re-check BEFORE wakeFireTarget.
+	// Refusal -> refused, zero wake, zero send. The same live check is repeated
+	// immediately before persistence/dispatch below.
+	if refused, rErr := s.recheckActionSystemOneAuthority(ctx, nil, req); rErr != nil {
+		return hubfire.FireOutcome{}, rErr
+	} else if refused {
+		return hubfire.FireOutcome{
+			Status:        hubfire.FireStatusRefused,
+			Error:         trigger.ErrFireRecordedAuthorityRefused,
+			TargetAgentID: agent.ID,
+		}, nil
+	}
+
+	var wakeStillInitializing bool
 	if ma.wake {
 		if ma.autoWake {
 			slog.Info("Scheduler: waking a hub-suspended target for a scheduled message",
@@ -450,7 +651,11 @@ func (s *Server) deliverMessageAction(ctx context.Context, req hubfire.FireReque
 		}
 		defer endTracking()
 		ctx = trackedCtx
-		if err := s.wakeFireTarget(ctx, fireID, scheduleID, agent); err != nil {
+		endWakeDelivery := s.beginWakeDelivery(agent.ID)
+		defer endWakeDelivery()
+		var wakeErr error
+		wakeStillInitializing, wakeErr = s.wakeFireTarget(ctx, fireID, scheduleID, agent)
+		if wakeErr != nil {
 			if scheduledFireAborted(ctx) {
 				return hubfire.FireOutcome{}, errScheduledWakeShutdown
 			}
@@ -459,13 +664,20 @@ func (s *Server) deliverMessageAction(ctx context.Context, req hubfire.FireReque
 					return out, nil
 				}
 			}
-			return hubfire.FireOutcome{}, err
+			return hubfire.FireOutcome{}, wakeErr
 		}
 	} else if phaseErr := s.validateAgentDeliverable(agent); phaseErr != nil {
 		if isOfflineQueue {
 			if out, ok := s.offlineQueueOutcomeForAgent(ctx, agent, false); ok {
 				return out, nil
 			}
+		}
+		if req.NoWake {
+			return hubfire.FireOutcome{
+				Status:        hubfire.FireStatusSkipped,
+				Error:         "target not running",
+				TargetAgentID: agent.ID,
+			}, nil
 		}
 		slog.Warn("Scheduler: scheduled message target is not running",
 			"eventID", fireID,
@@ -487,10 +699,12 @@ func (s *Server) deliverMessageAction(ctx context.Context, req hubfire.FireReque
 	if err != nil {
 		return hubfire.FireOutcome{}, err
 	}
+	historyIncluded, historyBytes, historyTruncated := attachDispatchedChatHistory(ctx, s, agent, payload, req, structuredMsg)
 
 	// A wake fire may have spent the handler's deadline on the resume
-	// (wakeFireTarget runs on its own budget); its persist and dispatch get a
-	// fresh bound, keeping the handler's values.
+	// (wakeFireTarget runs on its own budget); its authority re-check,
+	// pre-delivery marker, persist, and dispatch get a fresh bound, keeping
+	// the handler's values.
 	var deferredEndTracking func()
 	defer func() {
 		if deferredEndTracking != nil {
@@ -511,87 +725,215 @@ func (s *Server) deliverMessageAction(ctx context.Context, req hubfire.FireReque
 	retryCtx, retryCancel := context.WithTimeout(dispatchBase, scheduledMessageDispatchTimeout)
 	defer retryCancel()
 
-	// When hub.conduit_deliver is enabled, persist a store.Message row
-	// before dispatch so Conduit row binding and awaiting_session
-	// hold/re-drive cover scheduled messages including wake fires
-	// (ptone/scion#7881, Q5=a, REQ-4). When hub.conduit_deliver is off,
-	// preserve exact Phase A no-row / omitted-message_id behavior.
+	// Q2 binding action-time M1/D2 re-check (ptone/scion#10466, #10607
+	// rebase-carry): immediately after wake and offline/FireStatusWaiting
+	// checks, and strictly BEFORE #10607's BeforeDelivery marker and
+	// persistence/dispatch, re-verify agent-recorded System One authority.
+	if refused, rErr := s.recheckActionSystemOneAuthority(retryCtx, nil, req); rErr != nil {
+		return hubfire.FireOutcome{}, rErr
+	} else if refused {
+		return hubfire.FireOutcome{
+			Status:        hubfire.FireStatusRefused,
+			Error:         trigger.ErrFireRecordedAuthorityRefused,
+			TargetAgentID: agent.ID,
+		}, nil
+	}
+
+	// Commit the pre-delivery marker strictly after template rendering, wake,
+	// offline/FireStatusWaiting checks, and authority re-check, and strictly
+	// before the first irreversible delivery effect (store.Message persistence
+	// or dispatch). A wake without delivery (since wake runs before the marker)
+	// is the accepted cost on a lost lease.
+	// On CAS failure/error, abort with content-free FireStatusLeaseLost.
+	if req.BeforeDelivery != nil {
+		if bdErr := req.BeforeDelivery(retryCtx); bdErr != nil {
+			return hubfire.FireOutcome{
+				Status: hubfire.FireStatusLeaseLost,
+			}, nil
+		}
+	}
+
+	// Persist a store.Message row before dispatch when hub.conduit_deliver is
+	// enabled or when a wake timed out while the agent was still initializing
+	// (so the message can be held with hold_kind=ready and redriven once the
+	// agent reports ready, ptone/scion#10319). When neither applies, preserve
+	// exact Phase A no-row / omitted-message_id behavior.
 	var storeMsg *store.Message
 	holdMsgID := ""
 	renderMessageID := ""
 	renderCreatedAt := time.Now().UTC()
 	dispatchCtx := retryCtx
-	if s.conduitDeliverEnabled() && !DispatchedEventUsesPhaseANoRow(req) {
+	if s.conduitDeliverEnabled() || wakeStillInitializing {
 		var persistErr error
-		storeMsg, persistErr = s.persistScheduledMessageEvent(retryCtx, req.ProjectID, fireID, agent, payload, structuredMsg)
+		storeMsg, persistErr = s.persistDispatchedMessageEvent(retryCtx, req, agent, payload, structuredMsg)
 		if persistErr != nil {
+			if errors.Is(persistErr, errDispatchedEventDuplicateRow) {
+				return hubfire.FireOutcome{
+					Status: hubfire.FireStatusLeaseLost,
+				}, nil
+			}
 			return hubfire.FireOutcome{}, persistErr
 		}
 		holdMsgID = storeMsg.ID
 		renderMessageID = storeMsg.ID
 		renderCreatedAt = storeMsg.CreatedAt
 		dispatchCtx = withDispatchMessageID(retryCtx, storeMsg.ID)
+		// R4-2 (arch-go-v1 pin (a)) + ptone/scion#11120: pre-wired no-op while
+		// scheduled messages carry ConversationID == "". Both ma.SelfDelivery
+		// and ma.Delegated MUST remain on the delivery unit if scheduled
+		// messages ever gain a conversation and emit, so #9950 self-delivery
+		// filtering (and Delivery.Delegated) stay accurate before any store read.
+		if req.Authority.DefinitionKind == hubfire.DefinitionKindSchedule {
+			senderKind := auth.PrincipalKind
+			if senderKind != "user" && senderKind != "agent" {
+				senderKind = ""
+			}
+			s.emitChatTriggerEvent(retryCtx, chatTriggerEmitInput{
+				ProjectID:      agent.ProjectID,
+				ConversationID: storeMsg.ConversationID,
+				MessageID:      storeMsg.ID,
+				CreatedAt:      storeMsg.CreatedAt,
+				MessageType:    storeMsg.Type,
+				Body:           storeMsg.Msg,
+				Urgent:         storeMsg.Urgent,
+				SenderKind:     senderKind,
+				SenderID:       auth.PrincipalID,
+				RecipientKind:  "agent",
+				RecipientID:    agent.ID,
+				RecipientAgent: agent,
+				Delegated:      ma.Delegated,
+				SelfDelivery:   ma.SelfDelivery,
+			})
+		}
 	}
 	structuredMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-		MessageID:  renderMessageID,
-		ConvResult: nil,
-		Msg:        structuredMsg,
-		CreatedAt:  renderCreatedAt,
+		MessageID:     renderMessageID,
+		ConvResult:    nil,
+		Msg:           structuredMsg,
+		CreatedAt:     renderCreatedAt,
+		FirstDelivery: isFirstDeliveryForAgent(retryCtx, s.store, agent, renderMessageID),
 	})
 
-	if _, err := s.holdOrDispatch(dispatchCtx, agent, holdMsgID, storeMsg, func() error {
-		return dispatchWithBrokerRetry(
-			dispatchCtx,
-			s.deliveryMarker(),
-			s.recordLog(),
-			dispatcher,
-			agent,
-			payload.Message,
-			payload.Interrupt,
-			structuredMsg,
-			withSyncAutoWakeHook(func(_ context.Context, target *store.Agent) (context.Context, context.CancelFunc, error) {
-				if s.autoWakeModeOf(target) == autoWakeNone {
-					return nil, nil, &errAutoWakeRefused{dmErr: s.validateAgentDeliverable(target)}
-				}
-				if dmErr := s.heldTargetRefusal(ctx, target); dmErr != nil {
-					return nil, nil, &errAutoWakeRefused{dmErr: dmErr}
-				}
-				tracker := req.Tracked
-				if tracker == nil {
-					tracker = newScheduledFireTracker(s, fireID)
-				}
-				if !woke {
-					trackedCtx, endTracking, admitted := tracker.Admit(ctx)
-					if !admitted {
-						return nil, nil, errScheduledWakeShuttingDown
+	var fireHeld bool
+	var fireDispatchErr error
+	if wakeStillInitializing && holdMsgID != "" {
+		fireHeld, fireDispatchErr = s.holdMessageAwaitingReady(dispatchCtx, agent, holdMsgID, storeMsg)
+	}
+	if !fireHeld && fireDispatchErr == nil {
+		_, fireDispatchErr = s.holdOrDispatch(dispatchCtx, agent, holdMsgID, storeMsg, func() error {
+			return dispatchWithBrokerRetry(
+				dispatchCtx,
+				s.deliveryMarker(),
+				s.recordLog(),
+				dispatcher,
+				agent,
+				payload.Message,
+				payload.Interrupt,
+				structuredMsg,
+				withSyncAutoWakeHook(func(_ context.Context, target *store.Agent) (context.Context, context.CancelFunc, error) {
+					if s != nil && s.store != nil && target != nil {
+						if fresh, err := s.store.GetAgent(ctx, target.ID); err == nil && fresh != nil {
+							*target = *fresh
+						}
 					}
-					deferredEndTracking = endTracking
-					ctx = trackedCtx
-					woke = true
-				}
-				if werr := s.wakeFireTarget(ctx, fireID, scheduleID, target); werr != nil {
-					if scheduledFireAborted(ctx) {
-						return nil, nil, errScheduledWakeShutdown
+					if s.autoWakeModeOf(target) == autoWakeNone {
+						if dmErr := s.validateAgentDeliverable(target); dmErr != nil {
+							return nil, nil, &errAutoWakeRefused{dmErr: dmErr}
+						}
+						return nil, nil, errNoWakeRecovery
 					}
-					return nil, nil, werr
-				}
-				detached, cancelDetached := tracker.Detach(ctx)
-				if holdMsgID != "" {
-					detached = withDispatchMessageID(detached, holdMsgID)
-				}
-				newCtx, cancelRetry := context.WithTimeout(detached, scheduledMessageDispatchTimeout)
-				cleanup := func() {
-					cancelRetry()
-					cancelDetached()
-				}
-				if err := s.refreshHoldLaunchAfterWake(newCtx, target, holdMsgID, storeMsg); err != nil {
-					cleanup()
-					return nil, nil, err
-				}
-				return newCtx, cleanup, nil
-			}),
-		)
-	}); err != nil {
+					if dmErr := s.heldTargetRefusal(ctx, target); dmErr != nil {
+						return nil, nil, &errAutoWakeRefused{dmErr: dmErr}
+					}
+					tracker := req.Tracked
+					if tracker == nil {
+						tracker = newScheduledFireTracker(s, fireID)
+					}
+					if !woke {
+						trackedCtx, endTracking, admitted := tracker.Admit(ctx)
+						if !admitted {
+							return nil, nil, errScheduledWakeShuttingDown
+						}
+						deferredEndTracking = endTracking
+						ctx = trackedCtx
+						woke = true
+					}
+					endWakeDelivery := s.beginWakeDelivery(target.ID)
+					stillInit, werr := s.wakeFireTarget(ctx, fireID, scheduleID, target)
+					if werr != nil {
+						endWakeDelivery()
+						if scheduledFireAborted(ctx) {
+							return nil, nil, errScheduledWakeShutdown
+						}
+						return nil, nil, werr
+					}
+					detached, cancelDetached := tracker.Detach(ctx)
+					if holdMsgID != "" {
+						detached = withDispatchMessageID(detached, holdMsgID)
+					}
+					newCtx, cancelRetry := context.WithTimeout(detached, scheduledMessageDispatchTimeout)
+					cleanup := func() {
+						cancelRetry()
+						cancelDetached()
+						endWakeDelivery()
+					}
+					// Q2 addendum (ptone/scion#10466, R-A): every wake must be followed by
+					// a live, uncached M1/D2 authority re-check before persisting, holding,
+					// or retrying the send.
+					if refused, rErr := s.recheckActionSystemOneAuthority(newCtx, nil, req); rErr != nil {
+						cleanup()
+						return nil, nil, rErr
+					} else if refused {
+						cleanup()
+						return nil, nil, errActionRecordedAuthorityRefused
+					}
+					if stillInit {
+						if holdMsgID == "" {
+							var persistErr error
+							storeMsg, persistErr = s.persistDispatchedMessageEvent(newCtx, req, target, payload, structuredMsg)
+							if persistErr != nil {
+								cleanup()
+								return nil, nil, persistErr
+							}
+							holdMsgID = storeMsg.ID
+						}
+						if holdMsgID != "" {
+							heldAfterWake, holdErr := s.holdMessageAwaitingReady(newCtx, target, holdMsgID, storeMsg)
+							if holdErr != nil {
+								cleanup()
+								return nil, nil, holdErr
+							}
+							if heldAfterWake {
+								cleanup()
+								return nil, nil, errHeldAfterAutoWake
+							}
+						}
+					}
+					if err := s.refreshHoldLaunchAfterWake(newCtx, target, holdMsgID, storeMsg); err != nil {
+						cleanup()
+						return nil, nil, err
+					}
+					return newCtx, cleanup, nil
+				}),
+			)
+		})
+	}
+	if err := fireDispatchErr; err != nil {
+		if errors.Is(err, errDispatchedEventDuplicateRow) {
+			return hubfire.FireOutcome{
+				Status: hubfire.FireStatusLeaseLost,
+			}, nil
+		}
+		if errors.Is(err, errActionRecordedAuthorityRefused) {
+			if storeMsg != nil {
+				_ = s.markFailed(retryCtx, storeMsg.ID, trigger.ErrFireRecordedAuthorityRefused)
+			}
+			return hubfire.FireOutcome{
+				Status:        hubfire.FireStatusRefused,
+				Error:         trigger.ErrFireRecordedAuthorityRefused,
+				TargetAgentID: agent.ID,
+			}, nil
+		}
 		var wakeRefused *errAutoWakeRefused
 		if errors.As(err, &wakeRefused) && wakeRefused.dmErr != nil {
 			if storeMsg != nil {
@@ -661,8 +1003,12 @@ func (s *Server) deliverMessageAction(ctx context.Context, req hubfire.FireReque
 		"executor_kind", executor.Kind,
 		"executor_id", executor.ID)
 	return hubfire.FireOutcome{
-		Status:        hubfire.FireStatusFired,
-		ResultRef:     holdMsgID,
-		TargetAgentID: agent.ID,
+		Status:           hubfire.FireStatusFired,
+		ResultRef:        holdMsgID,
+		DeliveredVia:     store.TriggerFireDeliveredViaMessage,
+		TargetAgentID:    agent.ID,
+		HistoryIncluded:  historyIncluded,
+		HistoryBytes:     historyBytes,
+		HistoryTruncated: historyTruncated,
 	}, nil
 }

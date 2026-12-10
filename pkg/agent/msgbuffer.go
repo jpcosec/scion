@@ -18,10 +18,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/tmuxdeliver"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 )
 
@@ -157,6 +159,11 @@ type agentBuffer struct {
 	// exec session injection succeeds (never for conduit-finalized flushes).
 	onSuccess []DeliverySuccessHandler
 
+	// onOutcome holds per-message delivery-outcome callbacks registered by
+	// the sender (nil entries allowed), aligned with messages. Invoked on
+	// delivered or unconfirmed outcomes from the exec path.
+	onOutcome []DeliveryOutcomeHandler
+
 	// pre holds per-message PreDelivery work (nil entries allowed), aligned
 	// with messages.
 	pre []PreDelivery
@@ -191,6 +198,8 @@ type bufferedFlush struct {
 	parts []deliveryPart
 	// onSuccess holds per-message success callbacks aligned with parts.
 	onSuccess []DeliverySuccessHandler
+	// onOutcome holds per-message outcome callbacks aligned with parts.
+	onOutcome []DeliveryOutcomeHandler
 }
 
 // deliveryPart is one coalesced message of a flush.
@@ -198,6 +207,7 @@ type deliveryPart struct {
 	text      string
 	id        string
 	onSuccess DeliverySuccessHandler
+	onOutcome DeliveryOutcomeHandler
 }
 
 // splitDeliveryError is a split flush that stopped at a sub-flush: the
@@ -235,6 +245,11 @@ type DeliveryFailureHandler func(err error)
 // succeeds (on the exec path; conduit deliveries are finalized directly by
 // the hub). It must not block for long.
 type DeliverySuccessHandler func()
+
+// DeliveryOutcomeHandler is called on the exec path with the structured
+// tmuxdeliver.Result when delivery ends in OutcomeDelivered or
+// OutcomeUnconfirmed. It must not block for long.
+type DeliveryOutcomeHandler func(res tmuxdeliver.Result)
 
 // PartialDeliveryError marks a deliverFunc failure as unsafe to retry: some
 // of the coalesced message content already reached the agent's terminal
@@ -294,6 +309,28 @@ func DeliverySuccessHandlerFromContext(ctx context.Context) DeliverySuccessHandl
 		return nil
 	}
 	fn, _ := ctx.Value(deliverySuccessHandlerKey{}).(DeliverySuccessHandler)
+	return fn
+}
+
+type deliveryOutcomeHandlerKey struct{}
+
+// WithDeliveryOutcomeHandler returns a context carrying fn. When passed to
+// AgentManager.Message, fn is invoked on the exec path with the structured
+// tmuxdeliver.Result when delivery ends in delivered or unconfirmed.
+func WithDeliveryOutcomeHandler(ctx context.Context, fn DeliveryOutcomeHandler) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, deliveryOutcomeHandlerKey{}, fn)
+}
+
+// DeliveryOutcomeHandlerFromContext returns the handler attached with
+// WithDeliveryOutcomeHandler, or nil.
+func DeliveryOutcomeHandlerFromContext(ctx context.Context) DeliveryOutcomeHandler {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(deliveryOutcomeHandlerKey{}).(DeliveryOutcomeHandler)
 	return fn
 }
 
@@ -360,6 +397,10 @@ func (mb *MessageBuffer) sendWithIDAndSuccess(agentID, projectID string, message
 // appended after the coalesced messages in the same flush (first non-empty
 // suffix wins).
 func (mb *MessageBuffer) sendWithSuffix(agentID, projectID string, message, messageID, suffix string, onFailure DeliveryFailureHandler, onSuccess DeliverySuccessHandler, pre PreDelivery) {
+	mb.sendWithOutcome(agentID, projectID, message, messageID, suffix, onFailure, onSuccess, nil, pre)
+}
+
+func (mb *MessageBuffer) sendWithOutcome(agentID, projectID string, message, messageID, suffix string, onFailure DeliveryFailureHandler, onSuccess DeliverySuccessHandler, onOutcome DeliveryOutcomeHandler, pre PreDelivery) {
 	mb.mu.Lock()
 	if mb.closed {
 		mb.mu.Unlock()
@@ -375,7 +416,6 @@ func (mb *MessageBuffer) sendWithSuffix(agentID, projectID string, message, mess
 		}
 		return
 	}
-	defer mb.mu.Unlock()
 
 	key := bufferKey(agentID, projectID)
 	buf, exists := mb.buffers[key]
@@ -384,10 +424,31 @@ func (mb *MessageBuffer) sendWithSuffix(agentID, projectID string, message, mess
 		mb.buffers[key] = buf
 	}
 
+	// De-duplicate pending hub message IDs in the buffer so a duplicate
+	// dispatch or redrive during the debounce window never pastes the same
+	// message twice or sends duplicate IDs to /deliver (ptone/scion#11062).
+	if messageID != "" && slices.Contains(buf.messageIDs, messageID) {
+		if suffix != "" && buf.suffix == "" {
+			buf.suffix = suffix
+		}
+		mb.mu.Unlock()
+		slog.Warn("msgbuffer: dropping duplicate pending message_id",
+			"agent_id", agentID,
+			"project_id", projectID,
+			"message_id", messageID,
+		)
+		if pre != nil {
+			pre.Discard()
+		}
+		return
+	}
+	defer mb.mu.Unlock()
+
 	// Append the message to the pending list.
 	buf.messages = append(buf.messages, message)
 	buf.onFailure = append(buf.onFailure, onFailure)
 	buf.onSuccess = append(buf.onSuccess, onSuccess)
+	buf.onOutcome = append(buf.onOutcome, onOutcome)
 	buf.pre = append(buf.pre, pre)
 	buf.messageIDs = append(buf.messageIDs, messageID)
 	if suffix != "" && buf.suffix == "" {
@@ -466,6 +527,7 @@ func (mb *MessageBuffer) flush(agentID, key string, waitForReady bool) {
 	pending := buf.messages
 	handlers := buf.onFailure
 	successHandlers := buf.onSuccess
+	outcomeHandlers := buf.onOutcome
 	pres := buf.pre
 	ids := buf.messageIDs
 	suffix := buf.suffix
@@ -504,7 +566,7 @@ func (mb *MessageBuffer) flush(agentID, key string, waitForReady bool) {
 	util.Debugf("msgbuffer: flushing %d message(s) for agent %s project %s", len(pending), agentID, projectID)
 
 	f := bufferedFlush{agentID: agentID, projectID: projectID, text: combined,
-		readyWanted: waitForReady && mb.waitReady != nil, onSuccess: successHandlers}
+		readyWanted: waitForReady && mb.waitReady != nil, onSuccess: successHandlers, onOutcome: outcomeHandlers}
 	for _, pd := range pres {
 		if pd != nil {
 			f.hasAttachments = true
@@ -519,13 +581,22 @@ func (mb *MessageBuffer) flush(agentID, key string, waitForReady bool) {
 		if i < len(successHandlers) {
 			onSucc = successHandlers[i]
 		}
-		f.parts = append(f.parts, deliveryPart{text: text, id: id, onSuccess: onSucc})
+		var onOut DeliveryOutcomeHandler
+		if i < len(outcomeHandlers) {
+			onOut = outcomeHandlers[i]
+		}
+		f.parts = append(f.parts, deliveryPart{text: text, id: id, onSuccess: onSucc, onOutcome: onOut})
 	}
+	seenIDs := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		if id == "" {
 			f.partialIDs = true
 			continue
 		}
+		if _, dup := seenIDs[id]; dup {
+			continue
+		}
+		seenIDs[id] = struct{}{}
 		f.messageIDs = append(f.messageIDs, id)
 	}
 

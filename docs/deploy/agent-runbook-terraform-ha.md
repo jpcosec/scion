@@ -261,10 +261,10 @@ terraform -chdir=deploy/terraform/configurations/shared-infra output \
 ```
 
 **Hub image.** Its source is `scripts/cloudrun/Dockerfile` — **not**
-`image-build/hub/Dockerfile`. The latter builds the GKE-oriented `scion-hub`
+`image-build/hub/Dockerfile`. The latter builds the root-running `scion-hub-dev`
 image produced by `image-build/scripts/build-images.sh --target hub` (and
-pulled in by `--target common`/`--target all`); it runs as root and is the
-wrong hub image for this Cloud Run pattern.
+pulled in by `--target common`/`--target all`); it runs as root without the
+embedded web UI and is the wrong hub image for this Cloud Run pattern.
 
 **Build it for `linux/amd64` explicitly.** `scripts/cloudrun/Dockerfile`
 cross-compiles the Go binary with `GOARCH=amd64` (Stage 2), but its base
@@ -277,6 +277,8 @@ binary, which Cloud Run rejects at hub apply. Use:
 ```bash
 docker buildx build --platform linux/amd64 \
   -f scripts/cloudrun/Dockerfile \
+  --build-arg GIT_COMMIT="$(git rev-parse HEAD)" \
+  --build-arg VERSION="$(git describe --tags --exact-match 2>/dev/null || true)" \
   -t <registry>/hub:<immutable-tag> --push .
 ```
 or whatever build tooling the user already has, **as long as it passes
@@ -292,7 +294,7 @@ creates its own service accounts, secrets, and IAM bindings and stands up a
 for this Terraform-managed hub. It also pushes
 `hub:${SCION_IMAGE_TAG:-latest}`, i.e. `hub:latest` by default, which is
 exactly the implicit `:latest` move this runbook forbids. Its project
-defaults to `${SCION_PROJECT:-deploy-demo-test}`, which inside a Scion
+defaults to `${SCION_PROJECT:-<default-project>}`, which inside a Scion
 agent container is typically set to the *Scion* project, not necessarily
 `<project>` — another reason not to treat it as "already scripted" for this
 flow.

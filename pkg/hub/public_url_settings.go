@@ -26,6 +26,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/urlredact"
 )
 
 // validatePublicURLRequest checks the server.hub.public_url a settings
@@ -64,16 +65,12 @@ type PublicURLStatus struct {
 	// Source is where Effective came from: "env", "flag", "database",
 	// "file", or a fallback label such as "localhost".
 	Source string `json:"source"`
-	// PinnedBy names the operator setting that pins the endpoint
-	// (SCION_SERVER_HUB_ENDPOINT, --base-url or SCION_SERVER_BASE_URL), or
-	// "" when none does. When set, the field is read-only in the admin UI.
-	PinnedBy string `json:"pinned_by,omitempty"`
 }
 
 // publicURLStatus returns the startup resolution of the hub endpoint.
 func (s *Server) publicURLStatus() *PublicURLStatus {
 	e := s.HubEndpoints()
-	return &PublicURLStatus{Effective: e.Public, Source: e.PublicSource, PinnedBy: e.Pin}
+	return &PublicURLStatus{Effective: e.Public, Source: e.PublicSource}
 }
 
 // storedManagedPublicURL returns the public_url an admin saved in the
@@ -184,6 +181,33 @@ func publicURLInEffectDoc(doc json.RawMessage, saved, operator string) json.RawM
 	return out
 }
 
+// endpointURLForAudit returns an endpoint URL value (public_url or content_url)
+// as its audit record and the audit's log line show it: the scheme, host and
+// port of what urlredact.HostAndPath keeps (no user info, query or fragment),
+// with the path dropped too, since a valid endpoint URL is a bare origin; or
+// urlredact.Mask when HostAndPath cannot show the value (it does not parse,
+// or holds an '@' it cannot delimit) or when the value is not an http or
+// https URL with a host (a scheme-less, opaque or "word:rest" value): only
+// http and https origins are shown; anything else is the mask. A stored
+// value that was never validated, such as a hand-edited settings file or row,
+// is never recorded raw. Because the summary drops parts of the value, equal
+// before and after summaries can still describe a real change.
+func endpointURLForAudit(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, ok := urlredact.HostAndPath(raw)
+	if !ok {
+		return urlredact.Mask
+	}
+	// url.Parse already lower-cases the scheme; ToLower keeps this rule independent of that.
+	if scheme := strings.ToLower(u.Scheme); (scheme != "http" && scheme != "https") || u.Host == "" {
+		return urlredact.Mask
+	}
+	u.Path, u.RawPath, u.Opaque = "", "", ""
+	return u.String()
+}
+
 // auditEndpointURLChange records a change to a stored endpoint URL setting
 // (key: server.hub.public_url, server.hub.content_url or
 // server.hub.content_url_allow_same_site, whose values are "true" and
@@ -196,6 +220,10 @@ func publicURLInEffectDoc(doc json.RawMessage, saved, operator string) json.RawM
 func (s *Server) auditEndpointURLChange(ctx context.Context, key, surface, before, after string) error {
 	if s.store == nil {
 		return errors.New("no store for the audit record")
+	}
+	if key == config.PublicURLKey || key == config.ContentURLKey {
+		before = endpointURLForAudit(before)
+		after = endpointURLForAudit(after)
 	}
 	rec := &store.MutationAuditRecord{
 		MutationType:  gcpIAMAuditMutation, // hub_setting_update
@@ -231,6 +259,10 @@ func (s *Server) auditEndpointURLChange(ctx context.Context, key, surface, befor
 // permission-check settings. A failed record is logged and does not change
 // the response.
 func (s *Server) auditEndpointURLNotApplied(ctx context.Context, key, surface, before, after string, cause error) {
+	if key == config.PublicURLKey || key == config.ContentURLKey {
+		before = endpointURLForAudit(before)
+		after = endpointURLForAudit(after)
+	}
 	slog.Error("Hub endpoint setting change was recorded but not written",
 		"key", key, "new", after, "error", cause)
 	s.emitMutationAuditSync(ctx, &store.MutationAuditRecord{

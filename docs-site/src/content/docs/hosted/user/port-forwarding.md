@@ -146,7 +146,7 @@ To share a page that works whether or not page view is on, build it as one self-
 
 The page cannot load data from the app after it opens, so include everything it needs at build time.
 
-For the Hub-wide content host, a separate origin for untrusted content, see [Content host](/scion/reference/security/#6-content-host). It serves shared artifacts only.
+For same-host controls, residual risks (including how `CSP: sandbox` differs from script subresource policy), and trust-model guidance for mutually untrusted users, see [Same-Host Agent Content: Controls and Residual Risk](/scion/reference/security/#61-same-host-agent-content-controls-and-residual-risk) and [Trust-Model Guidance and Origin Separation](/scion/reference/security/#62-trust-model-guidance-and-origin-separation). The Hub-wide content host (`server.hub.content_url`, [Content Host](/scion/reference/security/#6-content-host)) currently serves shared artifacts only, not proxied agent ports.
 
 ### Full fidelity: `scion tunnel`
 
@@ -351,6 +351,7 @@ Certain infrastructure and internal control-plane ports are reserved for system 
 | :--- | :--- | :--- |
 | `9810` | Scion Hub API | Protects the Hub's local control API from external exposure. |
 | `18380` | Scion Metadata Server | Protects the agent's internal instance identity metadata server. |
+| `18381` | Scion Startup Listener | Protects the agent's internal container startup probe listener. |
 
 *Note: Port `8080` is intentionally permitted. Because traffic travels over the container's established outbound WebSocket connection, the agent-side port never collides with the Hub's HTTP listeners, making it safe to expose user services on `8080`.*
 

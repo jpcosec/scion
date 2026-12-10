@@ -54,12 +54,35 @@ type AgentEffectiveConfig struct {
 	MaxTurns        int      `json:"maxTurns,omitempty"`
 	MaxModelCalls   int      `json:"maxModelCalls,omitempty"`
 	MaxDuration     string   `json:"maxDuration,omitempty"`
+	RunDeadline     string   `json:"runDeadline,omitempty"`
 	LimitsClampedBy []string `json:"limitsClampedBy,omitempty"`
+
+	// KubernetesIdentity holds the broker-reported Kubernetes pod identity
+	// resolved at launch (namespace, KSA, Workload Identity GSA annotation,
+	// effective metadata mode). Display-only; never used for authorization.
+	KubernetesIdentity *AgentKubernetesIdentity `json:"kubernetesIdentity,omitempty"`
 
 	// Source is EffectiveConfigSourceSync or EffectiveConfigSourceLaunchReport.
 	Source string `json:"source,omitempty"`
 	// ReportedAt is the hub commit time of the echo.
 	ReportedAt time.Time `json:"reportedAt,omitempty"`
+}
+
+// AgentKubernetesIdentity is the store-internal representation of a broker's
+// resolved Kubernetes pod identity for one run of an agent.
+type AgentKubernetesIdentity struct {
+	Namespace          string `json:"namespace,omitempty"`
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+	GCPServiceAccount  string `json:"gcpServiceAccount,omitempty"`
+	MetadataMode       string `json:"metadataMode,omitempty"`
+}
+
+// Equal reports whether k and o carry identical Kubernetes pod identity fields.
+func (k *AgentKubernetesIdentity) Equal(o *AgentKubernetesIdentity) bool {
+	if k == nil || o == nil {
+		return k == o
+	}
+	return *k == *o
 }
 
 // Sources of an AgentEffectiveConfig.
@@ -81,6 +104,9 @@ func (c AgentEffectiveConfig) SameEcho(o AgentEffectiveConfig) bool {
 	if !slices.Equal(c.LimitsClampedBy, o.LimitsClampedBy) {
 		return false
 	}
+	if !c.KubernetesIdentity.Equal(o.KubernetesIdentity) {
+		return false
+	}
 	return c.RunID == o.RunID &&
 		c.LaunchID == o.LaunchID &&
 		c.Template == o.Template &&
@@ -98,6 +124,7 @@ func (c AgentEffectiveConfig) SameEcho(o AgentEffectiveConfig) bool {
 		c.MaxTurns == o.MaxTurns &&
 		c.MaxModelCalls == o.MaxModelCalls &&
 		c.MaxDuration == o.MaxDuration &&
+		c.RunDeadline == o.RunDeadline &&
 		c.Source == o.Source
 }
 

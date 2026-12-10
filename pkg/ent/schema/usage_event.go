@@ -162,6 +162,61 @@ func (UsageEvent) Fields() []ent.Field {
 			Optional().
 			Nillable().
 			Immutable(),
+		// Source provenance persisted at ingest. All five are NULL on rows
+		// written before they were persisted (and on legacy-conversion rows),
+		// which readers must treat as "not recorded", never as false/0/"".
+		field.String("input_derivation").
+			Optional().
+			Nillable().
+			Immutable(),
+		field.Bool("identity_ambiguous").
+			Optional().
+			Nillable().
+			Immutable(),
+		field.Int64("source_occurrence").
+			Optional().
+			Nillable().
+			Immutable(),
+		field.String("source_event_id").
+			Optional().
+			Nillable().
+			Immutable(),
+		field.String("source_schema_version").
+			Optional().
+			Nillable().
+			Immutable(),
+		// Prospective cost resolved at ingest when tokenomics.pricing is
+		// enabled (Tokenomics P9.2a). NULL on events ingested while pricing is
+		// disabled or pre-migration.
+		field.Int64("cost_usd_nanos").
+			Optional().
+			Nillable().
+			Immutable(),
+		field.String("cost_source").
+			Optional().
+			Nillable().
+			Immutable(),
+		field.String("cost_unpriced_reason").
+			Optional().
+			Nillable().
+			Immutable(),
+		field.Int64("pricing_revision").
+			Optional().
+			Nillable().
+			Immutable(),
+		// Per-event USD budget charge and unpriced-coverage classification
+		// computed at ingest from the single Hub choke points (Tokenomics
+		// P9.2b). NULL on events ingested while pricing is disabled or
+		// pre-migration, which budget counters and group seeders treat as
+		// unmetered.
+		field.Int64("budget_charge_nanos").
+			Optional().
+			Nillable().
+			Immutable(),
+		field.Bool("cost_counts_unpriced").
+			Optional().
+			Nillable().
+			Immutable(),
 	}
 }
 
@@ -187,6 +242,7 @@ func (UsageEvent) Indexes() []ent.Index {
 		index.Fields("agent_id", "event_ts"),
 		index.Fields("received_at", "event_id"),
 		index.Fields("run_id"),
+		index.Fields("event_ts"),
 	}
 }
 

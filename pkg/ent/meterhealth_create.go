@@ -83,6 +83,26 @@ func (_c *MeterHealthCreate) SetMissingRanges(v []store.SeqRange) *MeterHealthCr
 	return _c
 }
 
+// SetRejectedCount sets the "rejected_count" field.
+func (_c *MeterHealthCreate) SetRejectedCount(v int64) *MeterHealthCreate {
+	_c.mutation.SetRejectedCount(v)
+	return _c
+}
+
+// SetNillableRejectedCount sets the "rejected_count" field if the given value is not nil.
+func (_c *MeterHealthCreate) SetNillableRejectedCount(v *int64) *MeterHealthCreate {
+	if v != nil {
+		_c.SetRejectedCount(*v)
+	}
+	return _c
+}
+
+// SetRejectedRanges sets the "rejected_ranges" field.
+func (_c *MeterHealthCreate) SetRejectedRanges(v []store.SeqRange) *MeterHealthCreate {
+	_c.mutation.SetRejectedRanges(v)
+	return _c
+}
+
 // SetLastSourceActivityAt sets the "last_source_activity_at" field.
 func (_c *MeterHealthCreate) SetLastSourceActivityAt(v time.Time) *MeterHealthCreate {
 	_c.mutation.SetLastSourceActivityAt(v)
@@ -127,6 +147,34 @@ func (_c *MeterHealthCreate) SetSchemaDriftDetected(v bool) *MeterHealthCreate {
 func (_c *MeterHealthCreate) SetNillableSchemaDriftDetected(v *bool) *MeterHealthCreate {
 	if v != nil {
 		_c.SetSchemaDriftDetected(*v)
+	}
+	return _c
+}
+
+// SetRelocatedUndelivered sets the "relocated_undelivered" field.
+func (_c *MeterHealthCreate) SetRelocatedUndelivered(v int64) *MeterHealthCreate {
+	_c.mutation.SetRelocatedUndelivered(v)
+	return _c
+}
+
+// SetNillableRelocatedUndelivered sets the "relocated_undelivered" field if the given value is not nil.
+func (_c *MeterHealthCreate) SetNillableRelocatedUndelivered(v *int64) *MeterHealthCreate {
+	if v != nil {
+		_c.SetRelocatedUndelivered(*v)
+	}
+	return _c
+}
+
+// SetRelocatedHubCount sets the "relocated_hub_count" field.
+func (_c *MeterHealthCreate) SetRelocatedHubCount(v int64) *MeterHealthCreate {
+	_c.mutation.SetRelocatedHubCount(v)
+	return _c
+}
+
+// SetNillableRelocatedHubCount sets the "relocated_hub_count" field if the given value is not nil.
+func (_c *MeterHealthCreate) SetNillableRelocatedHubCount(v *int64) *MeterHealthCreate {
+	if v != nil {
+		_c.SetRelocatedHubCount(*v)
 	}
 	return _c
 }
@@ -216,6 +264,10 @@ func (_c *MeterHealthCreate) defaults() {
 		v := meterhealth.DefaultMaxSeqSeen
 		_c.mutation.SetMaxSeqSeen(v)
 	}
+	if _, ok := _c.mutation.RejectedCount(); !ok {
+		v := meterhealth.DefaultRejectedCount
+		_c.mutation.SetRejectedCount(v)
+	}
 	if _, ok := _c.mutation.AnomalousCount(); !ok {
 		v := meterhealth.DefaultAnomalousCount
 		_c.mutation.SetAnomalousCount(v)
@@ -223,6 +275,14 @@ func (_c *MeterHealthCreate) defaults() {
 	if _, ok := _c.mutation.SchemaDriftDetected(); !ok {
 		v := meterhealth.DefaultSchemaDriftDetected
 		_c.mutation.SetSchemaDriftDetected(v)
+	}
+	if _, ok := _c.mutation.RelocatedUndelivered(); !ok {
+		v := meterhealth.DefaultRelocatedUndelivered
+		_c.mutation.SetRelocatedUndelivered(v)
+	}
+	if _, ok := _c.mutation.RelocatedHubCount(); !ok {
+		v := meterhealth.DefaultRelocatedHubCount
+		_c.mutation.SetRelocatedHubCount(v)
 	}
 	if _, ok := _c.mutation.FinalState(); !ok {
 		v := meterhealth.DefaultFinalState
@@ -273,11 +333,20 @@ func (_c *MeterHealthCreate) check() error {
 	if _, ok := _c.mutation.MaxSeqSeen(); !ok {
 		return &ValidationError{Name: "max_seq_seen", err: errors.New(`ent: missing required field "MeterHealth.max_seq_seen"`)}
 	}
+	if _, ok := _c.mutation.RejectedCount(); !ok {
+		return &ValidationError{Name: "rejected_count", err: errors.New(`ent: missing required field "MeterHealth.rejected_count"`)}
+	}
 	if _, ok := _c.mutation.AnomalousCount(); !ok {
 		return &ValidationError{Name: "anomalous_count", err: errors.New(`ent: missing required field "MeterHealth.anomalous_count"`)}
 	}
 	if _, ok := _c.mutation.SchemaDriftDetected(); !ok {
 		return &ValidationError{Name: "schema_drift_detected", err: errors.New(`ent: missing required field "MeterHealth.schema_drift_detected"`)}
+	}
+	if _, ok := _c.mutation.RelocatedUndelivered(); !ok {
+		return &ValidationError{Name: "relocated_undelivered", err: errors.New(`ent: missing required field "MeterHealth.relocated_undelivered"`)}
+	}
+	if _, ok := _c.mutation.RelocatedHubCount(); !ok {
+		return &ValidationError{Name: "relocated_hub_count", err: errors.New(`ent: missing required field "MeterHealth.relocated_hub_count"`)}
 	}
 	if _, ok := _c.mutation.FinalState(); !ok {
 		return &ValidationError{Name: "final_state", err: errors.New(`ent: missing required field "MeterHealth.final_state"`)}
@@ -349,6 +418,14 @@ func (_c *MeterHealthCreate) createSpec() (*MeterHealth, *sqlgraph.CreateSpec) {
 		_spec.SetField(meterhealth.FieldMissingRanges, field.TypeJSON, value)
 		_node.MissingRanges = value
 	}
+	if value, ok := _c.mutation.RejectedCount(); ok {
+		_spec.SetField(meterhealth.FieldRejectedCount, field.TypeInt64, value)
+		_node.RejectedCount = value
+	}
+	if value, ok := _c.mutation.RejectedRanges(); ok {
+		_spec.SetField(meterhealth.FieldRejectedRanges, field.TypeJSON, value)
+		_node.RejectedRanges = value
+	}
 	if value, ok := _c.mutation.LastSourceActivityAt(); ok {
 		_spec.SetField(meterhealth.FieldLastSourceActivityAt, field.TypeTime, value)
 		_node.LastSourceActivityAt = &value
@@ -364,6 +441,14 @@ func (_c *MeterHealthCreate) createSpec() (*MeterHealth, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.SchemaDriftDetected(); ok {
 		_spec.SetField(meterhealth.FieldSchemaDriftDetected, field.TypeBool, value)
 		_node.SchemaDriftDetected = value
+	}
+	if value, ok := _c.mutation.RelocatedUndelivered(); ok {
+		_spec.SetField(meterhealth.FieldRelocatedUndelivered, field.TypeInt64, value)
+		_node.RelocatedUndelivered = value
+	}
+	if value, ok := _c.mutation.RelocatedHubCount(); ok {
+		_spec.SetField(meterhealth.FieldRelocatedHubCount, field.TypeInt64, value)
+		_node.RelocatedHubCount = value
 	}
 	if value, ok := _c.mutation.FinalState(); ok {
 		_spec.SetField(meterhealth.FieldFinalState, field.TypeString, value)
@@ -491,6 +576,42 @@ func (u *MeterHealthUpsert) ClearMissingRanges() *MeterHealthUpsert {
 	return u
 }
 
+// SetRejectedCount sets the "rejected_count" field.
+func (u *MeterHealthUpsert) SetRejectedCount(v int64) *MeterHealthUpsert {
+	u.Set(meterhealth.FieldRejectedCount, v)
+	return u
+}
+
+// UpdateRejectedCount sets the "rejected_count" field to the value that was provided on create.
+func (u *MeterHealthUpsert) UpdateRejectedCount() *MeterHealthUpsert {
+	u.SetExcluded(meterhealth.FieldRejectedCount)
+	return u
+}
+
+// AddRejectedCount adds v to the "rejected_count" field.
+func (u *MeterHealthUpsert) AddRejectedCount(v int64) *MeterHealthUpsert {
+	u.Add(meterhealth.FieldRejectedCount, v)
+	return u
+}
+
+// SetRejectedRanges sets the "rejected_ranges" field.
+func (u *MeterHealthUpsert) SetRejectedRanges(v []store.SeqRange) *MeterHealthUpsert {
+	u.Set(meterhealth.FieldRejectedRanges, v)
+	return u
+}
+
+// UpdateRejectedRanges sets the "rejected_ranges" field to the value that was provided on create.
+func (u *MeterHealthUpsert) UpdateRejectedRanges() *MeterHealthUpsert {
+	u.SetExcluded(meterhealth.FieldRejectedRanges)
+	return u
+}
+
+// ClearRejectedRanges clears the value of the "rejected_ranges" field.
+func (u *MeterHealthUpsert) ClearRejectedRanges() *MeterHealthUpsert {
+	u.SetNull(meterhealth.FieldRejectedRanges)
+	return u
+}
+
 // SetLastSourceActivityAt sets the "last_source_activity_at" field.
 func (u *MeterHealthUpsert) SetLastSourceActivityAt(v time.Time) *MeterHealthUpsert {
 	u.Set(meterhealth.FieldLastSourceActivityAt, v)
@@ -554,6 +675,42 @@ func (u *MeterHealthUpsert) SetSchemaDriftDetected(v bool) *MeterHealthUpsert {
 // UpdateSchemaDriftDetected sets the "schema_drift_detected" field to the value that was provided on create.
 func (u *MeterHealthUpsert) UpdateSchemaDriftDetected() *MeterHealthUpsert {
 	u.SetExcluded(meterhealth.FieldSchemaDriftDetected)
+	return u
+}
+
+// SetRelocatedUndelivered sets the "relocated_undelivered" field.
+func (u *MeterHealthUpsert) SetRelocatedUndelivered(v int64) *MeterHealthUpsert {
+	u.Set(meterhealth.FieldRelocatedUndelivered, v)
+	return u
+}
+
+// UpdateRelocatedUndelivered sets the "relocated_undelivered" field to the value that was provided on create.
+func (u *MeterHealthUpsert) UpdateRelocatedUndelivered() *MeterHealthUpsert {
+	u.SetExcluded(meterhealth.FieldRelocatedUndelivered)
+	return u
+}
+
+// AddRelocatedUndelivered adds v to the "relocated_undelivered" field.
+func (u *MeterHealthUpsert) AddRelocatedUndelivered(v int64) *MeterHealthUpsert {
+	u.Add(meterhealth.FieldRelocatedUndelivered, v)
+	return u
+}
+
+// SetRelocatedHubCount sets the "relocated_hub_count" field.
+func (u *MeterHealthUpsert) SetRelocatedHubCount(v int64) *MeterHealthUpsert {
+	u.Set(meterhealth.FieldRelocatedHubCount, v)
+	return u
+}
+
+// UpdateRelocatedHubCount sets the "relocated_hub_count" field to the value that was provided on create.
+func (u *MeterHealthUpsert) UpdateRelocatedHubCount() *MeterHealthUpsert {
+	u.SetExcluded(meterhealth.FieldRelocatedHubCount)
+	return u
+}
+
+// AddRelocatedHubCount adds v to the "relocated_hub_count" field.
+func (u *MeterHealthUpsert) AddRelocatedHubCount(v int64) *MeterHealthUpsert {
+	u.Add(meterhealth.FieldRelocatedHubCount, v)
 	return u
 }
 
@@ -715,6 +872,48 @@ func (u *MeterHealthUpsertOne) ClearMissingRanges() *MeterHealthUpsertOne {
 	})
 }
 
+// SetRejectedCount sets the "rejected_count" field.
+func (u *MeterHealthUpsertOne) SetRejectedCount(v int64) *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.SetRejectedCount(v)
+	})
+}
+
+// AddRejectedCount adds v to the "rejected_count" field.
+func (u *MeterHealthUpsertOne) AddRejectedCount(v int64) *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.AddRejectedCount(v)
+	})
+}
+
+// UpdateRejectedCount sets the "rejected_count" field to the value that was provided on create.
+func (u *MeterHealthUpsertOne) UpdateRejectedCount() *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.UpdateRejectedCount()
+	})
+}
+
+// SetRejectedRanges sets the "rejected_ranges" field.
+func (u *MeterHealthUpsertOne) SetRejectedRanges(v []store.SeqRange) *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.SetRejectedRanges(v)
+	})
+}
+
+// UpdateRejectedRanges sets the "rejected_ranges" field to the value that was provided on create.
+func (u *MeterHealthUpsertOne) UpdateRejectedRanges() *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.UpdateRejectedRanges()
+	})
+}
+
+// ClearRejectedRanges clears the value of the "rejected_ranges" field.
+func (u *MeterHealthUpsertOne) ClearRejectedRanges() *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.ClearRejectedRanges()
+	})
+}
+
 // SetLastSourceActivityAt sets the "last_source_activity_at" field.
 func (u *MeterHealthUpsertOne) SetLastSourceActivityAt(v time.Time) *MeterHealthUpsertOne {
 	return u.Update(func(s *MeterHealthUpsert) {
@@ -789,6 +988,48 @@ func (u *MeterHealthUpsertOne) SetSchemaDriftDetected(v bool) *MeterHealthUpsert
 func (u *MeterHealthUpsertOne) UpdateSchemaDriftDetected() *MeterHealthUpsertOne {
 	return u.Update(func(s *MeterHealthUpsert) {
 		s.UpdateSchemaDriftDetected()
+	})
+}
+
+// SetRelocatedUndelivered sets the "relocated_undelivered" field.
+func (u *MeterHealthUpsertOne) SetRelocatedUndelivered(v int64) *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.SetRelocatedUndelivered(v)
+	})
+}
+
+// AddRelocatedUndelivered adds v to the "relocated_undelivered" field.
+func (u *MeterHealthUpsertOne) AddRelocatedUndelivered(v int64) *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.AddRelocatedUndelivered(v)
+	})
+}
+
+// UpdateRelocatedUndelivered sets the "relocated_undelivered" field to the value that was provided on create.
+func (u *MeterHealthUpsertOne) UpdateRelocatedUndelivered() *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.UpdateRelocatedUndelivered()
+	})
+}
+
+// SetRelocatedHubCount sets the "relocated_hub_count" field.
+func (u *MeterHealthUpsertOne) SetRelocatedHubCount(v int64) *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.SetRelocatedHubCount(v)
+	})
+}
+
+// AddRelocatedHubCount adds v to the "relocated_hub_count" field.
+func (u *MeterHealthUpsertOne) AddRelocatedHubCount(v int64) *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.AddRelocatedHubCount(v)
+	})
+}
+
+// UpdateRelocatedHubCount sets the "relocated_hub_count" field to the value that was provided on create.
+func (u *MeterHealthUpsertOne) UpdateRelocatedHubCount() *MeterHealthUpsertOne {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.UpdateRelocatedHubCount()
 	})
 }
 
@@ -1121,6 +1362,48 @@ func (u *MeterHealthUpsertBulk) ClearMissingRanges() *MeterHealthUpsertBulk {
 	})
 }
 
+// SetRejectedCount sets the "rejected_count" field.
+func (u *MeterHealthUpsertBulk) SetRejectedCount(v int64) *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.SetRejectedCount(v)
+	})
+}
+
+// AddRejectedCount adds v to the "rejected_count" field.
+func (u *MeterHealthUpsertBulk) AddRejectedCount(v int64) *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.AddRejectedCount(v)
+	})
+}
+
+// UpdateRejectedCount sets the "rejected_count" field to the value that was provided on create.
+func (u *MeterHealthUpsertBulk) UpdateRejectedCount() *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.UpdateRejectedCount()
+	})
+}
+
+// SetRejectedRanges sets the "rejected_ranges" field.
+func (u *MeterHealthUpsertBulk) SetRejectedRanges(v []store.SeqRange) *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.SetRejectedRanges(v)
+	})
+}
+
+// UpdateRejectedRanges sets the "rejected_ranges" field to the value that was provided on create.
+func (u *MeterHealthUpsertBulk) UpdateRejectedRanges() *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.UpdateRejectedRanges()
+	})
+}
+
+// ClearRejectedRanges clears the value of the "rejected_ranges" field.
+func (u *MeterHealthUpsertBulk) ClearRejectedRanges() *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.ClearRejectedRanges()
+	})
+}
+
 // SetLastSourceActivityAt sets the "last_source_activity_at" field.
 func (u *MeterHealthUpsertBulk) SetLastSourceActivityAt(v time.Time) *MeterHealthUpsertBulk {
 	return u.Update(func(s *MeterHealthUpsert) {
@@ -1195,6 +1478,48 @@ func (u *MeterHealthUpsertBulk) SetSchemaDriftDetected(v bool) *MeterHealthUpser
 func (u *MeterHealthUpsertBulk) UpdateSchemaDriftDetected() *MeterHealthUpsertBulk {
 	return u.Update(func(s *MeterHealthUpsert) {
 		s.UpdateSchemaDriftDetected()
+	})
+}
+
+// SetRelocatedUndelivered sets the "relocated_undelivered" field.
+func (u *MeterHealthUpsertBulk) SetRelocatedUndelivered(v int64) *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.SetRelocatedUndelivered(v)
+	})
+}
+
+// AddRelocatedUndelivered adds v to the "relocated_undelivered" field.
+func (u *MeterHealthUpsertBulk) AddRelocatedUndelivered(v int64) *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.AddRelocatedUndelivered(v)
+	})
+}
+
+// UpdateRelocatedUndelivered sets the "relocated_undelivered" field to the value that was provided on create.
+func (u *MeterHealthUpsertBulk) UpdateRelocatedUndelivered() *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.UpdateRelocatedUndelivered()
+	})
+}
+
+// SetRelocatedHubCount sets the "relocated_hub_count" field.
+func (u *MeterHealthUpsertBulk) SetRelocatedHubCount(v int64) *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.SetRelocatedHubCount(v)
+	})
+}
+
+// AddRelocatedHubCount adds v to the "relocated_hub_count" field.
+func (u *MeterHealthUpsertBulk) AddRelocatedHubCount(v int64) *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.AddRelocatedHubCount(v)
+	})
+}
+
+// UpdateRelocatedHubCount sets the "relocated_hub_count" field to the value that was provided on create.
+func (u *MeterHealthUpsertBulk) UpdateRelocatedHubCount() *MeterHealthUpsertBulk {
+	return u.Update(func(s *MeterHealthUpsert) {
+		s.UpdateRelocatedHubCount()
 	})
 }
 

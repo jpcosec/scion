@@ -67,8 +67,9 @@ type DrainerConfig struct {
 	// Now is the drainer clock; default time.Now.
 	Now func() time.Time
 	// Validate re-validates a stored payload before delivery; a failure is
-	// a permanent failure of that payload. Default: decode and validate as
-	// a telemetrycontract.LifecycleEvent.
+	// a permanent failure of that payload. Default:
+	// telemetrycontract.ValidateLifecyclePayload (forward-compatible with
+	// unknown well-formed transitions).
 	Validate func(payload []byte) error
 
 	PollInterval  time.Duration
@@ -126,10 +127,7 @@ func NewDrainer(cfg DrainerConfig) (*Drainer, error) {
 		cfg.Now = time.Now
 	}
 	if cfg.Validate == nil {
-		cfg.Validate = func(p []byte) error {
-			var ev telemetrycontract.LifecycleEvent
-			return telemetrycontract.Unmarshal(p, &ev)
-		}
+		cfg.Validate = telemetrycontract.ValidateLifecyclePayload
 	}
 	setDur := func(d *time.Duration, def time.Duration) {
 		if *d <= 0 {
@@ -260,7 +258,7 @@ func (d *Drainer) drainPass(ctx context.Context, maintain bool) (DrainResult, er
 		if probe {
 			batch = 1 // a blocked sink is probed with one row
 		}
-		rows, err := d.cfg.Store.ClaimLifecycleOutbox(ctx, d.cfg.Owner, now, now.Add(d.cfg.LeaseDuration), batch)
+		rows, err := d.cfg.Store.ClaimLifecycleOutbox(ctx, d.cfg.Owner, now, now.Add(d.cfg.LeaseDuration), batch, d.cfg.MaxPermanent)
 		if err != nil {
 			return res, fmt.Errorf("claim: %w", err)
 		}
@@ -270,17 +268,18 @@ func (d *Drainer) drainPass(ctx context.Context, maintain bool) (DrainResult, er
 				d.releaseRows(rows[i:])
 				break
 			}
-			delivered, blocked := d.deliver(ctx, row)
-			switch {
-			case delivered:
+			out := d.deliver(ctx, row)
+			switch out {
+			case deliverDelivered:
 				res.Delivered++
-			case blocked:
+			case deliverBlocked:
 				res.Failed++
 				d.releaseRows(rows[i+1:])
-			default:
+			case deliverFailed:
 				res.Failed++
+			case deliverSkipped:
 			}
-			if blocked {
+			if out == deliverBlocked {
 				break
 			}
 		}
@@ -317,18 +316,51 @@ func (d *Drainer) claimAllowed(now time.Time) (allowed, probe bool) {
 	return !now.Before(d.nextProbe), true
 }
 
-// deliver emits one leased row. It returns whether it was delivered and
-// whether the sink is now blocked.
-func (d *Drainer) deliver(ctx context.Context, row store.LifecycleOutboxRow) (delivered, blocked bool) {
+type deliverOutcome int
+
+const (
+	deliverFailed deliverOutcome = iota
+	deliverDelivered
+	deliverBlocked
+	deliverSkipped
+)
+
+// poisonHorizon returns a NextAttemptAt far enough in the future that a
+// poisoned row will not become due again before maintenance trims it.
+func (d *Drainer) poisonHorizon(now time.Time) time.Time {
+	return now.Add(max(d.cfg.MaxAge, 24*time.Hour) + time.Hour)
+}
+
+// deliver emits one leased row and returns the delivery outcome.
+func (d *Drainer) deliver(ctx context.Context, row store.LifecycleOutboxRow) deliverOutcome {
 	now := d.cfg.Now()
+	if d.cfg.MaxPermanent > 0 && row.PermanentFailures >= d.cfg.MaxPermanent {
+		// Defensive guard: a poisoned row must never be emitted even if a
+		// custom store implementation or lowered MaxPermanent allowed it to
+		// be claimed. Push NextAttemptAt past the horizon and release the
+		// lease without counting an attempt so maintenance trims it.
+		retryAt := row.NextAttemptAt
+		if horizon := d.poisonHorizon(now); retryAt.Before(horizon) {
+			retryAt = horizon
+		}
+		if ferr := d.cfg.Store.FailLifecycleOutboxRow(ctx, row.Seq, d.cfg.Owner, store.LifecycleOutboxFailure{
+			CountAttempt:  false,
+			Permanent:     false,
+			NextAttemptAt: retryAt,
+			LastError:     row.LastError,
+		}); ferr != nil {
+			d.cfg.Logger.Warn("lifecycle outbox poisoned-row lease release failed", "seq", row.Seq, "error", ferr)
+		}
+		return deliverSkipped
+	}
 	ok, err := d.cfg.Store.RenewLifecycleOutboxLease(ctx, row.Seq, d.cfg.Owner, now.Add(d.cfg.LeaseDuration))
 	if err != nil || !ok {
 		// Another drainer owns it now (or the store failed): skip.
-		return false, false
+		return deliverFailed
 	}
 	if verr := d.cfg.Validate(row.Payload); verr != nil {
 		d.fail(ctx, row, telemetryemit.Permanent(telemetryemit.ReasonInvalidPayload, verr))
-		return false, false
+		return deliverFailed
 	}
 	d.cfg.Counters.EmitAttempt()
 	ectx, cancel := context.WithTimeout(ctx, d.cfg.EmitTimeout)
@@ -337,7 +369,10 @@ func (d *Drainer) deliver(ctx context.Context, row store.LifecycleOutboxRow) (de
 	if err != nil {
 		class, _ := telemetryemit.Classify(err)
 		d.fail(ctx, row, err)
-		return false, class == telemetryemit.ClassBlocked
+		if class == telemetryemit.ClassBlocked {
+			return deliverBlocked
+		}
+		return deliverFailed
 	}
 	d.unblock()
 	d.cfg.Counters.Delivered()
@@ -351,7 +386,7 @@ func (d *Drainer) deliver(ctx context.Context, row store.LifecycleOutboxRow) (de
 		d.cfg.Logger.Warn("lifecycle outbox row delivered but not deleted; it will be re-delivered with the same event_id",
 			"seq", row.Seq, "event_id", row.EventID, "error", err)
 	}
-	return true, false
+	return deliverDelivered
 }
 
 // fail records a failed attempt per its class (design 5.3).
@@ -368,6 +403,10 @@ func (d *Drainer) fail(ctx context.Context, row store.LifecycleOutboxRow, err er
 	if class == telemetryemit.ClassBlocked {
 		f.NextAttemptAt = row.NextAttemptAt
 		d.block(reason, err)
+	} else if f.Permanent && d.cfg.MaxPermanent > 0 && row.PermanentFailures+1 >= d.cfg.MaxPermanent {
+		if horizon := d.poisonHorizon(now); f.NextAttemptAt.Before(horizon) {
+			f.NextAttemptAt = horizon
+		}
 	}
 	if ferr := d.cfg.Store.FailLifecycleOutboxRow(ctx, row.Seq, d.cfg.Owner, f); ferr != nil {
 		d.cfg.Logger.Warn("lifecycle outbox failure not recorded", "seq", row.Seq, "error", ferr)

@@ -19,8 +19,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -51,9 +56,19 @@ func cloudLoggingRefusal(t *testing.T, rr *httptest.ResponseRecorder) (code stri
 	return body.Error.Code, body.Error.Details.Keys
 }
 
+func writeGlobalSettingsYAML(t *testing.T, home, content string) {
+	t.Helper()
+	dir := filepath.Join(home, ".scion")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "settings.yaml"), []byte(content), 0o600))
+}
+
 func newCloudLoggingDBServer(t *testing.T) (*Server, *fakeHubSettingStore, *OperationalSettings) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv(logging.EnvCloudLogging, "")
+	writeGlobalSettingsYAML(t, home, "schema_version: \"1\"\ntelemetry:\n  cloud:\n    cloud_logging: true\n")
 	srv, fake, ops := newTestDBServer(t)
 	fake.seedWithOrigin("telemetry", json.RawMessage(storedTelemetryCloudLogging), "managed")
 	_, err := ops.Refresh(context.Background())
@@ -141,4 +156,298 @@ func TestPutServerConfigDB_CloudLoggingUnsetEchoes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ptone/scion#5893 item 2: where GET omits telemetry.cloud.cloud_logging,
+// non-boolean JSON zero values (0, "", {}, []) are not treated as an echo
+// and are refused instead of dropped with 200.
+func TestPutServerConfigDB_CloudLoggingNonBoolZeroNotEcho(t *testing.T) {
+	for name, body := range map[string]string{
+		"zero number":  `{"telemetry":{"cloud":{"cloud_logging":0}}}`,
+		"empty string": `{"telemetry":{"cloud":{"cloud_logging":""}}}`,
+		"empty object": `{"telemetry":{"cloud":{"cloud_logging":{}}}}`,
+		"empty array":  `{"telemetry":{"cloud":{"cloud_logging":[]}}}`,
+		"flat zero":    `{"telemetry.cloud.cloud_logging":0}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			srv, fake, ops := newTestDBServer(t)
+			rr := putServerConfigDB(t, srv, ops, body)
+			code, keys := cloudLoggingRefusal(t, rr)
+			assert.Equal(t, startupOnlyKeyRejectedCode, code)
+			assert.Equal(t, []string{telemetryCloudLoggingKey}, keys)
+			assert.Nil(t, storedRow(fake, "telemetry"), "a refused PUT writes no telemetry row")
+		})
+	}
+}
+
+// ptone/scion#5893 item 1: pin the current refusal order in
+// handlePutServerConfigDB — checkCloudLoggingDBWrite runs before
+// writeTokenRefusedSettingsKeys, so a non-interactive user access token
+// sending a changed cloud_logging alongside a token-refused key gets 422
+// startup_only_key_rejected (not 403 forbidden). An unchanged echo drops
+// cloud_logging and reaches the 403 token refusal.
+func TestPutServerConfigDB_CloudLoggingRefusalPrecedesTokenRefusal(t *testing.T) {
+	uatPut := func(srv *Server, ops *OperationalSettings, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPut, "/api/v1/admin/server-config", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		admin := NewAuthenticatedUser("u1", "admin@example.com", "Admin", "admin", "cli")
+		ctx := contextWithCredentialContext(contextWithIdentity(r.Context(), admin), CredentialContext{Kind: CredentialKindUAT})
+		rr := httptest.NewRecorder()
+		srv.handlePutServerConfigDB(rr, r.WithContext(ctx), ops)
+		return rr
+	}
+
+	t.Run("changed cloud_logging gets 422 before token refusal", func(t *testing.T) {
+		srv, fake, ops := newCloudLoggingDBServer(t)
+		before := storedRow(fake, "telemetry").Revision
+		rr := uatPut(srv, ops, `{"server":{"hub":{"admin_emails":["x@example.com"]}},"telemetry":{"cloud":{"cloud_logging":false}}}`)
+		code, keys := cloudLoggingRefusal(t, rr)
+		assert.Equal(t, startupOnlyKeyRejectedCode, code)
+		assert.Equal(t, []string{telemetryCloudLoggingKey}, keys)
+		assert.Equal(t, before, storedRow(fake, "telemetry").Revision)
+		assert.Nil(t, storedRow(fake, "access"))
+	})
+
+	t.Run("echoed cloud_logging drops key and reaches 403 token refusal", func(t *testing.T) {
+		srv, fake, ops := newCloudLoggingDBServer(t)
+		before := storedRow(fake, "telemetry").Revision
+		rr := uatPut(srv, ops, `{"server":{"hub":{"admin_emails":["x@example.com"]}},"telemetry":{"cloud":{"cloud_logging":true}}}`)
+		require.Equal(t, http.StatusForbidden, rr.Code, rr.Body.String())
+		assert.Equal(t, before, storedRow(fake, "telemetry").Revision)
+		assert.Nil(t, storedRow(fake, "access"))
+	})
+}
+
+// ptone/scion#5894 item 2: pin current behaviour for ancestor nulls in
+// checkCloudLoggingDBWrite — the walk descends only into non-empty objects on
+// the key path, so neither {"telemetry":null} nor {"telemetry":{"cloud":null}}
+// is refused by checkCloudLoggingDBWrite (refusing ancestor null stays with
+// ptone/scion#5664). Through handlePutServerConfigDB, {"telemetry":{"cloud":null}}
+// is accepted and clears the stored cloud_logging value, while {"telemetry":null}
+// passes the cloud_logging check and is rejected downstream as
+// unclassified_keys_rejected.
+func TestPutServerConfigDB_CloudLoggingAncestorNullNotChecked(t *testing.T) {
+	t.Run("telemetry.cloud null passes check and clears stored cloud_logging", func(t *testing.T) {
+		srv, fake, ops := newCloudLoggingDBServer(t)
+		const body = `{"telemetry":{"cloud":null}}`
+		cl, err := srv.checkCloudLoggingDBWrite(context.Background(), ops, []byte(body))
+		require.NoError(t, err)
+		assert.False(t, cl.refused)
+		assert.Equal(t, body, string(cl.body))
+
+		rr := putServerConfigDB(t, srv, ops, body)
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		row := storedRow(fake, "telemetry")
+		require.NotNil(t, row)
+		assert.NotContains(t, string(row.Value), "cloud_logging")
+	})
+
+	t.Run("telemetry null passes check and hits unclassified_keys_rejected downstream", func(t *testing.T) {
+		srv, fake, ops := newCloudLoggingDBServer(t)
+		const body = `{"telemetry":null}`
+		cl, err := srv.checkCloudLoggingDBWrite(context.Background(), ops, []byte(body))
+		require.NoError(t, err)
+		assert.False(t, cl.refused)
+		assert.Equal(t, body, string(cl.body))
+
+		before := storedRow(fake, "telemetry").Revision
+		rr := putServerConfigDB(t, srv, ops, body)
+		code, keys := cloudLoggingRefusal(t, rr)
+		assert.Equal(t, "unclassified_keys_rejected", code)
+		assert.Equal(t, []string{"telemetry"}, keys)
+		assert.Equal(t, before, storedRow(fake, "telemetry").Revision)
+	})
+}
+
+// ptone/scion#5890: on a database-backed hub, GET /api/v1/admin/server-config
+// reports the effective startup value of telemetry.cloud.cloud_logging
+// (SCION_CLOUD_LOGGING, else settings.yaml), never a stale DB value.
+func TestGetServerConfigDB_CloudLoggingEffectiveValue(t *testing.T) {
+	t.Run("stale DB true with no env or file omits cloud_logging and preserves snapshot", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv(logging.EnvCloudLogging, "")
+		srv, fake, ops := newTestDBServer(t)
+		fake.seedWithOrigin("telemetry", json.RawMessage(storedTelemetryCloudLogging), "managed")
+		_, err := ops.Refresh(context.Background())
+		require.NoError(t, err)
+
+		got := getServerConfigDB(t, srv, ops)
+		require.NotNil(t, got.Telemetry)
+		require.NotNil(t, got.Telemetry.Cloud)
+		assert.Nil(t, got.Telemetry.Cloud.CloudLogging, "stale DB true must not be returned when env and file are unset")
+		assert.Equal(t, "otel.example.com:4317", got.Telemetry.Cloud.Endpoint)
+
+		// Snapshot must not be mutated by GET.
+		snap := ops.Snapshot()
+		require.NotNil(t, snap.TelemetryConfig)
+		require.NotNil(t, snap.TelemetryConfig.Cloud)
+		require.NotNil(t, snap.TelemetryConfig.Cloud.CloudLogging)
+		assert.True(t, *snap.TelemetryConfig.Cloud.CloudLogging)
+	})
+
+	t.Run("stale DB true as only telemetry field omits empty cloud and telemetry", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv(logging.EnvCloudLogging, "")
+		srv, fake, ops := newTestDBServer(t)
+		fake.seedWithOrigin("telemetry", json.RawMessage(`{"cloud":{"cloud_logging":true}}`), "managed")
+		_, err := ops.Refresh(context.Background())
+		require.NoError(t, err)
+
+		got := getServerConfigDB(t, srv, ops)
+		assert.Nil(t, got.Telemetry)
+	})
+
+	t.Run("stale DB true with file false returns file false", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv(logging.EnvCloudLogging, "")
+		writeGlobalSettingsYAML(t, home, "schema_version: \"1\"\ntelemetry:\n  cloud:\n    cloud_logging: false\n")
+		srv, fake, ops := newTestDBServer(t)
+		fake.seedWithOrigin("telemetry", json.RawMessage(storedTelemetryCloudLogging), "managed")
+		_, err := ops.Refresh(context.Background())
+		require.NoError(t, err)
+
+		got := getServerConfigDB(t, srv, ops)
+		require.NotNil(t, got.Telemetry)
+		require.NotNil(t, got.Telemetry.Cloud)
+		require.NotNil(t, got.Telemetry.Cloud.CloudLogging)
+		assert.False(t, *got.Telemetry.Cloud.CloudLogging)
+
+		// Echo check uses the effective GET view: false is an echo (200), true is refused (422).
+		rr := putServerConfigDB(t, srv, ops, `{"telemetry":{"cloud":{"cloud_logging":false}}}`)
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+		rr = putServerConfigDB(t, srv, ops, `{"telemetry":{"cloud":{"cloud_logging":true}}}`)
+		code, keys := cloudLoggingRefusal(t, rr)
+		assert.Equal(t, startupOnlyKeyRejectedCode, code)
+		assert.Equal(t, []string{telemetryCloudLoggingKey}, keys)
+	})
+
+	t.Run("stale DB false with file true returns file true", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv(logging.EnvCloudLogging, "")
+		writeGlobalSettingsYAML(t, home, "schema_version: \"1\"\ntelemetry:\n  cloud:\n    cloud_logging: true\n")
+		srv, fake, ops := newTestDBServer(t)
+		fake.seedWithOrigin("telemetry", json.RawMessage(`{"enabled":true,"cloud":{"cloud_logging":false}}`), "managed")
+		_, err := ops.Refresh(context.Background())
+		require.NoError(t, err)
+
+		got := getServerConfigDB(t, srv, ops)
+		require.NotNil(t, got.Telemetry)
+		require.NotNil(t, got.Telemetry.Cloud)
+		require.NotNil(t, got.Telemetry.Cloud.CloudLogging)
+		assert.True(t, *got.Telemetry.Cloud.CloudLogging)
+	})
+
+	t.Run("env true overrides file false and DB false", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv(logging.EnvCloudLogging, "true")
+		writeGlobalSettingsYAML(t, home, "schema_version: \"1\"\ntelemetry:\n  cloud:\n    cloud_logging: false\n")
+		srv, fake, ops := newTestDBServer(t)
+		fake.seedWithOrigin("telemetry", json.RawMessage(`{"enabled":true,"cloud":{"cloud_logging":false}}`), "managed")
+		_, err := ops.Refresh(context.Background())
+		require.NoError(t, err)
+
+		got := getServerConfigDB(t, srv, ops)
+		require.NotNil(t, got.Telemetry)
+		require.NotNil(t, got.Telemetry.Cloud)
+		require.NotNil(t, got.Telemetry.Cloud.CloudLogging)
+		assert.True(t, *got.Telemetry.Cloud.CloudLogging)
+	})
+
+	t.Run("env false overrides file true and DB true", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv(logging.EnvCloudLogging, "false")
+		writeGlobalSettingsYAML(t, home, "schema_version: \"1\"\ntelemetry:\n  cloud:\n    cloud_logging: true\n")
+		srv, fake, ops := newTestDBServer(t)
+		fake.seedWithOrigin("telemetry", json.RawMessage(storedTelemetryCloudLogging), "managed")
+		_, err := ops.Refresh(context.Background())
+		require.NoError(t, err)
+
+		got := getServerConfigDB(t, srv, ops)
+		require.NotNil(t, got.Telemetry)
+		require.NotNil(t, got.Telemetry.Cloud)
+		require.NotNil(t, got.Telemetry.Cloud.CloudLogging)
+		assert.False(t, *got.Telemetry.Cloud.CloudLogging)
+	})
+
+	t.Run("env true with no DB telemetry row reports cloud_logging true", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv(logging.EnvCloudLogging, "true")
+		srv, _, ops := newTestDBServer(t)
+
+		got := getServerConfigDB(t, srv, ops)
+		require.NotNil(t, got.Telemetry)
+		require.NotNil(t, got.Telemetry.Cloud)
+		require.NotNil(t, got.Telemetry.Cloud.CloudLogging)
+		assert.True(t, *got.Telemetry.Cloud.CloudLogging)
+	})
+}
+
+// ptone/scion#5890: reporting the effective cloud_logging value must not add,
+// remove, or rename any response field.
+func TestGetServerConfigDB_CloudLoggingResponseKeysUnchanged(t *testing.T) {
+	sortedKeys := func(m map[string]any) []string {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		return keys
+	}
+
+	getRaw := func(envVal, fileYAML string) map[string]any {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv(logging.EnvCloudLogging, envVal)
+		if fileYAML != "" {
+			writeGlobalSettingsYAML(t, home, fileYAML)
+		}
+		srv, fake, ops := newTestDBServer(t)
+		fake.seedWithOrigin("telemetry", json.RawMessage(storedTelemetryCloudLogging), "managed")
+		_, err := ops.Refresh(context.Background())
+		require.NoError(t, err)
+
+		rr := httptest.NewRecorder()
+		srv.handleGetServerConfigDB(rr, adminRequest(http.MethodGet, "/api/v1/admin/server-config", ""), ops)
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
+		return body
+	}
+
+	matching := getRaw("", "schema_version: \"1\"\ntelemetry:\n  cloud:\n    cloud_logging: true\n")
+	overridden := getRaw("false", "schema_version: \"1\"\ntelemetry:\n  cloud:\n    cloud_logging: true\n")
+
+	assert.Equal(t, sortedKeys(matching), sortedKeys(overridden), "top-level response keys must be unchanged")
+	matchingCloud := matching["telemetry"].(map[string]any)["cloud"].(map[string]any)
+	overriddenCloud := overridden["telemetry"].(map[string]any)["cloud"].(map[string]any)
+	assert.Equal(t, sortedKeys(matchingCloud), sortedKeys(overriddenCloud), "telemetry.cloud keys must be unchanged")
+	assert.Equal(t, false, overriddenCloud["cloud_logging"])
+}
+
+// ptone/scion#5890: file-based hubs (no OperationalSettings) keep their
+// existing GET /api/v1/admin/server-config behaviour for cloud_logging.
+func TestGetServerConfigFile_CloudLoggingUnchanged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv(logging.EnvCloudLogging, "false")
+	writeGlobalSettingsYAML(t, home, "schema_version: \"1\"\ntelemetry:\n  cloud:\n    cloud_logging: true\n")
+
+	srv := &Server{}
+	rr := httptest.NewRecorder()
+	srv.handleGetServerConfig(rr)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	var resp ServerConfigResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+	assert.Equal(t, "file", resp.SettingsTier)
+	require.NotNil(t, resp.Telemetry)
+	require.NotNil(t, resp.Telemetry.Cloud)
+	require.NotNil(t, resp.Telemetry.Cloud.CloudLogging)
+	assert.True(t, *resp.Telemetry.Cloud.CloudLogging, "file-mode GET keeps returning settings.yaml directly")
 }

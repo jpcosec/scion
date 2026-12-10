@@ -75,9 +75,10 @@ immutable identifiers for published builds.
 1. Develop and merge changes on `main`. Nightlies are tagged from `main` every day.
 2. Cut a new release line from `main` with `cut-preview.sh`. This creates the next
    `release/vX.Y` branch and its first `vX.Y.0-preview.1` tag.
-3. Every Friday, the weekly preview workflow fast-forwards `release/vX.Y` to the most recent
-   nightly that passed CI and tags the next `vX.Y.0-preview.N`. The release branch is not frozen
-   when it is cut; it follows `main` one tested nightly at a time.
+3. Every Friday, when a newer nightly that passed CI exists, the weekly preview workflow
+   fast-forwards `release/vX.Y` to the most recent one and tags the next `vX.Y.0-preview.N`
+   (otherwise it tags nothing). The release branch is not frozen when it is cut; it follows `main`
+   one tested nightly at a time.
 4. To stabilize before stable, freeze the line: land fixes on `main` and cherry-pick them to the
    release branch. A cherry-pick makes the branch diverge from `main`, so the weekly workflow
    stops fast-forwarding it and fails loudly instead. During the freeze, tag each candidate with
@@ -327,19 +328,59 @@ release-candidate, or nightly tag is pushed. It:
 3. Builds the Linux plugin binaries.
 4. Packages and uploads the build artifacts.
 5. Generates a `SHA256SUMS` checksums file covering every published asset.
-6. Creates a GitHub release and marks non-stable channels as pre-releases. Preview, rc and
-   stable releases link the docs release notes page for the tag and list the pull requests
-   since the previous release in the same channel (see [Release notes](#release-notes)).
-7. Force-updates the matching `stable`, `preview`, or `nightly` channel branch.
-8. Updates the corresponding channel in `LATEST.json` on `main`.
-9. Calls [`docs-snapshot.yml`](../.github/workflows/docs-snapshot.yml) to build and attach a
-   versioned documentation tarball (`scion-docs-<tag>.tar.gz` and `.sha256`) to the GitHub
-   release (see [Versioned documentation snapshots](#versioned-documentation-snapshots)).
-10. For preview tags only, calls [`publish-homebrew.yml`](../.github/workflows/publish-homebrew.yml)
-    (see [Homebrew publishing](#homebrew-publishing)).
+6. Creates the GitHub release as a **draft** with every asset, and marks non-stable channels as
+   pre-releases. Preview, rc and stable releases link the docs release notes page for the tag
+   and list the pull requests since the previous release in the same channel (see
+   [Release notes](#release-notes)).
+7. Calls [`docs-snapshot.yml`](../.github/workflows/docs-snapshot.yml) to build and attach a
+   versioned documentation tarball (`scion-docs-<tag>.tar.gz` and `.sha256`) to the draft
+   (see [Versioned documentation snapshots](#versioned-documentation-snapshots)).
+8. Publishes the release (`publish-release`; stable releases become "latest"), even if the docs
+   snapshot failed, then force-updates the matching `stable`, `preview`, or `nightly` channel
+   branch. See [Immutable releases](#immutable-releases).
+9. After publishing, updates the corresponding channel in `LATEST.json` on `main`.
+10. After publishing, for preview tags only, calls
+    [`publish-homebrew.yml`](../.github/workflows/publish-homebrew.yml) (see
+    [Homebrew publishing](#homebrew-publishing)).
 
 Release-candidate tags route to the preview branch and preview manifest entry. They are not
 published to Homebrew.
+
+### Immutable releases
+
+The repository runs with GitHub **release immutability** (Settings > General >
+Releases > Enable release immutability; an organization policy can also enable it). It applies to
+every release published after it is enabled, nightlies included. Once a release is published,
+its tag cannot move and its assets cannot be added, replaced or removed. A release can still be
+deleted (the nightly cleanup does this), but its tag name can never be reused.
+
+So everything a release carries is attached while it is a draft: `build-release.yml` creates the
+draft with the binaries and `SHA256SUMS`, `docs-snapshot.yml` adds the docs tarball to the draft,
+and only then does `publish-release` publish it. Consequences:
+
+- If the docs snapshot fails, the release is still published, without a docs tarball, and that
+  cannot be fixed afterwards. For a stable release, Pages assembly falls back to a published
+  preview or release-candidate snapshot on the exact same commit SHA when one exists; otherwise the
+  versioned docs site lacks that release.
+- A manual `docs-snapshot.yml` run (backfill) needs a published release and works only for
+  releases published before immutability was enabled.
+- If a run fails after `Create Release` succeeded, rerun the failed jobs: `publish-release`
+  publishes the existing draft, and does nothing for a release that is already published. If
+  `Create Release` itself failed partway, delete the leftover draft before rerunning: the action
+  updates an existing draft in place, and that update can drop the generated release notes.
+- Release immutability is enabled (since 2026-12-07). Enable it on a new repository only once
+  this draft flow is on `main` and one release (for example the next nightly) has gone through
+  it. The older flow published first and attached the docs snapshot afterwards, which
+  immutability refuses.
+- **A tag push runs `build-release.yml` from the tagged commit, not from `main`.** A tag on a
+  commit older than the draft flow (GoogleCloudPlatform/scion#6643, merged 2026-12-06) builds
+  with the old flow, so its docs snapshot is refused and lost for good. This happened to
+  `v0.4.0`, promoted from a 2026-12-04 preview; Pages assembly now serves the same-commit
+  preview snapshot for it. Before tagging an old commit (a patch release on an old line, or a
+  promotion of an old preview), check that `.github/workflows/build-release.yml` at that commit
+  has the `publish-release` job; if not, cherry-pick the draft flow onto the release branch
+  first. `promote-stable.sh` requires the newest preview tag to be the branch head, so cut a new
+  preview there with `bump-preview.sh` before promoting.
 
 ### Downgrade floor guard
 
@@ -389,8 +430,9 @@ The documentation site (`https://googlecloudplatform.github.io/scion/`) serves `
 Publishing a versioned snapshot splits across two workflows because the `github-pages` environment
 accepts deployments only from `refs/heads/main`:
 
-1. **Snapshot build (`docs-snapshot.yml`):** Called by `build-release.yml` after creating the
-   GitHub release (or dispatched manually). [`build-release-snapshot.sh`](../scripts/docs/build-release-snapshot.sh)
+1. **Snapshot build (`docs-snapshot.yml`):** Called by `build-release.yml` while the GitHub
+   release is still a draft (or dispatched manually for an already published release; see
+   [Immutable releases](#immutable-releases)). [`build-release-snapshot.sh`](../scripts/docs/build-release-snapshot.sh)
    extracts `docs-site/` from `refs/tags/<tag>`, builds the static site with
    `DOCS_BASE=/scion/<tag> DOCS_CHANNEL=<channel> DOCS_VERSION=<tag>`, verifies with
    `verify-snapshot-links.mjs` that no unprefixed `/scion/` internal links leaked into the HTML, and
@@ -406,7 +448,16 @@ accepts deployments only from `refs/heads/main`:
 
 **Retention policy.** `assemble-pages.mjs` retains:
 
-- **Stable:** all non-draft `vX.Y.Z` releases that carry snapshot assets.
+- **Stable:** all non-draft `vX.Y.Z` releases that carry snapshot assets. If a published `vX.Y.Z`
+  release lacks its own snapshot assets (for example, an immutable release whose snapshot upload
+  failed or that predated the draft-then-publish flow), `assemble-pages.mjs` falls back to a
+  published `vX.Y.Z-preview.N` or `vX.Y.Z-rc.N` release on the exact same commit SHA that carries
+  verified snapshot assets: it extracts that snapshot at `/scion/<preview-tag>/` with the same
+  SHA-256 and tar safety checks, lists `vX.Y.Z` under Stable in `/scion/versions.json` pointing to
+  `/scion/<preview-tag>`, and writes redirects at `/scion/stable/` and `/scion/vX.Y.Z/`. The
+  promoted preview is still pruned from the Preview channel. If no preview or release-candidate
+  snapshot exists for that exact commit SHA, the stable release is omitted rather than matched to an
+  unrelated commit.
 - **Preview:** the single most recent active `vX.Y.Z-preview.N` or `vX.Y.Z-rc.N` release overall,
   across all unreleased lines (`maxActivePreviews = 1`). Pre-releases are pruned automatically once
   their target `vX.Y.Z` is promoted to `stable` (or when a `.0` preview line is superseded by a stable
@@ -415,7 +466,8 @@ accepts deployments only from `refs/heads/main`:
 
 **Backfilling or rerunning snapshots.** `assemble-pages.mjs` fails closed if a retained release's
 tarball and `.sha256` checksum do not match. To attach snapshots to historical releases (such as
-`v0.3.0` and `v0.4.0-preview.2`) or repair an interrupted asset upload, dispatch
+`v0.3.0` and `v0.4.0-preview.2`) or, for releases published before [release immutability](#immutable-releases) was enabled,
+repair an interrupted asset upload, dispatch
 `docs-snapshot.yml` from `main` with one or more space- or comma-separated tags:
 
 ```bash
@@ -474,10 +526,33 @@ times are for Pacific standard time; when daylight saving starts in March, rever
 6. Verifies `pkg/version.DowngradeFloor` at the chosen commit is not dated after the current UTC
    date ([Downgrade floor guard](#downgrade-floor-guard)).
 7. Pushes the fast-forward of `release/vX.Y` and the new tag in one atomic push (a plain push,
-   which the remote rejects unless the branch update is a fast-forward).
-8. Calls `build-release.yml` with the tag, because tags pushed with `GITHUB_TOKEN` do not start
-   other workflows. The build publishes the pre-release, moves the `preview` branch and updates
-   `LATEST.json`.
+   which the remote rejects unless the branch update is a fast-forward), over SSH with the
+   `RELEASE_DEPLOY_KEY` deploy key ([The deploy key](#the-deploy-key)).
+8. The tag push starts `build-release.yml` through its `push: tags` trigger (a tag pushed with a
+   deploy key starts workflows; one pushed with `GITHUB_TOKEN` would not). The build publishes the
+   pre-release, moves the `preview` branch, updates `LATEST.json` and publishes to Homebrew.
+
+#### The deploy key
+
+`GITHUB_TOKEN` cannot be granted the `workflows` permission, and GitHub refuses a push with it
+when the branch update brings in changes under `.github/workflows/` (since the 2026-11-27 run;
+the 2026-11-20 run with similar changes was accepted). A deploy key with write access is not
+subject to that check, so the job pushes with one. It is scoped to this repository and is not tied
+to a person. A repository admin sets it up once:
+
+1. Generate a key pair locally: `ssh-keygen -t ed25519 -N '' -C 'scion weekly preview push' -f
+   scion-release-key`.
+2. Settings > Deploy keys > Add deploy key: paste `scion-release-key.pub` and tick **Allow write
+   access**. (If the button is missing, the organization disables deploy keys.)
+3. Settings > Environments > New environment `release`, with deployment branches **selected only:
+   `main`**, before adding the secret. Add the environment secret `RELEASE_DEPLOY_KEY` with the
+   contents of `scion-release-key`, never as a repository secret. Then delete both local files.
+
+The key can push any branch or tag that rulesets allow: the `main` ruleset (pull request
+required) still applies, because deploy keys do not bypass rulesets unless added as bypass actors.
+If a tag ruleset limits who can create `v*` tags, add the deploy key as a bypass actor for it.
+Rotate the key by adding a new one, replacing the secret, then deleting the old key. Without the
+secret the workflow fails in its first step.
 
 ### Homebrew publishing
 
@@ -525,8 +600,8 @@ repository secret; the three jobs of `publish-homebrew.yml` run in that environm
 admin creates the environment once (Settings > Environments) and configures it so that a run from
 an edited branch cannot read the secret:
 
-- **Deployment branches and tags:** selected only, with the branch `main` (scheduled weekly runs and
-  manual reruns) and the tag pattern `v*-preview.*` (tag-push builds).
+- **Deployment branches and tags:** selected only, with the branch `main` (manual reruns) and
+  the tag pattern `v*-preview.*` (tag-push builds, including weekly previews).
 - **Tags:** limit who can create `v*` tags with a tag ruleset, because a pushed preview tag can
   reach the environment.
 - **Order:** add these rules before adding the secret. A run that references an environment that
@@ -535,11 +610,11 @@ an edited branch cannot read the secret:
   `HOMEBREW_SCION_TOKEN` repository secret would bypass the branch and tag rules. Never add it at
   repository level.
 - **Callers pass the secret:** a reusable workflow sees an environment secret only when its caller
-  passes that secret, at every level of nesting. `build-preview-weekly.yml` calls
-  `build-release.yml` and `build-release.yml` calls `publish-homebrew.yml`, both passing
-  `HOMEBREW_SCION_TOKEN` by name (declared under `on.workflow_call.secrets`; the environment's
-  value takes precedence; `publish-homebrew.yml` marks it required). A new caller on the preview
-  path must pass it too. A direct caller of `publish-homebrew.yml` that omits it fails before any
+  passes that secret, at every level of nesting. `build-release.yml` calls `publish-homebrew.yml`,
+  passing `HOMEBREW_SCION_TOKEN` by name (declared under `on.workflow_call.secrets`; the
+  environment's value takes precedence; `publish-homebrew.yml` marks it required). Weekly previews
+  start `build-release.yml` from the tag push, so there is no caller above it today. A new caller
+  on the preview path must pass it too. A direct caller of `publish-homebrew.yml` that omits it fails before any
   job starts. A caller higher up the chain that omits it passes an empty value, and the gate job
   fails. Pass it by name rather than with `secrets: inherit`, which the GitHub Actions scan flags.
   A manual run of `publish-homebrew.yml` from `main` is not nested, so it always sees the secret.

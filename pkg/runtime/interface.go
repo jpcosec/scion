@@ -42,21 +42,29 @@ type RunConfig struct {
 	// Harness.GetEnv() and all non-harness-config layers during its own container
 	// env assembly and emits the final winning withheld set authoritatively via
 	// envpolicy.HookWithheldEnvVar.
-	HookWithheldEnv  []string
-	ResolvedSecrets  []api.ResolvedSecret
-	Volumes          []api.VolumeMount
-	Labels           map[string]string
-	Annotations      map[string]string
-	ResolvedAuth     *api.ResolvedAuth
-	Harness          api.Harness
-	Task             string
-	CommandArgs      []string
-	Resume           bool
-	Persistence      api.Persistence // from the dispatch; ephemeral only where HasEphemeralPersistenceSupport (ptone/scion#7780)
-	TelemetryEnabled bool
-	Resources        *api.ResourceSpec
-	Kubernetes       *api.KubernetesConfig
-	GitClone         *api.GitCloneConfig
+	HookWithheldEnv []string
+	ResolvedSecrets []api.ResolvedSecret
+	Volumes         []api.VolumeMount
+	Labels          map[string]string
+	Annotations     map[string]string
+	// RunDeadline is the absolute UTC deadline for the broker-side max_duration
+	// backstop (ptone/scion#9372). Zero when the backstop is not enabled for
+	// this launch or no positive effective max_duration applies.
+	RunDeadline time.Time
+	// RunDeadlineDuration is the total wall-clock budget (effective
+	// max_duration + api.DurationBackstopTotalGrace) used to set Kubernetes
+	// pod.Spec.ActiveDeadlineSeconds when RunDeadline is set.
+	RunDeadlineDuration time.Duration
+	ResolvedAuth        *api.ResolvedAuth
+	Harness             api.Harness
+	Task                string
+	CommandArgs         []string
+	Resume              bool
+	Persistence         api.Persistence // from the dispatch; ephemeral only where HasEphemeralPersistenceSupport (ptone/scion#7780)
+	TelemetryEnabled    bool
+	Resources           *api.ResourceSpec
+	Kubernetes          *api.KubernetesConfig
+	GitClone            *api.GitCloneConfig
 	// AgentOwnWorkspace marks Workspace as the agent's own directory
 	// (<agent dir>/workspace: its worktree or private checkout), as the
 	// broker decided from its own paths. That workspace's .scion is the
@@ -110,21 +118,37 @@ type RunConfig struct {
 	// workspace storage only. Nil means the local backend: shared dirs use
 	// the local layout (on Kubernetes, one claim per shared dir).
 	SharedDirStorage *SharedDirRealization
-	BrokerMode       bool
+	// AppSnapshot carries the bound Scion Application snapshot for Mode M2
+	// shared-backend mounts (Kubernetes and Cloud Run; design §4.5).
+	AppSnapshot *api.AppSnapshotMount
+	// AppSnapshotStorage describes the shared storage backend holding the
+	// Hub-materialized M2 snapshot tree ([<subPathRoot>/]apps/sha256-<hex>).
+	AppSnapshotStorage *SharedDirRealization
+	BrokerMode         bool
+	// OnMemoryRestored, when non-nil, is invoked by a runtime's Run(Resume=true)
+	// branch when it restores a checkpointed guest's memory snapshot in place
+	// without restarting the harness process (e.g. SubstrateRuntime with
+	// healthz == running). AgentManager.Start uses this to skip queuing a
+	// harness-restart deferred resume instruction on WakeForMessage wakes.
+	OnMemoryRestored func() `json:"-"`
 	// GitHubTokenInstallationOnly mirrors api.StartOptions.GitHubTokenInstallationOnly:
 	// when true, host-env ${VAR} expansion in agent-visible runtime paths (such as
 	// volume sources and targets) refuses blocked GitHub token env keys in addition
 	// to server-reserved names.
 	GitHubTokenInstallationOnly bool
-	NoAuth                      bool
-	NoAuthMessage               string
-	NoAuthCommand               string
-	Debug                       bool
-	MetadataInterception        bool     // Configure runtime-managed iptables metadata server interception via netns-setup sidecar
-	ExtraHosts                  []string // Extra /etc/hosts entries (e.g. "host.docker.internal:host-gateway")
-	NetworkMode                 string   // Container network mode (e.g. "host" for --network=host)
-	Project                     string   // Project name (e.g., "global" or "my-project")
-	ProjectID                   string   // Project ID (e.g., "550e8400-e29b-41d4-a716-446655440000")
+	// GitSSH carries the project's verified SSH key and pinned known_hosts from
+	// api.StartOptions.GitSSH for in-container staging (host tmpfs bind-mount /
+	// Kubernetes Secret volume; design §3.9.4). Held in memory only.
+	GitSSH               *api.ProvisionGitSSH `json:"-"`
+	NoAuth               bool
+	NoAuthMessage        string
+	NoAuthCommand        string
+	Debug                bool
+	MetadataInterception bool     // Configure runtime-managed iptables metadata server interception via netns-setup sidecar
+	ExtraHosts           []string // Extra /etc/hosts entries (e.g. "host.docker.internal:host-gateway")
+	NetworkMode          string   // Container network mode (e.g. "host" for --network=host)
+	Project              string   // Project name (e.g., "global" or "my-project")
+	ProjectID            string   // Project ID (e.g., "550e8400-e29b-41d4-a716-446655440000")
 
 	// PrivateGitConfigSource is the host path to the per-agent private copy of
 	// the repository's .git/config, seeded by the broker into the agent's
@@ -312,6 +336,12 @@ type RunConfig struct {
 	// harness-config's auth-candidate keys), even when nothing else set
 	// them.
 	SuppressedFallbackKeys []string
+
+	// Internal runtime-only staging fields (not part of the caller contract).
+	// gitSSHHostStagingDir is the broker-host tmpfs directory populated by
+	// Docker/Podman Run and bind-mounted read-only into the container so the
+	// private key never enters argv or container env.
+	gitSSHHostStagingDir string
 }
 
 // Checkpoint step names a runtime passes to RunConfig.Checkpoint (design
@@ -599,7 +629,6 @@ type Runtime interface {
 	ImageID(ctx context.Context, image string) (string, error)
 	RemoveImage(ctx context.Context, image string) error
 	PullImage(ctx context.Context, image string) error
-	Sync(ctx context.Context, id string, direction SyncDirection) error
 	Exec(ctx context.Context, id string, cmd []string) (string, error)
 	// ExecWithStdin runs cmd with stdin piped from the given reader, instead
 	// of embedding data in the command's argv. Callers delivering secrets
@@ -618,13 +647,7 @@ type Runtime interface {
 	ExecUser() string
 }
 
-type SyncDirection string
-
 const (
-	SyncTo          SyncDirection = "to"
-	SyncFrom        SyncDirection = "from"
-	SyncUnspecified SyncDirection = ""
-
 	// LegacyAgentPhaseEnded is the historical terminal phase returned by some
 	// runtime list implementations before Scion standardized on stopped/error.
 	LegacyAgentPhaseEnded = "ended"

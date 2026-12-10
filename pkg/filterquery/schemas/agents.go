@@ -59,6 +59,8 @@ var agentCommonKeys = []filterquery.Key{
 			string(state.ActivityOffline),
 			string(state.ActivityCrashed),
 			string(state.ActivityHarnessError),
+			string(state.ActivityQuotaExhausted),
+			string(state.ActivityDegenerateOutput),
 		},
 		MultiValued: false,
 	},
@@ -205,5 +207,7 @@ func All() []filterquery.Schema {
 		ProfileDecisions,
 		Files,
 		Graph,
+		TriggerEvents,
+		TriggerFires,
 	}
 }

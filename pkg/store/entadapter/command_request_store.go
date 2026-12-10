@@ -16,6 +16,7 @@ package entadapter
 
 import (
 	"context"
+	stdsql "database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -118,6 +119,7 @@ func (c *CompositeStore) createCommandRequestPromptTx(ctx context.Context, in *s
 	}
 
 	var head *msgaction.Head
+	headExpiredUnswept := false
 	if headEnt != nil {
 		h := &msgaction.Head{
 			RowID:   headEnt.ID.String(),
@@ -128,6 +130,7 @@ func (c *CompositeStore) createCommandRequestPromptTx(ctx context.Context, in *s
 		// Treat an expired-but-unswept pending row as expired for repost planning.
 		if headEnt.Status == commandrequest.StatusPending && !headEnt.ExpiresAt.After(now) {
 			h.Status = store.CommandRequestStatusExpired
+			headExpiredUnswept = true
 		}
 		if headEnt.ReplacedByID != nil {
 			h.ReplacedBy = headEnt.ReplacedByID.String()
@@ -157,6 +160,39 @@ func (c *CompositeStore) createCommandRequestPromptTx(ctx context.Context, in *s
 		return nil, planErr
 	}
 
+	// Enforce per-agent pending cap (10 pending non-expired command requests,
+	// design §4.5). Replacing an existing pending row via --update keeps the
+	// net pending count unchanged and is allowed even at the cap.
+	// On PostgreSQL (READ COMMITTED), take a transaction-scoped per-agent
+	// advisory lock before counting so concurrent sends with distinct keys
+	// cannot phantom-insert past the cap. SQLite serializes writes natively.
+	if plan.ReplacesRowID == "" || !plan.MarkReplaced {
+		if c.isPostgres() {
+			var lockRes stdsql.Result
+			if lErr := client.Driver().Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)",
+				[]any{int32(store.LockCommandRequestQuota), store.StableProjectHash(in.AgentID)}, &lockRes); lErr != nil {
+				return nil, fmt.Errorf("lock command request quota: %w", lErr)
+			}
+		}
+		pendingCount, perr := client.CommandRequest.Query().
+			Where(
+				commandrequest.AgentIDEQ(agentID),
+				commandrequest.StatusEQ(commandrequest.StatusPending),
+				commandrequest.ExpiresAtGT(now),
+			).
+			Count(ctx)
+		if perr != nil {
+			return nil, mapError(perr)
+		}
+		if pendingCount >= messages.MaxPendingCommandRequestsPerAgent {
+			return nil, &store.CommandRequestLimitError{
+				AgentID: in.AgentID,
+				Limit:   messages.MaxPendingCommandRequestsPerAgent,
+				Current: pendingCount,
+			}
+		}
+	}
+
 	intro := strings.TrimSpace(in.Intro)
 	introLen := len(intro)
 
@@ -178,12 +214,15 @@ func (c *CompositeStore) createCommandRequestPromptTx(ctx context.Context, in *s
 	}
 
 	var convUID *uuid.UUID
+	var chatKey string
 	if msg.ConversationID != "" {
 		if u, err := parseUUID(msg.ConversationID); err == nil {
 			convUID = &u
+			if conv, err := client.Conversation.Get(ctx, u); err == nil && conv != nil {
+				chatKey = decisionChatKeyFromConversation(string(conv.Kind), conv.ExternalRef)
+			}
 		}
 	}
-	chatKey := strings.TrimSpace(msg.ThreadID)
 	if chatKey == "" && strings.HasPrefix(msg.Recipient, "user:") && msg.RecipientID != "" {
 		if dmKey, dmErr := messages.DMConversationKey("agent", in.AgentID, "user", msg.RecipientID); dmErr == nil {
 			chatKey = dmKey
@@ -252,6 +291,34 @@ func (c *CompositeStore) createCommandRequestPromptTx(ctx context.Context, in *s
 			if !ok {
 				return nil, errMessageActionRace
 			}
+		} else if headExpiredUnswept {
+			// Atomically expire the unswept predecessor while linking replaced_by_id
+			// so no duplicate pending row remains for (agent_id, key_norm).
+			ok, _, cerr := casActionRows[*ent.CommandRequest](
+				ctx,
+				1,
+				func(ctx context.Context) (int, error) {
+					return client.CommandRequest.Update().
+						Where(
+							commandrequest.IDEQ(prevUID),
+							commandrequest.StatusEQ(commandrequest.StatusPending),
+							commandrequest.ExpiresAtLTE(now),
+							commandrequest.ReplacedByIDIsNil(),
+						).
+						SetStatus(commandrequest.StatusExpired).
+						SetReplacedByID(rowID).
+						SetReplacedAt(now).
+						SetResolvedAt(now).
+						Save(ctx)
+				},
+				nil,
+			)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if !ok {
+				return nil, errMessageActionRace
+			}
 		} else {
 			_, uerr := client.CommandRequest.Update().
 				Where(
@@ -270,6 +337,9 @@ func (c *CompositeStore) createCommandRequestPromptTx(ctx context.Context, in *s
 			if plan.MarkReplaced {
 				prev.Status = store.CommandRequestStatusReplaced
 				prev.ResolvedAt = &now
+			} else if headExpiredUnswept {
+				prev.Status = store.CommandRequestStatusExpired
+				prev.ResolvedAt = &now
 			}
 			prev.ReplacedByID = rowID.String()
 			prev.ReplacedAt = &now
@@ -280,9 +350,10 @@ func (c *CompositeStore) createCommandRequestPromptTx(ctx context.Context, in *s
 	in.Message.Type = msg.Type
 	in.Message.Msg = msg.Msg
 	return &store.CommandRequestPromptResult{
-		Message:  &msg,
-		Request:  entCommandRequestToStore(inserted),
-		Replaced: replacedRow,
+		Message:         &msg,
+		Request:         entCommandRequestToStore(inserted),
+		Replaced:        replacedRow,
+		ReplacedExpired: headExpiredUnswept,
 	}, nil
 }
 
@@ -393,6 +464,156 @@ func (c *CompositeStore) ListAgentCommandRequests(ctx context.Context, opts *sto
 		Runs:       runs,
 		NextCursor: nextCursor,
 	}, nil
+}
+
+// commandRequestNotMarkdownBlock excludes self-run markdown_block rows while
+// keeping rows whose surface is NULL (e.g. pending, withdrawn, expired).
+func commandRequestNotMarkdownBlock() predicate.CommandRequest {
+	return commandrequest.Or(
+		commandrequest.SurfaceIsNil(),
+		commandrequest.SurfaceNEQ(commandrequest.SurfaceMarkdownBlock),
+	)
+}
+
+// ListOpenCommandRequests implements store.CommandRequestStore.
+func (c *CompositeStore) ListOpenCommandRequests(ctx context.Context, viewerID string, now time.Time, limit int) ([]*store.CommandRequest, error) {
+	viewerID = strings.TrimSpace(viewerID)
+	if viewerID == "" {
+		return []*store.CommandRequest{}, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+
+	q := c.client.CommandRequest.Query().
+		Where(
+			commandrequest.ApproverUserIDEQ(viewerID),
+			commandrequest.StatusEQ(commandrequest.StatusPending),
+			commandrequest.ExpiresAtGT(now),
+			commandRequestNotMarkdownBlock(),
+			commandrequest.MessageIDNotNil(),
+		).
+		Order(
+			ent.Desc(commandrequest.FieldCreatedAt),
+			ent.Desc(commandrequest.FieldID),
+		)
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	rows, err := q.All(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	items := make([]*store.CommandRequest, len(rows))
+	for i, r := range rows {
+		items[i] = entCommandRequestToStore(r)
+	}
+	return items, nil
+}
+
+// ListResolvedCommandRequests implements store.CommandRequestStore.
+func (c *CompositeStore) ListResolvedCommandRequests(ctx context.Context, opts store.CommandRequestHistoryQuery) ([]*store.CommandRequest, error) {
+	viewerID := strings.TrimSpace(opts.ViewerID)
+	if viewerID == "" {
+		return []*store.CommandRequest{}, nil
+	}
+
+	q := c.client.CommandRequest.Query().
+		Where(
+			commandrequest.ApproverUserIDEQ(viewerID),
+			commandrequest.StatusIn(
+				commandrequest.StatusApproved,
+				commandrequest.StatusDismissed,
+				commandrequest.StatusWithdrawn,
+				commandrequest.StatusExpired,
+			),
+			commandrequest.ResolvedAtNotNil(),
+			commandRequestNotMarkdownBlock(),
+			commandrequest.MessageIDNotNil(),
+		)
+
+	if pid := strings.TrimSpace(opts.FilterProjectID); pid != "" {
+		pUID, perr := parseUUID(pid)
+		if perr != nil {
+			return []*store.CommandRequest{}, nil
+		}
+		q = q.Where(commandrequest.ProjectIDEQ(pUID))
+	}
+	if aid := strings.TrimSpace(opts.FilterAgentID); aid != "" {
+		aUID, aerr := parseUUID(aid)
+		if aerr != nil {
+			return []*store.CommandRequest{}, nil
+		}
+		q = q.Where(commandrequest.AgentIDEQ(aUID))
+	}
+	if opts.CursorTime != nil && opts.CursorID != "" {
+		curUID, uerr := parseUUID(opts.CursorID)
+		if uerr != nil {
+			return nil, fmt.Errorf("%w: invalid cursor id", store.ErrInvalidInput)
+		}
+		curTime := opts.CursorTime.UTC()
+		q = q.Where(
+			commandrequest.Or(
+				commandrequest.ResolvedAtLT(curTime),
+				commandrequest.And(
+					commandrequest.ResolvedAtEQ(curTime),
+					commandrequest.IDLT(curUID),
+				),
+			),
+		)
+	}
+
+	q = q.Order(
+		ent.Desc(commandrequest.FieldResolvedAt),
+		ent.Desc(commandrequest.FieldID),
+	)
+	if opts.Limit > 0 {
+		q = q.Limit(opts.Limit)
+	}
+	rows, err := q.All(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	items := make([]*store.CommandRequest, len(rows))
+	for i, r := range rows {
+		items[i] = entCommandRequestToStore(r)
+	}
+	return items, nil
+}
+
+// GetCommandRequestsByIDs implements store.CommandRequestStore.
+func (c *CompositeStore) GetCommandRequestsByIDs(ctx context.Context, ids []string) (map[string]*store.CommandRequest, error) {
+	out := make(map[string]*store.CommandRequest, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	uids := make([]uuid.UUID, 0, len(ids))
+	seen := make(map[uuid.UUID]struct{}, len(ids))
+	for _, id := range ids {
+		u, err := uuid.Parse(strings.TrimSpace(id))
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		uids = append(uids, u)
+	}
+	if len(uids) == 0 {
+		return out, nil
+	}
+	rows, err := c.client.CommandRequest.Query().
+		Where(commandrequest.IDIn(uids...)).
+		All(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	for _, r := range rows {
+		out[r.ID.String()] = entCommandRequestToStore(r)
+	}
+	return out, nil
 }
 
 // ApproveCommandRequest implements store.CommandRequestStore.
@@ -554,6 +775,535 @@ func classifyApproveConflict(row *ent.CommandRequest, submittedHash string, now 
 	return msgaction.ConflictAlreadyResolved
 }
 
+// CreateAndApproveMarkdownCommandRequest implements store.CommandRequestStore (§4.14 step 5).
+func (c *CompositeStore) CreateAndApproveMarkdownCommandRequest(ctx context.Context, in *store.CreateMarkdownCommandRequestInput) (*store.ApproveCommandRequestResult, error) {
+	if in == nil || in.ProjectID == "" || in.AgentID == "" || in.MessageID == "" || in.UserID == "" || in.ExecAgentID == "" || in.ExecProjectID == "" {
+		return nil, fmt.Errorf("%w: projectID, agentID, messageID, userID, execAgentID, and execProjectID are required", store.ErrInvalidInput)
+	}
+	projectUID, err := parseUUID(in.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	agentUID, err := parseUUID(in.AgentID)
+	if err != nil {
+		return nil, err
+	}
+	msgUID, err := parseUUID(in.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	execAgentUID, err := parseUUID(in.ExecAgentID)
+	if err != nil {
+		return nil, err
+	}
+	execProjectUID, err := parseUUID(in.ExecProjectID)
+	if err != nil {
+		return nil, err
+	}
+	var convUID *uuid.UUID
+	if strings.TrimSpace(in.ConversationID) != "" {
+		u, uerr := parseUUID(in.ConversationID)
+		if uerr != nil {
+			return nil, uerr
+		}
+		convUID = &u
+	}
+	if err := messages.ValidateCommandRequestScript(in.Script); err != nil {
+		return nil, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
+	}
+	expectedHash := messages.CommandRequestCanonicalHash(in.Script, "", messages.DefaultCommandRequestTimeoutS)
+	hashHex := strings.ToLower(strings.TrimSpace(in.CommandSHA256))
+	if hashHex == "" {
+		hashHex = expectedHash
+	} else if hashHex != expectedHash {
+		return nil, fmt.Errorf("%w: command_sha256 does not match canonical hash", store.ErrInvalidInput)
+	}
+
+	now := in.Now.UTC().Truncate(time.Microsecond)
+	if now.IsZero() {
+		now = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	ttl := in.TTL
+	if ttl <= 0 {
+		ttl = msgaction.CommandRequestTTL
+	}
+	expiresAt := now.Add(ttl)
+	leaseUntil := in.LeaseUntil.UTC().Truncate(time.Microsecond)
+	if leaseUntil.IsZero() {
+		leaseUntil = now.Add(6 * time.Minute)
+	}
+
+	key := messages.MarkdownCommandRequestKey(in.MessageID, hashHex)
+	keyNorm := messages.CommandRequestKeyNorm(key)
+	chatKey := strings.TrimSpace(in.ChatKey)
+
+	lookupExisting := func(client *ent.Client) (*store.ApproveCommandRequestResult, error) {
+		existing, qerr := client.CommandRequest.Query().
+			Where(
+				commandrequest.AgentIDEQ(agentUID),
+				commandrequest.KeyNormEQ(keyNorm),
+				commandrequest.VersionEQ(1),
+			).
+			Only(ctx)
+		if qerr != nil {
+			return nil, mapError(qerr)
+		}
+		var existingRun *store.CommandRun
+		if runEnt, rerr := client.CommandRun.Query().
+			Where(commandrun.RequestIDEQ(existing.ID)).
+			Only(ctx); rerr == nil && runEnt != nil {
+			existingRun = entCommandRunToStore(runEnt)
+		}
+		if in.IdempotencyKey != "" &&
+			existing.Status == commandrequest.StatusApproved &&
+			existing.IdempotencyKey != nil && *existing.IdempotencyKey == in.IdempotencyKey &&
+			existing.ResolvedByUserID != nil && *existing.ResolvedByUserID == in.UserID &&
+			existingRun != nil {
+			return &store.ApproveCommandRequestResult{
+				Request:  entCommandRequestToStore(existing),
+				Run:      existingRun,
+				Replayed: true,
+			}, nil
+		}
+		return &store.ApproveCommandRequestResult{
+			Conflict:     entCommandRequestToStore(existing),
+			ConflictRun:  existingRun,
+			ConflictCode: msgaction.ConflictAlreadyResolved,
+		}, nil
+	}
+
+	var res *store.ApproveCommandRequestResult
+	err = runInEntTx(ctx, c.client, c.inTx, func(client *ent.Client) error {
+		q := client.CommandRequest.Query().
+			Where(
+				commandrequest.AgentIDEQ(agentUID),
+				commandrequest.KeyNormEQ(keyNorm),
+				commandrequest.VersionEQ(1),
+			)
+		if c.isPostgres() {
+			q = q.ForUpdate()
+		}
+		existing, qerr := q.Only(ctx)
+		if qerr == nil && existing != nil {
+			var existingRun *store.CommandRun
+			if runEnt, rerr := client.CommandRun.Query().
+				Where(commandrun.RequestIDEQ(existing.ID)).
+				Only(ctx); rerr == nil && runEnt != nil {
+				existingRun = entCommandRunToStore(runEnt)
+			}
+			if in.IdempotencyKey != "" &&
+				existing.Status == commandrequest.StatusApproved &&
+				existing.IdempotencyKey != nil && *existing.IdempotencyKey == in.IdempotencyKey &&
+				existing.ResolvedByUserID != nil && *existing.ResolvedByUserID == in.UserID &&
+				existingRun != nil {
+				res = &store.ApproveCommandRequestResult{
+					Request:  entCommandRequestToStore(existing),
+					Run:      existingRun,
+					Replayed: true,
+				}
+				return nil
+			}
+			res = &store.ApproveCommandRequestResult{
+				Conflict:     entCommandRequestToStore(existing),
+				ConflictRun:  existingRun,
+				ConflictCode: msgaction.ConflictAlreadyResolved,
+			}
+			return nil
+		}
+		if qerr != nil && !ent.IsNotFound(qerr) {
+			return mapError(qerr)
+		}
+
+		rowID := uuid.New()
+		reqBuilder := client.CommandRequest.Create().
+			SetID(rowID).
+			SetProjectID(projectUID).
+			SetAgentID(agentUID).
+			SetAgentName(in.AgentName).
+			SetKey(key).
+			SetKeyNorm(keyNorm).
+			SetVersion(1).
+			SetDescription("").
+			SetScript(in.Script).
+			SetWorkdir("").
+			SetTimeoutS(messages.DefaultCommandRequestTimeoutS).
+			SetShareOutputRequested(false).
+			SetCommandSha256(hashHex).
+			SetApproverUserID(in.UserID).
+			SetMessageID(msgUID).
+			SetStatus(commandrequest.StatusApproved).
+			SetResolvedByUserID(in.UserID).
+			SetResolvedAt(now).
+			SetSurface(commandrequest.Surface(msgaction.CommandRequestSurfaceMarkdownBlock)).
+			SetCreatedAt(now).
+			SetExpiresAt(expiresAt)
+		if in.UserName != "" {
+			reqBuilder.SetResolvedByName(in.UserName)
+		}
+		if in.UserEmail != "" {
+			reqBuilder.SetResolvedByEmail(in.UserEmail)
+		}
+		if in.IdempotencyKey != "" {
+			reqBuilder.SetIdempotencyKey(in.IdempotencyKey)
+		}
+		if convUID != nil {
+			reqBuilder.SetConversationID(*convUID)
+		}
+		if chatKey != "" {
+			reqBuilder.SetChatKey(chatKey)
+		}
+		insertedReq, ierr := reqBuilder.Save(ctx)
+		if ierr != nil {
+			return ierr
+		}
+
+		runID := uuid.New()
+		runEnt, rerr := client.CommandRun.Create().
+			SetID(runID).
+			SetRequestID(rowID).
+			SetCommandSha256(hashHex).
+			SetScriptLen(len(in.Script)).
+			SetApproverUserID(in.UserID).
+			SetExecAgentID(execAgentUID).
+			SetExecProjectID(execProjectUID).
+			SetStatus(commandrun.StatusQueued).
+			SetWake(commandrun.WakeNone).
+			SetShareOutput(in.ShareOutput).
+			SetTimeoutS(messages.DefaultCommandRequestTimeoutS).
+			SetCaptureMode("tail").
+			SetWorkdir("").
+			SetLeaseUntil(leaseUntil).
+			SetCreatedAt(now).
+			Save(ctx)
+		if rerr != nil {
+			return mapError(rerr)
+		}
+
+		res = &store.ApproveCommandRequestResult{
+			Request: entCommandRequestToStore(insertedReq),
+			Run:     entCommandRunToStore(runEnt),
+		}
+		return nil
+	})
+	if err != nil {
+		if ent.IsConstraintError(err) || isSQLiteUniqueConstraint(err) {
+			return lookupExisting(c.client)
+		}
+		return nil, mapError(err)
+	}
+	return res, nil
+}
+
+func isSQLiteUniqueConstraint(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "duplicate key value")
+}
+
+func classifyCommandRequestNonPendingConflict(row *ent.CommandRequest, now time.Time) string {
+	if row.Status == commandrequest.StatusPending && !row.ExpiresAt.After(now) {
+		return msgaction.ConflictExpired
+	}
+	if code := msgaction.ConflictCode(msgaction.CommandRequestKindSpec, string(row.Status)); code != "" {
+		return code
+	}
+	return msgaction.ConflictAlreadyResolved
+}
+
+// DismissCommandRequest implements store.CommandRequestStore.
+func (c *CompositeStore) DismissCommandRequest(ctx context.Context, in *store.DismissCommandRequestInput) (*store.DismissCommandRequestResult, error) {
+	if in == nil || in.RequestID == "" || in.UserID == "" {
+		return nil, fmt.Errorf("%w: requestID and userID are required", store.ErrInvalidInput)
+	}
+	reqUID, err := parseUUID(in.RequestID)
+	if err != nil {
+		return nil, err
+	}
+	now := in.Now.UTC().Truncate(time.Microsecond)
+	if now.IsZero() {
+		now = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	surface := in.Surface
+	if surface == "" {
+		surface = msgaction.CommandRequestSurfaceNative
+	}
+
+	return withMessageActionRetry(ctx, c, func(tx *CompositeStore) (*store.DismissCommandRequestResult, error) {
+		q := tx.client.CommandRequest.Query().
+			Where(commandrequest.IDEQ(reqUID))
+		if tx.isPostgres() {
+			q = q.ForUpdate()
+		}
+		row, err := q.Only(ctx)
+		if err != nil {
+			return nil, mapError(err)
+		}
+
+		// Idempotent repeat on an already-dismissed row (AC-F6).
+		if row.Status == commandrequest.StatusDismissed {
+			replayed := in.IdempotencyKey != "" &&
+				row.IdempotencyKey != nil && *row.IdempotencyKey == in.IdempotencyKey &&
+				row.ResolvedByUserID != nil && *row.ResolvedByUserID == in.UserID
+			return &store.DismissCommandRequestResult{
+				Request:          entCommandRequestToStore(row),
+				AlreadyDismissed: true,
+				Replayed:         replayed,
+			}, nil
+		}
+
+		// CAS pending -> dismissed WHERE id AND status='pending' AND expires_at > now.
+		ok, current, cerr := casActionRows[*ent.CommandRequest](
+			ctx,
+			1,
+			func(ctx context.Context) (int, error) {
+				upd := tx.client.CommandRequest.Update().
+					Where(
+						commandrequest.IDEQ(reqUID),
+						commandrequest.StatusEQ(commandrequest.StatusPending),
+						commandrequest.ExpiresAtGT(now),
+					).
+					SetStatus(commandrequest.StatusDismissed).
+					SetResolvedByUserID(in.UserID).
+					SetResolvedAt(now).
+					SetSurface(commandrequest.Surface(surface))
+				if in.UserName != "" {
+					upd.SetResolvedByName(in.UserName)
+				}
+				if in.UserEmail != "" {
+					upd.SetResolvedByEmail(in.UserEmail)
+				}
+				if in.Reason != "" {
+					upd.SetDismissReason(in.Reason)
+				}
+				if in.IdempotencyKey != "" {
+					upd.SetIdempotencyKey(in.IdempotencyKey)
+				}
+				return upd.Save(ctx)
+			},
+			func(ctx context.Context) ([]*ent.CommandRequest, error) {
+				reloaded, rerr := tx.client.CommandRequest.Get(ctx, reqUID)
+				if rerr != nil {
+					return nil, rerr
+				}
+				return []*ent.CommandRequest{reloaded}, nil
+			},
+		)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if !ok {
+			if len(current) == 0 {
+				return nil, store.ErrNotFound
+			}
+			cur := current[0]
+			if cur.Status == commandrequest.StatusDismissed {
+				return &store.DismissCommandRequestResult{
+					Request:          entCommandRequestToStore(cur),
+					AlreadyDismissed: true,
+				}, nil
+			}
+			return &store.DismissCommandRequestResult{
+				Conflict:     entCommandRequestToStore(cur),
+				ConflictCode: classifyCommandRequestNonPendingConflict(cur, now),
+			}, nil
+		}
+
+		updated, err := tx.client.CommandRequest.Get(ctx, reqUID)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		return &store.DismissCommandRequestResult{
+			Request: entCommandRequestToStore(updated),
+		}, nil
+	})
+}
+
+// WithdrawCommandRequest implements store.CommandRequestStore.
+func (c *CompositeStore) WithdrawCommandRequest(ctx context.Context, in *store.WithdrawCommandRequestInput) (*store.WithdrawCommandRequestResult, error) {
+	if in == nil || in.AgentID == "" || strings.TrimSpace(in.Key) == "" {
+		return nil, fmt.Errorf("%w: agentID and key are required", store.ErrInvalidInput)
+	}
+	agentUID, err := parseUUID(in.AgentID)
+	if err != nil {
+		return nil, err
+	}
+	now := in.Now.UTC().Truncate(time.Microsecond)
+	if now.IsZero() {
+		now = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	norm := messages.CommandRequestKeyNorm(in.Key)
+
+	return withMessageActionRetry(ctx, c, func(tx *CompositeStore) (*store.WithdrawCommandRequestResult, error) {
+		q := tx.client.CommandRequest.Query().
+			Where(
+				commandrequest.AgentIDEQ(agentUID),
+				commandrequest.KeyNormEQ(norm),
+			).
+			Order(ent.Desc(commandrequest.FieldVersion)).
+			Limit(1)
+		if tx.isPostgres() {
+			q = q.ForUpdate()
+		}
+		rows, err := q.All(ctx)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		if len(rows) == 0 {
+			return nil, store.ErrNotFound
+		}
+		head := rows[0]
+
+		// Idempotent repeat on an already-withdrawn head (AC-F6).
+		if head.Status == commandrequest.StatusWithdrawn {
+			return &store.WithdrawCommandRequestResult{
+				Request:          entCommandRequestToStore(head),
+				AlreadyWithdrawn: true,
+			}, nil
+		}
+
+		if head.Status != commandrequest.StatusPending {
+			return &store.WithdrawCommandRequestResult{
+				Conflict:     entCommandRequestToStore(head),
+				ConflictCode: classifyCommandRequestNonPendingConflict(head, now),
+			}, nil
+		}
+		if !head.ExpiresAt.After(now) {
+			exp := entCommandRequestToStore(head)
+			exp.Status = store.CommandRequestStatusExpired
+			return &store.WithdrawCommandRequestResult{
+				Conflict:     exp,
+				ConflictCode: msgaction.ConflictExpired,
+			}, nil
+		}
+
+		ok, current, cerr := casActionRows[*ent.CommandRequest](
+			ctx,
+			1,
+			func(ctx context.Context) (int, error) {
+				upd := tx.client.CommandRequest.Update().
+					Where(
+						commandrequest.IDEQ(head.ID),
+						commandrequest.StatusEQ(commandrequest.StatusPending),
+						commandrequest.ExpiresAtGT(now),
+					).
+					SetStatus(commandrequest.StatusWithdrawn).
+					SetWithdrawnBy(store.CommandRequestWithdrawnByAgent).
+					SetResolvedAt(now)
+				if in.Reason != "" {
+					upd.SetWithdrawnReason(in.Reason)
+				}
+				return upd.Save(ctx)
+			},
+			func(ctx context.Context) ([]*ent.CommandRequest, error) {
+				reloaded, rerr := tx.client.CommandRequest.Get(ctx, head.ID)
+				if rerr != nil {
+					return nil, rerr
+				}
+				return []*ent.CommandRequest{reloaded}, nil
+			},
+		)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if !ok {
+			if len(current) == 0 {
+				return nil, store.ErrNotFound
+			}
+			cur := current[0]
+			if cur.Status == commandrequest.StatusWithdrawn {
+				return &store.WithdrawCommandRequestResult{
+					Request:          entCommandRequestToStore(cur),
+					AlreadyWithdrawn: true,
+				}, nil
+			}
+			return &store.WithdrawCommandRequestResult{
+				Conflict:     entCommandRequestToStore(cur),
+				ConflictCode: classifyCommandRequestNonPendingConflict(cur, now),
+			}, nil
+		}
+
+		updated, err := tx.client.CommandRequest.Get(ctx, head.ID)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		return &store.WithdrawCommandRequestResult{
+			Request: entCommandRequestToStore(updated),
+		}, nil
+	})
+}
+
+// WithdrawAgentCommandRequestsOnDelete implements store.CommandRequestStore.
+// Only pending rows are transitioned to withdrawn (withdrawn_by="system");
+// approved rows and command_runs are left untouched (§4.12).
+func (c *CompositeStore) WithdrawAgentCommandRequestsOnDelete(ctx context.Context, agentID string, now time.Time) ([]*store.CommandRequest, error) {
+	agentUID, err := parseUUID(agentID)
+	if err != nil {
+		return nil, err
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	if now.IsZero() {
+		now = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	q := c.client.CommandRequest.Query().
+		Where(
+			commandrequest.AgentIDEQ(agentUID),
+			commandrequest.StatusEQ(commandrequest.StatusPending),
+			commandrequest.ExpiresAtGT(now),
+			commandrequest.ReplacedByIDIsNil(),
+		)
+	if c.isPostgres() {
+		q = q.ForUpdate()
+	}
+	rows, err := q.All(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	ids := make([]uuid.UUID, len(rows))
+	for i, r := range rows {
+		ids[i] = r.ID
+	}
+	n, err := c.client.CommandRequest.Update().
+		Where(
+			commandrequest.IDIn(ids...),
+			commandrequest.StatusEQ(commandrequest.StatusPending),
+			commandrequest.ExpiresAtGT(now),
+			commandrequest.ReplacedByIDIsNil(),
+		).
+		SetStatus(commandrequest.StatusWithdrawn).
+		SetWithdrawnReason("agent deleted").
+		SetWithdrawnBy(store.CommandRequestWithdrawnBySystem).
+		SetResolvedAt(now).
+		Save(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	updated, err := c.client.CommandRequest.Query().
+		Where(
+			commandrequest.IDIn(ids...),
+			commandrequest.StatusEQ(commandrequest.StatusWithdrawn),
+			commandrequest.WithdrawnByEQ(store.CommandRequestWithdrawnBySystem),
+			commandrequest.ResolvedAtEQ(now),
+		).
+		All(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	out := make([]*store.CommandRequest, len(updated))
+	for i, r := range updated {
+		out[i] = entCommandRequestToStore(r)
+	}
+	store.RecordWithdrawnCommandRequests(ctx, out)
+	return out, nil
+}
+
 // ExpireCommandRequests implements store.CommandRequestStore.
 func (c *CompositeStore) ExpireCommandRequests(ctx context.Context, now time.Time, limit int) ([]*store.CommandRequest, error) {
 	now = now.UTC().Truncate(time.Microsecond)
@@ -636,6 +1386,21 @@ func (c *CompositeStore) GetCommandRunByRequestID(ctx context.Context, requestID
 	}
 	row, err := c.client.CommandRun.Query().
 		Where(commandrun.RequestIDEQ(uid)).
+		Only(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return entCommandRunToStore(row), nil
+}
+
+// GetCommandRunByOutcomeMessageID implements store.CommandRequestStore.
+func (c *CompositeStore) GetCommandRunByOutcomeMessageID(ctx context.Context, messageID string) (*store.CommandRun, error) {
+	msgUID, err := parseUUID(messageID)
+	if err != nil {
+		return nil, err
+	}
+	row, err := c.client.CommandRun.Query().
+		Where(commandrun.OutcomeMessageIDEQ(msgUID)).
 		Only(ctx)
 	if err != nil {
 		return nil, mapError(err)
@@ -834,22 +1599,31 @@ func (c *CompositeStore) FinishCommandRun(ctx context.Context, in *store.FinishC
 }
 
 // ClaimCommandRunOutcomeDelivery implements store.CommandRequestStore.
-func (c *CompositeStore) ClaimCommandRunOutcomeDelivery(ctx context.Context, runID string, deliveredAt time.Time) (bool, error) {
+func (c *CompositeStore) ClaimCommandRunOutcomeDelivery(ctx context.Context, runID string, claimedAt, staleClaimBefore time.Time) (bool, error) {
 	uid, err := parseUUID(runID)
 	if err != nil {
 		return false, err
 	}
-	ts := deliveredAt.UTC().Truncate(time.Microsecond)
+	ts := claimedAt.UTC().Truncate(time.Microsecond)
 	if ts.IsZero() {
 		ts = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	claimPred := commandrun.OutcomeClaimedAtIsNil()
+	if !staleClaimBefore.IsZero() {
+		staleTS := staleClaimBefore.UTC().Truncate(time.Microsecond)
+		claimPred = commandrun.Or(
+			commandrun.OutcomeClaimedAtIsNil(),
+			commandrun.OutcomeClaimedAtLTE(staleTS),
+		)
 	}
 	n, err := c.client.CommandRun.Update().
 		Where(
 			commandrun.IDEQ(uid),
 			commandrun.FinishedAtNotNil(),
 			commandrun.OutcomeDeliveredAtIsNil(),
+			claimPred,
 		).
-		SetOutcomeDeliveredAt(ts).
+		SetOutcomeClaimedAt(ts).
 		Save(ctx)
 	if err != nil {
 		return false, mapError(err)
@@ -867,10 +1641,36 @@ func (c *CompositeStore) ClearCommandRunOutcomeDelivery(ctx context.Context, run
 	n, err := c.client.CommandRun.Update().
 		Where(
 			commandrun.IDEQ(uid),
-			commandrun.OutcomeDeliveredAtEQ(ts),
-			commandrun.OutcomeMessageIDIsNil(),
+			commandrun.OutcomeDeliveredAtIsNil(),
+			commandrun.OutcomeClaimedAtEQ(ts),
 		).
-		ClearOutcomeDeliveredAt().
+		ClearOutcomeClaimedAt().
+		Save(ctx)
+	if err != nil {
+		return false, mapError(err)
+	}
+	return n == 1, nil
+}
+
+// CompleteCommandRunOutcomeDelivery implements store.CommandRequestStore.
+func (c *CompositeStore) CompleteCommandRunOutcomeDelivery(ctx context.Context, runID string, claimedAt, deliveredAt time.Time) (bool, error) {
+	uid, err := parseUUID(runID)
+	if err != nil {
+		return false, err
+	}
+	claimedTS := claimedAt.UTC().Truncate(time.Microsecond)
+	deliveredTS := deliveredAt.UTC().Truncate(time.Microsecond)
+	if deliveredTS.IsZero() {
+		deliveredTS = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	n, err := c.client.CommandRun.Update().
+		Where(
+			commandrun.IDEQ(uid),
+			commandrun.OutcomeDeliveredAtIsNil(),
+			commandrun.OutcomeClaimedAtEQ(claimedTS),
+		).
+		SetOutcomeDeliveredAt(deliveredTS).
+		ClearOutcomeClaimedAt().
 		Save(ctx)
 	if err != nil {
 		return false, mapError(err)
@@ -879,20 +1679,29 @@ func (c *CompositeStore) ClearCommandRunOutcomeDelivery(ctx context.Context, run
 }
 
 // RecordCommandRunOutcomeMessage implements store.CommandRequestStore.
-func (c *CompositeStore) RecordCommandRunOutcomeMessage(ctx context.Context, runID, messageID string) error {
+func (c *CompositeStore) RecordCommandRunOutcomeMessage(ctx context.Context, runID, messageID string, claimedAt time.Time) (bool, error) {
 	uid, err := parseUUID(runID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	msgUID, err := parseUUID(messageID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = c.client.CommandRun.Update().
-		Where(commandrun.IDEQ(uid)).
+	claimedTS := claimedAt.UTC().Truncate(time.Microsecond)
+	n, err := c.client.CommandRun.Update().
+		Where(
+			commandrun.IDEQ(uid),
+			commandrun.OutcomeDeliveredAtIsNil(),
+			commandrun.OutcomeClaimedAtEQ(claimedTS),
+			commandrun.OutcomeMessageIDIsNil(),
+		).
 		SetOutcomeMessageID(msgUID).
 		Save(ctx)
-	return mapError(err)
+	if err != nil {
+		return false, mapError(err)
+	}
+	return n == 1, nil
 }
 
 // ListExpiredCommandRuns implements store.CommandRequestStore.
@@ -1002,6 +1811,36 @@ func (c *CompositeStore) ClaimCommandRunsForPoll(ctx context.Context, now time.T
 	})
 }
 
+// ListCommandRunsPendingOutcomeDelivery implements store.CommandRequestStore.
+func (c *CompositeStore) ListCommandRunsPendingOutcomeDelivery(ctx context.Context, finishedSince, staleClaimBefore time.Time, limit int) ([]*store.CommandRun, error) {
+	claimPred := commandrun.OutcomeClaimedAtIsNil()
+	if !staleClaimBefore.IsZero() {
+		staleTS := staleClaimBefore.UTC().Truncate(time.Microsecond)
+		claimPred = commandrun.Or(
+			commandrun.OutcomeClaimedAtIsNil(),
+			commandrun.OutcomeClaimedAtLTE(staleTS),
+		)
+	}
+	rows, err := c.client.CommandRun.Query().
+		Where(
+			commandrun.FinishedAtNotNil(),
+			commandrun.FinishedAtGTE(finishedSince.UTC().Truncate(time.Microsecond)),
+			commandrun.OutcomeDeliveredAtIsNil(),
+			claimPred,
+		).
+		Order(commandrun.ByFinishedAt(), commandrun.ByID()).
+		Limit(clampLimit(limit)).
+		All(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	out := make([]*store.CommandRun, len(rows))
+	for i, r := range rows {
+		out[i] = entCommandRunToStore(r)
+	}
+	return out, nil
+}
+
 // UpdateCommandRunLastPolled implements store.CommandRequestStore.
 func (c *CompositeStore) UpdateCommandRunLastPolled(ctx context.Context, runID string, polledAt time.Time) error {
 	uid, err := parseUUID(runID)
@@ -1017,6 +1856,94 @@ func (c *CompositeStore) UpdateCommandRunLastPolled(ctx context.Context, runID s
 		SetLastPolledAt(ts).
 		Save(ctx)
 	return mapError(err)
+}
+
+// GetActionRunOutput implements store.CommandRequestStore.
+func (c *CompositeStore) GetActionRunOutput(ctx context.Context, runID string) ([]byte, error) {
+	uid, err := parseUUID(runID)
+	if err != nil {
+		return nil, err
+	}
+	row, err := c.client.ExecRunOutput.Query().
+		Where(
+			execrunoutput.IDEQ(uid),
+			execrunoutput.OwnerKindEQ(execrunoutput.OwnerKindActionRun),
+		).
+		Only(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return row.Content, nil
+}
+
+// HasActionRunOutput implements store.CommandRequestStore.
+func (c *CompositeStore) HasActionRunOutput(ctx context.Context, runID string) (bool, error) {
+	uid, err := parseUUID(runID)
+	if err != nil {
+		return false, err
+	}
+	exists, err := c.client.ExecRunOutput.Query().
+		Where(
+			execrunoutput.IDEQ(uid),
+			execrunoutput.OwnerKindEQ(execrunoutput.OwnerKindActionRun),
+		).
+		Exist(ctx)
+	if err != nil {
+		return false, mapError(err)
+	}
+	return exists, nil
+}
+
+// HasActionRunOutputs implements store.CommandRequestStore.
+func (c *CompositeStore) HasActionRunOutputs(ctx context.Context, runIDs []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(runIDs))
+	if len(runIDs) == 0 {
+		return out, nil
+	}
+	uids := make([]uuid.UUID, 0, len(runIDs))
+	seen := make(map[uuid.UUID]struct{}, len(runIDs))
+	for _, id := range runIDs {
+		u, err := uuid.Parse(strings.TrimSpace(id))
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		uids = append(uids, u)
+	}
+	if len(uids) == 0 {
+		return out, nil
+	}
+	present, err := c.client.ExecRunOutput.Query().
+		Where(
+			execrunoutput.IDIn(uids...),
+			execrunoutput.OwnerKindEQ(execrunoutput.OwnerKindActionRun),
+		).
+		IDs(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	for _, u := range present {
+		out[u.String()] = true
+	}
+	return out, nil
+}
+
+// PurgeOldActionRunOutputs implements store.CommandRequestStore.
+func (c *CompositeStore) PurgeOldActionRunOutputs(ctx context.Context, olderThan time.Time) (int, error) {
+	cutoff := olderThan.UTC().Truncate(time.Microsecond)
+	n, err := c.client.ExecRunOutput.Delete().
+		Where(
+			execrunoutput.OwnerKindEQ(execrunoutput.OwnerKindActionRun),
+			execrunoutput.CreatedAtLT(cutoff),
+		).
+		Exec(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	return n, nil
 }
 
 func entCommandRequestToStore(e *ent.CommandRequest) *store.CommandRequest {
@@ -1109,6 +2036,7 @@ func entCommandRunToStore(e *ent.CommandRun) *store.CommandRun {
 		CreatedAt:          e.CreatedAt,
 		DispatchedAt:       e.DispatchedAt,
 		FinishedAt:         e.FinishedAt,
+		OutcomeClaimedAt:   e.OutcomeClaimedAt,
 		OutcomeDeliveredAt: e.OutcomeDeliveredAt,
 	}
 	if e.OutcomeMessageID != nil {

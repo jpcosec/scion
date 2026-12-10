@@ -29,6 +29,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/gcp"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -200,7 +201,8 @@ func TestTranslationRecord_ExistingHolderStartsAndMints(t *testing.T) {
 	sa := trrRecord(t, s, "trr-holder", tid("trr-holder-broker"))
 	enforceSAAssign(srv, store.NewFakeCallerPermissionChecker())
 
-	got, err := srv.admissibleGCPServiceAccount(context.Background(), &store.GCPIdentityConfig{
+	svc := srv.gcpSvc()
+	got, err := svc.AdmissibleGCPServiceAccount(context.Background(), &store.GCPIdentityConfig{
 		MetadataMode: store.GCPMetadataModeAssign, ServiceAccountID: sa.ID, ServiceAccountEmail: sa.Email,
 	}, tid("any-project"), sa.ScopeID)
 
@@ -225,10 +227,11 @@ func TestTranslationRecord_HolderOnAnotherBroker_RefusedAtStartAndMint(t *testin
 		AppliedConfig: &store.AgentAppliedConfig{GCPIdentity: gcpID},
 	}
 
-	_, err := srv.admissibleGCPServiceAccount(context.Background(), gcpID, agent.ProjectID, agent.RuntimeBrokerID)
-	assert.ErrorIs(t, err, errGCPSABrokerMismatch)
+	svc := srv.gcpSvc()
+	_, err := svc.AdmissibleGCPServiceAccount(context.Background(), gcpID, agent.ProjectID, agent.RuntimeBrokerID)
+	assert.ErrorIs(t, err, gcp.ErrGCPSABrokerMismatch)
 
-	assert.False(t, srv.resolveAgentGCPMintFacts(context.Background(), gcpID, agent.ProjectID, agent.RuntimeBrokerID),
+	assert.False(t, svc.ResolveAgentGCPMintFacts(context.Background(), gcpID, agent.ProjectID, agent.RuntimeBrokerID),
 		"no token is minted")
 
 	rec := httptest.NewRecorder()
@@ -415,15 +418,16 @@ func TestTranslationRecord_UnboundRecord_RefusedAtStartMintAndMove(t *testing.T)
 	dst := &store.RuntimeBroker{ID: brokerID, Name: "trr-unbound-broker"}
 
 	// Bound: admitted, and the move probe has no objection.
-	_, err := srv.admissibleGCPServiceAccount(ctx, gcpID, agent.ProjectID, agent.RuntimeBrokerID)
+	svc := srv.gcpSvc()
+	_, err := svc.AdmissibleGCPServiceAccount(ctx, gcpID, agent.ProjectID, agent.RuntimeBrokerID)
 	require.NoError(t, err)
 	assert.Empty(t, srv.hostSARecordMoveProbe(ctx, agent.AppliedConfig)(dst))
 
 	fault.Arm()
 
-	_, err = srv.admissibleGCPServiceAccount(ctx, gcpID, agent.ProjectID, agent.RuntimeBrokerID)
-	assert.ErrorIs(t, err, errGCPSABrokerMismatch)
-	assert.False(t, srv.resolveAgentGCPMintFacts(ctx, gcpID, agent.ProjectID, agent.RuntimeBrokerID), "no token is minted")
+	_, err = svc.AdmissibleGCPServiceAccount(ctx, gcpID, agent.ProjectID, agent.RuntimeBrokerID)
+	assert.ErrorIs(t, err, gcp.ErrGCPSABrokerMismatch)
+	assert.False(t, svc.ResolveAgentGCPMintFacts(ctx, gcpID, agent.ProjectID, agent.RuntimeBrokerID), "no token is minted")
 	rec := httptest.NewRecorder()
 	assert.True(t, srv.gcpIdentityStartRefusal(ctx, rec, agent, "start"), "the start is refused")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)

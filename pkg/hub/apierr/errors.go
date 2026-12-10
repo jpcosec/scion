@@ -75,10 +75,14 @@ const (
 	ErrCodeInvalidRequest     = "invalid_request"
 	ErrCodeInvalidFilterQuery = "invalid_filter_query"
 	ErrCodeValidationError    = "validation_error"
-	ErrCodeUnauthorized       = "unauthorized"
-	ErrCodeForbidden          = "forbidden"
-	ErrCodeNotFound           = "not_found"
-	ErrCodeConflict           = "conflict"
+	// ErrCodeReservedTarget is returned (400) when a non-hub-scope file secret
+	// targets a path reserved for hub-only platform secrets (such as the
+	// telemetry GCP credentials file in hosted mode).
+	ErrCodeReservedTarget = "reserved_target"
+	ErrCodeUnauthorized   = "unauthorized"
+	ErrCodeForbidden      = "forbidden"
+	ErrCodeNotFound       = "not_found"
+	ErrCodeConflict       = "conflict"
 	// ErrCodeAgentExistsResumable is returned (409) when a create/start
 	// request without Resume targets an existing agent in a resumable
 	// resting phase (suspended, stopped, halted, or an active idle-suspend
@@ -87,18 +91,19 @@ const (
 	// ErrCodeBrokerOnline is returned (409) when a broker re-registration
 	// matches an existing broker that is currently online and force was not
 	// set. Details carry brokerId, brokerName, and status.
-	ErrCodeBrokerOnline          = "broker_online"
-	ErrCodeVersionConflict       = "version_conflict"
-	ErrCodeTemplateConflict      = "template_conflict"       // 409: a template commit lost its compare-and-swap (ptone/scion#4221)
-	ErrCodeHarnessConfigConflict = "harness_config_conflict" // 409: a harness-config commit lost its compare-and-swap (ptone/scion#4219)
-	ErrCodeProtectedAnnotation   = "protected_annotation"    // 409: PATCH attempted to add, change or remove a protected annotation prefix (ptone/scion#8090)
-	ErrCodeUnprocessable         = "unprocessable"
-	ErrCodeRateLimited           = "rate_limited"
-	ErrCodeInternalError         = "internal_error"
-	ErrCodeRuntimeError          = "runtime_error"
-	ErrCodeUnavailable           = "unavailable"
-	ErrCodeNoRuntimeBroker       = "no_runtime_broker"
-	ErrCodeRuntimeBrokerUnavail  = "runtime_broker_unavailable"
+	ErrCodeBrokerOnline                 = "broker_online"
+	ErrCodeVersionConflict              = "version_conflict"
+	ErrCodeWorkspaceMigrationInProgress = "workspace_migration_in_progress"
+	ErrCodeTemplateConflict             = "template_conflict"       // 409: a template commit lost its compare-and-swap (ptone/scion#4221)
+	ErrCodeHarnessConfigConflict        = "harness_config_conflict" // 409: a harness-config commit lost its compare-and-swap (ptone/scion#4219)
+	ErrCodeProtectedAnnotation          = "protected_annotation"    // 409: PATCH attempted to add, change or remove a protected annotation prefix (ptone/scion#8090)
+	ErrCodeUnprocessable                = "unprocessable"
+	ErrCodeRateLimited                  = "rate_limited"
+	ErrCodeInternalError                = "internal_error"
+	ErrCodeRuntimeError                 = "runtime_error"
+	ErrCodeUnavailable                  = "unavailable"
+	ErrCodeNoRuntimeBroker              = "no_runtime_broker"
+	ErrCodeRuntimeBrokerUnavail         = "runtime_broker_unavailable"
 	// ErrCodeRuntimeBrokerNotFound reports an explicitly requested runtime
 	// broker (by ID, name or slug) that does not exist at all, as opposed to
 	// one that exists but is offline/unreachable (runtime_broker_unavailable).
@@ -126,16 +131,21 @@ const (
 	ErrCodeMessageDenied = "message_denied"
 
 	// Delivery error codes
-	ErrCodeAgentNotFound       = "agent_not_found"
-	ErrCodeAgentNotMessageable = "agent_not_messageable"
-	ErrCodeDeliveryFailed      = "delivery_failed"
-	ErrCodeAgentNotRunning     = "agent_not_running"
-	ErrCodeBrokerTimeout       = "broker_timeout"
-	ErrCodeReservedName        = "reserved_name"
-	ErrCodeTaskNotSupported    = "task_not_supported"
+	ErrCodeAgentNotFound         = "agent_not_found"
+	ErrCodeAgentNotMessageable   = "agent_not_messageable"
+	ErrCodeAgentMessageQueueFull = "agent_message_queue_full"
+	ErrCodeDeliveryFailed        = "delivery_failed"
+	ErrCodeAgentNotRunning       = "agent_not_running"
+	ErrCodeBrokerTimeout         = "broker_timeout"
+	ErrCodeReservedName          = "reserved_name"
+	ErrCodeTaskNotSupported      = "task_not_supported"
 	// ErrCodeAgentSessionUnavailable is returned (503) when the agent is
 	// running but the conduit session a stream needs is not connected.
 	ErrCodeAgentSessionUnavailable = "agent_session_unavailable"
+	// ErrCodeUpstreamUnreachable is returned (503) when the agent's conduit
+	// session is connected, but the tunnel's upstream inside the agent (for
+	// example a loopback TCP port) is not reachable yet.
+	ErrCodeUpstreamUnreachable = "upstream_unreachable"
 	// ErrCodeAgentUpgradeRequired is returned (409) for a user stream open
 	// to an agent session that does not support stream renewal while the
 	// hub requires it (design §3.5, Q14).
@@ -195,6 +205,12 @@ const (
 	// delete blocks starting the agent (design ptone/scion#2483 §2.1
 	// deleteBlocksStart).
 	ErrCodeDeleteInProgress = "delete_in_progress"
+
+	// ErrCodeCaptureForceDeleteForbidden is returned (403) when a caller
+	// requests force=true on a delete subject to a Tokenomics P6.2 trajectory
+	// capture custody hold (or already in deletion_state=held) without holding
+	// project.trajectory.force_delete (ptone/scion#9254).
+	ErrCodeCaptureForceDeleteForbidden = "capture_force_delete_forbidden"
 
 	// ErrCodeEncryptionPolicyMismatch is returned (409) when the database
 	// encryption policy refuses a secret payload write from this hub's
@@ -421,6 +437,10 @@ const (
 	// Details carry structured CompileError or UnsupportedDialectError fields.
 	ErrCodeInvalidRule = "invalid_rule"
 
+	// ErrCodeInvalidAction is returned (400) when a trigger's action or actions
+	// list fails validation (ambiguous_actions, empty, size, or corrupt storage).
+	ErrCodeInvalidAction = "invalid_action"
+
 	// ErrCodeInvalidRoleSet is returned by PUT …/members/principals/{type}/{id}
 	// when the desired role set contains an unknown role definition ID, a
 	// non-project-scoped role, or more than one built-in membership role
@@ -521,8 +541,8 @@ const StoreMembersGroupPrincipalMessage = "Project members groups cannot be role
 // The cases are checked in order and the first match wins, which decides the
 // response when err matches more than one (a wrap chain or errors.Join):
 // secret.PermissionError, then the store sentinels in the order listed, then
-// secret.ErrNoSecretBackend, then any hub error implementing httpStatusError,
-// and otherwise a 500.
+// secret.ErrSecretLockBusy and secret.ErrNoSecretBackend, then any hub error
+// implementing httpStatusError, and otherwise a 500.
 func WriteErrorFromErr(w http.ResponseWriter, err error, requestID string) {
 	var statusCode int
 	var code, message string
@@ -553,6 +573,10 @@ func WriteErrorFromErr(w http.ResponseWriter, err error, requestID string) {
 		statusCode = http.StatusConflict
 		code = ErrCodeEncryptionPolicyMismatch
 		message = "The database encryption policy refused this write: this hub's encryption keyring does not match it. Nothing was stored."
+	case errors.Is(err, store.ErrWorkspaceMigrationInProgress):
+		statusCode = http.StatusConflict
+		code = ErrCodeWorkspaceMigrationInProgress
+		message = "A workspace migration is in progress for this project; retry after it completes"
 	case errors.Is(err, store.ErrVersionConflict):
 		statusCode = http.StatusConflict
 		code = ErrCodeVersionConflict
@@ -602,6 +626,10 @@ func WriteErrorFromErr(w http.ResponseWriter, err error, requestID string) {
 		statusCode = http.StatusConflict
 		code = ErrCodeConflict
 		message = "display name collides with another agent in this project"
+	case errors.Is(err, secret.ErrSecretLockBusy):
+		statusCode = http.StatusConflict
+		code = ErrCodeConflict
+		message = "Secret is currently being updated; please retry"
 	case errors.Is(err, secret.ErrNoSecretBackend):
 		statusCode = http.StatusNotImplemented
 		code = ErrCodeUnavailable

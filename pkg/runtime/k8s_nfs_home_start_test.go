@@ -410,59 +410,10 @@ func TestParseK8sHomeMode(t *testing.T) {
 	}
 }
 
-func TestHomeKeptOnExport(t *testing.T) {
-	if !homeKeptOnExport(map[string]string{k8sHomeStorageAnnotation: "nfs"}) {
-		t.Error("NFS-home pod not recognised")
-	}
-	if homeKeptOnExport(map[string]string{"scion.homedir": "/x"}) || homeKeptOnExport(nil) {
-		t.Error("plain pod treated as NFS-home")
-	}
-}
-
-func boundPod(statuses func(p *corev1.Pod)) *corev1.Pod {
-	p := &corev1.Pod{
-		Spec: corev1.PodSpec{
-			NodeName:            "node-1",
-			InitContainers:      []corev1.Container{{Name: "home-prepare"}},
-			Containers:          []corev1.Container{{Name: "agent"}},
-			EphemeralContainers: []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug"}}},
-		},
-	}
-	if statuses != nil {
-		statuses(p)
-	}
-	return p
-}
-
 var (
 	stTerminated = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
 	stRunning    = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
 )
-
-func TestPodTerminationConfirmed(t *testing.T) {
-	all := func(p *corev1.Pod) {
-		p.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "home-prepare", State: stTerminated}}
-		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "agent", State: stTerminated}}
-		p.Status.EphemeralContainerStatuses = []corev1.ContainerStatus{{Name: "debug", State: stTerminated}}
-	}
-	for _, tc := range []struct {
-		name string
-		pod  *corev1.Pod
-		want bool
-	}{
-		{"never bound", &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "agent"}}}}, true},
-		{"empty status", boundPod(nil), false},
-		{"all terminated", boundPod(all), true},
-		{"main running", boundPod(func(p *corev1.Pod) { all(p); p.Status.ContainerStatuses[0].State = stRunning }), false},
-		{"ephemeral running", boundPod(func(p *corev1.Pod) { all(p); p.Status.EphemeralContainerStatuses[0].State = stRunning }), false},
-		{"ephemeral status missing", boundPod(func(p *corev1.Pod) { all(p); p.Status.EphemeralContainerStatuses = nil }), false},
-		{"init status missing", boundPod(func(p *corev1.Pod) { all(p); p.Status.InitContainerStatuses = nil }), false},
-	} {
-		if got := podTerminationConfirmed(tc.pod); got != tc.want {
-			t.Errorf("%s: confirmed = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
 
 func TestPodNodeLost(t *testing.T) {
 	cond := func(c ...corev1.PodCondition) *corev1.Pod {
@@ -544,12 +495,16 @@ func TestCleanupStalePod_WaitsForConfirmedTermination(t *testing.T) {
 	start := time.Unix(1000, 0)
 	fc := &fakeTerminationClock{now: start}
 	fc.onTick = func(now time.Time) {
-		if now.Sub(start) >= 30*time.Second {
+		if now.Sub(start) >= 25*time.Second && now.Sub(start) < 30*time.Second {
+			// Containers stop first while the pod object is still terminating.
 			p, _ := cs.CoreV1().Pods("default").Get(context.Background(), "a", metav1.GetOptions{})
 			if p != nil && p.Status.ContainerStatuses[0].State.Terminated == nil {
 				p.Status.ContainerStatuses[0].State = stTerminated
 				_, _ = cs.CoreV1().Pods("default").UpdateStatus(context.Background(), p, metav1.UpdateOptions{})
 			}
+		}
+		if now.Sub(start) >= 30*time.Second {
+			_ = cs.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), "default", "a")
 		}
 	}
 	rt.execReadyClock = fc.clock()
@@ -1011,77 +966,6 @@ func TestRun_NFSHomeSecretsCleanedAfterPreviousPod(t *testing.T) {
 	}
 }
 
-// Sync of an NFS-home agent copies the workspace only, and says that the
-// home is not synced.
-func TestSync_NFSHomePodSkipsHome(t *testing.T) {
-	rt, cs, _ := newTestK8sRuntime()
-	pod := newFakeAgentPodWithHomeDirAnnotation("test-agent", "/some/agent/home")
-	pod.Annotations[k8sHomeStorageAnnotation] = HomeStorageNFS
-	if _, err := cs.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	var copied []string
-	rt.syncTransfer = func(_ context.Context, _, _, src, dest string, _ []string) error {
-		copied = append(copied, src+" -> "+dest)
-		return nil
-	}
-	out := captureStdout(t, func() {
-		if err := rt.Sync(context.Background(), "test-agent", SyncTo); err != nil {
-			t.Fatalf("Sync: %v", err)
-		}
-	})
-	if len(copied) != 1 || !strings.Contains(copied[0], "/workspace") {
-		t.Errorf("copies = %v, want the workspace only", copied)
-	}
-	if !strings.Contains(out, "Agent home is kept on persistent storage; not syncing it.") {
-		t.Errorf("no notice in %q", out)
-	}
-
-	// A plain pod still syncs its home.
-	rt2, cs2, _ := newTestK8sRuntime()
-	plain := newFakeAgentPodWithHomeDirAnnotation("test-agent", "/some/agent/home")
-	if _, err := cs2.CoreV1().Pods("default").Create(context.Background(), plain, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	copied = nil
-	rt2.syncTransfer = rt.syncTransfer
-	captureStdout(t, func() {
-		if err := rt2.Sync(context.Background(), "test-agent", SyncTo); err != nil {
-			t.Fatalf("Sync: %v", err)
-		}
-	})
-	if len(copied) != 2 {
-		t.Errorf("plain pod copies = %v, want workspace and home", copied)
-	}
-}
-
-func captureStdout(t *testing.T, f func()) string {
-	t.Helper()
-	old := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout = w
-	done := make(chan string)
-	go func() {
-		var b strings.Builder
-		buf := make([]byte, 4096)
-		for {
-			n, err := r.Read(buf)
-			b.Write(buf[:n])
-			if err != nil {
-				break
-			}
-		}
-		done <- b.String()
-	}()
-	defer func() { os.Stdout = old }()
-	f()
-	_ = w.Close()
-	return <-done
-}
-
 // With a shared mode (no clone-per-agent provisioning mount), the
 // provisioning container may not mount the agent directory; a two-component
 // subpath root forbids each of its ancestors.
@@ -1252,11 +1136,7 @@ func TestK8sDeleteResource_NFSHomePodGraceful(t *testing.T) {
 	fc := &fakeTerminationClock{now: start}
 	fc.onTick = func(now time.Time) {
 		if now.Sub(start) >= 20*time.Second {
-			p, _ := cs.CoreV1().Pods("default").Get(context.Background(), "a", metav1.GetOptions{})
-			if p != nil && p.Status.ContainerStatuses[0].State.Terminated == nil {
-				p.Status.ContainerStatuses[0].State = stTerminated
-				_, _ = cs.CoreV1().Pods("default").UpdateStatus(context.Background(), p, metav1.UpdateOptions{})
-			}
+			_ = cs.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), "default", "a")
 		}
 	}
 	rt.execReadyClock = fc.clock()

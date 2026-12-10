@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
 	"github.com/google/uuid"
 )
 
@@ -174,6 +176,13 @@ func isCompleteShellWord(s string) bool {
 
 // GetGitVersion returns the git version string and the path to the git binary used.
 func GetGitVersion() (string, string, error) {
+	return GetGitVersionContext(context.Background())
+}
+
+// GetGitVersionContext returns the git version string and the path to the git
+// binary used, honoring ctx for cancellation and deadlines. It checks
+// SCION_GIT_BINARY first and otherwise resolves "git" from PATH on every call.
+func GetGitVersionContext(ctx context.Context) (string, string, error) {
 	gitPath := os.Getenv("SCION_GIT_BINARY")
 	if gitPath == "" {
 		var err error
@@ -182,7 +191,7 @@ func GetGitVersion() (string, string, error) {
 			return "", "", err
 		}
 	}
-	cmd := exec.Command(gitPath, "--version")
+	cmd := exec.CommandContext(ctx, gitPath, "--version")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", gitPath, err
@@ -190,6 +199,11 @@ func GetGitVersion() (string, string, error) {
 	// Output is usually "git version 2.48.0"
 	version := strings.TrimPrefix(strings.TrimSpace(string(output)), "git version ")
 	return version, gitPath, nil
+}
+
+// CheckGitVersionString returns an error if version is less than 2.48.0.
+func CheckGitVersionString(version string) error {
+	return CompareGitVersion(version, 2, 48)
 }
 
 // CheckGitVersion returns an error if the git version is less than 2.48.0.
@@ -202,7 +216,7 @@ func CheckGitVersion() error {
 		return fmt.Errorf("failed to get git version: %w", err)
 	}
 
-	if err := CompareGitVersion(version, 2, 48); err != nil {
+	if err := CheckGitVersionString(version); err != nil {
 		return fmt.Errorf("git version 2.48.0 or newer is required; scion requires worktree support with relative paths (found %s at %s)", version, gitPath)
 	}
 
@@ -669,6 +683,19 @@ func pathResolvedUnderBase(base, candidate string) (ok bool, resolvedCandidate s
 //
 // It reports whether the branch was deleted.
 func RemoveWorktree(base, path, repoRoot, branch string) (bool, error) {
+	return removeWorktree(base, path, repoRoot, branch, false)
+}
+
+// RemoveWorktreeForced is RemoveWorktree for a forced delete (ptone/scion#5597):
+// after the same pre-removal containment validation and directory removal, it
+// removes git's worktree entry with RemoveWorktreeEntryForcedIn so a locked
+// worktree entry does not block removal or branch deletion. Containment checks
+// (ErrPathNotContained) are never bypassed.
+func RemoveWorktreeForced(base, path, repoRoot, branch string) (bool, error) {
+	return removeWorktree(base, path, repoRoot, branch, true)
+}
+
+func removeWorktree(base, path, repoRoot, branch string, force bool) (bool, error) {
 	// Every failure from here through the containment check is a pre-removal
 	// validation failure, not a removal-mechanics failure — none of them have
 	// proven path safe to act on, so all of them wrap ErrPathNotContained
@@ -740,9 +767,15 @@ func RemoveWorktree(base, path, repoRoot, branch string) (bool, error) {
 	// missing or unreadable from this process (ptone/scion#5060). Without a
 	// repository root there is no entry to target, so nothing is done.
 	if repoRoot != "" {
-		Debugf("RemoveWorktree: removing the worktree entry for %s in %s", resolvedPath, repoRoot)
-		if err := RemoveWorktreeEntryIn(repoRoot, resolvedPath); err != nil {
-			slog.Warn("remove worktree: could not remove the worktree entry", "path", resolvedPath, "repo_root", repoRoot, "error", err)
+		Debugf("RemoveWorktree: removing the worktree entry for %s in %s (force=%v)", resolvedPath, repoRoot, force)
+		var entryErr error
+		if force {
+			entryErr = RemoveWorktreeEntryForcedIn(repoRoot, resolvedPath)
+		} else {
+			entryErr = RemoveWorktreeEntryIn(repoRoot, resolvedPath)
+		}
+		if entryErr != nil {
+			slog.Warn("remove worktree: could not remove the worktree entry", "path", resolvedPath, "repo_root", repoRoot, "error", entryErr)
 		}
 	}
 
@@ -906,6 +939,18 @@ func BaseRepoGitCommand(ctx context.Context, repoRoot string, args ...string) (*
 // the same location. Any other failure (for example a locked entry) is
 // returned; callers must not fall back to a repository-wide prune.
 func RemoveWorktreeEntryIn(repoRoot, path string) error {
+	return removeWorktreeEntryIn(repoRoot, path, false)
+}
+
+// RemoveWorktreeEntryForcedIn is RemoveWorktreeEntryIn for a forced delete
+// (ptone/scion#5597): it passes "-f -f" to "git worktree remove" so a locked
+// worktree entry is removed once its directory is gone. All path-containment
+// and missing-directory checks still apply.
+func RemoveWorktreeEntryForcedIn(repoRoot, path string) error {
+	return removeWorktreeEntryIn(repoRoot, path, true)
+}
+
+func removeWorktreeEntryIn(repoRoot, path string, force bool) error {
 	if os.Getenv("SCION_HOST_UID") != "" {
 		return nil
 	}
@@ -914,9 +959,9 @@ func RemoveWorktreeEntryIn(repoRoot, path string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), baseRepoGitTimeout)
 	defer cancel()
-	return RemoveWorktreeEntry(ctx, path, func(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	return removeWorktreeEntry(ctx, path, func(ctx context.Context, args ...string) (*exec.Cmd, error) {
 		return BaseRepoGitCommand(ctx, repoRoot, args...)
-	})
+	}, force)
 }
 
 // RemoveWorktreeEntry is the contract of RemoveWorktreeEntryIn without its
@@ -938,6 +983,16 @@ func RemoveWorktreeEntryIn(repoRoot, path string) error {
 // failure is returned; callers must not fall back to a repository-wide
 // prune.
 func RemoveWorktreeEntry(ctx context.Context, path string, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error)) error {
+	return removeWorktreeEntry(ctx, path, newCmd, false)
+}
+
+// RemoveWorktreeEntryForced is RemoveWorktreeEntry with "-f -f" so a locked
+// worktree entry is removed once its directory is gone (ptone/scion#5597).
+func RemoveWorktreeEntryForced(ctx context.Context, path string, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error)) error {
+	return removeWorktreeEntry(ctx, path, newCmd, true)
+}
+
+func removeWorktreeEntry(ctx context.Context, path string, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error), force bool) error {
 	if path == "" {
 		return nil
 	}
@@ -962,22 +1017,27 @@ func RemoveWorktreeEntry(ctx context.Context, path string, newCmd func(ctx conte
 	if state == resolvedOutside {
 		return fmt.Errorf("worktree entry %s: resolves to a path other than the agent's own directory; left alone", path)
 	}
-	known, err := removeWorktreeEntryAt(ctx, newCmd, path)
+	known, err := removeWorktreeEntryAt(ctx, newCmd, path, force)
 	if err != nil || known {
 		return err
 	}
 	if state != resolvedWithin || resolved == path {
 		return nil
 	}
-	_, err = removeWorktreeEntryAt(ctx, newCmd, resolved)
+	_, err = removeWorktreeEntryAt(ctx, newCmd, resolved, force)
 	return err
 }
 
-// removeWorktreeEntryAt runs "git worktree remove target" through newCmd.
+// removeWorktreeEntryAt runs "git worktree remove [-f -f] -- target" through newCmd.
 // It reports known=false, with no error, when git has no worktree at
 // target.
-func removeWorktreeEntryAt(ctx context.Context, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error), target string) (known bool, err error) {
-	cmd, err := newCmd(ctx, "worktree", "remove", target)
+func removeWorktreeEntryAt(ctx context.Context, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error), target string, force bool) (known bool, err error) {
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "-f", "-f")
+	}
+	args = append(args, "--", target)
+	cmd, err := newCmd(ctx, args...)
 	if err != nil {
 		return true, fmt.Errorf("git worktree remove %s: %w", target, err)
 	}
@@ -1378,6 +1438,7 @@ func ExtractRepoName(remoteURL string) string {
 //   - git@github.com:org/repo.git -> github.com/org/repo
 //   - https://x-access-token:TOKEN@github.com/org/repo.git -> github.com/org/repo
 //   - ssh://git@github.com/org/repo.git -> github.com/org/repo
+//   - ssh://git@gitlab.example.com:2222/org/repo.git -> gitlab.example.com:2222/org/repo
 func NormalizeGitRemote(remote string) string {
 	if remote == "" {
 		return ""
@@ -1386,11 +1447,27 @@ func NormalizeGitRemote(remote string) string {
 	// Lowercase for consistent prefix/suffix matching
 	remote = strings.ToLower(remote)
 
+	// Parse ssh:// URLs with net/url before stripping schemes so that an
+	// authority with a port (ssh://git@host:2222/org/repo.git) is not
+	// misinterpreted as SCP shorthand (git@host:path).
+	if strings.HasPrefix(remote, "ssh://") {
+		if u, err := url.Parse(remote); err == nil && u.Host != "" {
+			remote = strings.ToLower(u.Host + u.EscapedPath())
+			remote = strings.TrimRight(remote, "/")
+			remote = strings.TrimSuffix(remote, ".git")
+			return remote
+		}
+	}
+
 	// Remove protocol prefix
-	remote = strings.TrimPrefix(remote, "https://")
-	remote = strings.TrimPrefix(remote, "http://")
-	remote = strings.TrimPrefix(remote, "ssh://")
-	remote = strings.TrimPrefix(remote, "git://")
+	hasScheme := false
+	for _, scheme := range []string{"https://", "http://", "ssh://", "git://"} {
+		if strings.HasPrefix(remote, scheme) {
+			remote = strings.TrimPrefix(remote, scheme)
+			hasScheme = true
+			break
+		}
+	}
 
 	// Handle SSH shorthand format (git@host:path → host/path). A bracketed
 	// IPv6 host (git@[::1]:path) is split after its closing ']'; one followed
@@ -1400,7 +1477,7 @@ func NormalizeGitRemote(remote string) string {
 	// below, so any '@' in it remains (callers that persist the result refuse
 	// a normalized remote with '@').
 	malformedBracket := false
-	if strings.HasPrefix(remote, "git@") {
+	if !hasScheme && strings.HasPrefix(remote, "git@") {
 		remote = strings.TrimPrefix(remote, "git@")
 		if strings.HasPrefix(remote, "[") {
 			end := strings.Index(remote, "]")
@@ -1587,11 +1664,12 @@ func isHostAndPort(s string) bool {
 }
 
 // ToHTTPSCloneURL converts any git URL to HTTPS clone form with a .git suffix.
-// SSH shorthand and ssh:// URLs are converted; HTTPS URLs are passed through
-// (with .git appended if missing). Azure DevOps URLs (dev.azure.com,
-// visualstudio.com, or paths containing /_git/) are an exception: .git is
-// never appended and is stripped if already present, because ADO encodes the
-// repository via the /_git/<repo> path segment.
+// SSH shorthand and ssh:// URLs are converted (with ssh:// ports dropped, as
+// they belong to the SSH daemon rather than the HTTPS server); HTTPS URLs are
+// passed through (with .git appended if missing). Azure DevOps URLs
+// (dev.azure.com, visualstudio.com, or paths containing /_git/) are an
+// exception: .git is never appended and is stripped if already present,
+// because ADO encodes the repository via the /_git/<repo> path segment.
 func ToHTTPSCloneURL(gitURL string) string {
 	if gitURL == "" {
 		return ""
@@ -1599,18 +1677,36 @@ func ToHTTPSCloneURL(gitURL string) string {
 
 	result := gitURL
 
-	// Strip known schemes
-	for _, scheme := range []string{"https://", "http://", "ssh://", "git://"} {
-		if strings.HasPrefix(strings.ToLower(result), scheme) {
-			result = result[len(scheme):]
-			break
+	// Parse ssh:// URLs with net/url before stripping schemes so that an
+	// authority with a port (ssh://git@host:2222/org/repo.git) is not
+	// misinterpreted as SCP shorthand (git@host:path), and drop the SSH port
+	// since it belongs to the SSH daemon, not the HTTPS server.
+	if strings.HasPrefix(strings.ToLower(result), "ssh://") {
+		if u, err := url.Parse(result); err == nil && u.Hostname() != "" {
+			host := u.Hostname()
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+			result = host + u.EscapedPath()
+		} else {
+			result = result[len("ssh://"):]
 		}
-	}
+	} else {
+		// Strip known schemes
+		hasScheme := false
+		for _, scheme := range []string{"https://", "http://", "git://"} {
+			if strings.HasPrefix(strings.ToLower(result), scheme) {
+				result = result[len(scheme):]
+				hasScheme = true
+				break
+			}
+		}
 
-	// Handle SSH shorthand: git@host:org/repo
-	if strings.HasPrefix(result, "git@") {
-		result = strings.TrimPrefix(result, "git@")
-		result = strings.Replace(result, ":", "/", 1)
+		// Handle SSH shorthand: git@host:org/repo
+		if !hasScheme && strings.HasPrefix(result, "git@") {
+			result = strings.TrimPrefix(result, "git@")
+			result = strings.Replace(result, ":", "/", 1)
+		}
 	}
 
 	// Strip optional user@ prefix (for ssh://git@host/path after scheme removal)
@@ -1750,6 +1846,15 @@ type HostGitHardening struct {
 	// and, as on every clone and fetch, no host credential is
 	// (HostGitRemoteEnv).
 	NoCredentialHelpers bool
+	// SSHIdentity, when non-nil, authenticates an SSH clone or fetch through
+	// HostGitRemoteEnvSSH (ephemeral private key + pinned known_hosts,
+	// removed when the command completes). No HTTPS token is offered when
+	// SSHIdentity is set (D11).
+	SSHIdentity *SSHIdentity
+	// Provider selects the compile-time credential-helper username when an
+	// HTTPS token is offered (oauth2 when empty, preserving legacy behavior).
+	// Ignored when SSHIdentity is set (D11).
+	Provider scm.Provider
 }
 
 // configArgs returns h.Config as -c arguments.
@@ -1771,13 +1876,25 @@ func cloneSharedWorkspace(workspacePath, cloneURL, branch, token string, h HostG
 	gitArgs := h.configArgs()
 	baseEnv := append(HostGitEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0", "GIT_LFS_SKIP_SMUDGE=1")
 	baseEnv = append(baseEnv, h.Env...)
-	// The clone offers the token, if one is offered at all, and no host
-	// credential (HostGitRemoteEnv). A non-http(s) URL ignores the token.
-	offered := token
-	if h.NoCredentialHelpers {
-		offered = ""
+	// The clone offers the project SSH identity when configured (D11: never
+	// with an HTTPS token), or the HTTPS token if one is offered at all, and
+	// no host credential (HostGitRemoteEnv / HostGitRemoteEnvSSH).
+	var env []string
+	if h.SSHIdentity != nil {
+		var cleanup func()
+		var err error
+		env, cleanup, err = HostGitRemoteEnvSSH(baseEnv, cloneURL, h.SSHIdentity)
+		defer cleanup()
+		if err != nil {
+			return err
+		}
+	} else {
+		offered := token
+		if h.NoCredentialHelpers {
+			offered = ""
+		}
+		env = HostGitRemoteEnvForProvider(baseEnv, cloneURL, offered, h.Provider)
 	}
-	env := HostGitRemoteEnv(baseEnv, cloneURL, offered)
 
 	runClone := func(args ...string) ([]byte, error) {
 		cmd := hostGit(args...)
@@ -1970,13 +2087,20 @@ func pullSharedWorkspace(workspacePath, cloneURL, token string, h HostGitHardeni
 	}
 	oldHeadStr := strings.TrimSpace(string(res.Stdout))
 
+	var remote *HostGitRemote
+	if h.SSHIdentity != nil {
+		remote = NewHostGitRemoteSSH(cloneURL, h.SSHIdentity)
+	} else {
+		remote = NewHostGitRemoteWithProvider(cloneURL, offered, h.Provider)
+	}
 	fetch, err := HostGitCommand(ctx, workspacePath, HostGitOptions{
-		Env: fetchEnv, Network: true, Remote: NewHostGitRemote(cloneURL, offered), Config: h.Config,
+		Env: fetchEnv, Network: true, Remote: remote, Config: h.Config,
 	},
 		"fetch", "--no-tags", "--", cloneURL, "+refs/heads/"+remoteBranch+":"+trackingRef)
 	if err != nil {
 		return nil, pullErr(err.Error())
 	}
+	defer fetch.Close()
 	if output, err := fetch.CombinedOutput(); err != nil {
 		return nil, pullErr(strings.TrimSpace(string(output)))
 	}

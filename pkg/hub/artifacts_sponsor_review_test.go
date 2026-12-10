@@ -138,7 +138,7 @@ func TestArtifactHostSponsorReadsHomeChecks(t *testing.T) {
 	// A test identity past its window, holding a member role in home.
 	expired := gateAFixtureUser(t, f.s, "sr-expired", time.Now().Add(-time.Hour))
 	createDCUser(t, f.s, expired.ID, expired.Email, f.home, store.ProjectRoleMember)
-	ok, err := host.sponsorReadsHomeThroughRole(ctx, expired.ID, f.home)
+	ok, err := host.server.sponsorReadsHomeThroughRole(ctx, expired.ID, f.home)
 	require.NoError(t, err)
 	assert.False(t, ok, "a test identity past its window")
 
@@ -146,12 +146,12 @@ func TestArtifactHostSponsorReadsHomeChecks(t *testing.T) {
 	// local-development authority on (positive control) and off.
 	_, err = f.s.GetUser(ctx, DevUserID)
 	require.NoError(t, err, "the test server seeds the dev user")
-	f.srv.authzService.setDevLocalAuthorityEnabled(true)
-	ok, err = host.sponsorReadsHomeThroughRole(ctx, DevUserID, f.home)
+	f.srv.setDevLocalAuthorityEnabled(true)
+	ok, err = host.server.sponsorReadsHomeThroughRole(ctx, DevUserID, f.home)
 	require.NoError(t, err)
 	require.True(t, ok, "control: the dev user with local-development authority on reads home")
-	f.srv.authzService.setDevLocalAuthorityEnabled(false)
-	ok, err = host.sponsorReadsHomeThroughRole(ctx, DevUserID, f.home)
+	f.srv.setDevLocalAuthorityEnabled(false)
+	ok, err = host.server.sponsorReadsHomeThroughRole(ctx, DevUserID, f.home)
 	require.NoError(t, err)
 	assert.False(t, ok, "the dev user with local-development authority off")
 
@@ -160,20 +160,20 @@ func TestArtifactHostSponsorReadsHomeChecks(t *testing.T) {
 		"project lookup": {Store: f.s, failProject: f.home},
 	} {
 		faulty := hostOverStore(fault, false)
-		ok, err := faulty.sponsorReadsHomeThroughRole(ctx, f.delegator, f.home)
+		ok, err := faulty.server.sponsorReadsHomeThroughRole(ctx, f.delegator, f.home)
 		assert.False(t, ok, name)
 		// Fired control: only the injected fault returns errSponsorStoreFault.
 		assert.ErrorIs(t, err, errSponsorStoreFault, name)
 	}
 	// A role-binding fault makes CheckAccess's decision indeterminate: it is
 	// a lookup failure, not "no role".
-	ok, err = hostOverStore(&sponsorFaultStore{Store: f.s, failBindings: true}, false).sponsorReadsHomeThroughRole(ctx, f.delegator, f.home)
+	ok, err = hostOverStore(&sponsorFaultStore{Store: f.s, failBindings: true}, false).server.sponsorReadsHomeThroughRole(ctx, f.delegator, f.home)
 	assert.False(t, ok, "role bindings")
 	// Fired control: with the project and user lookups unfaulted, the helper
 	// returns an error only for an indeterminate CheckAccess decision, which
 	// only the injected binding fault produces here.
 	assert.ErrorContains(t, err, "role lookup failed", "role bindings: reported as a lookup failure")
-	ok, err = hostOverStore(f.s, false).sponsorReadsHomeThroughRole(ctx, f.delegator, f.home)
+	ok, err = hostOverStore(f.s, false).server.sponsorReadsHomeThroughRole(ctx, f.delegator, f.home)
 	require.NoError(t, err)
 	assert.True(t, ok, "control: the same host without faults")
 }
@@ -329,7 +329,7 @@ func TestArtifactHostSponsorHomeMustExist(t *testing.T) {
 	ctx := context.Background()
 	_, err := f.s.GetUser(ctx, DevUserID)
 	require.NoError(t, err, "the test server seeds the dev user")
-	f.srv.authzService.setDevLocalAuthorityEnabled(true)
+	f.srv.setDevLocalAuthorityEnabled(true)
 	missing := tid("sr-never-created")
 
 	// The system role alone admits the missing id: CheckAccess allows it.
@@ -343,10 +343,10 @@ func TestArtifactHostSponsorHomeMustExist(t *testing.T) {
 		Action(readPerm.Action))
 	require.True(t, decision.Allowed, "precondition: a system role passes CheckAccess for a missing project id")
 
-	ok, err = host.sponsorReadsHomeThroughRole(ctx, DevUserID, f.home)
+	ok, err = host.server.sponsorReadsHomeThroughRole(ctx, DevUserID, f.home)
 	require.NoError(t, err)
 	require.True(t, ok, "control: existing home")
-	ok, err = host.sponsorReadsHomeThroughRole(ctx, DevUserID, missing)
+	ok, err = host.server.sponsorReadsHomeThroughRole(ctx, DevUserID, missing)
 	require.NoError(t, err)
 	assert.False(t, ok, "missing home project")
 
@@ -393,14 +393,14 @@ func TestArtifactHostSponsorInactiveRefusedByHelper(t *testing.T) {
 	counting := &userReadCountStore{Store: f.s, reads: map[string]int{}}
 	host := hostOverStore(counting, false)
 
-	ok, err := host.sponsorReadsHomeThroughRole(ctx, f.delegator, f.home)
+	ok, err := host.server.sponsorReadsHomeThroughRole(ctx, f.delegator, f.home)
 	require.NoError(t, err)
 	require.True(t, ok, "control: active member")
 	// Fired control: the count is on the production path (the helper's read
 	// plus CheckAccess's account-status read).
 	require.Greater(t, counting.count(f.delegator), 1, "control: CheckAccess reads the user too")
 
-	ok, err = host.sponsorReadsHomeThroughRole(ctx, suspended, f.home)
+	ok, err = host.server.sponsorReadsHomeThroughRole(ctx, suspended, f.home)
 	require.NoError(t, err)
 	assert.False(t, ok, "suspended member")
 	assert.Equal(t, 1, counting.count(suspended), "the helper refuses before CheckAccess")
@@ -455,17 +455,20 @@ func TestArtifactSponsorReviewAutomaticFormOnHub(t *testing.T) {
 	enableSponsorReviewForTest(t, f.srv)
 	ctx := context.Background()
 	agent := artifactTestAgent(f.agent.ID, f.home, ScopeProjectArtifactRead, ScopeProjectArtifactWrite)
-	rec := identityArtifactRequest(t, f.srv, agent, http.MethodPost, "/api/v1/artifacts?name=auto.md&scope="+f.home, []byte("# report\n"))
-	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
-	var pub artifacts.ArtifactResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &pub))
-	id := pub.Artifact.ID
-
 	createDCUser(t, f.s, f.delegator, "rg-delegator@test.com", f.other, store.ProjectRoleMember)
-	_, err := st.PutGrant(ctx, &artifacts.Grant{ID: tid("sr-other-read"), ArtifactID: id, SubjectKind: artifacts.SubjectScope,
-		SubjectRef: f.other, Permission: artifacts.GrantRead, CreatedAt: time.Now()},
-		artifacts.MaxGrantsPerArtifact, true, &artifacts.Actor{Kind: artifacts.PrincipalKindUser, Ref: "test-setup", Authority: artifacts.AuthorityOwner})
-	require.NoError(t, err)
+	publishWithOtherRead := func(name, grantKey string) string {
+		t.Helper()
+		rec := identityArtifactRequest(t, f.srv, agent, http.MethodPost, "/api/v1/artifacts?name="+name+"&scope="+f.home, []byte("# report\n"))
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		var pub artifacts.ArtifactResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &pub))
+		_, err := st.PutGrant(ctx, &artifacts.Grant{ID: tid(grantKey), ArtifactID: pub.Artifact.ID, SubjectKind: artifacts.SubjectScope,
+			SubjectRef: f.other, Permission: artifacts.GrantRead, CreatedAt: time.Now()},
+			artifacts.MaxGrantsPerArtifact, true, &artifacts.Actor{Kind: artifacts.PrincipalKindUser, Ref: "test-setup", Authority: artifacts.AuthorityOwner})
+		require.NoError(t, err)
+		return pub.Artifact.ID
+	}
+	id := publishWithOtherRead("auto.md", "sr-other-read")
 
 	delegator := f.user(f.delegator)
 	path := "/api/v1/artifacts/" + id
@@ -508,10 +511,10 @@ func TestArtifactSponsorReviewAutomaticFormOnHub(t *testing.T) {
 	require.True(t, homeRead().Allowed, "control without the fault: CheckAccess allows the home read")
 	require.True(t, host.Authorize(asDelegator, f.home, artifacts.PermissionRead), "control without the fault: Authorize allows")
 
-	orig := f.srv.authzService.store
+	orig := f.srv.authzService.Store()
 	fault := &principalBindingFaultStore{Store: orig, userID: f.delegator}
-	f.srv.authzService.store = fault
-	t.Cleanup(func() { f.srv.authzService.store = orig })
+	f.srv.setTestAuthzStore(fault)
+	t.Cleanup(func() { f.srv.setTestAuthzStore(orig) })
 	decision := homeRead()
 	require.Positive(t, fault.firedCount(), "the fault fired")
 	require.False(t, decision.Allowed, "under the fault: CheckAccess denies")
@@ -522,7 +525,7 @@ func TestArtifactSponsorReviewAutomaticFormOnHub(t *testing.T) {
 	// missing one before any write decision.
 	assert.Equal(t, http.StatusNotFound, review(), "role lookup fault: the review is refused (the read fails closed)")
 
-	f.srv.authzService.store = orig
+	f.srv.setTestAuthzStore(orig)
 	assert.True(t, host.Authorize(asDelegator, f.home, artifacts.PermissionRead), "control: fault cleared, Authorize allows")
 	assert.Equal(t, http.StatusCreated, review(), "control: fault cleared")
 
@@ -531,7 +534,10 @@ func TestArtifactSponsorReviewAutomaticFormOnHub(t *testing.T) {
 	// project goes through an artifactHost whose store faults the delegating
 	// user's role bindings. The other project's grant still reads (clean
 	// Authorize), so the review reaches the automatic-form clause in
-	// grantAllows, which must refuse it (403).
+	// grantAllows, which must refuse it (403). Run on a fresh artifact so
+	// pending versions from earlier legs cannot hit the pending-version limit
+	// (409) and mask a 403-to-201 flip under a fault-to-allow mutation.
+	compositePath := "/api/v1/artifacts/" + publishWithOtherRead("auto-composite.md", "sr-other-read-composite")
 	homeFault := &principalBindingFaultStore{Store: orig, userID: f.delegator}
 	reviewVia := func(homeHost *artifactHost) (int, int) {
 		t.Helper()
@@ -547,7 +553,7 @@ func TestArtifactSponsorReviewAutomaticFormOnHub(t *testing.T) {
 		}
 		n++
 		body := sponsorReviewManifest(t, artifacts.VersionKindReview, []byte(fmt.Sprintf("# report {>>ok %d?<<}\n", n)))
-		return serve(http.MethodGet, path, nil), serve(http.MethodPost, path+"/versions", body)
+		return serve(http.MethodGet, compositePath, nil), serve(http.MethodPost, compositePath+"/versions", body)
 	}
 	readCode, reviewCode := reviewVia(hostOverStore(homeFault, false))
 	require.Positive(t, homeFault.firedCount(), "the home-project fault fired")
@@ -582,7 +588,7 @@ func TestArtifactHostSponsorHomeDeletedBindingRemains(t *testing.T) {
 	gone := tid("sr-deleted-home")
 	createDCProject(t, f.s, gone, "sr-deleted-home")
 	createDCUser(t, f.s, f.delegator, "rg-delegator@test.com", gone, store.ProjectRoleMember)
-	ok, err := host.sponsorReadsHomeThroughRole(ctx, f.delegator, gone)
+	ok, err := host.server.sponsorReadsHomeThroughRole(ctx, f.delegator, gone)
 	require.NoError(t, err)
 	require.True(t, ok, "control: the member reads the project before it is deleted")
 
@@ -592,7 +598,7 @@ func TestArtifactHostSponsorHomeDeletedBindingRemains(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, bindings, "shape under test: the member binding remains on the deleted project's id")
 
-	ok, err = host.sponsorReadsHomeThroughRole(ctx, f.delegator, gone)
+	ok, err = host.server.sponsorReadsHomeThroughRole(ctx, f.delegator, gone)
 	require.NoError(t, err)
 	assert.False(t, ok, "deleted home project")
 	enableSponsorReviewForTest(t, f.srv)

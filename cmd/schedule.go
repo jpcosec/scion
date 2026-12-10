@@ -27,10 +27,12 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/clitime"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubsync"
+	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
@@ -38,6 +40,7 @@ import (
 const (
 	defaultExecTimeoutSeconds     = 60
 	defaultScheduleRunWaitTimeout = 2 * time.Minute
+	scheduleListExcerptMaxRunes   = 48
 )
 
 var (
@@ -61,6 +64,7 @@ var (
 	scheduleCron          string
 	scheduleTimeZone      string
 	scheduleListType      string // "events", "recurring", "all"
+	scheduleListAgent     string
 	scheduleListLimit     = 50
 	scheduleListAll       bool
 )
@@ -109,8 +113,9 @@ for the full response envelope.`,
 
 // scheduleCancelCmd cancels a pending scheduled event.
 var scheduleCancelCmd = &cobra.Command{
-	Use:   "cancel <id>",
+	Use:   "cancel <id-or-name>",
 	Short: "Cancel a pending scheduled event",
+	Long:  `Cancel a pending one-shot scheduled event by ID, unique ID prefix, or unique event name.`,
 	Args:  cobra.ExactArgs(1),
 	RunE:  runScheduleCancel,
 }
@@ -119,14 +124,15 @@ var scheduleCancelCmd = &cobra.Command{
 var scheduleCreateCmd = &cobra.Command{
 	Use:   "create",
 	Short: "Create a one-shot scheduled event",
-	Long: `Create a one-shot scheduled event. Requires timing (--in or --at) and --agent.
+	Long: `Create a one-shot scheduled event. Requires timing (--in or --at) and --agent (when run inside an agent, --agent defaults to the calling agent).
+Pass --name to attach an optional label that appears in 'scion schedule list' and can be used with 'scion schedule cancel <name>'.
 
 For message events (default --type message), pass --message (and optionally --interrupt or --wake).
 For exec events (--type exec), pass the command argv after '--' (and optionally --timeout, default 60s, max 60m).
 
 Examples:
   # Send a message in 15 minutes
-  scion schedule create --agent lead --in 15m --message "Recheck CI status"
+  scion schedule create --name "ci-check" --agent lead --in 15m --message "Recheck CI status"
 
   # Run a command directly in an agent container in 10 minutes
   scion schedule create --type exec --agent worker --in 10m --timeout 60s -- /usr/local/bin/check-queue`,
@@ -373,7 +379,7 @@ func runScheduleList(cmd *cobra.Command, args []string) error {
 	}
 
 	timeout := defaultListTimeout
-	if scheduleListAll {
+	if scheduleListAll || strings.TrimSpace(scheduleListAgent) != "" {
 		timeout = allPagesTimeout
 	}
 	hubCtx, projectID, ctx, cancel, err := scheduleHubContextWithTimeout(timeout)
@@ -388,6 +394,8 @@ func runScheduleList(cmd *cobra.Command, args []string) error {
 func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID string) error {
 	showEvents := scheduleListType == "" || scheduleListType == "all" || scheduleListType == "events"
 	showRecurring := scheduleListType == "" || scheduleListType == "all" || scheduleListType == "recurring"
+	agentFilter := strings.TrimSpace(scheduleListAgent)
+	fetchAll := scheduleListAll || agentFilter != ""
 
 	limit := scheduleListLimit
 	if !scheduleListAll && limit <= 0 {
@@ -420,7 +428,7 @@ func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID strin
 		var scope string
 		var serverTime time.Time
 		var err error
-		eventsRes, err = fetchListPages(ctx, limit, scheduleListAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]hubclient.ScheduledEvent, string, int, error) {
+		eventsRes, err = fetchListPages(ctx, limit, fetchAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]hubclient.ScheduledEvent, string, int, error) {
 			opts := &hubclient.ListScheduledEventsOptions{
 				Page: apiclient.PageOptions{
 					Limit:  pageLimit,
@@ -443,10 +451,31 @@ func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID strin
 			if !resp.ServerTime.IsZero() {
 				serverTime = resp.ServerTime
 			}
-			return resp.Events, resp.NextCursor, resp.TotalCount, nil
+			if agentFilter == "" {
+				return resp.Events, resp.NextCursor, resp.TotalCount, nil
+			}
+			filtered := make([]hubclient.ScheduledEvent, 0, len(resp.Events))
+			for _, evt := range resp.Events {
+				if schedulePayloadMatchesAgent(evt.Payload, agentFilter) {
+					filtered = append(filtered, evt)
+				}
+			}
+			return filtered, resp.NextCursor, 0, nil
 		})
 		if err != nil {
 			return wrapHubError(fmt.Errorf("failed to list scheduled events: %w", err))
+		}
+		if agentFilter != "" {
+			totalMatched := len(eventsRes.Items)
+			if !scheduleListAll && totalMatched > limit {
+				eventsRes.Items = eventsRes.Items[:limit]
+				eventsRes.Truncated = true
+				eventsRes.TotalCount = totalMatched
+				eventsRes.NextCursor = ""
+			} else {
+				eventsRes.Truncated = false
+				eventsRes.TotalCount = totalMatched
+			}
 		}
 		eventsResp = &hubclient.ListScheduledEventsResponse{
 			Scope:      scope,
@@ -465,7 +494,7 @@ func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID strin
 		var scope string
 		var serverTime time.Time
 		var err error
-		schedulesRes, err = fetchListPages(ctx, limit, scheduleListAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]hubclient.Schedule, string, int, error) {
+		schedulesRes, err = fetchListPages(ctx, limit, fetchAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]hubclient.Schedule, string, int, error) {
 			opts := &hubclient.ListSchedulesOptions{
 				Page: apiclient.PageOptions{
 					Limit:  pageLimit,
@@ -485,10 +514,31 @@ func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID strin
 			if !resp.ServerTime.IsZero() {
 				serverTime = resp.ServerTime
 			}
-			return resp.Schedules, resp.NextCursor, resp.TotalCount, nil
+			if agentFilter == "" {
+				return resp.Schedules, resp.NextCursor, resp.TotalCount, nil
+			}
+			filtered := make([]hubclient.Schedule, 0, len(resp.Schedules))
+			for _, sched := range resp.Schedules {
+				if schedulePayloadMatchesAgent(sched.Payload, agentFilter) {
+					filtered = append(filtered, sched)
+				}
+			}
+			return filtered, resp.NextCursor, 0, nil
 		})
 		if err != nil {
 			return wrapHubError(fmt.Errorf("failed to list recurring schedules: %w", err))
+		}
+		if agentFilter != "" {
+			totalMatched := len(schedulesRes.Items)
+			if !scheduleListAll && totalMatched > limit {
+				schedulesRes.Items = schedulesRes.Items[:limit]
+				schedulesRes.Truncated = true
+				schedulesRes.TotalCount = totalMatched
+				schedulesRes.NextCursor = ""
+			} else {
+				schedulesRes.Truncated = false
+				schedulesRes.TotalCount = totalMatched
+			}
 		}
 		schedulesResp = &hubclient.ListSchedulesResponse{
 			Scope:      scope,
@@ -545,15 +595,18 @@ func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID strin
 		events := eventsResp.Events
 		fmt.Printf("SCHEDULED EVENTS (one-shot)\n")
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		_, _ = fmt.Fprintln(w, "ID\tTYPE\tSTATUS\tFIRE AT\tCREATED")
+		_, _ = fmt.Fprintln(w, "ID\tNAME\tTYPE\tTARGET\tSTATUS\tFIRE AT\tCREATED\tMESSAGE")
 		for _, evt := range events {
 			id := evt.ID
 			if len(id) > 8 {
 				id = id[:8]
 			}
+			name := scheduleEventNameCell(evt.Name)
+			target := schedulePayloadTarget(evt.Payload)
 			fireAt := scheduleWhen(evt.FireAt, evt.Status)
 			created := clitime.Ago(evt.CreatedAt)
-			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", id, evt.EventType, evt.Status, fireAt, created)
+			excerpt := schedulePayloadExcerpt(evt.EventType, evt.Payload)
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, name, evt.EventType, target, evt.Status, fireAt, created, excerpt)
 		}
 		_ = w.Flush()
 		printed = true
@@ -674,6 +727,9 @@ func fetchLatestScheduleExecSummary(ctx context.Context, hubCtx *HubContext, pro
 
 func printEventDetail(evt *hubclient.ScheduledEvent) {
 	fmt.Printf("Scheduled Event: %s\n", evt.ID)
+	if evt.Name != "" {
+		fmt.Printf("  Name:       %s\n", evt.Name)
+	}
 	fmt.Printf("  Type:       %s\n", evt.EventType)
 	fmt.Printf("  Status:     %s\n", evt.Status)
 	fmt.Printf("  Fire At:    %s (%s)\n", clitime.Format(evt.FireAt, clitime.Full), scheduleWhen(evt.FireAt, evt.Status))
@@ -921,16 +977,20 @@ func parseExecCaptureOutput(raw string) (string, error) {
 }
 
 func runScheduleCancel(cmd *cobra.Command, args []string) error {
-	eventID := args[0]
+	eventRef := args[0]
 
-	hubCtx, projectID, ctx, cancel, err := scheduleHubContext()
+	hubCtx, projectID, ctx, cancel, err := scheduleHubContextWithTimeout(allPagesTimeout)
 	if err != nil {
 		return err
 	}
 	defer cancel()
 
-	// Resolve potentially truncated ID to full UUID (cancel only targets events)
-	fullID, _, err := resolveScheduleID(ctx, hubCtx, projectID, eventID, "event")
+	return scheduleCancelViaHub(ctx, hubCtx, projectID, eventRef)
+}
+
+func scheduleCancelViaHub(ctx context.Context, hubCtx *HubContext, projectID, eventRef string) error {
+	// Resolve full UUID, unique ID prefix, or unique event name among caller's visible events.
+	fullID, err := resolveScheduledEventForCancel(ctx, hubCtx, projectID, eventRef)
 	if err != nil {
 		return err
 	}
@@ -944,6 +1004,143 @@ func runScheduleCancel(cmd *cobra.Command, args []string) error {
 		Command: "schedule cancel",
 		Message: fmt.Sprintf("Scheduled event %s cancelled.", fullID),
 	})
+}
+
+func resolveScheduledEventForCancel(ctx context.Context, hubCtx *HubContext, projectID, ref string) (string, error) {
+	if ref == "" {
+		return "", fmt.Errorf("scheduled event ID or name is required")
+	}
+	if uuid.Validate(ref) == nil {
+		return ref, nil
+	}
+
+	var scope string
+	eventsRes, err := fetchListPages(ctx, 0, true, 200, func(ctx context.Context, pageLimit int, cursor string) ([]hubclient.ScheduledEvent, string, int, error) {
+		resp, err := hubCtx.Client.ScheduledEvents(projectID).List(ctx, &hubclient.ListScheduledEventsOptions{
+			Page: apiclient.PageOptions{
+				Limit:  pageLimit,
+				Cursor: cursor,
+			},
+		})
+		if err != nil {
+			return nil, "", 0, err
+		}
+		if resp.Scope != "" {
+			scope = resp.Scope
+		}
+		return resp.Events, resp.NextCursor, resp.TotalCount, nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to list scheduled events for cancel resolution: %w", err)
+	}
+
+	var idMatches []hubclient.ScheduledEvent
+	var nameMatches []hubclient.ScheduledEvent
+	for _, evt := range eventsRes.Items {
+		if strings.HasPrefix(evt.ID, ref) {
+			idMatches = append(idMatches, evt)
+		}
+		if evt.Name != "" && evt.Name == ref {
+			nameMatches = append(nameMatches, evt)
+		}
+	}
+
+	if len(idMatches) == 0 && len(nameMatches) == 0 {
+		evtResp := &hubclient.ListScheduledEventsResponse{Scope: scope}
+		if isCallerScopedScheduleView(hubCtx, evtResp, nil) {
+			return "", &schedulePrefixError{
+				sentinel: errSchedulePrefixNotFound,
+				msg: fmt.Sprintf(
+					"no scheduled event held by this agent found matching ID prefix or name %q (agent callers only see events they hold; events held by another principal are not visible)",
+					ref),
+			}
+		}
+		return "", &schedulePrefixError{
+			sentinel: errSchedulePrefixNotFound,
+			msg:      fmt.Sprintf("no scheduled event found matching ID prefix or name %q", ref),
+		}
+	}
+
+	if len(idMatches) > 0 && len(nameMatches) == 0 {
+		if len(idMatches) == 1 {
+			return idMatches[0].ID, nil
+		}
+		return "", &schedulePrefixError{
+			sentinel: errSchedulePrefixAmbiguous,
+			msg: fmt.Sprintf("ambiguous ID prefix %q matches %d scheduled events:\n%s\nCancel by full or longer ID prefix instead.",
+				ref, len(idMatches), formatCancelEventCandidates(idMatches)),
+		}
+	}
+
+	if len(nameMatches) > 0 && len(idMatches) == 0 {
+		pending := filterPendingScheduledEvents(nameMatches)
+		switch len(pending) {
+		case 1:
+			return pending[0].ID, nil
+		case 0:
+			if len(nameMatches) == 1 {
+				return "", fmt.Errorf("scheduled event %q (%s) has status %q and cannot be cancelled", ref, nameMatches[0].ID, nameMatches[0].Status)
+			}
+			return "", fmt.Errorf("no pending scheduled event named %q (matched %d non-pending events):\n%s",
+				ref, len(nameMatches), formatCancelEventCandidates(nameMatches))
+		default:
+			return "", &schedulePrefixError{
+				sentinel: errSchedulePrefixAmbiguous,
+				msg: fmt.Sprintf("ambiguous event name %q matches %d pending scheduled events:\n%s\nCancel by ID or unique ID prefix instead.",
+					ref, len(pending), formatCancelEventCandidates(pending)),
+			}
+		}
+	}
+
+	// Both ID prefix and name matched: deduplicate by ID.
+	seen := make(map[string]struct{}, len(idMatches)+len(nameMatches))
+	combined := make([]hubclient.ScheduledEvent, 0, len(idMatches)+len(nameMatches))
+	for _, evt := range append(idMatches, nameMatches...) {
+		if _, ok := seen[evt.ID]; ok {
+			continue
+		}
+		seen[evt.ID] = struct{}{}
+		combined = append(combined, evt)
+	}
+	if len(combined) == 1 {
+		return combined[0].ID, nil
+	}
+	pending := filterPendingScheduledEvents(combined)
+	switch len(pending) {
+	case 1:
+		return pending[0].ID, nil
+	case 0:
+		return "", fmt.Errorf("no pending scheduled event matching %q (matched %d non-pending events):\n%s",
+			ref, len(combined), formatCancelEventCandidates(combined))
+	default:
+		return "", &schedulePrefixError{
+			sentinel: errSchedulePrefixAmbiguous,
+			msg: fmt.Sprintf("ambiguous event reference %q matches %d pending scheduled events:\n%s\nCancel by full or unique ID prefix instead.",
+				ref, len(pending), formatCancelEventCandidates(pending)),
+		}
+	}
+}
+
+func filterPendingScheduledEvents(events []hubclient.ScheduledEvent) []hubclient.ScheduledEvent {
+	var pending []hubclient.ScheduledEvent
+	for _, evt := range events {
+		if evt.Status == "pending" {
+			pending = append(pending, evt)
+		}
+	}
+	return pending
+}
+
+func formatCancelEventCandidates(events []hubclient.ScheduledEvent) string {
+	var b strings.Builder
+	for i, evt := range events {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "  %s  name=%s  type=%s  status=%s  fire_at=%s",
+			evt.ID, scheduleEventNameCell(evt.Name), evt.EventType, evt.Status, scheduleWhen(evt.FireAt, evt.Status))
+	}
+	return b.String()
 }
 
 func parseExecTimeoutSeconds(raw string) (int, error) {
@@ -1013,10 +1210,23 @@ func describeExecArgvError(args []string, fallback error) error {
 	return fmt.Errorf("invalid exec command: %w", fallback)
 }
 
-func validateScheduleTypeFlags(cmd *cobra.Command, args []string, resourcePlural string) error {
+// resolveScheduleCreateAgent returns the target agent for one-shot schedule
+// creation: an explicit --agent value wins; otherwise, when running inside an
+// agent (SCION_AGENT_NAME set), it defaults to the calling agent.
+func resolveScheduleCreateAgent(explicit string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	if name := strings.TrimSpace(os.Getenv("SCION_AGENT_NAME")); name != "" {
+		return name
+	}
+	return ""
+}
+
+func validateScheduleTypeFlags(cmd *cobra.Command, args []string, resourcePlural, targetAgent string) error {
 	switch scheduleType {
 	case "message":
-		if scheduleAgent == "" {
+		if targetAgent == "" {
 			return fmt.Errorf("--agent is required for message %s", resourcePlural)
 		}
 		if scheduleMessage == "" {
@@ -1032,7 +1242,7 @@ func validateScheduleTypeFlags(cmd *cobra.Command, args []string, resourcePlural
 			return fmt.Errorf("command arguments after '--' are only valid with --type exec")
 		}
 	case "exec":
-		if scheduleAgent == "" {
+		if targetAgent == "" {
 			return fmt.Errorf("--agent is required for exec %s", resourcePlural)
 		}
 		if scheduleMessage != "" {
@@ -1071,7 +1281,7 @@ func scheduleCreateArgs(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("--in and --at are mutually exclusive")
 	}
 
-	return validateScheduleTypeFlags(cmd, args, "events")
+	return validateScheduleTypeFlags(cmd, args, "events", resolveScheduleCreateAgent(scheduleAgent))
 }
 
 func runScheduleCreate(cmd *cobra.Command, args []string) error {
@@ -1099,8 +1309,12 @@ func scheduleCreateViaHub(ctx context.Context, hubCtx *HubContext, projectID str
 	}
 
 	fmt.Printf("Scheduled event created: %s\n", evt.ID)
+	if evt.Name != "" {
+		fmt.Printf("  Name:    %s\n", evt.Name)
+	}
 	fmt.Printf("  Type:    %s\n", evt.EventType)
 	fmt.Printf("  Fire At: %s\n", clitime.Format(evt.FireAt, clitime.Full))
+	fmt.Printf("cancel with: scion schedule cancel %s\n", evt.ID)
 
 	return nil
 }
@@ -1112,7 +1326,7 @@ func validateScheduleCreateRecurring(cmd *cobra.Command, args []string) error {
 	if scheduleCron == "" {
 		return newUsageError("--cron is required")
 	}
-	if err := validateScheduleTypeFlags(cmd, args, "schedules"); err != nil {
+	if err := validateScheduleTypeFlags(cmd, args, "schedules", scheduleAgent); err != nil {
 		return newUsageError("%s", err.Error())
 	}
 	return nil
@@ -1161,8 +1375,9 @@ func scheduleCreateRecurringViaHub(ctx context.Context, hubCtx *HubContext, proj
 // buildCreateEventRequest builds the create request from the create flags.
 func buildCreateEventRequest() *hubclient.CreateScheduledEventRequest {
 	req := &hubclient.CreateScheduledEventRequest{
+		Name:      strings.TrimSpace(scheduleName),
 		EventType: scheduleType,
-		AgentName: scheduleAgent,
+		AgentName: resolveScheduleCreateAgent(scheduleAgent),
 		Message:   scheduleMessage,
 		Interrupt: scheduleInterrupt,
 		Wake:      scheduleWake,
@@ -1192,8 +1407,9 @@ func buildCreateEventRequestForCmd(cmd *cobra.Command, args []string) (*hubclien
 		return nil, err
 	}
 	req := &hubclient.CreateScheduledEventRequest{
+		Name:           strings.TrimSpace(scheduleName),
 		EventType:      scheduleType,
-		AgentName:      scheduleAgent,
+		AgentName:      resolveScheduleCreateAgent(scheduleAgent),
 		Command:        argv,
 		TimeoutSeconds: timeoutSecs,
 		CaptureOutput:  captureOutput,
@@ -1672,6 +1888,7 @@ func init() {
 	// List flags
 	scheduleListCmd.Flags().StringVar(&scheduleStatus, "status", "", "Filter by status (pending, firing, fired, skipped, cancelled, expired, failed, active, paused)")
 	scheduleListCmd.Flags().StringVar(&scheduleType, "type", "", "Filter by event type (message, dispatch_agent, exec)")
+	scheduleListCmd.Flags().StringVar(&scheduleListAgent, "agent", "", "Filter by target agent name or ID")
 	scheduleListCmd.Flags().StringVar(&scheduleListType, "show", "", "Filter by resource type: events, recurring, or all (default: all)")
 	scheduleListCmd.Flags().IntVar(&scheduleListLimit, "limit", 50, "Maximum number of events and schedules to show per section")
 	scheduleListCmd.Flags().BoolVar(&scheduleListAll, "all", false, "Return all events and schedules without a limit")
@@ -1684,10 +1901,11 @@ func init() {
 }
 
 func registerScheduleCreateFlags(c *cobra.Command) {
+	c.Flags().StringVar(&scheduleName, "name", "", "Optional name for the scheduled event")
 	c.Flags().StringVar(&scheduleType, "type", "message", "Event type (message or exec)")
 	c.Flags().StringVar(&scheduleIn, "in", "", "Schedule after a duration (e.g. 30m, 1h)")
 	c.Flags().StringVar(&scheduleAt, "at", "", "Schedule at an absolute time (ISO 8601)")
-	c.Flags().StringVar(&scheduleAgent, "agent", "", "Target agent name")
+	c.Flags().StringVar(&scheduleAgent, "agent", "", "Target agent name (defaults to the calling agent when run inside an agent)")
 	c.Flags().StringVar(&scheduleMessage, "message", "", "Message body (message events)")
 	c.Flags().BoolVar(&scheduleInterrupt, "interrupt", false, "Message events only: interrupt the agent")
 	c.Flags().BoolVar(&scheduleWake, "wake", false, "Message events only: resume the target agent if it is suspended when the message fires (requires permission to start it)")
@@ -1726,4 +1944,111 @@ func scheduleStatusLabel(status, reason string) string {
 		return status
 	}
 	return status + " (" + reason + ")"
+}
+
+type schedulePayloadSummary struct {
+	AgentID         string   `json:"agentId"`
+	AgentName       string   `json:"agentName"`
+	Message         string   `json:"message"`
+	Task            string   `json:"task"`
+	Template        string   `json:"template"`
+	Command         []string `json:"command"`
+	CommandRedacted bool     `json:"commandRedacted"`
+}
+
+func parseSchedulePayloadSummary(raw string) schedulePayloadSummary {
+	var p schedulePayloadSummary
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &p)
+	}
+	return p
+}
+
+// sanitizeScheduleTableCell strips ANSI escape sequences and control
+// characters, replaces line breaks and tabs with spaces, and collapses
+// whitespace so untrusted payload fields cannot break tabwriter columns or
+// terminal state.
+func sanitizeScheduleTableCell(s string) string {
+	cleaned := util.StripANSI(s)
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func scheduleEventNameCell(name string) string {
+	clean := sanitizeScheduleTableCell(name)
+	if clean == "" {
+		return "-"
+	}
+	return clean
+}
+
+func schedulePayloadTarget(raw string) string {
+	p := parseSchedulePayloadSummary(raw)
+	target := p.AgentName
+	if target == "" {
+		target = p.AgentID
+	}
+	if target == "" {
+		target = p.Template
+	}
+	clean := sanitizeScheduleTableCell(target)
+	if clean == "" {
+		return "-"
+	}
+	return clean
+}
+
+func schedulePayloadExcerpt(eventType, raw string) string {
+	p := parseSchedulePayloadSummary(raw)
+	var text string
+	switch eventType {
+	case "exec":
+		if p.CommandRedacted {
+			return "<redacted>"
+		}
+		if len(p.Command) > 0 {
+			text = strings.Join(p.Command, " ")
+		}
+	case "message":
+		text = p.Message
+	default:
+		if p.Task != "" {
+			text = p.Task
+		} else {
+			text = p.Message
+		}
+	}
+	clean := sanitizeScheduleTableCell(text)
+	if clean == "" {
+		return "-"
+	}
+	return truncateRunes(clean, scheduleListExcerptMaxRunes, true)
+}
+
+func schedulePayloadMatchesAgent(raw, filter string) bool {
+	want := strings.TrimSpace(filter)
+	if want == "" {
+		return true
+	}
+	p := parseSchedulePayloadSummary(raw)
+	if p.AgentName != "" {
+		if p.AgentName == want {
+			return true
+		}
+		if wantSlug := api.Slugify(want); wantSlug != "" && api.Slugify(p.AgentName) == wantSlug {
+			return true
+		}
+	}
+	return p.AgentID != "" && p.AgentID == want
 }

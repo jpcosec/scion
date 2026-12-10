@@ -23,6 +23,7 @@
 
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 import { keyed } from 'lit/directives/keyed.js';
 
 import { can, type AdminUser, type UserRole } from '../../shared/types.js';
@@ -308,6 +309,7 @@ type FeedbackVariant = 'success' | 'danger' | 'warning' | 'primary';
 
 @customElement('scion-page-admin-users')
 export class ScionPageAdminUsers extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   @state()
   private loading = true;
 
@@ -437,10 +439,15 @@ export class ScionPageAdminUsers extends LitElement {
   /** The next reload of an open deletion panel in state stopping. */
   private deletionPollTimer: ReturnType<typeof setTimeout> | null = null;
 
+  /** Avatar URLs that failed to load, so we fall back to initials. */
+  @state()
+  private failedAvatarUrls: ReadonlySet<string> = new Set();
+
   /** Counts deletion panel sessions: each open, close and page removal starts a new one. */
   private deletionPanelSession = 0;
 
   static override styles = [
+    keyboardSafeDialogStyles,
     invitedStatusTagStyles,
     css`
       :host {
@@ -570,6 +577,13 @@ export class ScionPageAdminUsers extends LitElement {
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+
+      .user-name-row {
+        display: flex;
+        align-items: center;
+        gap: 0.375rem;
+        min-width: 0;
       }
 
       .user-email {
@@ -1318,7 +1332,12 @@ export class ScionPageAdminUsers extends LitElement {
     }
   }
 
+  private isReactivateBlockedByScim(user: AdminUser): boolean {
+    return user.status === 'suspended' && Boolean(user.scimReactivateBlocked);
+  }
+
   private promptToggleSuspend(user: AdminUser): void {
+    if (this.isReactivateBlockedByScim(user)) return;
     const suspending = user.status === 'active';
     this.confirmAction = {
       title: suspending ? 'Suspend user' : 'Reactivate user',
@@ -2272,6 +2291,36 @@ export class ScionPageAdminUsers extends LitElement {
     `;
   }
 
+  private handleAvatarError(avatarUrl: string): void {
+    if (this.failedAvatarUrls.has(avatarUrl)) return;
+    const next = new Set(this.failedAvatarUrls);
+    next.add(avatarUrl);
+    this.failedAvatarUrls = next;
+  }
+
+  private renderUserAvatar(user: AdminUser) {
+    if (user.status === 'invited') {
+      return html`
+        <div class="user-avatar invited">
+          <sl-icon name="envelope"></sl-icon>
+        </div>
+      `;
+    }
+    const avatarUrl = user.avatarUrl;
+    const showImage = Boolean(avatarUrl && !this.failedAvatarUrls.has(avatarUrl));
+    return html`
+      <div class="user-avatar">
+        ${showImage && avatarUrl
+          ? html`<img
+              src="${avatarUrl}"
+              alt="${user.displayName}"
+              @error=${(): void => this.handleAvatarError(avatarUrl)}
+            />`
+          : this.getInitials(user.displayName || user.email)}
+      </div>
+    `;
+  }
+
   private renderUserRow(user: AdminUser) {
     const self = this.isSelf(user);
     const isInvited = user.status === 'invited';
@@ -2279,23 +2328,20 @@ export class ScionPageAdminUsers extends LitElement {
       <tr>
         <td>
           <div class="user-identity">
-            ${isInvited
-              ? html`
-                  <div class="user-avatar invited">
-                    <sl-icon name="envelope"></sl-icon>
-                  </div>
-                `
-              : html`
-                  <div class="user-avatar">
-                    ${user.avatarUrl
-                      ? html`<img src="${user.avatarUrl}" alt="${user.displayName}" />`
-                      : this.getInitials(user.displayName || user.email)}
-                  </div>
-                `}
+            ${this.renderUserAvatar(user)}
             <div class="user-info">
-              <span class="user-name"
-                >${isInvited ? user.email : user.displayName || user.email}</span
-              >
+              <div class="user-name-row">
+                <span class="user-name"
+                  >${isInvited ? user.email : user.displayName || user.email}</span
+                >
+                ${user.scimManaged
+                  ? html`
+                      <sl-tooltip content="Managed by your identity provider via SCIM">
+                        <sl-badge variant="primary" pill data-scim-managed-badge>SCIM</sl-badge>
+                      </sl-tooltip>
+                    `
+                  : nothing}
+              </div>
               ${!isInvited && user.displayName
                 ? html`<span class="user-email">${user.email}</span>`
                 : nothing}
@@ -2424,10 +2470,19 @@ export class ScionPageAdminUsers extends LitElement {
             ${canViewRoles ? this.renderRolesMenuItem(user) : nothing}
             ${canViewRoles && (canSuspend || canDelete) ? html`<sl-divider></sl-divider>` : nothing}
             ${canSuspend
-              ? html`<sl-menu-item @click=${() => this.promptToggleSuspend(user)}>
-                  <sl-icon slot="prefix" name="check-circle"></sl-icon>
-                  Reactivate
-                </sl-menu-item>`
+              ? this.isReactivateBlockedByScim(user)
+                ? html`<sl-tooltip
+                    content="Managed by SCIM. Reactivate this user in your identity provider."
+                  >
+                    <sl-menu-item disabled data-scim-reactivate-disabled>
+                      <sl-icon slot="prefix" name="check-circle"></sl-icon>
+                      Reactivate
+                    </sl-menu-item>
+                  </sl-tooltip>`
+                : html`<sl-menu-item @click=${() => this.promptToggleSuspend(user)}>
+                    <sl-icon slot="prefix" name="check-circle"></sl-icon>
+                    Reactivate
+                  </sl-menu-item>`
               : nothing}
             ${canSuspend && canDelete ? html`<sl-divider></sl-divider>` : nothing}
             ${canDelete
@@ -2495,18 +2550,7 @@ export class ScionPageAdminUsers extends LitElement {
       >
         <div class="confirm-body">
           <div class="confirm-user">
-            ${action.user.status === 'invited'
-              ? html`<div class="user-avatar invited"><sl-icon name="envelope"></sl-icon></div>`
-              : html`
-                  <div class="user-avatar">
-                    ${action.user.avatarUrl
-                      ? html`<img
-                          src="${action.user.avatarUrl}"
-                          alt="${action.user.displayName}"
-                        />`
-                      : this.getInitials(action.user.displayName || action.user.email)}
-                  </div>
-                `}
+            ${this.renderUserAvatar(action.user)}
             <div class="user-info">
               <span class="user-name">${action.user.displayName || action.user.email}</span>
               <span class="user-email">${action.user.email}</span>

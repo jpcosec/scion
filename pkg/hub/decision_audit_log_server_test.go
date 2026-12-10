@@ -272,19 +272,18 @@ func TestDecisionLog_P1_6_OutcomesUnchangedWithWriterBlockedAndFull(t *testing.T
 	}
 	// Dependency-unavailable (H2-style) path: a delegation-edge store fault,
 	// emitting through the production decision logger.
-	faultyAuthz := NewAuthzService(&edgeLookupErrStore{Store: s, failID: errAgent}, slog.Default())
+	faultyAuthz := NewAuthzService(newEdgeLookupErrStore(s, errAgent), slog.Default())
 	faultyAuthz.SetDecisionAuditEmitter(l)
 	// A hub-delivery credential for the excluded_credential probe, built as
 	// a test-only literal in the same shape as authz_delivery_credential_test.go:
 	// newHubDeliveryIdentity's callers are pinned to its own files by
 	// TestHubDelivery_ConstructorCallSites.
-	hubDelivery := &hubDeliveryIdentity{
-		agentID:      liveAgent,
-		projectID:    dcProject,
-		ancestry:     []string{dcOwner},
-		originUserID: dcOwner,
-		boundAgentID: liveAgent,
-	}
+	hubDelivery := newTestHubDeliveryIdentity(t, &store.Agent{
+		ID:        liveAgent,
+		ProjectID: dcProject,
+		Ancestry:  []string{dcOwner},
+		OwnerID:   dcOwner,
+	})
 
 	// UAT bearer fixtures: a project-scoped token on its own project.
 	uatProject, uatOwner := setupUATProjectAndOwner(t, s, "dl6-uat")
@@ -498,7 +497,7 @@ func TestDecisionLog_P1_6_OutcomesUnchangedWithWriterBlockedAndFull(t *testing.T
 		req.Permission = res.Type + ".read" // in-domain mapping path for the project case
 		req.Actor = &DecisionActor{Kind: PrincipalKindUser, ID: member.ID}
 		req.Purpose = "parity-check"
-		dec := srv.authzService.decide(c, req)
+		dec := srv.authzService.DecideRequest(c, req)
 		dec.ExplainTrace = []DecisionStep{{Step: "s", Detail: "d"}}
 		dec.Actor = &DecisionActor{Kind: PrincipalKindUser, ID: member.ID}
 		snapshot := func() string {
@@ -516,7 +515,7 @@ func TestDecisionLog_P1_6_OutcomesUnchangedWithWriterBlockedAndFull(t *testing.T
 			return string(b)
 		}
 		pre := snapshot()
-		srv.authzService.emitDecisionAudit(c, req, dec)
+		srv.authzService.EmitDecisionAudit(c, req, dec)
 		assert.Equal(t, pre, snapshot(), "emission mutated the decision or request (%s)", res.Type)
 	}
 }

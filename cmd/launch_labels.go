@@ -69,6 +69,10 @@ var launchCodeLabels = map[string]string{
 	api.LaunchCodeHostedConfigRefused:                  "the hosted server does not allow this member-written config",
 	api.LaunchCodeAgentPolicyRefused:                   "the broker's agent policy refused this configuration",
 	api.LaunchCodeWorkspaceNotPermitted:                "the agent workspace path is not permitted",
+	api.LaunchCodeLimitCeilingsUnsupported:             "the runtime broker does not support hub agent limit ceilings",
+	api.LaunchCodeTelemetryEnforcementUnsupported:      "the runtime broker does not support enforced telemetry; upgrade the broker",
+	api.LaunchCodeGitSSHUnsupportedByBroker:            "the runtime broker does not support project ssh git keys; upgrade the broker",
+	api.LaunchCodeGitSSHUnsupportedByRuntime:           "this runtime does not support project ssh git keys",
 	api.BrokerErrCodeSkillResolution:                   "a required skill could not be resolved",
 	api.BrokerErrCodeStorageMigrationRequired:          "the agent's storage settings must be migrated first",
 	api.LaunchCodeImagePullFailed:                      "the agent image could not be pulled",
@@ -87,6 +91,16 @@ var launchCodeLabels = map[string]string{
 	api.LaunchCodePodDisrupted:                         "the agent pod was preempted, evicted or deleted while starting",
 	api.LaunchCodeBrokerRestarted:                      "the runtime broker restarted during the launch",
 	api.LaunchCodeDispatchFailed:                       "the runtime broker did not accept the launch",
+	api.LaunchCodeBudgetExhausted:                      "the usage budget has been exhausted",
+	api.LaunchCodeBudgetUnmeasured:                     "usage is not measured or priced under this project's policy",
+	api.LaunchCodeInvalidMaxDuration:                   "invalid max_duration: must be a non-negative duration such as 30m or 2h (check the agent, template, project or hub default)",
+	api.LaunchCodeSkillSchemeUnsupportedByBroker:       "the runtime broker does not support the skill provider; upgrade the broker",
+	api.LaunchCodeAppMountNameConflict:                 "the bound application mount name collides with a shared directory",
+	api.LaunchCodeAppMountUnsupported:                  "this runtime and storage backend cannot mount an application snapshot",
+	api.LaunchCodeAppCacheFull:                         "the runtime broker application snapshot cache is full",
+	api.LaunchCodeRetiredProjectLayout:                 "the project directory on this broker uses a retired layout; run scion doctor on the broker host",
+	api.LaunchCodePrivateStatePermissions:              "broker state directories are group or world writable; run scion doctor on the broker host",
+	api.LaunchCodePreviousPodUnconfirmed:               "the previous agent pod has not finished terminating; retry later",
 }
 
 // launchStepLabel returns the label for a launch step. A step this CLI does

@@ -18,6 +18,8 @@ package entadapter
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -26,8 +28,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/decision"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/decisionanswer"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/hubsetting"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -70,7 +74,7 @@ func TestDecisionRetentionRace_PurgeVsAnswer(t *testing.T) {
 	cutoff := time.Now().UTC().Add(-30 * 24 * time.Hour)
 
 	p := f.prompt("", false, yesNo("RA1", "v1"))
-	p.Message.ThreadID = "topic-race-1"
+	p.Message.ConversationID = ensureTestConversationForChatKey(t, f.cs, f.projectID, "topic-race-1")
 	res, err := f.cs.CreateDecisionPrompt(ctx, p)
 	require.NoError(t, err)
 	rowID := res.Decisions[0].RowID
@@ -122,7 +126,7 @@ func TestDecisionRetentionRace_PurgeVsDismiss(t *testing.T) {
 	cutoff := time.Now().UTC().Add(-30 * 24 * time.Hour)
 
 	p := f.prompt("", false, yesNo("RD1", "v1"))
-	p.Message.ThreadID = "topic-race-dismiss"
+	p.Message.ConversationID = ensureTestConversationForChatKey(t, f.cs, f.projectID, "topic-race-dismiss")
 	res, err := f.cs.CreateDecisionPrompt(ctx, p)
 	require.NoError(t, err)
 	rowID := res.Decisions[0].RowID
@@ -137,7 +141,7 @@ func TestDecisionRetentionRace_PurgeVsDismiss(t *testing.T) {
 		User:      store.DecisionAnswerer{UserID: "user-1", Name: "User 1", Email: "u1@test.com"},
 		Surface:   store.DecisionSurfaceNative,
 		ResponseMessage: &store.Message{
-			ID: uuid.NewString(), ProjectID: f.projectID, ThreadID: "topic-race-dismiss",
+			ID: uuid.NewString(), ProjectID: f.projectID,
 			Sender: "user:user-1", SenderID: "user-1", Recipient: "agent:bot", RecipientID: f.agentID,
 		},
 	})
@@ -178,7 +182,7 @@ func TestDecisionRetentionRace_PurgeVsRepost(t *testing.T) {
 	cutoff := time.Now().UTC().Add(-30 * 24 * time.Hour)
 
 	p1 := f.prompt("", false, yesNo("RR1", "v1"))
-	p1.Message.ThreadID = "topic-race-repost"
+	p1.Message.ConversationID = ensureTestConversationForChatKey(t, f.cs, f.projectID, "topic-race-repost")
 	r1, err := f.cs.CreateDecisionPrompt(ctx, p1)
 	require.NoError(t, err)
 	rowID := r1.Decisions[0].RowID
@@ -191,7 +195,7 @@ func TestDecisionRetentionRace_PurgeVsRepost(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tx.Rollback() })
 	p2 := f.prompt("", true, yesNo("RR1", "v2"))
-	p2.Message.ThreadID = "topic-race-repost"
+	p2.Message.ConversationID = ensureTestConversationForChatKey(t, f.cs, f.projectID, "topic-race-repost")
 	_, err = newTxCompositeStore(tx).createDecisionPromptTx(ctx, p2)
 	require.NoError(t, err)
 
@@ -242,7 +246,7 @@ func TestDecisionRetentionRace_PurgeVsFacetIndexerAndUserDelete(t *testing.T) {
 			Question: "Race Q",
 			Choices:  []messages.Choice{{ID: "1", Label: "Yes"}, {ID: "2", Label: "No"}},
 		})
-		p.Message.ThreadID = "topic-race-mix"
+		p.Message.ConversationID = ensureTestConversationForChatKey(t, f.cs, f.projectID, "topic-race-mix")
 		r, err := f.cs.CreateDecisionPrompt(ctx, p)
 		require.NoError(t, err)
 		_, _, err = f.cs.RecordAnswer(ctx, f.answer(r.Decisions[0].RowID, "1", uid, ""))
@@ -333,7 +337,7 @@ func TestDecisionRetentionRace_DeterministicAnswersIndexerSnapshotVsPurge(t *tes
 	cutoff := time.Now().UTC().Add(-30 * 24 * time.Hour)
 
 	pIdx := f.prompt("", false, yesNo("DET-IDX", "v1"))
-	pIdx.Message.ThreadID = "topic-race-det"
+	pIdx.Message.ConversationID = ensureTestConversationForChatKey(t, f.cs, f.projectID, "topic-race-det")
 	rIdx, err := f.cs.CreateDecisionPrompt(ctx, pIdx)
 	require.NoError(t, err)
 	_, _, err = f.cs.RecordAnswer(ctx, f.answer(rIdx.Decisions[0].RowID, "1", "user-1", ""))
@@ -341,7 +345,7 @@ func TestDecisionRetentionRace_DeterministicAnswersIndexerSnapshotVsPurge(t *tes
 	backdateDecisionForRace(t, f.cs, rIdx.Decisions[0].RowID, oldTime, &oldTime, &oldTime)
 
 	pUnidx := f.prompt("", false, yesNo("DET-UNIDX", "v1"))
-	pUnidx.Message.ThreadID = "topic-race-det"
+	pUnidx.Message.ConversationID = ensureTestConversationForChatKey(t, f.cs, f.projectID, "topic-race-det")
 	rUnidx, err := f.cs.CreateDecisionPrompt(ctx, pUnidx)
 	require.NoError(t, err)
 	_, _, err = f.cs.RecordAnswer(ctx, f.answer(rUnidx.Decisions[0].RowID, "1", "user-1", ""))
@@ -446,7 +450,7 @@ func TestDecisionRetentionRace_DeterministicPurgeVsRepostVersionLockOrder(t *tes
 		rowIDs = make([]string, 0, versions)
 		for v := 0; v < versions; v++ {
 			p := f.prompt("", v > 0, yesNo(key, "v"))
-			p.Message.ThreadID = "topic-race-lockorder"
+			p.Message.ConversationID = ensureTestConversationForChatKey(t, f.cs, f.projectID, "topic-race-lockorder")
 			res, err := f.cs.CreateDecisionPrompt(ctx, p)
 			require.NoError(t, err)
 			rowID := res.Decisions[0].RowID
@@ -529,7 +533,7 @@ func TestDecisionRetentionRace_DeterministicPurgeVsRepostVersionLockOrder(t *tes
 	// v1..v6 without blocking, marks v6 replaced with a fresh replaced_at, and
 	// commits; purge then unblocks, purges v1..v5, skips v6, and succeeds.
 	p7 := f.prompt("", true, yesNo(key, "v7"))
-	p7.Message.ThreadID = "topic-race-lockorder"
+	p7.Message.ConversationID = ensureTestConversationForChatKey(t, f.cs, f.projectID, "topic-race-lockorder")
 	_, repostErr := newTxCompositeStore(repostTx).createDecisionPromptTx(ctx, p7)
 	var commitErr error
 	if repostErr == nil {
@@ -545,4 +549,98 @@ func TestDecisionRetentionRace_DeterministicPurgeVsRepostVersionLockOrder(t *tes
 	assert.Equal(t, versions-1, out.res.PurgedMessages, "v1..v5 must be purged while freshly replaced v6 is skipped")
 	assert.Equal(t, 1, out.res.SkippedMessages)
 	assertFacetSummaryMatchesRecompute(t, ctx, f.cs.client)
+}
+
+// TestDecisionRetentionRace_DeleteProjectPruneVsAdminPut deterministically
+// verifies the Postgres FOR UPDATE re-read in
+// pruneDecisionRetentionProjectOverrideTx (ptone/scion#9439): an admin PUT
+// transaction holds FOR UPDATE on the decision_retention row while
+// DeleteProject runs its unlocked pre-check (seeing retention_days=90) and
+// blocks waiting for the row lock. The admin PUT then commits retention_days=120
+// at revision+1. When DeleteProject unblocks, it must re-read the committed
+// row under FOR UPDATE and prune pDel from retention_days=120 (writing
+// revision+2), never clobbering the PUT's edit back to 90.
+func TestDecisionRetentionRace_DeleteProjectPruneVsAdminPut(t *testing.T) {
+	requirePostgres(t)
+	ctx := context.Background()
+	f := newDecisionFixture(t)
+	now := time.Now().UTC()
+
+	pKeep := uuid.NewString()
+	pDel := uuid.NewString()
+	for i, pid := range []string{pKeep, pDel} {
+		require.NoError(t, f.cs.CreateProject(ctx, &store.Project{
+			ID: pid, Name: fmt.Sprintf("race-ov-%d", i), Slug: fmt.Sprintf("race-ov-%d", i), Created: now,
+		}))
+	}
+
+	initialDoc := json.RawMessage(fmt.Sprintf(`{
+		"enabled": true,
+		"retention_days": 90,
+		"project_overrides": {
+			%q: {"mode": "keep_forever"},
+			%q: {"mode": "days", "days": 30}
+		}
+	}`, pKeep, pDel))
+	saved, err := f.cs.UpsertHubSetting(ctx, opsettings.DecisionRetentionSectionName, initialDoc, "admin@test.com", 0, "managed")
+	require.NoError(t, err)
+
+	// Hold FOR UPDATE on the decision_retention row inside a concurrent PUT tx.
+	putTx, err := f.cs.client.Tx(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = putTx.Rollback() })
+	lockedRow, err := putTx.HubSetting.Query().
+		Where(hubsetting.SectionEQ(opsettings.DecisionRetentionSectionName)).
+		ForUpdate().
+		Only(ctx)
+	require.NoError(t, err)
+
+	// Start DeleteProject while putTx holds the section row lock.
+	delDone := make(chan error, 1)
+	go func() {
+		delDone <- f.cs.DeleteProject(ctx, pDel)
+	}()
+
+	// Wait until DeleteProject has completed its unlocked pre-check and is
+	// blocked waiting for putTx's row lock.
+	const blockedFor = 150 * time.Millisecond
+	select {
+	case delErr := <-delDone:
+		t.Fatalf("DeleteProject did not block on decision_retention row lock: %v", delErr)
+	case <-time.After(blockedFor):
+	}
+
+	// Commit the admin PUT (updating retention_days 90 -> 120, keeping pKeep & pDel).
+	putDoc := json.RawMessage(fmt.Sprintf(`{
+		"enabled": true,
+		"retention_days": 120,
+		"project_overrides": {
+			%q: {"mode": "keep_forever"},
+			%q: {"mode": "days", "days": 30}
+		}
+	}`, pKeep, pDel))
+	_, err = putTx.HubSetting.UpdateOneID(lockedRow.ID).
+		SetValue(putDoc).
+		SetRevision(lockedRow.Revision + 1).
+		SetUpdatedBy("admin@test.com").
+		Save(ctx)
+	require.NoError(t, err)
+	_, err = bumpSettingsRevision(ctx, putTx)
+	require.NoError(t, err)
+	require.NoError(t, putTx.Commit())
+
+	// DeleteProject must now unblock, re-read the committed doc under FOR UPDATE,
+	// and prune pDel while preserving retention_days=120 and pKeep's hold.
+	require.NoError(t, <-delDone, "DeleteProject must succeed without deadlock")
+
+	row, err := f.cs.GetHubSetting(ctx, opsettings.DecisionRetentionSectionName)
+	require.NoError(t, err)
+	cfg, err := opsettings.ParseDecisionRetentionDoc(row.Value)
+	require.NoError(t, err)
+
+	assert.NotContains(t, cfg.ProjectOverrides, pDel, "deleted project override must be pruned")
+	require.Contains(t, cfg.ProjectOverrides, pKeep, "keep_forever hold must survive")
+	assert.Equal(t, opsettings.DecisionRetentionOverrideModeKeepForever, cfg.ProjectOverrides[pKeep].Mode)
+	assert.Equal(t, 120, cfg.RetentionDays, "concurrent admin PUT edit must not be lost when DeleteProject prunes")
+	assert.Equal(t, saved.Revision+2, row.Revision, "section revision must reflect both PUT and prune")
 }

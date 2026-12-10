@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
@@ -112,14 +113,14 @@ func (e *UATScopeViolationError) Unwrap() error {
 
 // UATRejection reports that a presented UAT failed ValidateToken, and
 // classifies why. Reason is one of "invalid", "revoked", "expired",
-// "user_suspended" or "user_not_active" — see auth.go's UAT branch, which logs exactly one of
-// these per rejection (plan §3.1(3)).
+// "user_suspended", "user_not_active", or "non_human_account" — see auth.go's
+// UAT branch, which logs exactly one of these per rejection (plan §3.1(3)).
 //
 // Found and TokenID answer the rulings' plan correction (b): a rejection log
 // may identify a server-verified matched credential record, but must mark it
 // as a rejection, not an authenticated principal. Found is true, and TokenID
 // is set, only when the presented value hashed to a stored token row
-// (revoked, expired, or the row's user suspended or not active) — never for a value that
+// (revoked, expired, or the row's user suspended, not active, or non-human) — never for a value that
 // matched nothing (invalid format or unknown hash), so an unrecognized
 // bearer value never yields an asserted identity, not even a rejected one.
 type UATRejection struct {
@@ -154,15 +155,84 @@ func (e *UATRejection) Unwrap() error { return e.err }
 //   - Stable typed denial codes
 // ---------------------------------------------------------------------------
 
+// experimentGatedUATPermissions maps a permission ID that a UAT may hold only
+// while the named server experiment is enabled (ptone/scion#11442). Keyed by
+// permission ID rather than selector string so use-time ceiling stripping (E3)
+// works on normalized ceilings and is alias-proof.
+var experimentGatedUATPermissions = map[string]string{
+	"project.secret_read": experiments.UATSecretReadSelector,
+}
+
+// uatPermissionGateOff reports whether permID is gated by an experiment that
+// is currently disabled on s. Returns false for ungated permissions; fails
+// closed (returns true) for a gated permission if s is nil.
+func (s *Server) uatPermissionGateOff(permID string) bool {
+	exp, gated := experimentGatedUATPermissions[permID]
+	if !gated {
+		return false
+	}
+	if s == nil {
+		return true
+	}
+	return !s.experimentEnabled(exp)
+}
+
+// uatSecretReadGateOffHint is appended to role-ceiling diagnostics when
+// hub.uat_secret_read_selector is disabled and project:secret_read is missing.
+const uatSecretReadGateOffHint = "; " + permissions.UATScopeProjectSecretRead + " is not enabled on this hub (experiment " + experiments.UATSecretReadSelector + ")"
+
+// appendUATSecretReadGateOffHint appends uatSecretReadGateOffHint to msg when
+// hub.uat_secret_read_selector is off and project:secret_read is in missing.
+// Returns msg unchanged otherwise.
+func (s *Server) appendUATSecretReadGateOffHint(msg string, missing []string) string {
+	if msg == "" || !s.uatPermissionGateOff("project.secret_read") {
+		return msg
+	}
+	for _, sel := range missing {
+		if sel == permissions.UATScopeProjectSecretRead {
+			return msg + uatSecretReadGateOffHint
+		}
+	}
+	return msg
+}
+
+// stripGatedUATPermissions removes any permission ID gated by a disabled
+// experiment from ceiling without mutating ceiling.PermissionIDs in place.
+// Returns ceiling unchanged when gateOff is nil or no gated permission is present.
+func stripGatedUATPermissions(ceiling permissions.FrozenPermissionCeiling, gateOff func(permID string) bool) permissions.FrozenPermissionCeiling {
+	if gateOff == nil || len(ceiling.PermissionIDs) == 0 {
+		return ceiling
+	}
+	filtered := make([]string, 0, len(ceiling.PermissionIDs))
+	for _, permID := range ceiling.PermissionIDs {
+		if gateOff(permID) {
+			continue
+		}
+		filtered = append(filtered, permID)
+	}
+	ceiling.PermissionIDs = filtered
+	return ceiling
+}
+
+// effectiveUATCeiling returns tok's NormalizedCeiling with E3 experiment-gated
+// permission stripping applied. Every hub path that builds a ScopedUserIdentity
+// from a stored UserAccessToken row must use this (or ValidateToken) so turning
+// off a gated selector takes effect uniformly across HTTP, scheduler/trigger
+// fires, Conduit relay sessions, and scope-reissue checks.
+func (s *Server) effectiveUATCeiling(tok *store.UserAccessToken) permissions.FrozenPermissionCeiling {
+	return stripGatedUATPermissions(tok.NormalizedCeiling(), s.uatPermissionGateOff)
+}
+
 // UserAccessTokenService handles UAT generation, validation, and management.
 type UserAccessTokenService struct {
-	store    store.Store
-	tokens   store.UserAccessTokenStore
-	users    store.UserStore
-	projects store.ProjectStore
-	authz    *AuthzService
-	logger   *slog.Logger
-	nowFunc  func() time.Time
+	store             store.Store
+	tokens            store.UserAccessTokenStore
+	users             store.UserStore
+	projects          store.ProjectStore
+	authz             *AuthzService
+	logger            *slog.Logger
+	nowFunc           func() time.Time
+	permissionGateOff func(permID string) bool
 }
 
 // NewUserAccessTokenService creates a new UAT service.
@@ -321,7 +391,7 @@ func (s *UserAccessTokenService) CreateTokenWithParams(ctx context.Context, para
 			if err != nil {
 				return "", nil, fmt.Errorf("load token owner: %w", err)
 			}
-			if k.isTestIdentity() {
+			if k.IsTestIdentity() {
 				return "", nil, ErrUATTestIdentityDenied
 			}
 			if actingUserID == params.UserID {
@@ -349,6 +419,18 @@ func (s *UserAccessTokenService) CreateTokenWithParams(ctx context.Context, para
 	for _, scope := range expanded {
 		if !store.UATValidScopes[scope] {
 			return "", nil, fmt.Errorf("%w: %s", ErrInvalidUATScope, scope)
+		}
+		// E1: Refuse any selector whose permission is gated by a disabled
+		// experiment before CanMintSelector runs, returning ErrInvalidUATScope
+		// (same 400 as an unknown selector) so there is no eligibility oracle.
+		if s.permissionGateOff != nil {
+			if m, ok := permissions.ResolveSelector(scope); ok {
+				for _, permID := range m.PermissionIDs {
+					if s.permissionGateOff(permID) {
+						return "", nil, fmt.Errorf("%w: %s", ErrInvalidUATScope, scope)
+					}
+				}
+			}
 		}
 	}
 	if len(expanded) == 0 {
@@ -587,6 +669,13 @@ func (s *UserAccessTokenService) ValidateToken(ctx context.Context, key string) 
 		return nil, &UATRejection{err: ErrInvalidUAT, Reason: "user_not_active", Found: true, TokenID: token.ID}
 	}
 
+	// Only ordinary (human) user accounts may authenticate with a user access
+	// token, matching session validation (web.go). Non-human kinds (test
+	// identities, federated accounts, or any unrecognized kind) are refused.
+	if !user.IsHumanKind() {
+		return nil, &UATRejection{err: ErrInvalidUAT, Reason: "non_human_account", Found: true, TokenID: token.ID}
+	}
+
 	// The boundary was already validated above (ValidateBoundary), so it is
 	// safe to trust here without re-checking: kind is project or hub, a
 	// project boundary has a non-empty, well-formed project ID, and a hub
@@ -614,12 +703,17 @@ func (s *UserAccessTokenService) ValidateToken(ctx context.Context, key string) 
 		decoration.Labels = labels
 	}
 
+	// E3: Use-time kill switch. Strip permission IDs gated by disabled
+	// experiments from the normalized ceiling before building the identity.
+	// token.Scopes (descriptive) is left untouched.
+	ceiling := stripGatedUATPermissions(token.NormalizedCeiling(), s.permissionGateOff)
+
 	return NewScopedUserIdentityWithBoundaryAndDecoration(
 		NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, string(ClientTypeAPI)),
 		boundary,
 		token.Scopes,
 		token.ID,
-		token.NormalizedCeiling(),
+		ceiling,
 		decoration,
 	), nil
 }
@@ -753,9 +847,10 @@ func requestCredentialIsUAT(ctx context.Context) bool {
 // still validates. A request whose credential is not a user access token
 // (requestCredentialIsUAT) passes. For a user access token the stored token
 // must exist, must not be revoked or expired, must have a valid boundary and
-// must belong to the request's user, and that user must exist and be active
-// (checkUserAccount). A token credential without a token ID, a request without a
-// user identity and any lookup error fail the check.
+// must belong to the request's user, and that user must exist, be active
+// (checkUserAccount), and be a human account (IsHumanKind). A token
+// credential without a token ID, a request without a user identity and any
+// lookup error fail the check.
 func (s *Server) bearerStillValid(ctx context.Context) bool {
 	if !requestCredentialIsUAT(ctx) {
 		return true
@@ -784,7 +879,8 @@ func (s *Server) bearerStillValid(ctx context.Context) bool {
 	if token.ValidateBoundary() != nil {
 		return false
 	}
-	if _, err := checkUserAccount(ctx, s.store, PrincipalContext{Kind: PrincipalKindUser, ID: token.UserID}); err != nil {
+	u, err := checkUserAccount(ctx, s.store, PrincipalContext{Kind: PrincipalKindUser, ID: token.UserID})
+	if err != nil || !u.IsHumanKind() {
 		return false
 	}
 	return true

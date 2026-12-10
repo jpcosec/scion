@@ -580,6 +580,165 @@ describe('agent edit page grouping', () => {
   });
 });
 
+describe('agent edit page focus under the sticky actions bar', () => {
+  function rect(top: number, bottom: number): DOMRect {
+    return {
+      top,
+      bottom,
+      left: 0,
+      right: 100,
+      width: 100,
+      height: bottom - top,
+      x: 0,
+      y: top,
+    } as DOMRect;
+  }
+
+  // HappyDOM does not move focus on Tab, so each test sets which element
+  // has focus at every level (document, then each open shadow root down to
+  // the control) and records scrollIntoView calls.
+  const stubbed: Array<{ obj: object }> = [];
+  function setActiveChain(chain: Element[]): void {
+    const roots: Array<Document | ShadowRoot> = [document];
+    for (const el of chain.slice(0, -1)) roots.push(el.shadowRoot!);
+    roots.forEach((root, i) => {
+      Object.defineProperty(root, 'activeElement', { configurable: true, get: () => chain[i] });
+      stubbed.push({ obj: root });
+    });
+  }
+  afterEach(() => {
+    for (const { obj } of stubbed.splice(0))
+      delete (obj as { activeElement?: unknown }).activeElement;
+  });
+
+  async function setup(): Promise<{
+    el: ScionPageAgentEdit;
+    form: ScionAgentConfigForm;
+    control: HTMLElement;
+    scrolled: Array<ScrollIntoViewOptions | boolean | undefined>;
+  }> {
+    const el = await mount(makeAgent('stopped', 1));
+    const bar = el.shadowRoot!.querySelector<HTMLElement>('.actions')!;
+    bar.getBoundingClientRect = () => rect(800, 860);
+    const form = formOf(el)!;
+    const control = form.shadowRoot!.querySelector<HTMLElement>('sl-input')!;
+    const scrolled: Array<ScrollIntoViewOptions | boolean | undefined> = [];
+    control.scrollIntoView = (arg?: ScrollIntoViewOptions | boolean) => {
+      scrolled.push(arg);
+    };
+    return { el, form, control, scrolled };
+  }
+
+  function nextFrame(): Promise<void> {
+    return new Promise((r) => requestAnimationFrame(() => r()));
+  }
+
+  async function pressTab(init: KeyboardEventInit = {}): Promise<void> {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, ...init }));
+    await nextFrame();
+  }
+
+  it('after Tab, scrolls a control under the bar to the middle of the view', async () => {
+    const { el, form, control, scrolled } = await setup();
+    control.getBoundingClientRect = () => rect(820, 850);
+    setActiveChain([el, form, control]);
+    await pressTab();
+    expect(scrolled).toEqual([{ block: 'center' }]);
+  });
+
+  it('after Shift+Tab, scrolls a control that is still below the view', async () => {
+    const { el, form, control, scrolled } = await setup();
+    control.getBoundingClientRect = () => rect(2000, 2030);
+    setActiveChain([el, form, control]);
+    await pressTab({ shiftKey: true });
+    expect(scrolled).toEqual([{ block: 'center' }]);
+  });
+
+  it('reaches a control inside a nested shadow root (the env editor)', async () => {
+    // Focus moving between two env-var inputs stays inside
+    // scion-env-editor's shadow root, so no focusin reaches the form.
+    const { el, form, scrolled } = await setup();
+    const env = form.shadowRoot!.querySelector<HTMLElement>('scion-env-editor')!;
+    expect(env).not.toBeNull();
+    const inner = document.createElement('input');
+    env.shadowRoot!.appendChild(inner);
+    inner.getBoundingClientRect = () => rect(820, 850);
+    const innerScrolled: unknown[] = [];
+    inner.scrollIntoView = (arg?: ScrollIntoViewOptions | boolean) => {
+      innerScrolled.push(arg);
+    };
+    setActiveChain([el, form, env, inner]);
+    await pressTab();
+    expect(innerScrolled).toEqual([{ block: 'center' }]);
+    expect(scrolled).toEqual([]);
+  });
+
+  it('leaves a control above the bar where it is', async () => {
+    const { el, form, control, scrolled } = await setup();
+    control.getBoundingClientRect = () => rect(300, 330);
+    setActiveChain([el, form, control]);
+    await pressTab();
+    expect(scrolled).toEqual([]);
+  });
+
+  it('ignores Ctrl+Tab, Alt+Tab, Meta+Tab and other keys', async () => {
+    const { el, form, control, scrolled } = await setup();
+    control.getBoundingClientRect = () => rect(820, 850);
+    setActiveChain([el, form, control]);
+    await pressTab({ ctrlKey: true });
+    await pressTab({ altKey: true });
+    await pressTab({ metaKey: true });
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    await nextFrame();
+    expect(scrolled).toEqual([]);
+  });
+
+  it('ignores a Tab whose default was prevented', async () => {
+    const { el, form, control, scrolled } = await setup();
+    control.getBoundingClientRect = () => rect(820, 850);
+    setActiveChain([el, form, control]);
+    const e = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    e.preventDefault();
+    window.dispatchEvent(e);
+    await nextFrame();
+    expect(scrolled).toEqual([]);
+  });
+
+  it('ignores focus outside the form, such as the bar’s own buttons', async () => {
+    const { el, scrolled } = await setup();
+    const save = button(el, 'save')!;
+    const saveScrolled: unknown[] = [];
+    save.scrollIntoView = () => saveScrolled.push(true);
+    save.getBoundingClientRect = () => rect(810, 850);
+    setActiveChain([el, save]);
+    await pressTab();
+    expect(saveScrolled).toEqual([]);
+    expect(scrolled).toEqual([]);
+  });
+
+  it('works again after the page is removed and put back', async () => {
+    const { el, form, control, scrolled } = await setup();
+    control.getBoundingClientRect = () => rect(820, 850);
+    el.remove();
+    document.body.appendChild(el);
+    await flush(el);
+    setActiveChain([el, form, control]);
+    await pressTab();
+    expect(scrolled).toEqual([{ block: 'center' }]);
+  });
+
+  it('stops once the page is removed, including a frame already scheduled', async () => {
+    const { el, form, control, scrolled } = await setup();
+    control.getBoundingClientRect = () => rect(820, 850);
+    setActiveChain([el, form, control]);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    el.remove();
+    await nextFrame();
+    await pressTab();
+    expect(scrolled).toEqual([]);
+  });
+});
+
 describe('agent edit page Clear of a stored value', () => {
   it('clearing a previously set Max turns sends null and reports it in the toast', async () => {
     const el = await mount(makeAgent('stopped', 5), makeAgent('stopped', 6));
@@ -723,6 +882,28 @@ describe('agentEditTopValues: the explicit env record', () => {
     expect(v.autoExposeHubDefault).toBe(true);
     expect(v.envVisible).toBe(true);
   });
+
+  it('forwards resolvedTimezone and timezoneSource from the agent GET response', () => {
+    const agent = makeAgent('stopped', 1);
+    agent.resolvedTimezone = 'America/Chicago';
+    agent.timezoneSource = 'hub-default';
+    const v = agentEditTopValues(agent);
+    expect(v.resolvedTimezone).toBe('America/Chicago');
+    expect(v.timezoneSource).toBe('hub-default');
+  });
+
+  it('shows resolvedTimezone and timezoneSource in the mounted edit page when unpinned', async () => {
+    const agent = makeAgent('stopped', 1);
+    agent.resolvedTimezone = 'America/Chicago';
+    agent.timezoneSource = 'user';
+    const el = await mount(agent);
+    const picker = formOf(el)!.shadowRoot!.querySelector(
+      '.field[data-key="explicitTimezone"] scion-timezone-picker'
+    )!;
+    expect(picker.getAttribute('placeholder')).toBe(
+      'Not pinned: currently America/Chicago (from user TZ setting)'
+    );
+  });
 });
 
 describe('dispositionSummary', () => {
@@ -770,5 +951,102 @@ describe('dispositionSummary', () => {
       'Saved; nothing changed.'
     );
     expect(dispositionSummary(undefined)).toBe('Saved; nothing changed.');
+  });
+
+  it('says applied next-start fields on a running agent apply at next start', () => {
+    expect(
+      dispositionSummary({ applied: ['explicitTimezone'], held: [], heldForReincarnate: [] }, [], {
+        phase: 'running',
+        editability: hubEditability('running'),
+      })
+    ).toBe('Saved explicitTimezone; applies at next start.');
+
+    expect(
+      dispositionSummary(
+        { applied: ['name', 'explicitTimezone'], held: [], heldForReincarnate: [] },
+        [],
+        { phase: 'running', editability: hubEditability('running') }
+      )
+    ).toBe('Saved name. Saved explicitTimezone; applies at next start.');
+
+    expect(
+      dispositionSummary({ applied: ['explicitTimezone'], held: [], heldForReincarnate: [] }, [], {
+        phase: 'running',
+        editability: { phase: 'running' } as unknown as Agent['editability'],
+      })
+    ).toBe('Saved explicitTimezone; applies at next start.');
+  });
+});
+
+describe('agent edit page config-only save on a running agent (ptone/scion#5721)', () => {
+  it('timezone-only save shows save-specific feedback, not the stored status message or starting state', async () => {
+    const runningBefore = makeAgent('running', 5, {
+      activity: 'working',
+      message: 'Agent started',
+    });
+    const runningAfter = makeAgent('running', 6, {
+      activity: 'working',
+      message: 'Agent started',
+      appliedConfig: {
+        ...runningBefore.appliedConfig,
+        explicitTimezone: 'Asia/Tokyo',
+      },
+    });
+    const el = await mount(runningBefore, runningAfter);
+    const form = formOf(el)!;
+    form
+      .shadowRoot!.querySelector('.field[data-key="explicitTimezone"] scion-timezone-picker')!
+      .dispatchEvent(new CustomEvent('timezone-change', { detail: { timezone: 'Asia/Tokyo' } }));
+    await flush(form);
+    await flush(el);
+
+    nextDisposition = { applied: ['explicitTimezone'], held: [], heldForReincarnate: [] };
+    await click(el, 'save');
+
+    // No lifecycle request was sent.
+    expect(patches().map((c) => c.body)).toEqual([
+      { stateVersion: 5, explicitTimezone: 'Asia/Tokyo' },
+    ]);
+    expect(posts()).toEqual([]);
+    expect(navigated).toEqual([]);
+
+    // Save-specific feedback is shown in both the toast and the page alert,
+    // never the agent's last stored status message.
+    expect(toasts).toEqual(['Saved explicitTimezone; applies at next start.']);
+    const feedback = button(el, 'save-feedback');
+    expect(feedback).not.toBeNull();
+    expect(feedback!.textContent).toContain('Saved explicitTimezone; applies at next start.');
+    expect(feedback!.textContent).not.toContain('Agent started');
+
+    // The status badge does not show "starting" for a config-only save.
+    const badge = el.shadowRoot!.querySelector('scion-status-badge');
+    expect(badge).not.toBeNull();
+    expect(badge!.getAttribute('status')).toBe('working');
+    expect(badge!.getAttribute('label')).not.toBe('starting');
+  });
+
+  it('clears the inline save feedback when the user starts editing again', async () => {
+    const runningBefore = makeAgent('running', 5, {
+      activity: 'working',
+      message: 'Agent started',
+    });
+    const runningAfter = makeAgent('running', 6, {
+      activity: 'working',
+      message: 'Agent started',
+    });
+    const el = await mount(runningBefore, runningAfter);
+    const form = formOf(el)!;
+    form
+      .shadowRoot!.querySelector('.field[data-key="explicitTimezone"] scion-timezone-picker')!
+      .dispatchEvent(new CustomEvent('timezone-change', { detail: { timezone: 'Asia/Tokyo' } }));
+    await flush(form);
+    await flush(el);
+
+    nextDisposition = { applied: ['explicitTimezone'], held: [], heldForReincarnate: [] };
+    await click(el, 'save');
+    expect(button(el, 'save-feedback')).not.toBeNull();
+
+    await editField(el, 'name', { type: 'renamed-running' });
+    expect(button(el, 'save-feedback')).toBeNull();
   });
 });

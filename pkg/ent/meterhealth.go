@@ -34,6 +34,10 @@ type MeterHealth struct {
 	MaxSeqSeen int64 `json:"max_seq_seen,omitempty"`
 	// MissingRanges holds the value of the "missing_ranges" field.
 	MissingRanges []store.SeqRange `json:"missing_ranges,omitempty"`
+	// RejectedCount holds the value of the "rejected_count" field.
+	RejectedCount int64 `json:"rejected_count,omitempty"`
+	// RejectedRanges holds the value of the "rejected_ranges" field.
+	RejectedRanges []store.SeqRange `json:"rejected_ranges,omitempty"`
 	// LastSourceActivityAt holds the value of the "last_source_activity_at" field.
 	LastSourceActivityAt *time.Time `json:"last_source_activity_at,omitempty"`
 	// SupportedSignals holds the value of the "supported_signals" field.
@@ -42,6 +46,10 @@ type MeterHealth struct {
 	AnomalousCount int64 `json:"anomalous_count,omitempty"`
 	// SchemaDriftDetected holds the value of the "schema_drift_detected" field.
 	SchemaDriftDetected bool `json:"schema_drift_detected,omitempty"`
+	// RelocatedUndelivered holds the value of the "relocated_undelivered" field.
+	RelocatedUndelivered int64 `json:"relocated_undelivered,omitempty"`
+	// RelocatedHubCount holds the value of the "relocated_hub_count" field.
+	RelocatedHubCount int64 `json:"relocated_hub_count,omitempty"`
 	// FinalState holds the value of the "final_state" field.
 	FinalState string `json:"final_state,omitempty"`
 	// UpdatedAt holds the value of the "updated_at" field.
@@ -54,11 +62,11 @@ func (*MeterHealth) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case meterhealth.FieldMissingRanges, meterhealth.FieldSupportedSignals:
+		case meterhealth.FieldMissingRanges, meterhealth.FieldRejectedRanges, meterhealth.FieldSupportedSignals:
 			values[i] = new([]byte)
 		case meterhealth.FieldSchemaDriftDetected:
 			values[i] = new(sql.NullBool)
-		case meterhealth.FieldLastContiguousSeq, meterhealth.FieldMaxSeqSeen, meterhealth.FieldAnomalousCount:
+		case meterhealth.FieldLastContiguousSeq, meterhealth.FieldMaxSeqSeen, meterhealth.FieldRejectedCount, meterhealth.FieldAnomalousCount, meterhealth.FieldRelocatedUndelivered, meterhealth.FieldRelocatedHubCount:
 			values[i] = new(sql.NullInt64)
 		case meterhealth.FieldAgentID, meterhealth.FieldRunID, meterhealth.FieldProducerEpoch, meterhealth.FieldFinalState:
 			values[i] = new(sql.NullString)
@@ -131,6 +139,20 @@ func (_m *MeterHealth) assignValues(columns []string, values []any) error {
 					return fmt.Errorf("unmarshal field missing_ranges: %w", err)
 				}
 			}
+		case meterhealth.FieldRejectedCount:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field rejected_count", values[i])
+			} else if value.Valid {
+				_m.RejectedCount = value.Int64
+			}
+		case meterhealth.FieldRejectedRanges:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field rejected_ranges", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.RejectedRanges); err != nil {
+					return fmt.Errorf("unmarshal field rejected_ranges: %w", err)
+				}
+			}
 		case meterhealth.FieldLastSourceActivityAt:
 			if value, ok := values[i].(*sql.NullTime); !ok {
 				return fmt.Errorf("unexpected type %T for field last_source_activity_at", values[i])
@@ -157,6 +179,18 @@ func (_m *MeterHealth) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field schema_drift_detected", values[i])
 			} else if value.Valid {
 				_m.SchemaDriftDetected = value.Bool
+			}
+		case meterhealth.FieldRelocatedUndelivered:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field relocated_undelivered", values[i])
+			} else if value.Valid {
+				_m.RelocatedUndelivered = value.Int64
+			}
+		case meterhealth.FieldRelocatedHubCount:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field relocated_hub_count", values[i])
+			} else if value.Valid {
+				_m.RelocatedHubCount = value.Int64
 			}
 		case meterhealth.FieldFinalState:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -227,6 +261,12 @@ func (_m *MeterHealth) String() string {
 	builder.WriteString("missing_ranges=")
 	builder.WriteString(fmt.Sprintf("%v", _m.MissingRanges))
 	builder.WriteString(", ")
+	builder.WriteString("rejected_count=")
+	builder.WriteString(fmt.Sprintf("%v", _m.RejectedCount))
+	builder.WriteString(", ")
+	builder.WriteString("rejected_ranges=")
+	builder.WriteString(fmt.Sprintf("%v", _m.RejectedRanges))
+	builder.WriteString(", ")
 	if v := _m.LastSourceActivityAt; v != nil {
 		builder.WriteString("last_source_activity_at=")
 		builder.WriteString(v.Format(time.ANSIC))
@@ -240,6 +280,12 @@ func (_m *MeterHealth) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("schema_drift_detected=")
 	builder.WriteString(fmt.Sprintf("%v", _m.SchemaDriftDetected))
+	builder.WriteString(", ")
+	builder.WriteString("relocated_undelivered=")
+	builder.WriteString(fmt.Sprintf("%v", _m.RelocatedUndelivered))
+	builder.WriteString(", ")
+	builder.WriteString("relocated_hub_count=")
+	builder.WriteString(fmt.Sprintf("%v", _m.RelocatedHubCount))
 	builder.WriteString(", ")
 	builder.WriteString("final_state=")
 	builder.WriteString(_m.FinalState)

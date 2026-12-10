@@ -48,6 +48,31 @@ The default user access mode is `open`. Once OAuth is configured, any account th
 These set `server.auth.authorized_domains` and `server.auth.user_access_mode`. See [Who can sign in](/scion/hosted/single-node/auth/#who-can-sign-in-user-access-mode).
 :::
 
+### Public unauthenticated ingress (optional)
+
+When fronting a GCE starter Hub with IAP (for example via `extras/cloudrun-iap-proxy/`), you can expose session-less webhooks, OIDC discovery/JWKS, and health probes on a separate non-IAP hostname without opening another port on the VM. Export these variables on the deploy workstation before running `gce-start-hub.sh --full`:
+
+```bash
+export HUB_PUBLIC_INGRESS_URL=https://public.example.com
+export HUB_TRUSTED_PROXIES=10.128.0.0/20          # Cloud Run Direct VPC Egress subnet (comma-separated)
+# Optional narrowing (health, oidc, webhooks):
+# export HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES=oidc
+```
+
+Enable the `hub.public_ingress` experiment (`SCION_SEED_SERVER_HUB_EXPERIMENTS=hub.public_ingress=true` in `hub.env` for a fresh database, or `scion hub experiments enable hub.public_ingress` on an existing Hub) and restart the Hub **before** deploying the companion Cloud Run public proxy (which immediately exposes a public `--no-iap --allow-unauthenticated` `*.run.app` URL targeting the Hub's internal `:8080` address):
+
+```bash
+TARGET_URL="http://<HUB_INTERNAL_IP>:8080" \
+PUBLIC_HOST="public.example.com" \
+PROJECT_ID="<PROJECT_ID>" \
+REGION="<REGION>" \
+./extras/cloudrun-iap-proxy/deploy-public.sh
+```
+
+After deploying, verify confinement (`curl -sI https://public.example.com/api/v1/agents | head -n 1` must return `404`). When turning public ingress off, delete or disable the public proxy service and DNS record **before** disabling `hub.public_ingress` or clearing `server.hub.public_ingress.url`.
+
+See [Proxy Auth (Google IAP) — Public unauthenticated ingress](/scion/hosted/ha/auth-proxy-iap/#public-unauthenticated-ingress-webhooks-oidc-health-probes) for the allowlist, security model, and `server.oidc.issuer_url` guidance.
+
 ## Deploy
 
 Run all scripts from the repository root.
@@ -199,7 +224,7 @@ If you don't need to build from source, `scripts/single-node-vm/deploy.sh` stand
 ./scripts/single-node-vm/deploy.sh --version v0.5.0   # pin a release
 ```
 
-The wizard asks for the Hub name, region, machine size, disk size, chat plugins, container image source, admin email, and **update policy**.
+The wizard asks for the Hub name, region, machine size, disk size, chat plugins, container image source, admin email, and **update policy**. When you select chat plugins, `deploy.sh` installs their binaries into `/home/scion/.scion/plugins/broker/` and registers each one under `server.plugins.broker` in `settings.yaml` (omitting `server.plugins` when none are selected) so the Hub loads them on startup; plugins without credentials yet log a configure error without blocking Hub startup so you can add tokens afterward.
 
 **Headless installs.** Pass `--config <file>` to pre-answer the wizard from JSON. This is intended for non-interactive and agent-driven installs:
 
@@ -238,7 +263,7 @@ Agents on the `antigravity` harness detect the metadata-server identity and sele
 
 **Optional GKE runtime (hybrid tier).** Set `gke_target.name` and `gke_target.location` in the config file to attach an existing GKE cluster as a second, Kubernetes-based runtime alongside the VM's co-located Docker broker. The script also serves an NFS export from the VM and creates a PersistentVolumeClaim in the cluster, so agents on both runtimes share the same project [shared directories](/scion/reference/server-config/#shared-directory-storage-servershared_dir_storage) (see the hybrid tier guide for moving such a deployment to `server.project_storage`). The tier is off by default. The script attaches to the cluster but never creates or deletes it, and the cluster must be in the same project. With the tier enabled, `container_images.source: build` is refused (GKE nodes cannot pull from the VM's local Docker store), and `user_access_mode` must be `invite_only` (the default) or `domain_restricted`. See [`docs/deploy/hybrid-tier.md`](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/hybrid-tier.md) for the full field list and teardown behavior.
 
-The Hub snapshots its SQLite database (`VACUUM INTO`, requiring at least 2× the database size in free disk space) and `settings.yaml` into `/opt/scion/snapshots/` before every update and keeps the five most recent snapshots. Installing an older release than the running one is supported on SQLite down to the downgrade floor (`nightly-20261120`) and requires explicit confirmation (`confirm_downgrade` matching the resolved target tag in the API, or the downgrade confirmation dialog on the Maintenance page). To return to the state before an update (stop the Hub, copy the snapshot over the database, copy the settings back if needed, point `current` at the earlier release, start the Hub), follow [Restoring after a failed update](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/single-node-vm.md#restoring-after-a-failed-update) in the full guide.
+The Hub snapshots its SQLite database (`VACUUM INTO`, requiring at least 2× the database size in free disk space) and `settings.yaml` into `/opt/scion/snapshots/` before every update and keeps the five most recent snapshots. Installing an older release than the running one is supported on SQLite down to the downgrade floor (`nightly-20261120`) and requires explicit confirmation (`confirm_downgrade` matching the resolved target tag in the API, or the downgrade confirmation dialog on the Maintenance page). To return to the state before an update (stop the Hub, copy the snapshot over the database, copy the settings back if needed, point `current` at the earlier release, start the Hub), follow [Restoring after a failed update](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/single-node-vm.md#restoring-after-a-failed-update) in the full guide. When running a co-located Runtime Broker on the same VM, place the SQLite database on a separate disk or volume from agent workspaces and build caches; see [SQLite (Default)](/scion/hosted/single-node/hub-server/#sqlite-default).
 
 For the full guide, including architecture, access patterns, and troubleshooting, see [`docs/deploy/single-node-vm.md`](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/single-node-vm.md). Teardown (`deploy.sh --delete`) removes the Hub service account's project-level IAM role bindings (and any `deleted:serviceAccount:...?uid=` tombstones for those roles) before deleting the service account so re-deploying with the same name starts with a clean IAM policy. If an AI agent is running the deployment for you, point it at the step-by-step [agent deployment runbook](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/agent-runbook-single-node-vm.md). The runbook covers GCP preflight checks, the questions to ask the user, config file generation, and troubleshooting.
 
@@ -261,7 +286,7 @@ To skip the Caddy/TLS step entirely, for example when TLS is terminated upstream
 
 ### Set `SCION_SERVER_BASE_URL`
 
-The Hub uses `SCION_SERVER_BASE_URL` to construct OAuth redirect URIs and set the session cookie's `Secure` flag. When step 4 is skipped, you must set this variable yourself. It also outranks a `server.hub.public_url` in `settings.yaml` (but not `SCION_SERVER_HUB_ENDPOINT` or `--base-url`), so keep them in agreement or remove the ones you do not want (see [Hub Endpoint Resolution](/scion/reference/server-config/#hub-endpoint-resolution)).
+The Hub uses `SCION_SERVER_BASE_URL` to construct OAuth redirect URIs and set the session cookie's `Secure` flag. When step 4 is skipped, you must set this variable yourself. It also serves as the fallback public URL when no `server.hub.public_url` is saved in the settings database (see [Hub Endpoint Resolution](/scion/reference/server-config/#hub-endpoint-resolution)).
 
 In your `hub.env` file (see `scripts/starter-hub/hub.env.sample`):
 

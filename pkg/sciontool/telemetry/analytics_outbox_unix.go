@@ -28,7 +28,7 @@ import (
 
 // lock takes the outbox's exclusive flock, waiting up to analyticsLockWait.
 func (o *AnalyticsOutbox) lock() (func(), error) {
-	f, _, err := o.openCreateOwned(o.path("lock"), os.O_RDWR)
+	f, _, err := o.openCreateOwned("lock", os.O_RDWR)
 	if err != nil {
 		return nil, err
 	}
@@ -77,15 +77,25 @@ func (o *AnalyticsOutbox) lock() (func(), error) {
 	if wait <= 0 {
 		wait = analyticsLockWait
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+	var (
+		timerCh <-chan time.Time
+		stop    func()
+	)
+	if o.lockTimer != nil {
+		timerCh, stop = o.lockTimer(wait)
+	} else {
+		timer := time.NewTimer(wait)
+		timerCh = timer.C
+		stop = func() { timer.Stop() }
+	}
+	defer stop()
 	select {
 	case err := <-done:
 		if err != nil {
 			_ = f.Close()
 			return nil, fmt.Errorf("analytics outbox: locking: %w", err)
 		}
-	case <-timer.C:
+	case <-timerCh:
 		if o.lockTimeoutHook != nil {
 			o.lockTimeoutHook()
 		}

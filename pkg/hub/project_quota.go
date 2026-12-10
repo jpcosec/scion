@@ -17,8 +17,8 @@ package hub
 import (
 	"context"
 	"errors"
-	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -50,8 +50,9 @@ var projectBackfillPageSize = brokerScopedListLimit
 // with the cap check, the subject being the agent's creator. It returns nil
 // if the reservation succeeded, was already held, or no limit is defined;
 // store.ErrQuotaExceeded (a *QuotaExceededError) or ErrQuotaLockContention
-// otherwise. created reports whether this call made a new reservation; pass
-// it to rollbackProjectQuota if the admission then fails.
+// otherwise. created reports whether this call made a new reservation; on a
+// subsequent pre-launch failure release it conditionally via
+// releaseProjectQuotaIf.
 func (s *Server) checkAndReserveProjectQuota(ctx context.Context, agent *store.Agent) (created bool, err error) {
 	if s.quotaService == nil || agent == nil || agent.ProjectID == "" {
 		return false, nil
@@ -69,24 +70,6 @@ func projectQuotaSubject(agent *store.Agent) string {
 	return agent.ProjectID
 }
 
-// releaseProjectQuota releases agent's max_agents_per_project reservation,
-// if any. Best-effort; a no-op when the agent holds none.
-func (s *Server) releaseProjectQuota(ctx context.Context, agent *store.Agent) {
-	if s.quotaService == nil || agent == nil {
-		return
-	}
-	s.quotaService.Release(ctx, store.LimitMaxAgentsPerProject, agent.ID)
-}
-
-// rollbackProjectQuota undoes a checkAndReserveProjectQuota reservation
-// after a failed admission, but only if that call created it.
-func (s *Server) rollbackProjectQuota(ctx context.Context, agent *store.Agent, created bool) {
-	if !created {
-		return
-	}
-	s.releaseProjectQuota(ctx, agent)
-}
-
 // releaseProjectQuotaIf releases agent's max_agents_per_project reservation
 // only if cond holds on the stored agent row, in one conditional store write
 // (store.ReleaseReservationIfAgent), as releaseBrokerQuotaIf does for the
@@ -96,25 +79,33 @@ func (s *Server) releaseProjectQuotaIf(ctx context.Context, agent *store.Agent, 
 	if s.quotaService == nil || agent == nil {
 		return false, nil
 	}
-	def, err := s.store.GetLimitDefinitionByName(ctx, store.LimitMaxAgentsPerProject)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return false, nil
-		}
-		s.agentLifecycleLog.Warn("quota: conditional project release: limit lookup failed",
-			"agent_id", agent.ID, "error", err)
-		return false, err
-	}
-	released, err = s.store.ReleaseReservationIfAgent(ctx, def.ID, agent.ID, cond)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return false, nil
-		}
-		s.agentLifecycleLog.Warn("quota: conditional project release failed",
-			"agent_id", agent.ID, "error", err)
-		return false, err
-	}
-	return released, nil
+	logger := s.lifecycleLogger()
+	stepErr := runBestEffortCleanupStep(ctx, quotaReleaseTimeout, logger,
+		"quota_release", "recovered panic releasing quota reservation",
+		[]any{"limit", store.LimitMaxAgentsPerProject, "resource_id", agent.ID},
+		func(releaseCtx context.Context) error {
+			def, lerr := s.store.GetLimitDefinitionByName(releaseCtx, store.LimitMaxAgentsPerProject)
+			if lerr != nil {
+				if errors.Is(lerr, store.ErrNotFound) {
+					return nil
+				}
+				logger.Warn("quota: conditional project release: limit lookup failed",
+					"agent_id", agent.ID, "error", lerr)
+				return lerr
+			}
+			rel, rerr := s.store.ReleaseReservationIfAgent(releaseCtx, def.ID, agent.ID, cond)
+			if rerr != nil {
+				if errors.Is(rerr, store.ErrNotFound) {
+					return nil
+				}
+				logger.Warn("quota: conditional project release failed",
+					"agent_id", agent.ID, "error", rerr)
+				return rerr
+			}
+			released = rel
+			return nil
+		})
+	return released, stepErr
 }
 
 // releaseProjectSlotIfIdle releases agentID's active max_agents_per_project
@@ -132,7 +123,7 @@ func (s *Server) releaseProjectSlotIfIdle(ctx context.Context, agentID string) {
 	def, err := s.store.GetLimitDefinitionByName(ctx, store.LimitMaxAgentsPerProject)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			s.agentLifecycleLog.Warn("quota: idle project release: limit lookup failed",
+			s.lifecycleLogger().Warn("quota: idle project release: limit lookup failed",
 				"agent_id", row.ID, "error", err)
 		}
 		return
@@ -140,7 +131,7 @@ func (s *Server) releaseProjectSlotIfIdle(ctx context.Context, agentID string) {
 	res, err := s.store.GetActiveReservation(ctx, def.ID, row.ID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			s.agentLifecycleLog.Warn("quota: idle project release: reading the reservation failed",
+			s.lifecycleLogger().Warn("quota: idle project release: reading the reservation failed",
 				"agent_id", row.ID, "error", err)
 		}
 		return
@@ -149,20 +140,22 @@ func (s *Server) releaseProjectSlotIfIdle(ctx context.Context, agentID string) {
 		return
 	}
 	released, err := s.store.ReleaseReservationIfAgent(ctx, def.ID, row.ID, store.AgentReleaseCond{
-		ExpectedRunID:    row.RunID,
-		NoStartKindClaim: true,
-		NotCounted:       true,
-		ReservationID:    res.ID,
+		ExpectedRunID:      row.RunID,
+		NoStartKindClaim:   true,
+		NotCounted:         true,
+		LegacyRunningGrace: legacyRunningCreatedGrace,
+		CountPreDispatch:   !s.launchCommitQuotaAllowed(ctx),
+		ReservationID:      res.ID,
 	})
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			s.agentLifecycleLog.Warn("quota: idle project release failed",
+			s.lifecycleLogger().Warn("quota: idle project release failed",
 				"agent_id", row.ID, "reservation_id", res.ID, "error", err)
 		}
 		return
 	}
 	if released {
-		s.agentLifecycleLog.Info("quota: released the project slot of an idle agent",
+		s.lifecycleLogger().Info("quota: released the project slot of an idle agent",
 			"agent_id", row.ID, "project_id", row.ProjectID)
 	}
 }
@@ -270,21 +263,23 @@ func (s *Server) recordProjectReservationUnchecked(ctx context.Context, limitDef
 	return true, nil
 }
 
-// reconcileProjectQuotaOnPhaseChange keeps agent's max_agents_per_project
+// reconcileProjectQuotaAfterPhaseWrite keeps agent's max_agents_per_project
 // reservation in step with a phase change observed from the agent or its
-// broker, as reconcileBrokerQuotaOnPhaseChange does for the broker limit, and
-// is called beside it. Counted to not counted releases the reservation,
-// conditional on the run read and on no start-kind claim (a start in flight
-// keeps its slot), and is skipped while a lifecycle op runs on this replica.
+// broker after newPhase has been persisted on the locked row, mirroring
+// reconcileBrokerQuotaAfterPhaseWrite (ptone/scion#5788). Counted to not
+// counted releases the reservation conditional on the run read, no start-kind
+// claim, and NotCounted on the locked row (with LegacyRunningGrace and
+// CountPreDispatch), and is skipped while a lifecycle op runs on this replica.
 // Not counted to counted re-reserves best-effort with the cap check: the
 // container already runs, so a refusal is only logged, and the backfill
 // records it.
-func (s *Server) reconcileProjectQuotaOnPhaseChange(ctx context.Context, agent *store.Agent, oldPhase, newPhase string) {
+func (s *Server) reconcileProjectQuotaAfterPhaseWrite(ctx context.Context, agent *store.Agent, oldPhase, newPhase string) {
 	if newPhase == "" || newPhase == oldPhase {
 		return
 	}
-	wasCounted := isBrokerQuotaCountedPhase(oldPhase)
-	nowCounted := isBrokerQuotaCountedPhase(newPhase)
+	countPreDispatch := !s.launchCommitQuotaAllowed(ctx)
+	wasCounted := isBrokerQuotaCountedPhase(oldPhase) || (countPreDispatch && (oldPhase == string(state.PhaseCreated) || oldPhase == string(state.PhaseProvisioning)))
+	nowCounted := isBrokerQuotaCountedPhase(newPhase) || (countPreDispatch && (newPhase == string(state.PhaseCreated) || newPhase == string(state.PhaseProvisioning)))
 	if wasCounted == nowCounted {
 		return
 	}
@@ -298,10 +293,14 @@ func (s *Server) reconcileProjectQuotaOnPhaseChange(ctx context.Context, agent *
 	if agent == nil || s.lifecycleOps.active(agent.ID) {
 		return
 	}
-	_, _ = s.releaseProjectQuotaIf(ctx, agent, store.AgentReleaseCond{
-		ExpectedRunID:    agent.RunID,
-		NoStartKindClaim: true,
-	})
+	cond := store.AgentReleaseCond{
+		ExpectedRunID:      agent.RunID,
+		NoStartKindClaim:   true,
+		NotCounted:         true,
+		LegacyRunningGrace: legacyRunningCreatedGrace,
+		CountPreDispatch:   countPreDispatch,
+	}
+	_, _ = s.releaseProjectQuotaIf(ctx, agent, cond)
 }
 
 // reconcileQuotaReservations is the scheduled quota reconcile: the broker
@@ -353,6 +352,8 @@ func (s *Server) ReconcileStaleProjectQuotaReservations(ctx context.Context) {
 		s.agentLifecycleLog.Warn("project quota reconcile: loading reserved agents failed", "error", err)
 		return
 	}
+	now := s.quotaStoreNow(ctx)
+	countPreDispatch := !s.launchCommitQuotaAllowedFresh(ctx)
 	held := make(map[string]bool, len(reservations))
 	var released, backfilled int
 	for _, res := range reservations {
@@ -363,8 +364,8 @@ func (s *Server) ReconcileStaleProjectQuotaReservations(ctx context.Context) {
 			}
 			continue
 		}
-		if !agentHoldsBrokerCapacity(agent) && time.Since(res.CreatedAt) >= reconcileMinReservationAge {
-			if s.releaseObservedIdleReservation(ctx, def.ID, agent, res) {
+		if !agentHoldsBrokerCapacityAt(agent, now, countPreDispatch) && (agent.IsUnderCaptureHold() || (!now.IsZero() && now.Sub(res.CreatedAt) >= reconcileMinReservationAge)) {
+			if s.releaseObservedIdleReservation(ctx, def.ID, agent, res, now, countPreDispatch) {
 				released++
 				continue
 			}
@@ -389,7 +390,7 @@ func (s *Server) ReconcileStaleProjectQuotaReservations(ctx context.Context) {
 		}
 		for i := range page.Items {
 			agent := &page.Items[i]
-			if held[agent.ID] || agent.ProjectID == "" || !agentHoldsBrokerCapacity(agent) {
+			if held[agent.ID] || agent.ProjectID == "" || !brokerBackfillHoldsAt(agent, now, countPreDispatch) {
 				continue
 			}
 			created, err := s.recordProjectReservationUnchecked(ctx, def.ID, agent)

@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 )
 
 type dialect int
@@ -84,6 +86,7 @@ var migrations = []migration{
 	{name: migrationReviewLadder, apply: applyReviewLadder},
 	{name: migrationReviewDrafts, sqlite: sqliteReviewDrafts, postgres: postgresReviewDrafts},
 	{name: migrationReviewRequests, sqlite: sqliteReviewRequests, postgres: postgresReviewRequests},
+	{name: migrationSourceAttachmentIndex, sqlite: sqliteSourceAttachmentIndex, postgres: postgresSourceAttachmentIndex},
 }
 
 const ledgerSQLite = `CREATE TABLE IF NOT EXISTS artifact_migrations (
@@ -202,7 +205,7 @@ func nullInt(v int) any {
 
 // Init implements Store.
 func (s *sqlStore) Init(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return fmt.Errorf("artifacts: begin init: %w", err)
 	}
@@ -253,20 +256,51 @@ func (s *sqlStore) Init(ctx context.Context) error {
 	return nil
 }
 
+func firstPublishExpiry(expiry []*PublishExpiry) (*PublishExpiry, error) {
+	var out *PublishExpiry
+	for _, e := range expiry {
+		if e == nil {
+			continue
+		}
+		if out != nil {
+			return nil, errors.New("artifacts: at most one publish expiry may be given")
+		}
+		if !e.Actor.valid() {
+			return nil, errNoActor
+		}
+		out = e
+	}
+	return out, nil
+}
+
 // CreatePublished implements Store.
-func (s *sqlStore) CreatePublished(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant) error {
+func (s *sqlStore) CreatePublished(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant, expiry ...*PublishExpiry) error {
 	if v != nil && v.State != VersionStateReady {
 		return errors.New("artifacts: CreatePublished needs a ready version")
 	}
-	return s.createArtifact(ctx, a, v, files, grants)
+	exp, err := firstPublishExpiry(expiry)
+	if err != nil {
+		return err
+	}
+	err = s.createArtifact(ctx, a, v, files, grants, exp)
+	if err != nil && a != nil && a.Key != "" {
+		if _, lookErr := s.GetArtifactByKey(ctx, a.ScopeKind, a.ScopeRef, a.OwnerKind, a.OwnerRef, a.Key); lookErr == nil {
+			return ErrConflict
+		}
+	}
+	return err
 }
 
 // CreatePending implements Store.
-func (s *sqlStore) CreatePending(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant) error {
+func (s *sqlStore) CreatePending(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant, expiry ...*PublishExpiry) error {
 	if v != nil && v.State != VersionStatePending {
 		return errors.New("artifacts: CreatePending needs a pending version")
 	}
-	err := s.createArtifact(ctx, a, v, files, grants)
+	exp, err := firstPublishExpiry(expiry)
+	if err != nil {
+		return err
+	}
+	err = s.createArtifact(ctx, a, v, files, grants, exp)
 	if err != nil && a.Key != "" {
 		// A concurrent publish may have taken the key first; the unique
 		// index refused this one. Report it as a conflict so the caller
@@ -282,15 +316,16 @@ func (s *sqlStore) CreatePending(ctx context.Context, a *Artifact, v *Version, f
 // files and the grants in one transaction. The artifact's current version
 // is the version when it is ready, and none otherwise. A grant created by
 // SponsorReviewCreator gets its grant_created event in the same
-// transaction.
-func (s *sqlStore) createArtifact(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant) error {
+// transaction, and an explicit PublishExpiry sets expires_at/expiry_source
+// and records its expiry event in the same transaction.
+func (s *sqlStore) createArtifact(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant, exp *PublishExpiry) error {
 	if a == nil || v == nil {
 		return errors.New("artifacts: creating an artifact needs an artifact and a version")
 	}
 	if v.ArtifactID != a.ID {
 		return errors.New("artifacts: version does not belong to the artifact")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return fmt.Errorf("artifacts: begin publish: %w", err)
 	}
@@ -300,11 +335,17 @@ func (s *sqlStore) createArtifact(ctx context.Context, a *Artifact, v *Version, 
 	if v.State == VersionStateReady {
 		current = v.Seq
 	}
+	expiresAt := a.ExpiresAt
+	var expirySource any
+	if exp != nil {
+		expiresAt = exp.ExpiresAt
+		expirySource = expirySourceFor(exp.ExpiresAt)
+	}
 	if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO artifact
-		(id, scope_kind, scope_ref, owner_kind, owner_ref, "key", title, current_seq, expires_at, created_at, updated_at, sponsor_ref)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		(id, scope_kind, scope_ref, owner_kind, owner_ref, "key", title, current_seq, expires_at, expiry_source, created_at, updated_at, sponsor_ref)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		a.ID, a.ScopeKind, a.ScopeRef, a.OwnerKind, a.OwnerRef, nullString(a.Key), a.Title, nullInt(current),
-		s.nullTimeArg(a.ExpiresAt), s.timeArg(a.CreatedAt), s.timeArg(a.UpdatedAt), nullString(a.SponsorRef)); err != nil {
+		s.nullTimeArg(expiresAt), expirySource, s.timeArg(a.CreatedAt), s.timeArg(a.UpdatedAt), nullString(a.SponsorRef)); err != nil {
 		return fmt.Errorf("artifacts: insert artifact: %w", err)
 	}
 	if err := s.insertVersion(ctx, tx, v, files); err != nil {
@@ -335,20 +376,34 @@ func (s *sqlStore) createArtifact(ctx context.Context, a *Artifact, v *Version, 
 			}
 		}
 	}
+	if exp != nil {
+		action, detail := EventExpiryCleared, map[string]any{}
+		if exp.ExpiresAt != nil {
+			action = EventExpirySet
+			detail["newExpiresAt"] = exp.ExpiresAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+		}
+		if err := s.insertEvent(ctx, tx, a.ID, action, exp.Actor, a.CreatedAt, detail); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("artifacts: commit publish: %w", err)
 	}
 	a.CurrentSeq = current
+	if exp != nil {
+		a.ExpiresAt = exp.ExpiresAt
+	}
 	return nil
 }
 
 // insertVersion writes a version row and its manifest inside tx.
 func (s *sqlStore) insertVersion(ctx context.Context, tx *sql.Tx, v *Version, files []File) error {
 	if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO artifact_version
-		(id, artifact_id, seq, kind, entry_path, note, total_bytes, file_count, created_by_kind, created_by_ref, created_at, state)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		(id, artifact_id, seq, kind, entry_path, note, total_bytes, file_count, created_by_kind, created_by_ref, created_at, state, source_attachment_id, source_message_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		v.ID, v.ArtifactID, v.Seq, v.Kind, v.EntryPath, nullString(v.Note), v.TotalBytes, v.FileCount,
-		nullString(v.CreatedByKind), nullString(v.CreatedByRef), s.timeArg(v.CreatedAt), v.State); err != nil {
+		nullString(v.CreatedByKind), nullString(v.CreatedByRef), s.timeArg(v.CreatedAt), v.State,
+		nullString(v.SourceAttachmentID), nullString(v.SourceMessageID)); err != nil {
 		return fmt.Errorf("artifacts: insert version: %w", err)
 	}
 	return s.insertFiles(ctx, tx, v.ID, files)
@@ -371,11 +426,15 @@ func (s *sqlStore) insertFiles(ctx context.Context, tx *sql.Tx, versionID string
 }
 
 // CreateVersion implements Store.
-func (s *sqlStore) CreateVersion(ctx context.Context, v *Version, files []File, maxPending int) error {
+func (s *sqlStore) CreateVersion(ctx context.Context, v *Version, files []File, maxPending int, expiry ...*PublishExpiry) error {
 	if v == nil || v.State != VersionStatePending {
 		return errors.New("artifacts: CreateVersion needs a pending version")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	exp, err := firstPublishExpiry(expiry)
+	if err != nil {
+		return err
+	}
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return fmt.Errorf("artifacts: begin version: %w", err)
 	}
@@ -407,10 +466,65 @@ func (s *sqlStore) CreateVersion(ctx context.Context, v *Version, files []File, 
 	if err := s.insertVersion(ctx, tx, v, files); err != nil {
 		return err
 	}
+	if exp != nil {
+		if err := s.applyExpiryTx(ctx, tx, v.ArtifactID, exp.ExpiresAt, exp.Actor, v.CreatedAt); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("artifacts: commit version: %w", err)
 	}
 	return nil
+}
+
+// AppendPublishedVersion implements Store.
+func (s *sqlStore) AppendPublishedVersion(ctx context.Context, v *Version, files []File, expiry ...*PublishExpiry) (*Artifact, error) {
+	if v == nil || v.State != VersionStateReady {
+		return nil, errors.New("artifacts: AppendPublishedVersion needs a ready version")
+	}
+	exp, err := firstPublishExpiry(expiry)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: begin append published version: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET updated_at = ? WHERE id = ? AND deleted_at IS NULL`),
+		s.timeArg(v.CreatedAt), v.ArtifactID)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: lock artifact: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return nil, ErrNotFound
+	}
+	if err := s.refuseAttachmentTx(ctx, tx, v.ArtifactID); err != nil {
+		return nil, err
+	}
+	var maxSeq int
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(seq), 0)
+		FROM artifact_version WHERE artifact_id = ?`), v.ArtifactID).Scan(&maxSeq); err != nil {
+		return nil, fmt.Errorf("artifacts: next seq: %w", err)
+	}
+	v.Seq = maxSeq + 1
+	if err := s.insertVersion(ctx, tx, v, files); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET current_seq = ?
+		WHERE id = ? AND (current_seq IS NULL OR current_seq < ?)`), v.Seq, v.ArtifactID, v.Seq); err != nil {
+		return nil, fmt.Errorf("artifacts: advance current version: %w", err)
+	}
+	if exp != nil {
+		if err := s.applyExpiryTx(ctx, tx, v.ArtifactID, exp.ExpiresAt, exp.Actor, v.CreatedAt); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("artifacts: commit append published version: %w", err)
+	}
+	return s.GetArtifact(ctx, v.ArtifactID)
 }
 
 // GetArtifactByKey implements Store.
@@ -424,7 +538,7 @@ func (s *sqlStore) GetArtifactByKey(ctx context.Context, scopeKind, scopeRef, ow
 
 // MarkReceived implements Store.
 func (s *sqlStore) MarkReceived(ctx context.Context, versionID, path, mediaType string, siblings map[string]string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return fmt.Errorf("artifacts: begin mark received: %w", err)
 	}
@@ -466,58 +580,65 @@ func (s *sqlStore) MarkReceived(ctx context.Context, versionID, path, mediaType 
 
 // FinalizeVersion implements Store.
 func (s *sqlStore) FinalizeVersion(ctx context.Context, artifactID string, seq int, claim time.Time, extra []File, base int) (*Artifact, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	a, _, err := s.FinalizeVersionWithEffects(ctx, artifactID, seq, claim, extra, base)
+	return a, err
+}
+
+// FinalizeVersionWithEffects implements Store.
+func (s *sqlStore) FinalizeVersionWithEffects(ctx context.Context, artifactID string, seq int, claim time.Time, extra []File, base int) (*Artifact, FinalizeEffects, error) {
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
-		return nil, fmt.Errorf("artifacts: begin finalize: %w", err)
+		return nil, FinalizeEffects{}, fmt.Errorf("artifacts: begin finalize: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	now := time.Now()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	// Lock the artifact row first, as CreateVersion does.
 	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET updated_at = ? WHERE id = ? AND deleted_at IS NULL`),
 		s.timeArg(now), artifactID)
 	if err != nil {
-		return nil, fmt.Errorf("artifacts: lock artifact: %w", err)
+		return nil, FinalizeEffects{}, fmt.Errorf("artifacts: lock artifact: %w", err)
 	}
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return nil, ErrNotFound
+		return nil, FinalizeEffects{}, ErrNotFound
 	}
-	var versionID, state string
+	var versionID, state, kind string
+	var createdByKind, createdByRef sql.NullString
 	var claimedAt dbTime
-	err = tx.QueryRowContext(ctx, s.rebind(`SELECT id, state, claimed_at FROM artifact_version WHERE artifact_id = ? AND seq = ?`),
-		artifactID, seq).Scan(&versionID, &state, &claimedAt)
+	err = tx.QueryRowContext(ctx, s.rebind(`SELECT id, state, kind, created_by_kind, created_by_ref, claimed_at FROM artifact_version WHERE artifact_id = ? AND seq = ?`),
+		artifactID, seq).Scan(&versionID, &state, &kind, &createdByKind, &createdByRef, &claimedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, FinalizeEffects{}, ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("artifacts: finalize version: %w", err)
+		return nil, FinalizeEffects{}, fmt.Errorf("artifacts: finalize version: %w", err)
 	}
 	if state != VersionStateFinalizing || !claimedAt.Valid || !claimedAt.Time.Equal(claimToken(claim)) {
-		return nil, ErrConflict
+		return nil, FinalizeEffects{}, ErrConflict
 	}
 	if base > 0 {
 		if base >= seq {
-			return nil, ErrStaleBase
+			return nil, FinalizeEffects{}, ErrStaleBase
 		}
 		var current sql.NullInt64
 		if err := tx.QueryRowContext(ctx, s.rebind(`SELECT current_seq FROM artifact WHERE id = ?`), artifactID).Scan(&current); err != nil {
-			return nil, fmt.Errorf("artifacts: read current version: %w", err)
+			return nil, FinalizeEffects{}, fmt.Errorf("artifacts: read current version: %w", err)
 		}
 		if !current.Valid || int(current.Int64) != base {
-			return nil, ErrStaleBase
+			return nil, FinalizeEffects{}, ErrStaleBase
 		}
 		var between int
 		if err := tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM artifact_version
 			WHERE artifact_id = ? AND seq > ? AND seq < ? AND kind = ? AND state IN (?, ?)`),
 			artifactID, base, seq, VersionKindPublish, VersionStatePending, VersionStateFinalizing).Scan(&between); err != nil {
-			return nil, fmt.Errorf("artifacts: read pending versions: %w", err)
+			return nil, FinalizeEffects{}, fmt.Errorf("artifacts: read pending versions: %w", err)
 		}
 		if between > 0 {
-			return nil, ErrPendingNewer
+			return nil, FinalizeEffects{}, ErrPendingNewer
 		}
 	}
 	if err := s.insertFiles(ctx, tx, versionID, extra); err != nil {
-		return nil, err
+		return nil, FinalizeEffects{}, err
 	}
 	var addBytes int64
 	for _, f := range extra {
@@ -526,16 +647,73 @@ func (s *sqlStore) FinalizeVersion(ctx context.Context, artifactID string, seq i
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact_version
 		SET state = ?, total_bytes = total_bytes + ?, file_count = file_count + ? WHERE id = ?`),
 		VersionStateReady, addBytes, len(extra), versionID); err != nil {
-		return nil, fmt.Errorf("artifacts: finalize version: %w", err)
+		return nil, FinalizeEffects{}, fmt.Errorf("artifacts: finalize version: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET current_seq = ?
 		WHERE id = ? AND (current_seq IS NULL OR current_seq < ?)`), seq, artifactID, seq); err != nil {
-		return nil, fmt.Errorf("artifacts: advance current version: %w", err)
+		return nil, FinalizeEffects{}, fmt.Errorf("artifacts: advance current version: %w", err)
 	}
+
+	var effects FinalizeEffects
+	// Design §4.6 writer 4 and G4 (ungated): finalizing a kind: review version
+	// atomically fulfils the finalizing reviewer's open review request (if any)
+	// and deletes that reviewer's saved draft (if any) in the same transaction.
+	// Publishing (kind: publish) writes nothing to artifact_review_request
+	// (carry-forward, writer 5).
+	if kind == VersionKindReview && createdByKind.String != "" && createdByRef.String != "" {
+		cbKind, cbRef := createdByKind.String, createdByRef.String
+		var openReqID string
+		qerr := tx.QueryRowContext(ctx, s.rebind(`SELECT id FROM artifact_review_request
+			WHERE artifact_id = ? AND reviewer_kind = ? AND reviewer_ref = ? AND state = ?`),
+			artifactID, cbKind, cbRef, ReviewRequestStateOpen).Scan(&openReqID)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return nil, FinalizeEffects{}, fmt.Errorf("artifacts: query open review request on finalize: %w", qerr)
+		}
+		if qerr == nil && openReqID != "" {
+			fres, ferr := tx.ExecContext(ctx, s.rebind(`UPDATE artifact_review_request
+				SET state = ?, resolved_seq = ?, resolved_by_kind = ?, resolved_by_ref = ?,
+				    resolved_at = ?, updated_at = ?
+				WHERE id = ? AND state = ?`),
+				ReviewRequestStateFulfilled, seq, cbKind, cbRef,
+				s.timeArg(now), s.timeArg(now), openReqID, ReviewRequestStateOpen)
+			if ferr != nil {
+				return nil, FinalizeEffects{}, fmt.Errorf("artifacts: fulfil review request on finalize: %w", ferr)
+			}
+			if fn, ferr := fres.RowsAffected(); ferr != nil {
+				return nil, FinalizeEffects{}, fmt.Errorf("artifacts: fulfil review request on finalize: %w", ferr)
+			} else if fn == 1 {
+				effects.FulfilledRequestID = openReqID
+				revActor := &Actor{Kind: cbKind, Ref: cbRef, Authority: AuthorityReviewer}
+				detail := map[string]any{
+					"requestId":    openReqID,
+					"reviewerKind": cbKind,
+					"reviewerRef":  cbRef,
+					"resolvedSeq":  seq,
+				}
+				if err := s.insertEvent(ctx, tx, artifactID, EventReviewRequestFulfilled, revActor, now, detail); err != nil {
+					return nil, FinalizeEffects{}, err
+				}
+			}
+		}
+
+		dres, derr := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_review_draft
+			WHERE artifact_id = ? AND principal_kind = ? AND principal_ref = ?`),
+			artifactID, cbKind, cbRef)
+		if derr != nil {
+			return nil, FinalizeEffects{}, fmt.Errorf("artifacts: delete review draft on finalize: %w", derr)
+		}
+		if dn, derr := dres.RowsAffected(); derr != nil {
+			return nil, FinalizeEffects{}, fmt.Errorf("artifacts: delete review draft on finalize: %w", derr)
+		} else if dn > 0 {
+			effects.DraftDeleted = true
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("artifacts: commit finalize: %w", err)
+		return nil, FinalizeEffects{}, fmt.Errorf("artifacts: commit finalize: %w", err)
 	}
-	return s.GetArtifact(ctx, artifactID)
+	a, err := s.GetArtifact(ctx, artifactID)
+	return a, effects, err
 }
 
 // ClaimFinalize implements Store. One conditional update claims the
@@ -663,7 +841,7 @@ func (s *sqlStore) ReapPending(ctx context.Context, cutoff time.Time, limit int)
 
 // DiscardFinalize implements Store.
 func (s *sqlStore) DiscardFinalize(ctx context.Context, artifactID string, seq int, claim time.Time, reason string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return fmt.Errorf("artifacts: begin discard: %w", err)
 	}
@@ -699,12 +877,13 @@ func (s *sqlStore) DiscardFinalize(ctx context.Context, artifactID string, seq i
 // transaction, soft-deleting its artifact if nothing else is left. It
 // reports false when the version was finalized in the meantime.
 func (s *sqlStore) reapVersion(ctx context.Context, versionID, artifactID string) (bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return false, fmt.Errorf("artifacts: begin reap: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	now := s.timeArg(time.Now())
+	at := time.Now().UTC()
+	now := s.timeArg(at)
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET updated_at = ? WHERE id = ?`), now, artifactID); err != nil {
 		return false, fmt.Errorf("artifacts: lock artifact: %w", err)
 	}
@@ -719,11 +898,17 @@ func (s *sqlStore) reapVersion(ctx context.Context, versionID, artifactID string
 	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_file WHERE version_id = ?`), versionID); err != nil {
 		return false, fmt.Errorf("artifacts: drop manifest: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET deleted_at = ?
+	var empty int
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM artifact
 		WHERE id = ? AND deleted_at IS NULL AND current_seq IS NULL
 		AND NOT EXISTS (SELECT 1 FROM artifact_version WHERE artifact_id = ? AND state IN (?, ?))`),
-		now, artifactID, artifactID, VersionStatePending, VersionStateFinalizing); err != nil {
-		return false, fmt.Errorf("artifacts: retire empty artifact: %w", err)
+		artifactID, artifactID, VersionStatePending, VersionStateFinalizing).Scan(&empty); err != nil {
+		return false, fmt.Errorf("artifacts: check empty artifact: %w", err)
+	}
+	if empty == 1 {
+		if _, err := s.deleteArtifactTx(ctx, tx, artifactID, DeleteOptions{Actor: &retentionActor}, at); err != nil {
+			return false, fmt.Errorf("artifacts: retire empty artifact: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("artifacts: commit reap: %w", err)
@@ -825,21 +1010,23 @@ func (s *sqlStore) GetArtifacts(ctx context.Context, ids []string) (map[string]*
 }
 
 // versionColumns is the artifact_version column list scanVersion reads.
-const versionColumns = "id, artifact_id, seq, kind, entry_path, note, total_bytes, file_count, created_by_kind, created_by_ref, created_at, state, fail_reason"
+const versionColumns = "id, artifact_id, seq, kind, entry_path, note, total_bytes, file_count, created_by_kind, created_by_ref, created_at, state, fail_reason, source_attachment_id, source_message_id"
 
 func scanVersion(r rowScanner) (Version, error) {
 	var (
-		v                           Version
-		note, byKind, byRef, reason sql.NullString
-		created                     dbTime
+		v                                           Version
+		note, byKind, byRef, reason, srcAtt, srcMsg sql.NullString
+		created                                     dbTime
 	)
 	err := r.Scan(&v.ID, &v.ArtifactID, &v.Seq, &v.Kind, &v.EntryPath, &note, &v.TotalBytes, &v.FileCount,
-		&byKind, &byRef, &created, &v.State, &reason)
+		&byKind, &byRef, &created, &v.State, &reason, &srcAtt, &srcMsg)
 	v.FailReason = reason.String
 	v.Note = note.String
 	v.CreatedByKind = byKind.String
 	v.CreatedByRef = byRef.String
 	v.CreatedAt = created.Time
+	v.SourceAttachmentID = srcAtt.String
+	v.SourceMessageID = srcMsg.String
 	return v, err
 }
 
@@ -1113,16 +1300,21 @@ func (s *sqlStore) candidateQuery(q CandidateQuery) (string, []any, error) {
 }
 
 // readGrantFilter returns the SQL condition, on the grant table aliased
-// alias, that a grant carries a permission in grantsForRead, and its
+// alias, that a grant carries a permission in grantsForRead and is not
+// role-gated (SponsorReviewCreator or BoundedReviewCreator), and its
 // arguments. Both list pushdowns (the grant arms of the candidate query and
 // the "shared with the project" subquery) use it, so the read set the list
-// pushes down to SQL is always the one canReadWith matches in Go.
+// pushes down to SQL is always the one canReadWith matches in Go, and
+// role-gated grants never surface a row on their own (design §4.3).
 func readGrantFilter(alias string) (string, []any) {
-	args := make([]any, len(grantsForRead))
-	for i, p := range grantsForRead {
-		args[i] = p
+	args := make([]any, 0, len(grantsForRead)+2)
+	for _, p := range grantsForRead {
+		args = append(args, p)
 	}
-	return alias + ".permission IN (" + strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", ") + ")", args
+	args = append(args, SponsorReviewCreator, BoundedReviewCreator)
+	cond := "(" + alias + ".permission IN (" + strings.TrimSuffix(strings.Repeat("?, ", len(grantsForRead)), ", ") + ")" +
+		" AND (" + alias + ".created_by_ref IS NULL OR " + alias + ".created_by_ref NOT IN (?, ?)))"
+	return cond, args
 }
 
 // candidateColumns is the column list every arm of the candidate query
@@ -1357,7 +1549,7 @@ func (s *sqlStore) AddMessageRefs(ctx context.Context, messageID string, refs []
 	if messageID == "" || len(refs) == 0 {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return fmt.Errorf("artifacts: begin message refs: %w", err)
 	}

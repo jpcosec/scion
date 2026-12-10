@@ -21,6 +21,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -419,6 +420,7 @@ func TestAsyncStart_BeginStartLaunchFailureSettlesAtStartAgentCore(t *testing.T)
 			f.srv.SetDispatcher(d)
 			a := c.mk(t, f)
 			before := getAgent(t, f.s, a.ID)
+			beforeRunID := before.RunID
 
 			err = f.srv.startAgentCore(ctx, before, StartOpts{Kind: store.StartClaimUser, AcceptAsyncLaunch: true})
 			require.Error(t, err)
@@ -427,7 +429,7 @@ func TestAsyncStart_BeginStartLaunchFailureSettlesAtStartAgentCore(t *testing.T)
 			assert.Empty(t, client.sent(), "nothing was sent")
 			got := getAgent(t, f.s, a.ID)
 			assert.Equal(t, store.RunIntentStopped, got.RunIntent, "the refused start is settled back to the stopped intent")
-			assert.Equal(t, before.RunID, got.RunID, "the minted run is reverted")
+			assert.Equal(t, beforeRunID, got.RunID, "the minted run is reverted")
 			assert.Empty(t, got.StartClaimID, "the claim is released")
 			if c.wantMsg != nil {
 				c.wantMsg(t, got.Message)
@@ -788,6 +790,51 @@ func TestAsyncStart_LifecycleRestartAccepted(t *testing.T) {
 	require.Len(t, opts, 1)
 	assert.Equal(t, store.LaunchKindRestart, opts[0].Kind)
 	requireHandedOff(t, f.s, a.ID, store.LaunchKindRestart, string(state.PhaseRunning))
+}
+
+// TestAsyncStart_LifecycleRestartAccepted_ChunkedBody verifies ptone/scion#5730:
+// a chunked (ContentLength == -1) {"acceptAsyncLaunch": true} body on /restart
+// is decoded rather than silently dropped, and an empty chunked body falls back
+// to the default synchronous restart.
+func TestAsyncStart_LifecycleRestartAccepted_ChunkedBody(t *testing.T) {
+	t.Run("chunked acceptAsyncLaunch opts into async restart", func(t *testing.T) {
+		f, d := newAsyncStartFixture(t)
+		a := f.addAgent("as-restart-chunked", string(state.PhaseRunning), "")
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+a.ID+"/restart",
+			bytes.NewReader([]byte(`{"acceptAsyncLaunch":true}`)))
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+testDevToken)
+		rec := httptest.NewRecorder()
+		f.srv.Handler().ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, int32(1), d.stops.Load(), "the stop leg ran")
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		l := launchOf(body)
+		require.NotNil(t, l, "chunked acceptAsyncLaunch must trigger async launch: %v", body)
+		assert.Equal(t, store.LaunchKindRestart, l["kind"])
+		requireHandedOff(t, f.s, a.ID, store.LaunchKindRestart, string(state.PhaseRunning))
+	})
+
+	t.Run("empty chunked body uses default synchronous restart", func(t *testing.T) {
+		f, d := newAsyncStartFixture(t)
+		a := f.addAgent("as-restart-chunked-empty", string(state.PhaseRunning), "")
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+a.ID+"/restart", bytes.NewReader(nil))
+		req.ContentLength = -1
+		req.Header.Set("Authorization", "Bearer "+testDevToken)
+		rec := httptest.NewRecorder()
+		f.srv.Handler().ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, int32(1), d.stops.Load(), "the stop leg ran")
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		assert.Nil(t, launchOf(body), "empty chunked body must stay synchronous")
+	})
 }
 
 // TestAsyncStart_CreateEndpointAccepted pins design D-a's opt-in on the
@@ -1776,7 +1823,7 @@ func TestAsyncStartHeartbeatGuard_OldContainerIgnored(t *testing.T) {
 	f.send(brokerHeartbeatRequest{
 		Status: store.BrokerStatusOnline,
 		Projects: []brokerProjectHeartbeat{{ProjectID: f.projectID, Agents: []brokerAgentHeartbeat{{
-			Slug: a.Slug, Phase: string(state.PhaseRunning), Activity: "working", RuntimeTarget: "docker", RunID: newRun,
+			Slug: a.Slug, Phase: string(state.PhaseRunning), Activity: "working", InitRunID: "nonce-new-run", RuntimeTarget: "docker", RunID: newRun,
 		}}}},
 	})
 	ctrl := getAgent(t, f.s, a.ID)

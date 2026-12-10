@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -108,17 +109,18 @@ func TestRS1_AST_BypassPathsDocumented(t *testing.T) {
 	// initial owner binding, generic role-binding CRUD, constraint governance).
 	// Each exemption must document WHY the bypass is safe.
 	exemptFiles := map[string]string{
-		"handlers_projects_core.go":       "project creation: initial owner binding on create, not a membership mutation",
-		"handlers_roles.go":               "generic role-binding CRUD endpoint — project-scoped create/delete delegated to ProjectMembershipService; system-scoped operations use generic store",
-		"handlers_auth.go":                "auth handler: system-scoped binding cleanup during user deactivation, not project membership",
-		"access_constraint_governance.go": "constraint governance: creates role bindings for system governance, not project membership",
-		"project_membership_service.go":   "the membership service itself",
-		"useraccesstoken.go":              "RS4 bounded credential service: uses store mutations for token CRUD, not project membership role bindings",
-		"seed.go":                         "bootstrap seeding: creates initial system/hub-level role bindings, not project membership",
-		"server.go":                       "server initialization: system-level bootstrap, not project membership",
-		"handlers_users_core.go":          "user admin role sync: creates/deletes system-scoped super-admin and hub-member bindings inside atomic role transitions, guarded by CanDelegate and per-field permission checks",
-		"project_fixture_purge.go":        "test identity purge (ptone/scion#4240): removes only the purged test identity's own bindings on a stamped project it keeps, inside the purge transaction under the project lock, right before the identity is deleted; not a membership mutation of any other principal",
-		"project_leave.go":                "removeProjectBindingsTx, the governed remove step shared by ProjectMembershipService.RemoveMember and LeaveProject (ptone/scion#7494): both callers run their governance and take the membership service's locks and guards (last owner, constraint-admin lockout) before the delete, in the same transaction; matches the catalog exemption for removeProjectBindingsTx",
+		"handlers_projects_core.go": "project creation: initial owner binding on create, not a membership mutation",
+		"handlers_roles.go":         "generic role-binding CRUD endpoint — project-scoped create/delete delegated to ProjectMembershipService; system-scoped operations use generic store",
+		"handlers_auth.go":          "auth handler: system-scoped binding cleanup during user deactivation, not project membership",
+		"authz/accessconstraint/access_constraint_governance.go": "constraint governance: creates role bindings for system governance, not project membership",
+		"project_membership_service.go":                          "the membership service itself",
+		"useraccesstoken.go":                                     "RS4 bounded credential service: uses store mutations for token CRUD, not project membership role bindings",
+		"seed.go":                                                "bootstrap seeding: creates initial system/hub-level role bindings, not project membership",
+		"default_user_role.go":                                   "hub-members group binding reconciliation (reconcileHubMembersGroupBindingTx): system-scoped hub-members group binding only, never project membership; delegates replacement to GovernanceService.ReplaceRoleBindingTx when available",
+		"server.go":                                              "server initialization: system-level bootstrap, not project membership",
+		"handlers_users_core.go":                                 "user admin role sync: creates/deletes system-scoped super-admin and hub-member bindings inside atomic role transitions, guarded by CanDelegate and per-field permission checks",
+		"project_fixture_purge.go":                               "test identity purge (ptone/scion#4240): removes only the purged test identity's own bindings on a stamped project it keeps, inside the purge transaction under the project lock, right before the identity is deleted; not a membership mutation of any other principal",
+		"project_leave.go":                                       "removeProjectBindingsTx, the governed remove step shared by ProjectMembershipService.RemoveMember and LeaveProject (ptone/scion#7494): both callers run their governance and take the membership service's locks and guards (last owner, constraint-admin lockout) before the delete, in the same transaction; matches the catalog exemption for removeProjectBindingsTx",
 		// internal/hubtestutil is scanned through guardScanSubdirs, so its
 		// entries are keyed by slash path. Only test code may import it
 		// (its no_hub_import_test.go); these files seed test fixtures.
@@ -128,6 +130,21 @@ func TestRS1_AST_BypassPathsDocumented(t *testing.T) {
 
 	// Scan all .go files in pkg/hub for direct CreateRoleBinding calls.
 	hubDir := filepath.Join(repoRoot, "pkg", "hub")
+	unexemptViolations, staleExempt, err := scanRS1BypassPaths(hubDir, exemptFiles)
+	require.NoError(t, err)
+
+	assert.Empty(t, staleExempt,
+		"RS1 O-3: stale exemptFiles entries do not match any scanned non-test .go file in pkg/hub — "+
+			"remove or update renamed/deleted files: %v",
+		staleExempt)
+
+	assert.Empty(t, unexemptViolations,
+		"RS1 O-3: unexempted files call CreateRoleBinding/DeleteRoleBinding directly — "+
+			"either route through ProjectMembershipService or add to exemptFiles with justification: %v",
+		unexemptViolations)
+}
+
+func scanRS1BypassPaths(hubDir string, exemptFiles map[string]string) (unexemptViolations, staleExempt []string, err error) {
 	// pkgmove:scan-covers pkg/hub/apierr
 	// scanned through guardScanSubdirs; guards Create/DeleteRoleBinding call sites.
 	// pkgmove:scan-covers pkg/hub/internal/principal
@@ -135,10 +152,12 @@ func TestRS1_AST_BypassPathsDocumented(t *testing.T) {
 	// pkgmove:scan-covers pkg/hub/maintenance
 	// scanned through guardScanSubdirs once it exists; guards Create/DeleteRoleBinding call sites.
 	entries, err := readGuardScanDirs(hubDir)
-	require.NoError(t, err)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	fset := token.NewFileSet()
-	var unexemptViolations []string
+	seenExempt := make(map[string]bool, len(exemptFiles))
 
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
@@ -149,13 +168,14 @@ func TestRS1_AST_BypassPathsDocumented(t *testing.T) {
 		}
 		// Skip exempted files.
 		if _, ok := exemptFiles[entry.Name()]; ok {
+			seenExempt[entry.Name()] = true
 			continue
 		}
 
 		filePath := filepath.Join(hubDir, entry.Name())
-		f, err := parser.ParseFile(fset, filePath, nil, parser.SkipObjectResolution)
-		if err != nil {
-			continue
+		f, parseErr := parser.ParseFile(fset, filePath, nil, parser.SkipObjectResolution)
+		if parseErr != nil {
+			return nil, nil, parseErr
 		}
 
 		ast.Inspect(f, func(n ast.Node) bool {
@@ -176,10 +196,43 @@ func TestRS1_AST_BypassPathsDocumented(t *testing.T) {
 		})
 	}
 
-	assert.Empty(t, unexemptViolations,
-		"RS1 O-3: unexempted files call CreateRoleBinding/DeleteRoleBinding directly — "+
-			"either route through ProjectMembershipService or add to exemptFiles with justification: %v",
-		unexemptViolations)
+	for name := range exemptFiles {
+		if !seenExempt[name] {
+			staleExempt = append(staleExempt, name)
+		}
+	}
+	slices.Sort(staleExempt)
+
+	return unexemptViolations, staleExempt, nil
+}
+
+func TestRS1_AST_BypassPathsDocumented_DetectsStaleExemptFile(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "existing.go"), []byte("package hub\n"), 0o644))
+
+	subDir := filepath.Join(dir, "internal", "hubtestutil")
+	require.NoError(t, os.MkdirAll(subDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(subDir, "helper.go"), []byte("package hubtestutil\n"), 0o644))
+
+	exemptFiles := map[string]string{
+		"existing.go":                    "still exists",
+		"internal/hubtestutil/helper.go": "still exists in guardScanSubdirs",
+		"deleted_or_renamed.go":          "no longer exists",
+	}
+
+	unexemptViolations, staleExempt, err := scanRS1BypassPaths(dir, exemptFiles)
+	require.NoError(t, err)
+	assert.Empty(t, unexemptViolations)
+	assert.Equal(t, []string{"deleted_or_renamed.go"}, staleExempt)
+}
+
+func TestRS1_AST_BypassPathsDocumented_FailsOnParseError(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "broken.go"), []byte("not valid go syntax\n"), 0o644))
+
+	_, _, err := scanRS1BypassPaths(dir, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "broken.go")
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,7 +1493,7 @@ func TestRS1_D4_IndexInstallationFailClosed(t *testing.T) {
 	_ = s.DeleteHubSetting(context.Background(), "migration_delegation_edge_backfill_v1")
 
 	// Wrap the store in a type that hides the DB() method.
-	noDBStore := &noDBStore{Store: s}
+	noDBStore := newNoDBStore(s)
 
 	cfg := DefaultServerConfig()
 	cfg.DevAuthToken = testDevToken

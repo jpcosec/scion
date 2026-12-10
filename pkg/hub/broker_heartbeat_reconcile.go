@@ -616,7 +616,10 @@ func (s *Server) reconcileMissingAgents(ctx context.Context, brokerID string, pr
 		if report.present[a.ID] || report.unresolvedSlugs[a.Slug] {
 			continue
 		}
-		if reincarnationInFlight(a) || s.lifecycleOps.active(a.ID) {
+		if reincarnationInFlight(a) || s.lifecycleOps.active(a.ID) ||
+			a.DeletionState == store.DeletionStateDeleting ||
+			a.DeletionState == store.DeletionStateFinalizing ||
+			a.DeletionState == store.DeletionStateHeld {
 			continue
 		}
 		target := reconcileTarget(a, hb, flat)
@@ -675,8 +678,8 @@ func (s *Server) reconcileMissingAgents(ctx context.Context, brokerID string, pr
 			"broker_id", brokerID, "agent_id", a.ID, "agent", a.Slug, "project_id", a.ProjectID,
 			"previous_activity", a.Activity, "missing_since", firstSeen[a.ID], "last_seen", a.LastSeen,
 			"exit_reason", updated.ExitReason)
-		s.reconcileBrokerQuotaOnPhaseChange(ctx, updated, a.Phase, updated.Phase)
-		s.reconcileProjectQuotaOnPhaseChange(ctx, updated, a.Phase, updated.Phase)
+		s.reconcileBrokerQuotaAfterPhaseWrite(ctx, updated, a.Phase, updated.Phase)
+		s.reconcileProjectQuotaAfterPhaseWrite(ctx, updated, a.Phase, updated.Phase)
 		s.expireHeldMessagesForAgent(ctx, updated.ID, holdFailReasonAgentStopped)
 		s.events.PublishAgentStatus(ctx, updated)
 		if updated.Phase == string(state.PhaseHalted) {
@@ -725,7 +728,10 @@ func (s *Server) reconcileExecAgentNotFound(ctx context.Context, observed *store
 	if observed == nil || observed.Phase != string(state.PhaseRunning) || observed.RuntimeBrokerID == "" {
 		return
 	}
-	if reincarnationInFlight(observed) || s.lifecycleOps.active(observed.ID) {
+	if reincarnationInFlight(observed) || s.lifecycleOps.active(observed.ID) ||
+		observed.DeletionState == store.DeletionStateDeleting ||
+		observed.DeletionState == store.DeletionStateFinalizing ||
+		observed.DeletionState == store.DeletionStateHeld {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), execReconcileTimeout)
@@ -758,8 +764,8 @@ func (s *Server) reconcileExecAgentNotFound(ctx context.Context, observed *store
 	log.Warn("exec reconcile: broker reported no container for running agent, marked error",
 		"previous_activity", observed.Activity, "last_seen", observed.LastSeen,
 		"exit_reason", updated.ExitReason)
-	s.reconcileBrokerQuotaOnPhaseChange(ctx, updated, string(state.PhaseRunning), updated.Phase)
-	s.reconcileProjectQuotaOnPhaseChange(ctx, updated, string(state.PhaseRunning), updated.Phase)
+	s.reconcileBrokerQuotaAfterPhaseWrite(ctx, updated, string(state.PhaseRunning), updated.Phase)
+	s.reconcileProjectQuotaAfterPhaseWrite(ctx, updated, string(state.PhaseRunning), updated.Phase)
 	s.expireHeldMessagesForAgent(ctx, updated.ID, holdFailReasonAgentStopped)
 	s.events.PublishAgentStatus(ctx, updated)
 }

@@ -78,6 +78,11 @@ func (t *TokenUsage) SummableTokens() (int64, bool) {
 // Record represents one deduplicated LLM call decoded from an agy conversation DB.
 type Record struct {
 	// Status is StatusVerified, StatusUnverified, or StatusMalformed.
+	// Note: clean rows in the same file as a malformed row still carry
+	// Record.Status == StatusVerified when the agy version is verified, while
+	// Result.Status is StatusMalformed. Live tailers must gate token/quota
+	// debits on Result.Status == StatusVerified (not only on Record.Status) and
+	// latch schema_drift_detected once any poll reports a non-verified Result.Status.
 	Status DecodeStatus `json:"status"`
 	// SessionID is the conversation identifier (database filename stem without .db).
 	SessionID string `json:"session_id"`
@@ -145,6 +150,10 @@ type DecodeError struct {
 // gaps exist, the most recent (highest) rowids are kept.
 const MaxPendingRowIDs = 256
 
+// DefaultMaxRowBytes is the default per-row SQLite blob size cap (32 MiB)
+// enforced before materializing row payloads into Go memory.
+const DefaultMaxRowBytes = 32 << 20
+
 // Cursor tracks the highest SQLite rowid processed per table plus a bounded
 // set of pending NULL/empty-blob rowids to re-check on subsequent polls.
 // Nil high-water pointers mean "start from the beginning" (important because
@@ -203,16 +212,30 @@ type Options struct {
 	// Cursor resumes reading strictly after the given rowids.
 	Cursor Cursor
 	// Dedupe is an optional persistent union-find + per-channel high-water-mark
-	// state shared across polls/restarts. When non-nil AND AgyVersion is verified,
-	// DecodeFile updates it in place, suppresses duplicates whose channels did not
-	// increase, and emits only positive per-channel deltas (IsDelta=true) when a
-	// later copy carries higher counts. When AgyVersion is unverified, Dedupe is
-	// neither consulted nor mutated so unverified decodes cannot poison state.
+	// state shared across polls/restarts. When non-nil AND (AgyVersion is
+	// verified OR DedupeUnverified is true), DecodeFile updates it in place,
+	// suppresses duplicates whose channels did not increase, and emits only
+	// positive per-channel deltas (IsDelta=true) when a later copy carries
+	// higher counts. When AgyVersion is unverified and DedupeUnverified is
+	// false (the default for Track 1 live tailers), Dedupe is neither consulted
+	// nor mutated so unverified polls cannot poison persisted state.
 	Dedupe *DedupeState
+	// DedupeUnverified opts in to consulting and updating Dedupe even when
+	// AgyVersion is empty or unverified. Decoded records still carry
+	// StatusUnverified; Track 2 whole-run converters set this so cross-DB fork
+	// deduplication (growth deltas and union-find bridging) remains accurate
+	// before harness_version is plumbed.
+	DedupeUnverified bool
 	// SkipSteps skips scanning the steps table when true (gen_metadata only).
 	SkipSteps bool
 	// BusyTimeoutMs overrides the SQLite busy_timeout pragma (default 2000ms).
 	BusyTimeoutMs int
+	// MaxRowBytes caps the maximum SQLite blob size (in bytes) materialized per
+	// row across gen_metadata, steps, and trajectory_metadata_blob
+	// (default DefaultMaxRowBytes). Oversize gen_metadata and steps rows are
+	// reported as StatusMalformed (advancing the cursor without entering
+	// pending); oversize trajectory_metadata_blob rows emit a non-fatal warning.
+	MaxRowBytes int
 }
 
 // Result is the structured output of DecodeFile and `sciontool internal decode-agy-db`.
@@ -221,6 +244,12 @@ type Result struct {
 	//   - StatusMalformed if any wire/schema error occurred,
 	//   - StatusUnverified if clean decode but AgyVersion is unknown/unpinned,
 	//   - StatusVerified if clean decode and AgyVersion is in VerifiedVersions.
+	//
+	// Because malformed rows advance the cursor and are not re-read on
+	// subsequent polls, a malformed row is reported only in the poll that
+	// encounters it; later polls with only clean rows return StatusVerified.
+	// Live tailers must therefore latch schema_drift_detected across polls and
+	// gate quota/token debits on Result.Status (not only on Record.Status).
 	Status DecodeStatus `json:"status"`
 	// AgyVersion is the normalized agy version used for pinning (empty if unknown).
 	AgyVersion string `json:"agy_version,omitempty"`

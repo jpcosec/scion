@@ -22,7 +22,6 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +32,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/durablequeue"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/firepayload"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
@@ -49,12 +49,29 @@ type triggerRuntime struct {
 	queue                *durablequeue.StoreQueue
 	ruleMetrics          *trigger.OTelRuleEvalMetrics
 	templateRefusalAudit trigger.TemplateRefusalAuditSink
+	simulateAudit        trigger.SimulateAuditSink
+	simulateLastAt       map[string]time.Time // per-project 250ms simulate rate cap (§3.3)
+	simulateRateWindow   time.Duration        // zero uses defaultTriggerSimulateRateWindow (250ms); negative disables in tests
 	drainer              *durablequeue.Drainer
 	retryDrainer         *durablequeue.Drainer
 	cancel               context.CancelFunc
 	done                 chan struct{}
 	started              bool
-	projectCapNotify     map[string]time.Time // per-trigger 1h cooldown for project live-agent cap notification (§7.4)
+	projectCapNotify     map[string]time.Time // per-trigger 1h cooldown for project live-agent cap warning log (§7.4)
+	notifyNow            func() time.Time     // optional clock override for notify-on-failure tests
+	ackCommentTimeout    time.Duration        // optional override for AfterRecord ack timeout (defaults to trigger.DefaultPerFireTimeout)
+}
+
+func (s *Server) ackCommentTimeout() time.Duration {
+	if s != nil {
+		s.triggers.mu.Lock()
+		d := s.triggers.ackCommentTimeout
+		s.triggers.mu.Unlock()
+		if d > 0 {
+			return d
+		}
+	}
+	return trigger.DefaultPerFireTimeout
 }
 
 // SetTriggerTemplateRefusalAuditSink overrides the audit sink used for
@@ -123,21 +140,55 @@ type serverTriggerCore struct {
 }
 
 var (
-	_ trigger.Core                 = serverTriggerCore{}
-	_ trigger.FireAdmitter         = serverTriggerCore{}
-	_ trigger.SourceAuthorizer     = serverTriggerCore{}
-	_ trigger.SourceEnricher       = serverTriggerCore{}
-	_ trigger.PostEvaluationHook   = serverTriggerCore{}
-	_ trigger.ReuseMessageRenderer = serverTriggerCore{}
-	_ trigger.PreFireRefuser       = serverTriggerCore{}
-	_ trigger.RetryTargetChecker   = serverTriggerCore{}
+	_ trigger.Core                     = serverTriggerCore{}
+	_ trigger.FireAdmitter             = serverTriggerCore{}
+	_ trigger.SourceAuthorizer         = serverTriggerCore{}
+	_ trigger.RecordedAuthorityChecker = serverTriggerCore{}
+	_ trigger.SourceEnricher           = serverTriggerCore{}
+	_ trigger.PostEvaluationHook       = serverTriggerCore{}
+	_ trigger.ReuseMessageRenderer     = serverTriggerCore{}
+	_ trigger.PreFireRefuser           = serverTriggerCore{}
+	_ trigger.RetryTargetChecker       = serverTriggerCore{}
+	_ trigger.FireOutcomeNotifier      = serverTriggerCore{}
 )
 
-func (c serverTriggerCore) PreFireRefusal(ctx context.Context, tr *store.Trigger, ev *hubfire.FireEvent) (string, string, bool) {
+// CheckRecordedAuthority implements trigger.RecordedAuthorityChecker for System
+// One-bearing triggers before any model evaluation or egress (T2 M1). Delegates
+// to Server.checkRecordedTriggerCreateAuthority in firecore_authority.go so
+// resolveRecordedAuthority stays contained in firecore_*.go without referencing
+// store.Trigger there.
+func (c serverTriggerCore) CheckRecordedAuthority(ctx context.Context, tr *store.Trigger) (string, error) {
+	if c.srv == nil || tr == nil {
+		return "", errors.New("trigger recorded authority checker unavailable")
+	}
+	rec := hubfire.RecordedAuthority{
+		DefinitionKind: hubfire.DefinitionKindTrigger,
+		DefinitionID:   tr.ID,
+		Attribution:    tr.InitiatorAttribution,
+		Ceiling:        tr.AuthorityCeiling,
+	}
+	allowed, err := c.srv.checkRecordedTriggerCreateAuthority(ctx, tr.ProjectID, rec)
+	if err != nil {
+		return "", err
+	}
+	if !allowed {
+		return trigger.ErrFireRecordedAuthorityRefused, nil
+	}
+	return "", nil
+}
+
+func (c serverTriggerCore) NotifyFireOutcome(ctx context.Context, tr *store.Trigger, fire *store.TriggerFire, outcome hubfire.FireOutcome) {
+	if c.srv == nil {
+		return
+	}
+	c.srv.notifyTriggerFire(ctx, tr, fire, outcome)
+}
+
+func (c serverTriggerCore) PreFireRefusal(ctx context.Context, tr *store.Trigger, act store.TriggerAction, ev *hubfire.FireEvent) (string, string, bool) {
 	if c.srv == nil || tr == nil || ev == nil {
 		return "", "", false
 	}
-	if !trigger.ActionSubjectToPreFireGuards(tr.ActionType) {
+	if !trigger.ActionSubjectToPreFireGuards(act) {
 		return "", "", false
 	}
 	if refusal, auditReason := c.srv.githubBotSenderRefusal(ctx, ev); refusal != nil {
@@ -274,29 +325,54 @@ func (s *Server) checkTriggerFireLimits(ctx context.Context, req hubfire.FireReq
 	}
 
 	// 1. Per-trigger fire rate (max_fires_per_minute).
+	// When trig.RateDecision is attached (trigger dispatcher path), the rate
+	// decision is made once per matched (trigger, event) and shared across all
+	// sibling actions so concurrent drainers never split one matched event
+	// (action-arrays §3.5).
 	if trig.MaxFiresPerMinute > 0 && triggerID != "" {
-		maxPerMin := min(trig.MaxFiresPerMinute, store.MaxTriggerFiresPerMinute)
-		since := time.Now().UTC().Add(-time.Minute)
-		var recent int
-		err := s.store.WithTx(ctx, func(tx store.Store) error {
-			if req.ProjectID != "" {
-				if lErr := tx.LockTriggerQuota(ctx, req.ProjectID); lErr != nil {
-					return lErr
-				}
+		if trig.RateDecision != nil && trig.RateDecision.Decided {
+			if trig.RateDecision.Skipped {
+				return trigger.ErrFireRateLimit, nil
 			}
-			var cErr error
-			recent, cErr = tx.CountRecentTriggerFires(ctx, triggerID, since, req.Authority.FireID)
-			return cErr
-		})
-		if err != nil {
-			return "", fmt.Errorf("count recent trigger fires: %w", err)
-		}
-		if recent >= maxPerMin {
-			return trigger.ErrFireRateLimit, nil
+		} else {
+			maxPerMin := min(trig.MaxFiresPerMinute, store.MaxTriggerFiresPerMinute)
+			since := time.Now().UTC().Add(-time.Minute)
+			var recent int
+			err := s.store.WithTx(ctx, func(tx store.Store) error {
+				if req.ProjectID != "" {
+					if lErr := tx.LockTriggerQuota(ctx, req.ProjectID); lErr != nil {
+						return lErr
+					}
+				}
+				var cErr error
+				recent, cErr = tx.CountRecentTriggerFires(ctx, triggerID, since, req.Authority.FireID)
+				if cErr != nil {
+					return cErr
+				}
+				if req.Authority.FireID != "" {
+					decision := store.TriggerFireRateDecisionAdmitted
+					if recent >= maxPerMin {
+						decision = store.TriggerFireRateDecisionLimited
+					}
+					return tx.RecordTriggerFireRateDecision(ctx, req.Authority.FireID, decision)
+				}
+				return nil
+			})
+			if err != nil {
+				return "", fmt.Errorf("count recent trigger fires: %w", err)
+			}
+			skipped := recent >= maxPerMin
+			if trig.RateDecision != nil {
+				trig.RateDecision.Decided = true
+				trig.RateDecision.Skipped = skipped
+			}
+			if skipped {
+				return trigger.ErrFireRateLimit, nil
+			}
 		}
 	}
 
-	if req.ActionType != store.TriggerActionDispatchAgent {
+	if !trigger.ActionIsDispatchClass(store.TriggerAction{Type: req.ActionType, Payload: req.Payload}) {
 		return "", nil
 	}
 
@@ -406,7 +482,8 @@ func (s *Server) notifyTriggerProjectCapReached(ctx context.Context, req hubfire
 	rt.projectCapNotify[triggerID] = now
 	rt.mu.Unlock()
 
-	// P7 hook point: invoke notifyFireOutcome(ctx, req, FireOutcome{Status: skipped, Error: "project trigger-agent cap"}, ...) here.
+	// Hub user/agent failure notification (§10) is dispatched outside any WithTx
+	// by serverTriggerCore.NotifyFireOutcome once the skipped fire row commits.
 	slog.WarnContext(ctx, "trigger dispatch skipped: project live trigger-agent cap reached",
 		"project_id", req.ProjectID,
 		"trigger_id", triggerID,
@@ -473,7 +550,7 @@ func sanitizeTriggerFireError(ctx context.Context, action FireAction, req hubfir
 		"fire failed",
 		"invalid message payload",
 		"invalid dispatch_agent payload",
-		errScheduledExecPayloadInvalid.Error(),
+		firepayload.ErrScheduledExecPayloadInvalid.Error(),
 		execReasonDispatchFailed,
 		execReasonOverlap,
 		execReasonCapacity,
@@ -493,7 +570,7 @@ func sanitizeTriggerFireError(ctx context.Context, action FireAction, req hubfir
 		execReasonMissingDeliveryID:
 		return raw
 	}
-	if req.ActionType == "dispatch_agent" && rawErr != nil {
+	if trigger.ActionIsDispatchClass(store.TriggerAction{Type: req.ActionType, Payload: req.Payload}) && rawErr != nil {
 		var missingEnv *HeadlessMissingEnvError
 		var blocked *scheduleBlockedAgentError
 		if errors.As(rawErr, &missingEnv) || errors.As(rawErr, &blocked) {
@@ -549,6 +626,10 @@ func (c serverTriggerCore) Experiment(name string) bool {
 	return c.srv.experimentEnabled(name)
 }
 
+func (s *Server) preFireRefusal(ctx context.Context, triggerID string, act store.TriggerAction, ev *hubfire.FireEvent) (string, string, bool) {
+	return (serverTriggerCore{srv: s}).PreFireRefusal(ctx, &store.Trigger{ID: triggerID}, act, ev)
+}
+
 func (c serverTriggerCore) OnEventEvaluated(ctx context.Context, ev *store.TriggerEvent, outcome trigger.EventEvaluationOutcome, attempts int) {
 	if c.srv == nil || ev == nil {
 		return
@@ -556,62 +637,25 @@ func (c serverTriggerCore) OnEventEvaluated(ctx context.Context, ev *store.Trigg
 	if outcome.AnyFireRecorded || outcome.MatchCount != 0 || outcome.FireCount != 0 {
 		return
 	}
-	if ev.SourceKind == store.TriggerSourceKindGitHub {
-		c.srv.handleUnmatchedGitHubCommand(ctx, ev, attempts)
+	if reg, ok := LookupTriggerSourceHub(ev.SourceKind); ok && reg.PostEvalHook != nil {
+		reg.PostEvalHook(ctx, c.srv, ev, attempts)
 	}
 }
 
-// AuthorizeEventSource implements trigger.SourceAuthorizer for Stage 3 §4.2
-// step 4 (rev 1.10): before any fire on a github event, verify that the
-// project's GitHub App installation association is authorized now via
-// authorizeGitHubAppAssociation (using existing caches). Definitive
-// errGitHubAssociationUnauthorized updates project.GitHubAppStatus to
-// association_unauthorized and returns (false, nil) so matched candidates
-// record refused "github association not authorized". Inconclusive
-// errGitHubAssociationCheckFailed updates project.GitHubAppStatus to
-// association_check_failed and returns an error so the durable queue backs off
-// and retries until MaxAge without refusing the event.
+// AuthorizeEventSource implements trigger.SourceAuthorizer by dispatching to
+// the per-kind authorizer registered on TriggerSourceHubRegistration. For
+// source kinds declaring SourceKindPolicy.RequiresAssociationAuth without a
+// registered authorizer, it fails closed.
 func (c serverTriggerCore) AuthorizeEventSource(ctx context.Context, ev *store.TriggerEvent) (bool, error) {
-	if ev == nil || ev.SourceKind != store.TriggerSourceKindGitHub {
+	if ev == nil {
 		return true, nil
 	}
-	if c.srv == nil || c.srv.store == nil {
+	if reg, ok := LookupTriggerSourceHub(ev.SourceKind); ok && reg.Authorizer != nil {
+		return reg.Authorizer(ctx, c.srv, ev)
+	}
+	if policy, ok := trigger.LookupSourceKind(ev.SourceKind); ok && policy.RequiresAssociationAuth {
 		return false, nil
 	}
-	instID, err := strconv.ParseInt(strings.TrimSpace(ev.SourceID), 10, 64)
-	if err != nil || instID <= 0 {
-		return false, nil
-	}
-	project, err := c.srv.store.GetProject(ctx, ev.ProjectID)
-	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
-			return false, nil
-		}
-		return false, err
-	}
-	if project == nil || project.GitHubInstallationID == nil || *project.GitHubInstallationID != instID {
-		return false, nil
-	}
-	if _, authzErr := c.srv.authorizeGitHubAppAssociation(ctx, project, instID); authzErr != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		errCode := githubAssociationErrorCode(authzErr)
-		c.srv.updateProjectGitHubAppStatus(ctx, project, store.GitHubAppStateError,
-			errCode, githubAppStatusMessage(errCode))
-		if errors.Is(authzErr, errGitHubAssociationCheckFailed) {
-			slog.WarnContext(ctx, "GitHub trigger fire deferred: installation association check inconclusive; will retry",
-				"project_id", project.ID, "installation_id", instID, "event_id", ev.ID, "error", authzErr)
-			return false, authzErr
-		}
-		slog.WarnContext(ctx, "GitHub trigger fire refused: installation association not authorized",
-			"project_id", project.ID, "installation_id", instID, "event_id", ev.ID, "error", authzErr)
-		return false, nil
-	}
-	c.srv.clearProjectGitHubAssociationErrorStatus(ctx, project)
 	return true, nil
 }
 
@@ -857,7 +901,7 @@ func (s *Server) newTriggerDispatcher(queue *durablequeue.StoreQueue) (*trigger.
 		TxRunner:      txRunner,
 		Core:          core,
 		Storage:       s.GetStorage,
-		SubjectClaims: trigger.NewSubjectClaims(s.store, s.store, nil),
+		SubjectClaims: trigger.NewSubjectClaims(s.store, s.store, nil).WithMetrics(metrics),
 		Rules:         s.TriggerRules(),
 		RuleMetrics:   s.triggers.ruleMetrics,
 		Metrics:       metrics,
@@ -924,14 +968,24 @@ func (s *Server) runTriggerMaintenance(ctx context.Context) {
 	}
 	runAt := time.Now().UTC()
 	res, err := trigger.RunMaintenanceWithStorage(ctx, s.store, s.GetStorage(), runAt, trigger.MaintenanceOptions{
-		Logger: logging.Subsystem("hub.triggers"),
+		Logger:       logging.Subsystem("hub.triggers"),
+		ReclaimFires: s.experimentEnabled(experiments.TriggerFireReclaim),
 	})
 	serverTriggerMetrics{srv: s}.RecordReaperRun(res.FiresReaped, runAt, err)
+	if res.ClaimsReleased > 0 {
+		m := serverTriggerMetrics{srv: s}
+		m.RecordSubjectClaim(SubjectClaimStateActive, -int64(res.ClaimsReleased))
+		m.RecordSubjectClaim(SubjectClaimStateReleased, int64(res.ClaimsReleased))
+	}
 	if err != nil {
 		slog.Error("Scheduler: trigger maintenance failed", "error", err)
 	}
+	if res.ChatSweepSkipped {
+		slog.Warn("Scheduler: orphan chat trigger binding sweep skipped",
+			"reason", res.ChatSweepSkipReason)
+	}
 	sweptBound := s.sweepOrphanedBoundWebhookEndpoints(ctx)
-	if res.FiresReaped > 0 || res.EventsReconciled > 0 || res.EventsPurged > 0 || res.FiresPurged > 0 || res.ClaimsReleased > 0 || res.ClaimsPurged > 0 || res.RotatedSecretsPurged > 0 || res.OverflowObjectsPurged > 0 || res.OverflowOrphansSwept > 0 || res.OverflowDeleteErrors > 0 || sweptBound > 0 {
+	if res.FiresReaped > 0 || res.EventsReconciled > 0 || res.EventsPurged > 0 || res.FiresPurged > 0 || res.ClaimsReleased > 0 || res.ClaimsPurged > 0 || res.RotatedSecretsPurged > 0 || res.OverflowObjectsPurged > 0 || res.OverflowOrphansSwept > 0 || res.OverflowDeleteErrors > 0 || res.ChatBindingsPurged > 0 || sweptBound > 0 {
 		slog.Info("Scheduler: completed trigger maintenance",
 			"fires_reaped", res.FiresReaped,
 			"events_reconciled", res.EventsReconciled,
@@ -943,6 +997,7 @@ func (s *Server) runTriggerMaintenance(ctx context.Context) {
 			"overflow_objects_purged", res.OverflowObjectsPurged,
 			"overflow_orphans_swept", res.OverflowOrphansSwept,
 			"overflow_delete_errors", res.OverflowDeleteErrors,
+			"chat_bindings_purged", res.ChatBindingsPurged,
 			"orphaned_bound_endpoints_swept", sweptBound)
 	}
 }
@@ -955,8 +1010,11 @@ func verifiedLabelForFireEvent(ev *hubfire.FireEvent) string {
 	if ev == nil {
 		return messaging.ExternalVerifiedUnverified
 	}
-	if ev.SourceKind == store.TriggerSourceKindGitHub {
-		return messaging.ExternalVerifiedGitHubHMACSHA256Projected
+	if policy, ok := trigger.LookupSourceKind(ev.SourceKind); ok && policy.VerifiedLabel != nil {
+		if label := policy.VerifiedLabel(ev); label != "" {
+			return label
+		}
+		return messaging.ExternalVerifiedUnverified
 	}
 	switch ev.Attributes["signature_mode"] {
 	case store.WebhookSignatureModeBodyOnly, messaging.ExternalVerifiedHMACSHA256Body:
@@ -972,118 +1030,6 @@ func verifiedLabelForFireEvent(ev *hubfire.FireEvent) string {
 	default:
 		return messaging.ExternalVerifiedUnverified
 	}
-}
-
-const (
-	neutralEventContentType = "application/octet-stream"
-	maxSafeContentTypeBytes = 128
-)
-
-var safeContentTypeParamMaxLen = map[string]int{
-	"charset": 32,
-	"version": 16,
-}
-
-func isSafeMediaTypeToken(s string, maxLen int) bool {
-	if len(s) == 0 || len(s) > maxLen {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		isAlphaNum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-		if i == 0 {
-			if !isAlphaNum {
-				return false
-			}
-			continue
-		}
-		if !isAlphaNum && b != '.' && b != '_' && b != '+' && b != '-' {
-			return false
-		}
-	}
-	return true
-}
-
-func trimHTTPOWS(s string) string {
-	start := 0
-	for start < len(s) && (s[start] == ' ' || s[start] == '\t') {
-		start++
-	}
-	end := len(s)
-	for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
-		end--
-	}
-	return s[start:end]
-}
-
-// sanitizeEventContentType restricts an event's content_type attribute to a
-// canonical lowercase media-type token ("type/subtype") plus an optional
-// allowlisted token parameter subset (charset, version). Any malformed value,
-// quoted string, comment, control byte, or unknown parameter is replaced with
-// neutralEventContentType while leaving the event body untouched.
-func sanitizeEventContentType(raw string) string {
-	if len(raw) == 0 || len(raw) > maxSafeContentTypeBytes {
-		return neutralEventContentType
-	}
-	for i := 0; i < len(raw); i++ {
-		if (raw[i] < 0x20 && raw[i] != '\t') || raw[i] > 0x7e {
-			return neutralEventContentType
-		}
-	}
-	trimmed := trimHTTPOWS(raw)
-	if trimmed == "" {
-		return neutralEventContentType
-	}
-	parts := strings.Split(trimmed, ";")
-	if len(parts) > 1+len(safeContentTypeParamMaxLen) {
-		return neutralEventContentType
-	}
-	media := trimHTTPOWS(parts[0])
-	slash := strings.IndexByte(media, '/')
-	if slash <= 0 || slash >= len(media)-1 || strings.IndexByte(media[slash+1:], '/') >= 0 {
-		return neutralEventContentType
-	}
-	mainType := media[:slash]
-	subType := media[slash+1:]
-	if !isSafeMediaTypeToken(mainType, 64) || !isSafeMediaTypeToken(subType, 64) {
-		return neutralEventContentType
-	}
-
-	var b strings.Builder
-	b.Grow(len(trimmed))
-	b.WriteString(strings.ToLower(mainType))
-	b.WriteByte('/')
-	b.WriteString(strings.ToLower(subType))
-
-	var seenParams map[string]struct{}
-	for _, rawParam := range parts[1:] {
-		p := trimHTTPOWS(rawParam)
-		if p == "" {
-			return neutralEventContentType
-		}
-		eq := strings.IndexByte(p, '=')
-		if eq <= 0 || eq >= len(p)-1 || strings.IndexByte(p[eq+1:], '=') >= 0 {
-			return neutralEventContentType
-		}
-		k := strings.ToLower(p[:eq])
-		v := p[eq+1:]
-		maxValLen, allowed := safeContentTypeParamMaxLen[k]
-		if !allowed || !isSafeMediaTypeToken(v, maxValLen) {
-			return neutralEventContentType
-		}
-		if seenParams == nil {
-			seenParams = make(map[string]struct{}, len(parts)-1)
-		}
-		if _, dup := seenParams[k]; dup {
-			return neutralEventContentType
-		}
-		seenParams[k] = struct{}{}
-		b.WriteString("; ")
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(strings.ToLower(v))
-	}
-	return b.String()
 }
 
 // buildDispatchedEventBody constructs the §8.3 messaging.EventBody for a
@@ -1171,19 +1117,52 @@ func buildDispatchedEventBody(ev *hubfire.FireEvent) messaging.EventBody {
 	} else if len(ev.Payload) > 0 {
 		body.External = messaging.NewExternalPayload(verified, ev.Payload)
 	}
+	if body.Type == messaging.EventTriggerFired && ev.SourceKind == store.TriggerSourceKindChat && len(ev.FactsJSON) > 0 {
+		body.Facts = validateTriggerChatFactsForDisplay(ev.FactsJSON, ev.MaxFactsBytes, ev.ID, true)
+		if len(body.Facts) > 0 {
+			body.ReplyTo = projectChatReplyToFromValidatedFacts(body.Facts)
+		}
+	}
 	return body
 }
 
-// DispatchedEventUsesPhaseANoRow reports whether req stays on the Stage 1
-// Phase-A unpersisted delivery path even when hub.conduit_deliver is enabled.
-// Trigger fires have no scheduled_events row and use Sender="trigger", so
-// persisting them into messages.scheduled_event_id and holding on
-// awaiting_session would fail held-message re-drive revalidation; keeping them
-// on the no-row path makes non-deliverable targets fail loud and record
-// status=failed on trigger_fires without changing schedule fire behaviour.
-//
-// Named without "Trigger" so action_message.go satisfies TestFireCoreContainment.
-func DispatchedEventUsesPhaseANoRow(req hubfire.FireRequest) bool {
+// projectChatReplyToFromValidatedFacts projects reply_to from an already
+// display-validated ScopeTriggerChat snapshot (T1, #10796). Returns nil when
+// either conversation_id or message_id is absent.
+func projectChatReplyToFromValidatedFacts(validatedFacts json.RawMessage) *messaging.EventReplyTo {
+	if len(validatedFacts) == 0 {
+		return nil
+	}
+	var snap struct {
+		Message struct {
+			ID      string `json:"id"`
+			Context struct {
+				Conversation struct {
+					ID       string `json:"id"`
+					ThreadID string `json:"thread_id"`
+				} `json:"conversation"`
+			} `json:"context"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(validatedFacts, &snap); err != nil {
+		return nil
+	}
+	convID := snap.Message.Context.Conversation.ID
+	msgID := snap.Message.ID
+	if convID == "" || msgID == "" {
+		return nil
+	}
+	return &messaging.EventReplyTo{
+		ConversationID: convID,
+		ThreadID:       snap.Message.Context.Conversation.ThreadID,
+		MessageID:      msgID,
+	}
+}
+
+// isDispatchedEventFire reports whether req is a trigger-defined event fire
+// (for template rendering and offline-queue policy). Named without "Trigger"
+// so action_message.go satisfies TestFireCoreContainment.
+func isDispatchedEventFire(req hubfire.FireRequest) bool {
 	return req.Authority.DefinitionKind == hubfire.DefinitionKindTrigger
 }
 

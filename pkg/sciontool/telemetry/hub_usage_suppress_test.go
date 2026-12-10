@@ -16,6 +16,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -574,11 +575,15 @@ func TestPipeline_SuppressRevalidatedPerResponse(t *testing.T) {
 func TestPipeline_SuppressClearedOnRevocationAndSetOnLateActivation(t *testing.T) {
 	// 1. Revocation (O4): onHubRevoked flips suppression from true -> false.
 	t.Run("revocation clears suppression", func(t *testing.T) {
+		var revoke atomic.Bool
 		p := NewWithConfig(&Config{Enabled: true, CloudEnabled: false, GRPCPort: 0, HTTPPort: 0})
 		p.SetAnalyticsOutbox(t.TempDir(), -1, -1)
 		p.SetHubUsageSink(HubUsageSinkConfig{
 			Post: func(context.Context, telemetrycontract.UsageIngestRequest) (*telemetrycontract.UsageIngestResponse, error) {
-				return nil, ErrUsageIngestRevoked
+				if revoke.Load() {
+					return nil, ErrUsageIngestRevoked
+				}
+				return &telemetrycontract.UsageIngestResponse{SuppressDirectOTel: true}, nil
 			},
 			RunID:              "run-revoke",
 			HubID:              "hub-revoke",
@@ -596,6 +601,10 @@ func TestPipeline_SuppressClearedOnRevocationAndSetOnLateActivation(t *testing.T
 		if p.analytics.drainer.onHubRevoked == nil {
 			t.Fatal("expected onHubRevoked callback to be wired")
 		}
+		// Stop the background drainer before enabling revocation so an in-flight
+		// startup heartbeat cannot race with onHubRevoked and re-enable suppression.
+		p.analytics.drainer.Stop(ctx)
+		revoke.Store(true)
 		p.analytics.drainer.onHubRevoked()
 		if p.SuppressDirectOTel() {
 			t.Fatal("expected SuppressDirectOTel=false after onHubRevoked")
@@ -633,6 +642,7 @@ func TestPipeline_SuppressClearedOnRevocationAndSetOnLateActivation(t *testing.T
 				}, nil
 			},
 			time.Millisecond,
+			nil,
 			nil,
 			func(cfg HubUsageSinkConfig, ho *AnalyticsOutbox, sink *HubUsageSink) {
 				applySuppress := func(v bool) {
@@ -948,5 +958,75 @@ func TestPipeline_NativeMeteringOnlyCombinedWithSuppressDirectOTel(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+// TestPipeline_LateActivationInitialSuppressWithoutHeartbeatEcho verifies that
+// analyticsState.startDrainer's late-activation callback applies
+// cfg.SuppressDirectOTel immediately upon probe activation without relying on a
+// subsequent heartbeat response echoing SuppressDirectOTel=true. If the initial
+// applySuppress(cfg.SuppressDirectOTel) call in analytics_drainer.go is removed,
+// this test fails because the first heartbeat returns a transient error and
+// never invokes OnSuppressChanged.
+func TestPipeline_LateActivationInitialSuppressWithoutHeartbeatEcho(t *testing.T) {
+	p := NewWithConfig(&Config{
+		Enabled:      true,
+		CloudEnabled: false,
+		GRPCPort:     0,
+		HTTPPort:     0,
+	})
+	home := t.TempDir()
+	p.SetAnalyticsOutbox(home, -1, -1)
+	p.SetHubIDResolver(func(context.Context) (string, error) { return "hub-late-init", nil })
+	p.SetHubUsageProbeInterval(time.Millisecond)
+
+	var postCalls atomic.Int32
+	p.SetHubUsageProbe(func(context.Context) (*HubUsageSinkConfig, error) {
+		return &HubUsageSinkConfig{
+			Post: func(context.Context, telemetrycontract.UsageIngestRequest) (*telemetrycontract.UsageIngestResponse, error) {
+				postCalls.Add(1)
+				// Transient error: SendHeartbeat must NOT invoke OnSuppressChanged,
+				// so only the initial applySuppress(cfg.SuppressDirectOTel) in
+				// onHubActivated can flip suppression to true.
+				return nil, errors.New("transient 503 during initial heartbeat")
+			},
+			RunID:              "run-late-init",
+			HubID:              "hub-late-init",
+			SuppressDirectOTel: true,
+			DrainInterval:      time.Hour,
+			HeartbeatInterval:  time.Millisecond,
+		}, nil
+	})
+
+	ctx := context.Background()
+	if err := p.Start(ctx); err != nil {
+		t.Fatalf("Pipeline.Start: %v", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_ = p.Stop(stopCtx)
+	}()
+
+	if p.SuppressDirectOTel() {
+		t.Fatal("expected SuppressDirectOTel=false before late activation")
+	}
+
+	// Start analyticsState in the default (GCP-only + hubProbe) branch directly
+	// with a non-nil *GCPExporter stub so startDrainer takes default:.
+	p.analytics.startDrainer(ctx, &GCPExporter{})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for postCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if postCalls.Load() == 0 {
+		t.Fatal("expected late-activated Hub sink to attempt initial heartbeat")
+	}
+	if !p.SuppressDirectOTel() {
+		t.Fatal("expected SuppressDirectOTel=true from initial late-activation apply even when first heartbeat failed")
+	}
+	if !isHubOutboxSuppressDir(HubAnalyticsOutboxDirFor(home)) {
+		t.Fatal("expected suppress.hub marker on disk from initial late-activation apply")
 	}
 }

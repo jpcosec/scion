@@ -256,26 +256,24 @@ func TestHubHandler_TurnEndErrorReportsHarnessError(t *testing.T) {
 	})
 }
 
-// TestOpencodeHarnessErrorEndToEnd replays the OpenCode bridge's payloads
+// TestOpencodeHarnessErrorEndToEnd replays the OpenCode 2.0 bridge's payloads
 // through the real dialect.yaml, StatusHandler and HubHandler: a 400 turn's
-// gated session.idle carrying the bridge's error sets harness_error on the
-// Hub with the reason, the end-of-turn events that follow keep it, and a
-// follow-up text-only turn (one step-finish, then a clean session.idle)
-// clears it. OpenCode emits no prompt-submit, agent-start or model-start
-// on a later turn, so the error-free model-end is what clears it.
+// session.execution.failed carrying the bridge's structured error sets
+// harness_error on the Hub with the reason, a clean session.execution.succeeded
+// keeps it, and a follow-up step's session.step.ended clears it.
 func TestOpencodeHarnessErrorEndToEnd(t *testing.T) {
 	sh, hh, reports := hubRecorderSetup(t)
 	md := loadOpencodeDialect(t)
 	writeAgentInfoJSON(t, sh, `{"phase":"running","activity":"working","detail":{"message":"Harness started"}}`)
 
-	var stepFinish map[string]interface{}
+	var stepEnded map[string]interface{}
 	for _, rec := range loadOpencodeHookPayloadFixture(t) {
-		if rec["hook_event_name"] == "message.part.updated.step-finish" {
-			stepFinish = rec
+		if rec["hook_event_name"] == "session.step.ended" {
+			stepEnded = rec
 			break
 		}
 	}
-	require.NotNil(t, stepFinish)
+	require.NotNil(t, stepEnded)
 
 	step := func(payload map[string]interface{}) []hubReport {
 		t.Helper()
@@ -287,22 +285,23 @@ func TestOpencodeHarnessErrorEndToEnd(t *testing.T) {
 		return reports()[before:]
 	}
 
-	// 1. The 400 turn ends: the bridge attaches "APIError (status 400)".
+	// 1. The 400 turn ends: the bridge emits session.execution.failed with
+	// "provider.invalid-request (status 400)".
 	got := step(map[string]interface{}{
-		"hook_event_name": "session.idle",
+		"hook_event_name": "session.execution.failed",
 		"session_id":      "ses_err",
-		"error":           "APIError (status 400)",
+		"error":           "provider.invalid-request (status 400)",
 	})
 	require.Len(t, got, 1)
-	assert.Equal(t, hubReport{Activity: "harness_error", Status: "harness_error", Message: "model API: APIError (status 400)"}, got[0])
+	assert.Equal(t, hubReport{Activity: "harness_error", Status: "harness_error", Message: "model API: provider.invalid-request (status 400)"}, got[0])
 	assert.Equal(t, "harness_error", readAgentInfoMap(t, sh.StatusPath)["activity"])
 
-	// 2. A clean session.idle (end-of-turn working) does not clear it.
-	assert.Empty(t, step(map[string]interface{}{"hook_event_name": "session.idle", "session_id": "ses_err"}))
+	// 2. A clean session.execution.succeeded (end-of-turn working) does not clear it.
+	assert.Empty(t, step(map[string]interface{}{"hook_event_name": "session.execution.succeeded", "session_id": "ses_err"}))
 	assert.Equal(t, "harness_error", readAgentInfoMap(t, sh.StatusPath)["activity"])
 
-	// 3. A follow-up text-only turn: its step-finish clears it.
-	got = step(stepFinish)
+	// 3. A follow-up text-only turn: its session.step.ended clears it.
+	got = step(stepEnded)
 	require.Len(t, got, 1)
 	assert.Equal(t, "working", got[0].Activity)
 	info := readAgentInfoMap(t, sh.StatusPath)
@@ -403,4 +402,106 @@ func TestStatusHandler_IdleAndHarnessError(t *testing.T) {
 		assert.Equal(t, "harness_error", info["activity"])
 		assert.Equal(t, "model API: APIError (status 400)", detailMessage(info))
 	})
+}
+
+// TestStatusHandler_DegenerateOutputStickyPolicy covers ptone/scion#8368:
+// degenerate_output set mid-turn must survive the same collapsed turn's
+// error-free PostInvocation (EventModelEnd) and end-of-turn events, while
+// genuine new-turn / new-work progress clears it and drops the stale reason.
+func TestStatusHandler_DegenerateOutputStickyPolicy(t *testing.T) {
+	const reason = `degenerate output: repeated token "<end_of_image>" (20x in tail)`
+	const degraded = `{"phase":"running","activity":"degenerate_output","detail":{"message":"degenerate output: repeated token \"<end_of_image>\" (20x in tail)"}}`
+
+	t.Run("mid-turn degenerate_output survives PostInvocation and HubHandler skips working", func(t *testing.T) {
+		sh, hh, reports := hubRecorderSetup(t)
+		writeAgentInfoJSON(t, sh, `{"phase":"running","activity":"working"}`)
+
+		// PreInvocation starts the model turn (thinking).
+		pre := &hooks.Event{Name: hooks.EventModelStart, Dialect: "antigravity"}
+		require.NoError(t, sh.Handle(pre))
+		assert.Equal(t, "thinking", readAgentInfoMap(t, sh.StatusPath)["activity"])
+
+		// Mid-turn watchdog marks degenerate_output.
+		wrote, err := sh.SetHarnessFailureIf(state.ActivityDegenerateOutput, reason, func(a state.Activity) bool {
+			return a == state.ActivityThinking || a == state.ActivityWorking
+		})
+		require.NoError(t, err)
+		require.True(t, wrote)
+
+		// The same collapsed turn ends with an error-free PostInvocation (EventModelEnd).
+		post := &hooks.Event{Name: hooks.EventModelEnd, Dialect: "antigravity"}
+		require.NoError(t, sh.Handle(post))
+		require.NoError(t, hh.Handle(post))
+
+		info := readAgentInfoMap(t, sh.StatusPath)
+		assert.Equal(t, "degenerate_output", info["activity"])
+		assert.Equal(t, reason, detailMessage(info))
+		assert.Empty(t, reports(), "HubHandler must not overwrite degenerate_output with working on EventModelEnd")
+
+		// A subsequent PreInvocation (new turn) clears degenerate_output and drops the stale reason.
+		nextPre := &hooks.Event{Name: hooks.EventModelStart, Dialect: "antigravity"}
+		require.NoError(t, sh.Handle(nextPre))
+		require.NoError(t, hh.Handle(nextPre))
+
+		info = readAgentInfoMap(t, sh.StatusPath)
+		assert.Equal(t, "thinking", info["activity"])
+		assert.Empty(t, detailMessage(info), "the cleared reason must not linger")
+		got := reports()
+		require.Len(t, got, 1)
+		assert.Equal(t, "thinking", got[0].Activity)
+	})
+
+	clears := []struct {
+		name  string
+		event *hooks.Event
+		want  string
+	}{
+		{"prompt-submit", &hooks.Event{Name: hooks.EventPromptSubmit}, "thinking"},
+		{"agent-start", &hooks.Event{Name: hooks.EventAgentStart}, "thinking"},
+		{"new session-start", &hooks.Event{Name: hooks.EventSessionStart, Data: hooks.EventData{Source: "startup"}}, "working"},
+		{"model-start", &hooks.Event{Name: hooks.EventModelStart, Dialect: "antigravity"}, "thinking"},
+		{"tool-start", &hooks.Event{Name: hooks.EventToolStart, Data: hooks.EventData{ToolName: "bash"}}, "executing"},
+	}
+	for _, tt := range clears {
+		t.Run(tt.name+" clears", func(t *testing.T) {
+			h := newTempStatusHandler(t)
+			writeAgentInfoJSON(t, h, degraded)
+
+			require.NoError(t, h.Handle(tt.event))
+
+			info := readAgentInfoMap(t, h.StatusPath)
+			assert.Equal(t, tt.want, info["activity"])
+			assert.Empty(t, detailMessage(info), "the cleared reason must not linger")
+		})
+	}
+
+	keeps := []struct {
+		name  string
+		event *hooks.Event
+	}{
+		{"error-free model-end", &hooks.Event{Name: hooks.EventModelEnd, Dialect: "antigravity"}},
+		{"agent-end (end-of-turn working)", &hooks.Event{Name: hooks.EventAgentEnd}},
+		{"tool-end", &hooks.Event{Name: hooks.EventToolEnd}},
+		{"model-end with an error", &hooks.Event{Name: hooks.EventModelEnd, Data: hooks.EventData{Error: "APIError (status 400)"}}},
+		{"uncounted model-end with no error", &hooks.Event{Name: hooks.EventModelEnd, Data: hooks.EventData{Uncounted: true}}},
+		{"in-place session-start (compact)", &hooks.Event{Name: hooks.EventSessionStart, Dialect: "claude", Data: hooks.EventData{Source: "compact"}}},
+		{"sub-agent tool-start", &hooks.Event{Name: hooks.EventToolStart, Dialect: "claude", Data: hooks.EventData{
+			SessionID: "parent", ToolName: "Bash", Raw: map[string]interface{}{"agent_id": "child"},
+		}}},
+		{"sub-agent model-end", &hooks.Event{Name: hooks.EventModelEnd, Dialect: "claude", Data: hooks.EventData{
+			SessionID: "parent", Raw: map[string]interface{}{"agent_id": "child"},
+		}}},
+	}
+	for _, tt := range keeps {
+		t.Run(tt.name+" keeps", func(t *testing.T) {
+			h := newTempStatusHandler(t)
+			writeAgentInfoJSON(t, h, degraded)
+
+			require.NoError(t, h.Handle(tt.event))
+
+			info := readAgentInfoMap(t, h.StatusPath)
+			assert.Equal(t, "degenerate_output", info["activity"])
+			assert.Equal(t, reason, detailMessage(info))
+		})
+	}
 }

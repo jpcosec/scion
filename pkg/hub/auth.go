@@ -169,16 +169,17 @@ type AuthConfig struct {
 	// errDelegatedCredentialUnavailable when the credential's status could
 	// not be determined and any other error to refuse the credential. Nil
 	// refuses every delegated credential.
-	DelegatedAgentAuth func(ctx context.Context, token string) (*delegatedRequestState, error)
-	// ResolveFederatedVisitor maps a verified federated identity to the
-	// VisitorIdentity of its linked active federated account
-	// (Server.resolveFederatedVisitor). It returns (nil, nil) to keep the
-	// verified identity, which it does for every identity that is not a
-	// linked active account and whenever the federation.project_visitors
-	// experiment is off. errFederatedVisitorRefused (a suspended account)
-	// and errFederatedVisitorIssuerNotAccepted (an issuer the hub no longer
-	// accepts visitors from) answer 403; any other error answers 503. Nil
-	// keeps every verified identity.
+	DelegatedAgentAuth func(ctx context.Context, token string) (*DelegatedRequestState, error)
+	// ResolveFederatedVisitor maps a verified federated identity (person user
+	// or registered workload) to the VisitorIdentity of its linked active
+	// federated account (Server.resolveFederatedVisitor). It returns (nil, nil)
+	// to keep the verified identity, which it does for every identity that is
+	// not a linked active account and whenever the federation.project_visitors
+	// experiment is off. errFederatedVisitorRefused (a suspended account, or a
+	// workload account presented by a user-type token) and
+	// errFederatedVisitorIssuerNotAccepted (an issuer the hub no longer accepts
+	// visitors from) answer 403; any other error answers 503. Nil keeps every
+	// verified identity.
 	ResolveFederatedVisitor func(ctx context.Context, identity FederatedIdentity) (*VisitorIdentity, error)
 	// FederationHubUserTokensEnabled reports, on each request, whether
 	// user access credentials from hub issuers may be accepted at all
@@ -199,6 +200,10 @@ type AuthConfig struct {
 	// ResolvedBranding returns the current Hub branding snapshot for
 	// unauthenticated plain-text port proxy errors. Nil falls back to defaults.
 	ResolvedBranding func() *config.ResolvedBranding
+	// SCIMAuth configures UnifiedAuthMiddleware Step 0 for /scim/v2/*
+	// routes (GoogleCloudPlatform/scion#6159). Nil causes /scim/v2/* requests
+	// to fail closed with RFC 7644 404 without falling through to other arms.
+	SCIMAuth *SCIMAuthConfig
 }
 
 // tokenType represents the type of authentication token.
@@ -211,6 +216,7 @@ const (
 	tokenTypeUAT
 	tokenTypeAgent
 	tokenTypeDelegatedAgent
+	tokenTypeSCIM
 )
 
 // brokerAuthActive reports whether BrokerAuthMiddleware will actually validate
@@ -300,7 +306,7 @@ func normalizeConstraintAuditAuthFailures(w http.ResponseWriter, r *http.Request
 func serveAfterAuth(w http.ResponseWriter, next http.Handler, r *http.Request) {
 	if ctx, note := withAuthzStoppedNote(r.Context()); note != nil {
 		r = r.WithContext(ctx)
-		defer note.emit(r)
+		defer note.Emit(r)
 	}
 	if normalizer, ok := w.(*constraintAuditAuthFailureWriter); ok {
 		next.ServeHTTP(normalizer.ResponseWriter, r)
@@ -347,7 +353,33 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 				return
 			}
 
-			// Step 0: Workload-bound issuer delegation (test identities,
+			// Layer 4 hard-stop (ptone/scion#11037): a request admitted through
+			// the public_ingress role must never execute any proxy authenticator,
+			// session lookup, Bearer/PAT/UAT/dev-token, agent token, federation
+			// token, or workload delegation auth. Only handler-verified webhook
+			// pass-throughs (POST /api/v1/hooks/{id}) may proceed with zero
+			// identity.
+			if IsPublicIngressRequest(ctx) {
+				if isWebhookIngressRequest(r) {
+					ctx = contextWithAuthType(ctx, AuthTypeSignedURL)
+					serveAfterAuth(w, next, r.WithContext(ctx))
+					return
+				}
+				writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized, "authentication not permitted on public ingress", nil)
+				return
+			}
+
+			// Step 0: SCIM 2.0 provisioning surface (/scim/v2 and /scim/v2/*).
+			// Runs BEFORE workload delegation and every other authentication arm
+			// so no non-SCIM credential or delegation header (including
+			// X-Scion-Issuer-Delegation) can bypass SCIM feature gating, auth,
+			// or RFC 7644 error formatting, and never falls through.
+			if isSCIMPath(r.URL.Path) {
+				serveSCIMAuth(w, r, next, cfg, log)
+				return
+			}
+
+			// Step 0.5: Workload-bound issuer delegation (test identities,
 			// ptone/scion#4240). A request that names a delegation, or whose
 			// bearer carries the hub's issuer audience, is handled only by
 			// this arm and never falls through: it runs before every other
@@ -549,7 +581,7 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 				// the HMAC signature unconditionally and rejects the request
 				// if it does not validate, and every other handler sees an
 				// anonymous request exactly as it would for a public route.
-				if isSignedSkillFileRequest(r) {
+				if isSignedSkillFileRequest(r) || isSignedTrajectoryContentRequest(r) {
 					ctx = contextWithAuthType(ctx, AuthTypeSignedURL)
 					serveAfterAuth(w, next, r.WithContext(ctx))
 					return
@@ -689,9 +721,10 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 						"invalid access token", nil)
 					return
 				}
-				// Test identities never hold access tokens (refused at
-				// mint); this is the second layer for any token under a
-				// reserved-domain user row.
+				// Non-human account kinds (test identities, federated accounts,
+				// etc.) are refused by ValidateToken above via !user.IsHumanKind().
+				// This reserved-domain email check remains as a second layer for
+				// any token under a reserved-domain user row.
 				if isReservedTestIdentityEmail(scopedUser.Email()) {
 					logCredentialRejected(log, ctx, "reserved_test_identity", true, scopedUser.CredentialID())
 					writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized,
@@ -720,7 +753,7 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 					return
 				}
 				state, err := cfg.DelegatedAgentAuth(ctx, token)
-				if err == nil && (state == nil || state.identity == nil) {
+				if err == nil && (state == nil || state.Identity() == nil) {
 					err = errDelegatedCredentialRefused
 				}
 				if err != nil {
@@ -736,11 +769,20 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 				}
 				// The identity is set before its credential context, with the
 				// same pointer, so the credential binds the identity.
-				ctx = contextWithIdentity(ctx, state.identity)
-				ctx = contextWithCredentialContext(ctx, credentialContextForIdentity(state.identity))
+				ctx = contextWithIdentity(ctx, state.Identity())
+				ctx = contextWithCredentialContext(ctx, credentialContextForIdentity(state.Identity()))
 				ctx = contextWithAuthType(ctx, AuthTypeAgentDelegation)
 				ctx = withStandingMemo(ctx)
-				ctx = contextWithDelegatedState(ctx, state)
+				ctx = ContextWithDelegatedState(ctx, state)
+
+			case tokenTypeSCIM:
+				// SCIM bearer tokens (scion_scim_*) are strictly isolated to
+				// the SCIM 2.0 endpoint authenticator and must fail closed on
+				// every non-SCIM Hub route without ever reaching
+				// serveExternalBearer.
+				writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized,
+					"invalid access token", nil)
+				return
 
 			case tokenTypeUser:
 				if cfg.UserTokenSvc == nil {
@@ -812,6 +854,7 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 				// (cmd) and TestNew_WiresAuthUserStoreFromStore (pkg/hub).
 				var rowGen int64
 				haveRowGen := false
+				displayName := claims.DisplayName
 				if cfg.UserStore != nil {
 					// The account must be active (checkUserAccount, the rule
 					// decide applies): a suspended account, an account with no
@@ -841,6 +884,11 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 							"reason", accountRefusalReason(refusal))
 						writeAccountRefusal(w, refusal)
 						return
+					}
+					if u != nil {
+						// Prefer the live users-row DisplayName over the login-time
+						// JWT claim so renames take effect without re-login.
+						displayName = u.DisplayName
 					}
 					// The token's session generation must equal the users
 					// row's: any difference refuses (a missing claim reads
@@ -901,7 +949,7 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 								"invalid access token: no active user record for this token", nil)
 							return
 						}
-						if kind.isTestAdmin() {
+						if kind.IsTestAdmin() {
 							ctx = contextWithTestAdminActor(ctx, u, testAdminCredentialFor(claims.ClientType))
 						}
 					}
@@ -916,7 +964,7 @@ func UnifiedAuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 				user := NewAuthenticatedUser(
 					claims.UserID,
 					claims.Email,
-					claims.DisplayName,
+					displayName,
 					claims.Role,
 					string(claims.ClientType),
 				)
@@ -982,7 +1030,7 @@ func serveWorkloadDelegation(w http.ResponseWriter, r *http.Request, next http.H
 	ctx = contextWithIdentity(ctx, auth.identity)
 	ctx = contextWithCredentialContext(ctx, auth.credential)
 	ctx = contextWithAuthType(ctx, AuthTypeWorkloadDelegation)
-	ctx = contextWithWorkloadDelegationState(ctx, auth.state)
+	ctx = ContextWithWorkloadDelegationState(ctx, auth.state)
 	serveAfterAuth(w, next, r.WithContext(ctx))
 }
 
@@ -1040,6 +1088,10 @@ func detectTokenType(token string) tokenType {
 		// Before the JWT check and the external-bearer fallback, so a
 		// delegated credential is never offered to either.
 		return tokenTypeDelegatedAgent
+	case strings.HasPrefix(token, store.SCIMTokenPrefix):
+		// Before the JWT check and the external-bearer fallback, so a
+		// SCIM provisioning bearer token is never offered to either.
+		return tokenTypeSCIM
 	case looksLikeJWT(token):
 		// Could be user or agent JWT - need to inspect claims
 		// For now, assume user token (agent tokens use X-Scion-Agent-Token)
@@ -1110,6 +1162,8 @@ func isUnauthenticatedEndpoint(path string) bool {
 	case "/api/v1/brokers/join": // Broker registration bootstrap (uses join token)
 		return true
 	case "/api/v1/webhooks/github": // GitHub App webhook (uses webhook signature verification)
+		return true
+	case "/api/v1/webhooks/jira": // Jira Cloud webhook (uses webhook signature verification)
 		return true
 	case "/github-app/setup": // GitHub App post-installation callback (browser redirect)
 		return true
@@ -1312,6 +1366,7 @@ type proxyUserCacheEntry struct {
 // request; only the store round-trip is cached.
 type ProxyUserCache struct {
 	mu    sync.RWMutex
+	epoch uint64
 	cache map[string]*proxyUserCacheEntry
 }
 
@@ -1322,46 +1377,124 @@ func NewProxyUserCache() *ProxyUserCache {
 	}
 }
 
+func normalizeProxyUserCacheKey(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+// Epoch returns the current monotonic invalidation epoch.
+func (c *ProxyUserCache) Epoch() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.epoch
+}
+
 // Get returns a cached user identity if present and not expired.
 func (c *ProxyUserCache) Get(email string) (UserIdentity, bool) {
+	identity, _, ok := c.GetWithEpoch(email)
+	return identity, ok
+}
+
+// GetWithEpoch returns a cached user identity if present and not expired,
+// along with the cache's current invalidation epoch observed under the lock.
+// Callers that fall back to loading from the store on a miss should pass the
+// returned epoch to SetIfEpoch so a concurrent InvalidateEmail or Clear
+// prevents a stale read from repopulating the cache.
+func (c *ProxyUserCache) GetWithEpoch(email string) (UserIdentity, uint64, bool) {
+	key := normalizeProxyUserCacheKey(email)
+	if key == "" {
+		return nil, c.Epoch(), false
+	}
 	c.mu.RLock()
-	entry, ok := c.cache[email]
+	epoch := c.epoch
+	entry, ok := c.cache[key]
 	if !ok {
 		c.mu.RUnlock()
-		return nil, false
+		return nil, epoch, false
 	}
 	if time.Now().After(entry.expiresAt) {
 		c.mu.RUnlock()
 		c.mu.Lock()
-		if entry, ok = c.cache[email]; ok && time.Now().After(entry.expiresAt) {
-			delete(c.cache, email)
+		epoch = c.epoch
+		if entry, ok = c.cache[key]; ok && time.Now().After(entry.expiresAt) {
+			delete(c.cache, key)
 		}
 		c.mu.Unlock()
-		return nil, false
+		return nil, epoch, false
 	}
-	defer c.mu.RUnlock()
-	return entry.identity, true
+	identity := entry.identity
+	c.mu.RUnlock()
+	return identity, epoch, true
 }
 
-// Set stores a user identity in the cache.
+// Set stores a user identity in the cache under its normalized email key.
 func (c *ProxyUserCache) Set(email string, identity UserIdentity) {
+	key := normalizeProxyUserCacheKey(email)
+	if key == "" {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cache[email] = &proxyUserCacheEntry{
+	c.cache[key] = &proxyUserCacheEntry{
 		identity:  identity,
 		expiresAt: time.Now().Add(proxyUserCacheTTL),
 	}
 }
 
+// SetIfEpoch stores a user identity in the cache only if no invalidation
+// (InvalidateEmail or Clear) has occurred since expectedEpoch was read.
+// Returns true if the entry was stored.
+func (c *ProxyUserCache) SetIfEpoch(email string, identity UserIdentity, expectedEpoch uint64) bool {
+	key := normalizeProxyUserCacheKey(email)
+	if key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != expectedEpoch {
+		return false
+	}
+	c.cache[key] = &proxyUserCacheEntry{
+		identity:  identity,
+		expiresAt: time.Now().Add(proxyUserCacheTTL),
+	}
+	return true
+}
+
+// InvalidateEmail evicts the cached entry for email (case-insensitively) and
+// advances the invalidation epoch so concurrent in-flight lookups do not
+// repopulate a stale identity.
+func (c *ProxyUserCache) InvalidateEmail(email string) {
+	key := normalizeProxyUserCacheKey(email)
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.epoch++
+	delete(c.cache, key)
+}
+
+// Clear drops all cached proxy user resolutions and advances the invalidation
+// epoch so concurrent in-flight lookups do not repopulate stale identities.
+func (c *ProxyUserCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.epoch++
+	clear(c.cache)
+}
+
 // MakeProxyUserProvisioner creates the ProxyUserProvisioner function that
-// wraps provisionUser with a short-TTL cache. It converts the stored user
-// to the canonical UserIdentity (real UUID/role from the store).
+// wraps provisionUser with the server's short-TTL ProxyUserCache. It converts
+// the stored user to the canonical UserIdentity (real UUID/role from the store).
 func MakeProxyUserProvisioner(server *Server) func(ctx context.Context, info *ProxyUserInfo) (UserIdentity, error) {
-	cache := NewProxyUserCache()
+	cache := server.ensureProxyUserCache()
 
 	return func(ctx context.Context, info *ProxyUserInfo) (UserIdentity, error) {
-		// Check cache first (keyed by verified email)
-		if identity, ok := cache.Get(info.Email); ok {
+		// Check cache first (keyed by normalized verified email) and capture
+		// the invalidation epoch before querying the store so a concurrent
+		// InvalidateEmail or Clear prevents caching a stale identity.
+		identity, epoch, ok := cache.GetWithEpoch(info.Email)
+		if ok {
 			return identity, nil
 		}
 
@@ -1375,7 +1508,7 @@ func MakeProxyUserProvisioner(server *Server) func(ctx context.Context, info *Pr
 		}
 
 		// Build canonical identity from stored user
-		identity := NewAuthenticatedUser(
+		identity = NewAuthenticatedUser(
 			user.ID,
 			user.Email,
 			user.DisplayName,
@@ -1383,7 +1516,7 @@ func MakeProxyUserProvisioner(server *Server) func(ctx context.Context, info *Pr
 			string(ClientTypeWeb),
 		)
 
-		cache.Set(info.Email, identity)
+		cache.SetIfEpoch(info.Email, identity, epoch)
 		return identity, nil
 	}
 }

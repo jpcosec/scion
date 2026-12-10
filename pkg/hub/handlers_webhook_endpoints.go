@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -87,17 +88,19 @@ type WebhookEndpointRoutingHintsPatch struct {
 // UpdateWebhookEndpointRequest is the request body for PATCH /webhook-endpoints/{id}
 // (Stage 2 §4.4, §7.1, §7.2, §7.3, §7.4).
 type UpdateWebhookEndpointRequest struct {
-	Description         *string                           `json:"description,omitempty"`
-	Status              *string                           `json:"status,omitempty"`
-	BoundAgentID        *string                           `json:"boundAgentId,omitempty"`
-	BoundLifetime       *string                           `json:"boundLifetime,omitempty"`
-	AuthMode            *string                           `json:"auth,omitempty"`
-	AllowProjectAgents  *bool                             `json:"allowProjectAgents,omitempty"`
-	SignatureMode       *string                           `json:"signatureMode,omitempty"`
-	RoutingHints        *WebhookEndpointRoutingHintsPatch `json:"routingHints,omitempty"`
-	MaxBodyBytes        *int                              `json:"maxBodyBytes,omitempty"`
-	RateLimit           *WebhookEndpointRateLimitSpec     `json:"rateLimit,omitempty"`
-	ReplayWindowSeconds *int                              `json:"replayWindowSeconds,omitempty"`
+	Description         *string                            `json:"description,omitempty"`
+	Status              *string                            `json:"status,omitempty"`
+	BoundAgentID        *string                            `json:"boundAgentId,omitempty"`
+	BoundLifetime       *string                            `json:"boundLifetime,omitempty"`
+	AuthMode            *string                            `json:"auth,omitempty"`
+	AllowProjectAgents  *bool                              `json:"allowProjectAgents,omitempty"`
+	SignatureMode       *string                            `json:"signatureMode,omitempty"`
+	RoutingHints        *WebhookEndpointRoutingHintsPatch  `json:"routingHints,omitempty"`
+	MaxBodyBytes        *int                               `json:"maxBodyBytes,omitempty"`
+	RateLimit           *WebhookEndpointRateLimitSpec      `json:"rateLimit,omitempty"`
+	ReplayWindowSeconds *int                               `json:"replayWindowSeconds,omitempty"`
+	DefaultTrigger      *WebhookEndpointDefaultTriggerSpec `json:"defaultTrigger,omitempty"`
+	Trigger             *WebhookEndpointDefaultTriggerSpec `json:"trigger,omitempty"`
 }
 
 // handleWebhookEndpoints routes requests under
@@ -165,6 +168,20 @@ func (s *Server) handleWebhookEndpoints(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 
+		// Baseline agent floor (Stage 2 §4.3, ptone/scion#8065):
+		// Agent callers below baseline (e.g. readonly, which lacks
+		// agentAuthoringFloorScope) are refused on routes that create or widen
+		// trigger/endpoint authority:
+		//   - POST   /webhook-endpoints              (create, incl. --to-self & unbound)
+		//   - POST   /webhook-endpoints/{id}/rotate-secret (mint/rotate secret)
+		//   - PATCH  /webhook-endpoints/{id}         (checked in updateWebhookEndpoint:
+		//                                             non-disable PATCHes require baseline;
+		//                                             disable-only PATCH reduces authority
+		//                                             and stays at project:read)
+		// Reads (GET list/get) and DELETE (reduces authority) stay at project:read.
+		if (authoring || subAction == "rotate-secret") && !checkAgentAuthoringFloor(w, r) {
+			return
+		}
 		if authoring && !authorizeDeferredAuthoringCredential(w, r) {
 			return
 		}
@@ -527,7 +544,103 @@ func (s *Server) createWebhookEndpoint(w http.ResponseWriter, r *http.Request, p
 		CreatedBy:           identity.ID(),
 	}
 
-	var defaultTr *store.Trigger
+	preparePersistence := func(triggerID string) (string, *store.Secret, *store.MutationAuditRecord, bool) {
+		var (
+			rs string
+			sr *store.Secret
+		)
+		if authMode != store.WebhookAuthModeHubToken {
+			var sErr error
+			rs, sErr = generateWebhookEndpointSecret()
+			if sErr != nil {
+				InternalError(w)
+				return "", nil, nil, false
+			}
+			sr, sErr = s.newWebhookEndpointSecretRow(projectID, ep.ID, 1, rs, identity.ID())
+			if sErr != nil {
+				InternalError(w)
+				return "", nil, nil, false
+			}
+		}
+
+		a := newWebhookEndpointAudit(ctx, mutationTypeWebhookEndpointCreate, ep.ID)
+		afterSummary := map[string]any{
+			"project_id":            projectID,
+			"endpoint_id":           ep.ID,
+			"name":                  ep.Name,
+			"auth_mode":             ep.AuthMode,
+			"allow_project_agents":  ep.AllowProjectAgents,
+			"signature_mode":        ep.SignatureMode,
+			"max_body_bytes":        ep.MaxBodyBytes,
+			"rate_per_second":       ep.RatePerSecond,
+			"rate_burst":            ep.RateBurst,
+			"replay_window_seconds": ep.ReplayWindowSeconds,
+			"secret_version":        ep.SecretVersion,
+		}
+		if ep.BoundAgentID != "" {
+			afterSummary["bound_agent_id"] = ep.BoundAgentID
+			afterSummary["bound_lifetime"] = ep.BoundLifetime
+		}
+		if triggerID != "" {
+			afterSummary["trigger_id"] = triggerID
+		}
+		afterBytes, _ := json.Marshal(afterSummary)
+		a.AfterSummary = string(afterBytes)
+		return rs, sr, a, true
+	}
+
+	fp := fixturePrincipalFromContext(ctx)
+	insertEndpointInTx := func(tx store.Store, secretRow *store.Secret, audit *store.MutationAuditRecord, beforeCreate func() error, afterSecret func() error) error {
+		if lErr := tx.LockTriggerQuota(ctx, projectID); lErr != nil {
+			return lErr
+		}
+		if sErr := stampWebhookEndpoint(ctx, tx, &ep, fp); sErr != nil {
+			return sErr
+		}
+		count, cErr := tx.CountWebhookEndpoints(ctx, projectID)
+		if cErr != nil {
+			return cErr
+		}
+		if count >= store.MaxWebhookEndpointsPerProject {
+			return errWebhookEndpointLimitExceeded
+		}
+		if ep.BoundAgentID != "" {
+			boundCount, bErr := tx.CountBoundWebhookEndpoints(ctx, projectID, ep.BoundAgentID)
+			if bErr != nil {
+				return bErr
+			}
+			if boundCount >= store.MaxBoundWebhookEndpointsPerAgent {
+				return errWebhookEndpointBoundLimitExceeded
+			}
+		}
+		if beforeCreate != nil {
+			if bErr := beforeCreate(); bErr != nil {
+				return bErr
+			}
+		}
+		if cErr := tx.CreateWebhookEndpoint(ctx, &ep); cErr != nil {
+			if errors.Is(cErr, store.ErrAlreadyExists) {
+				return errWebhookEndpointNameExists
+			}
+			return cErr
+		}
+		if secretRow != nil {
+			if sErr := tx.CreateSecret(ctx, secretRow); sErr != nil {
+				return sErr
+			}
+		}
+		if afterSecret != nil {
+			if aErr := afterSecret(); aErr != nil {
+				return aErr
+			}
+		}
+		return tx.CreateMutationAudit(ctx, audit)
+	}
+
+	var (
+		defaultTr *store.Trigger
+		rawSecret string
+	)
 	if defaultSpec != nil {
 		dtAgentID := strings.TrimSpace(defaultSpec.AgentID)
 		dtAgentName := strings.TrimSpace(defaultSpec.AgentName)
@@ -559,32 +672,53 @@ func (s *Server) createWebhookEndpoint(w http.ResponseWriter, r *http.Request, p
 			actionSpec.AgentName = dtAgentName
 		}
 
-		matchTypes, matchRules, ok := s.writeAndValidateTriggerMatch(w, ctx, nil, true, false)
+		matchTypes, matchRules, ok := s.writeAndValidateTriggerMatch(w, ctx, projectID, nil, TriggerMatchValidationOpts{
+			DefaultTypes: true,
+		})
 		if !ok {
+			return
+		}
+		// R1 (ptone/scion#10465, design §7.5): every trigger creator passes
+		// through the single agentAuthoringFlip gate. With hub.rule_proposals
+		// enabled, an agent's defaultTrigger/trigger is refused with 400
+		// validation_error unless it satisfies keep_direct (e.g. non-delegated
+		// message-to-self).
+		if s.agentAuthoringFlip(w, r, projectID, agentAuthoringFlipRequest{
+			Verb:              store.RuleProposalVerbCreate,
+			MatchRules:        matchRules,
+			ActionSpecs:       []TriggerActionSpec{actionSpec},
+			RefuseIfNotDirect: true,
+			RefuseField:       "defaultTrigger",
+			RefuseMessage:     "submit the trigger as a proposal via POST /triggers",
+		}) == agentAuthoringFlipHandled {
 			return
 		}
 		subjectDialect, subjectRule, subjectMode, _, ok := s.writeAndValidateTriggerSubject(w, ctx, nil, false)
 		if !ok {
 			return
 		}
-		actionPayload, ok := s.authorizeTriggerMessageAuthoring(w, r, projectID, store.TriggerSourceKindWebhook, &actionSpec)
+		ceiling, prov, ok := s.triggerRevisionAuthorityCeiling(w, r, projectID, ActionCreate)
 		if !ok {
 			return
 		}
-		ceiling, _, ok := s.triggerRevisionAuthorityCeiling(w, r, projectID, ActionCreate)
+		actionPayload, _, _, ok := s.authorizeTriggerMessageAuthoring(
+			w, r, projectID, "", store.TriggerSourceKindWebhook, &ep, &actionSpec, ceiling, prov, nil, dispatchPairCreate,
+		)
 		if !ok {
 			return
 		}
 		defaultTr = &store.Trigger{
-			ID:                   api.NewUUID(),
-			ProjectID:            projectID,
-			Name:                 name,
-			SourceKind:           store.TriggerSourceKindWebhook,
-			SourceID:             ep.ID,
-			MatchTypes:           matchTypes,
-			MatchRules:           matchRules,
-			ActionType:           store.TriggerActionMessage,
-			ActionPayload:        actionPayload,
+			ID:         api.NewUUID(),
+			ProjectID:  projectID,
+			Name:       name,
+			SourceKind: store.TriggerSourceKindWebhook,
+			SourceID:   ep.ID,
+			MatchTypes: matchTypes,
+			MatchRules: matchRules,
+			Actions: []store.TriggerAction{{
+				Type:    store.TriggerActionMessage,
+				Payload: actionPayload,
+			}},
 			SubjectDialect:       subjectDialect,
 			SubjectRule:          subjectRule,
 			SubjectMode:          subjectMode,
@@ -593,119 +727,68 @@ func (s *Server) createWebhookEndpoint(w http.ResponseWriter, r *http.Request, p
 			InitiatorAttribution: attr,
 			AuthorityCeiling:     ceiling,
 		}
-	}
 
-	var (
-		rawSecret string
-		secretRow *store.Secret
-	)
-	if authMode != store.WebhookAuthModeHubToken {
-		var err error
-		rawSecret, err = generateWebhookEndpointSecret()
-		if err != nil {
-			InternalError(w)
+		var (
+			secretRow *store.Secret
+			audit     *store.MutationAuditRecord
+			prepOK    bool
+		)
+		rawSecret, secretRow, audit, prepOK = preparePersistence(defaultTr.ID)
+		if !prepOK {
 			return
 		}
-		secretRow, err = s.newWebhookEndpointSecretRow(projectID, ep.ID, 1, rawSecret, identity.ID())
-		if err != nil {
-			InternalError(w)
+		err = s.store.WithTx(ctx, func(tx store.Store) error {
+			return insertEndpointInTx(tx, secretRow, audit,
+				func() error {
+					if sErr := stampTrigger(ctx, tx, defaultTr, fp); sErr != nil {
+						return sErr
+					}
+					projCount, cErr := tx.CountTriggers(ctx, store.TriggerFilter{ProjectID: projectID})
+					if cErr != nil {
+						return cErr
+					}
+					if projCount >= store.MaxTriggersPerProject {
+						return errTriggerProjectLimitExceeded
+					}
+					return nil
+				},
+				func() error {
+					srcCount, cErr := tx.CountTriggers(ctx, store.TriggerFilter{
+						ProjectID:  projectID,
+						SourceKind: defaultTr.SourceKind,
+						SourceID:   defaultTr.SourceID,
+						Status:     store.TriggerStatusActive,
+					})
+					if cErr != nil {
+						return cErr
+					}
+					if srcCount >= store.MaxActiveTriggersPerSource {
+						return errTriggerSourceLimitExceeded
+					}
+					if cErr := tx.CreateTrigger(ctx, defaultTr); cErr != nil {
+						if errors.Is(cErr, store.ErrAlreadyExists) {
+							return errDefaultTriggerNameExists
+						}
+						return cErr
+					}
+					return nil
+				},
+			)
+		})
+	} else {
+		var (
+			secretRow *store.Secret
+			audit     *store.MutationAuditRecord
+			prepOK    bool
+		)
+		rawSecret, secretRow, audit, prepOK = preparePersistence("")
+		if !prepOK {
 			return
 		}
+		err = s.store.WithTx(ctx, func(tx store.Store) error {
+			return insertEndpointInTx(tx, secretRow, audit, nil, nil)
+		})
 	}
-
-	audit := newWebhookEndpointAudit(ctx, mutationTypeWebhookEndpointCreate, ep.ID)
-	afterSummary := map[string]any{
-		"project_id":            projectID,
-		"endpoint_id":           ep.ID,
-		"name":                  ep.Name,
-		"auth_mode":             ep.AuthMode,
-		"allow_project_agents":  ep.AllowProjectAgents,
-		"signature_mode":        ep.SignatureMode,
-		"max_body_bytes":        ep.MaxBodyBytes,
-		"rate_per_second":       ep.RatePerSecond,
-		"rate_burst":            ep.RateBurst,
-		"replay_window_seconds": ep.ReplayWindowSeconds,
-		"secret_version":        ep.SecretVersion,
-	}
-	if ep.BoundAgentID != "" {
-		afterSummary["bound_agent_id"] = ep.BoundAgentID
-		afterSummary["bound_lifetime"] = ep.BoundLifetime
-	}
-	if defaultTr != nil {
-		afterSummary["trigger_id"] = defaultTr.ID
-	}
-	afterBytes, _ := json.Marshal(afterSummary)
-	audit.AfterSummary = string(afterBytes)
-
-	fp := fixturePrincipalFromContext(ctx)
-	err = s.store.WithTx(ctx, func(tx store.Store) error {
-		if lErr := tx.LockTriggerQuota(ctx, projectID); lErr != nil {
-			return lErr
-		}
-		if sErr := stampWebhookEndpoint(ctx, tx, &ep, fp); sErr != nil {
-			return sErr
-		}
-		count, cErr := tx.CountWebhookEndpoints(ctx, projectID)
-		if cErr != nil {
-			return cErr
-		}
-		if count >= store.MaxWebhookEndpointsPerProject {
-			return errWebhookEndpointLimitExceeded
-		}
-		if ep.BoundAgentID != "" {
-			boundCount, bErr := tx.CountBoundWebhookEndpoints(ctx, projectID, ep.BoundAgentID)
-			if bErr != nil {
-				return bErr
-			}
-			if boundCount >= store.MaxBoundWebhookEndpointsPerAgent {
-				return errWebhookEndpointBoundLimitExceeded
-			}
-		}
-		if defaultTr != nil {
-			if sErr := stampTrigger(ctx, tx, defaultTr, fp); sErr != nil {
-				return sErr
-			}
-			projCount, cErr := tx.CountTriggers(ctx, store.TriggerFilter{ProjectID: projectID})
-			if cErr != nil {
-				return cErr
-			}
-			if projCount >= store.MaxTriggersPerProject {
-				return errTriggerProjectLimitExceeded
-			}
-		}
-		if cErr := tx.CreateWebhookEndpoint(ctx, &ep); cErr != nil {
-			if errors.Is(cErr, store.ErrAlreadyExists) {
-				return errWebhookEndpointNameExists
-			}
-			return cErr
-		}
-		if secretRow != nil {
-			if sErr := tx.CreateSecret(ctx, secretRow); sErr != nil {
-				return sErr
-			}
-		}
-		if defaultTr != nil {
-			srcCount, cErr := tx.CountTriggers(ctx, store.TriggerFilter{
-				ProjectID:  projectID,
-				SourceKind: defaultTr.SourceKind,
-				SourceID:   defaultTr.SourceID,
-				Status:     store.TriggerStatusActive,
-			})
-			if cErr != nil {
-				return cErr
-			}
-			if srcCount >= store.MaxActiveTriggersPerSource {
-				return errTriggerSourceLimitExceeded
-			}
-			if cErr := tx.CreateTrigger(ctx, defaultTr); cErr != nil {
-				if errors.Is(cErr, store.ErrAlreadyExists) {
-					return errDefaultTriggerNameExists
-				}
-				return cErr
-			}
-		}
-		return tx.CreateMutationAudit(ctx, audit)
-	})
 	if err != nil {
 		if writeFixtureRootError(w, err) {
 			return
@@ -829,8 +912,44 @@ func (s *Server) getWebhookEndpoint(w http.ResponseWriter, r *http.Request, proj
 	writeJSON(w, http.StatusOK, s.buildWebhookEndpointResponse(r.Context(), *ep))
 }
 
+// isWebhookEndpointDisableOnlyPatch reports whether req solely disables the
+// endpoint (status == "disabled" with every other field omitted). Disabling
+// only reduces authority, so a below-baseline agent that owns an endpoint may
+// disable it without ScopeAgentNotify; any other PATCH (including re-enabling
+// or mutating description/auth/limits/binding) requires the baseline floor.
+func isWebhookEndpointDisableOnlyPatch(req *UpdateWebhookEndpointRequest) bool {
+	if req == nil || req.Status == nil {
+		return false
+	}
+	if strings.TrimSpace(*req.Status) != store.WebhookEndpointStatusDisabled {
+		return false
+	}
+	stripped := *req
+	stripped.Status = nil
+	stripped.DefaultTrigger = nil
+	stripped.Trigger = nil
+	return reflect.ValueOf(stripped).IsZero()
+}
+
 func (s *Server) updateWebhookEndpoint(w http.ResponseWriter, r *http.Request, projectID, endpointID string) {
 	ctx := r.Context()
+
+	var (
+		req        UpdateWebhookEndpointRequest
+		reqDecoded bool
+	)
+	if requireAgentAuthoringFloor(GetAgentIdentityFromContext(ctx)) != nil {
+		if !readTriggerRequestJSON(w, r, &req) {
+			return
+		}
+		reqDecoded = true
+		if !isWebhookEndpointDisableOnlyPatch(&req) {
+			if !checkAgentAuthoringFloor(w, r) {
+				return
+			}
+		}
+	}
+
 	ep, ok := s.loadWebhookEndpointForProject(w, r, projectID, endpointID)
 	if !ok {
 		return
@@ -839,8 +958,13 @@ func (s *Server) updateWebhookEndpoint(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 
-	var req UpdateWebhookEndpointRequest
-	if !readTriggerRequestJSON(w, r, &req) {
+	if !reqDecoded {
+		if !readTriggerRequestJSON(w, r, &req) {
+			return
+		}
+	}
+	if s.ruleProposalsEnabled() && isRuleProposalAgentCaller(ctx) && (req.DefaultTrigger != nil || req.Trigger != nil) {
+		ValidationError(w, "submit the trigger as a proposal via POST /triggers", map[string]any{"field": "defaultTrigger"})
 		return
 	}
 
@@ -1083,22 +1207,43 @@ func (s *Server) updateWebhookEndpoint(w http.ResponseWriter, r *http.Request, p
 			next.BoundLifetime = effectiveLifetime
 		}
 
-		// Stage 2 §7.3: refuse any PATCH that would leave the endpoint without
-		// replay protection while active agent-creating / command-executing
-		// triggers depend on it.
+		// Stage 2 §7.3 & ptone/scion#10795: refuse any PATCH that would leave the
+		// endpoint without replay protection while active agent-creating /
+		// command-executing triggers (including message with offline="start")
+		// depend on it.
 		if !trigger.SourceReplayProtected(store.TriggerSourceKindWebhook, &next) {
-			activeProtected, cErr := tx.CountTriggers(ctx, store.TriggerFilter{
-				ProjectID:   projectID,
-				SourceKind:  store.TriggerSourceKindWebhook,
-				SourceID:    ep.ID,
-				Status:      store.TriggerStatusActive,
-				ActionTypes: []string{store.TriggerActionDispatchAgent, store.TriggerActionExec},
-			})
-			if cErr != nil {
-				return cErr
-			}
-			if activeProtected > 0 {
-				return errReplayProtectedTriggersExist
+			cursor := ""
+			for {
+				page, lErr := tx.ListTriggers(ctx, store.TriggerFilter{
+					ProjectID:  projectID,
+					SourceKind: store.TriggerSourceKindWebhook,
+					SourceID:   ep.ID,
+					Status:     store.TriggerStatusActive,
+				}, store.ListOptions{
+					Limit:          200,
+					Cursor:         cursor,
+					SkipTotalCount: true,
+				})
+				if lErr != nil {
+					return lErr
+				}
+				if page == nil {
+					break
+				}
+				for i := range page.Items {
+					acts, aErr := triggerActions(page.Items[i])
+					if aErr != nil {
+						// Fail closed on corrupt action arrays.
+						return errReplayProtectedTriggersExist
+					}
+					if actionsRequireReplayProtection(acts) {
+						return errReplayProtectedTriggersExist
+					}
+				}
+				if page.NextCursor == "" || len(page.Items) == 0 {
+					break
+				}
+				cursor = page.NextCursor
 			}
 		}
 
@@ -1278,7 +1423,7 @@ func (s *Server) deleteWebhookEndpoint(w http.ResponseWriter, r *http.Request, p
 		if lErr := tx.LockTriggerQuota(ctx, projectID); lErr != nil {
 			return lErr
 		}
-		pausedTriggerIDs, _, dErr := tx.DeleteWebhookEndpoint(ctx, projectID, ep.ID)
+		pausedTriggerIDs, _, dErr := s.deleteWebhookEndpointCascadeInTx(ctx, tx, projectID, ep.ID)
 		if dErr != nil {
 			return dErr
 		}
@@ -1299,4 +1444,12 @@ func (s *Server) deleteWebhookEndpoint(w http.ResponseWriter, r *http.Request, p
 
 	s.invalidateWebhookEndpointCache(ep.ID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// deleteWebhookEndpointCascadeInTx deletes a webhook endpoint and performs its
+// fixed system cascade (pausing dependent triggers with status_reason =
+// source_deleted and deleting hub-scoped internal secrets). Takes no principal
+// or request parameter; caller authorization runs in deleteWebhookEndpoint.
+func (s *Server) deleteWebhookEndpointCascadeInTx(ctx context.Context, tx store.Store, projectID, endpointID string) ([]string, []string, error) {
+	return tx.DeleteWebhookEndpoint(ctx, projectID, endpointID)
 }

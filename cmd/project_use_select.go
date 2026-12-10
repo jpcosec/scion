@@ -70,9 +70,9 @@ var useLoginToHub = func(cmd *cobra.Command, endpoint string) error {
 }
 
 // useLoginClientOptions returns the client options of the login offer's
-// OAuth client: none for the effective hub (transport auth from the
-// environment applies, as for 'hub auth login'), else only the transport of
-// the hub's own entry.
+// OAuth client: none for the effective hub (so hubAuthLoginFlow resolves the
+// effective hub's transport once, from environment or hubs.<name>.transport),
+// else only the transport of the hub's own entry.
 func useLoginClientOptions(endpoint string) ([]hubclient.Option, error) {
 	if hubGetsFullChain(endpoint, false) {
 		return nil, nil
@@ -413,6 +413,10 @@ func (l *useLookup) skipped() string {
 // (hubsync.ScopedTokenProjectLookupEmptyError), which reads the same whether
 // or not the project exists.
 func (l *useLookup) notFoundError() error {
+	displayRef := l.ref
+	if util.IsGitURL(l.ref) {
+		displayRef = config.RedactURL(l.ref)
+	}
 	var names []string
 	for _, h := range l.searched {
 		names = append(names, h.label())
@@ -425,11 +429,11 @@ func (l *useLookup) notFoundError() error {
 			what = "the hub that could not be searched"
 		}
 		fmt.Fprintf(&b, "project '%s' not found on the hubs searched (%s); it may be on %s (%s)",
-			l.ref, strings.Join(names, ", "), what, skipped)
+			displayRef, strings.Join(names, ", "), what, skipped)
 	case len(names) > 0:
-		fmt.Fprintf(&b, "project '%s' not found on hubs: %s", l.ref, strings.Join(names, ", "))
+		fmt.Fprintf(&b, "project '%s' not found on hubs: %s", displayRef, strings.Join(names, ", "))
 	default:
-		fmt.Fprintf(&b, "project '%s' could not be looked up (%s)", l.ref, l.skipped())
+		fmt.Fprintf(&b, "project '%s' could not be looked up (%s)", displayRef, l.skipped())
 	}
 	for i, h := range l.notLoggedIn {
 		if i == 0 {
@@ -438,7 +442,7 @@ func (l *useLookup) notFoundError() error {
 		fmt.Fprintf(&b, "\nLog in with: scion hub auth login --hub %s", h.label())
 	}
 	if l.searchedUAT {
-		return fmt.Errorf("%s\n\n%w", b.String(), hubsync.ScopedTokenProjectLookupEmptyError(l.ref))
+		return fmt.Errorf("%s\n\n%w", b.String(), hubsync.ScopedTokenProjectLookupEmptyError(displayRef))
 	}
 	return errors.New(b.String())
 }
@@ -512,6 +516,7 @@ func runUseSelect(cmd *cobra.Command, ref string) error {
 
 	var chosen *useMatch
 	var candidates []useMatch
+	var candidatesFromCache bool
 	var checkNote string
 	// unverified: the chosen known project could not be checked on its hub.
 	var unverified bool
@@ -533,6 +538,7 @@ func runUseSelect(cmd *cobra.Command, ref string) error {
 				unverified = verdict == useUnchecked
 			}
 		case len(known) > 1:
+			candidatesFromCache = true
 			for _, k := range known {
 				candidates = append(candidates, useMatch{Hub: useHub{Name: k.Hub, Endpoint: c.Hubs[k.Hub].Endpoint},
 					ID: k.ID, Slug: k.Slug, Name: k.Name})
@@ -578,6 +584,18 @@ func runUseSelect(cmd *cobra.Command, ref string) error {
 				l.saveLearned()
 				return err
 			}
+			if candidatesFromCache {
+				verdict, note := l.verify(m)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if verdict == useGone {
+					l.saveLearned()
+					return fmt.Errorf("project '%s' was not found on hub '%s' (removed from cache)", m.shown(), m.Hub.label())
+				}
+				checkNote = note
+				unverified = verdict == useUnchecked
+			}
 			chosen = m
 		}
 	}
@@ -602,12 +620,16 @@ func sortUseCandidates(candidates []useMatch) {
 // It lists them in the order of sortUseCandidates.
 func useChoose(ref string, candidates []useMatch) (*useMatch, error) {
 	sortUseCandidates(candidates)
+	displayRef := ref
+	if util.IsGitURL(ref) {
+		displayRef = config.RedactURL(ref)
+	}
 	if useInteractive() && !isJSONOutput() {
 		options := make([]string, len(candidates))
 		for i, m := range candidates {
 			options[i] = fmt.Sprintf("%s on %s (%s)", m.shown(), m.Hub.label(), m.Hub.Endpoint)
 		}
-		i, err := useChooseProject(fmt.Sprintf("Several projects match '%s':", ref), options)
+		i, err := useChooseProject(fmt.Sprintf("Several projects match '%s':", displayRef), options)
 		switch {
 		case errors.Is(err, hubsync.ErrNoTerminal):
 			return nil, useAmbiguousError(ref, candidates)
@@ -625,6 +647,10 @@ func useChoose(ref string, candidates []useMatch) (*useMatch, error) {
 // are told apart by slug; across hubs, by --hub (and by slug for a hub
 // with several of them).
 func useAmbiguousError(ref string, candidates []useMatch) error {
+	displayRef := ref
+	if util.IsGitURL(ref) {
+		displayRef = config.RedactURL(ref)
+	}
 	perHub := map[string]int{}
 	for _, m := range candidates {
 		perHub[m.Hub.Endpoint]++
@@ -632,9 +658,9 @@ func useAmbiguousError(ref string, candidates []useMatch) error {
 	oneHub := len(perHub) == 1
 	var msg string
 	if oneHub {
-		msg = fmt.Sprintf("project '%s' matches several projects on the hub at %s", ref, candidates[0].Hub.Endpoint)
+		msg = fmt.Sprintf("project '%s' matches several projects on the hub at %s", displayRef, candidates[0].Hub.Endpoint)
 	} else {
-		msg = fmt.Sprintf("project '%s' exists on several hubs", ref)
+		msg = fmt.Sprintf("project '%s' exists on several hubs", displayRef)
 	}
 
 	if isJSONOutput() {
@@ -656,7 +682,7 @@ func useAmbiguousError(ref string, candidates []useMatch) error {
 	b.WriteString(msg + "; choose one with --hub:\n")
 	w := tabwriter.NewWriter(&b, 0, 0, 3, ' ', 0)
 	for _, m := range candidates {
-		name := ref
+		name := displayRef
 		if perHub[m.Hub.Endpoint] > 1 {
 			name = m.Slug
 		}

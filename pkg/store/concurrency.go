@@ -37,7 +37,9 @@ import (
 // stable across releases and unique per logical job, because they are passed to
 // pg_try_advisory_lock as the lock identifier. The chosen values are arbitrary
 // but fixed; the 0x5C10 ("SCIO") prefix namespaces them away from any advisory
-// keys a future feature might pick.
+// keys a future feature might pick. Pick a non-contiguous or domain-hashed
+// value in an unused gap rather than the next sequential hex key so parallel
+// PRs do not collide on rebase.
 type AdvisoryLockKey int64
 
 const (
@@ -129,9 +131,13 @@ const (
 	// for held agents, so one replica sends them per tick.
 	LockMembershipStopRetry AdvisoryLockKey = 0x5C100028
 
-	// LockInlineSecretsMigration guards the one-shot migration of inline
-	// plugin secrets from settings.yaml to the secret backend at boot time.
-	LockInlineSecretsMigration AdvisoryLockKey = 0x5C100011
+	// LockPluginSecretsMigration guards the one-shot migration of plugin
+	// secrets from settings/config files to the secret backend at boot time.
+	// The numeric value 0x5C100011 is a persisted advisory-lock key shared
+	// across replicas and must not change; renaming the Go identifier is safe,
+	// but changing the value would break mutual exclusion across mixed-version
+	// replicas.
+	LockPluginSecretsMigration AdvisoryLockKey = 0x5C100011
 
 	// LockNonceCacheEviction guards the periodic HMAC nonce cache eviction
 	// that purges expired nonce entries from the database.
@@ -345,6 +351,83 @@ const (
 	// retention window.
 	LockDecisionRetention AdvisoryLockKey = 0x5C100036
 
+	// LockUsageRetention guards the Track 1 usage-ledger bounded retention
+	// sweeper ("usage-retention", ptone/scion#9237), so at most one replica
+	// runs batched retention deletes across usage_events, rollups, scope
+	// counters, meter_health, and run_attribution at a time.
+	LockUsageRetention AdvisoryLockKey = 0x5C100037
+
+	// LockUploadQuota serializes CreateUploadSession quota checks and inserts
+	// (ptone/scion#8654 §3.8) via a transaction-scoped pg_advisory_xact_lock
+	// on PostgreSQL, not taken through AdvisoryLocker.
+	LockUploadQuota AdvisoryLockKey = 0x5C100038
+
+	// LockUploadSessionSweep guards the periodic upload-session expiry and
+	// staging-cleanup sweeper ("upload-session-sweep", ptone/scion#8654 §3.7),
+	// so at most one replica sweeps expired/terminal upload sessions per tick.
+	LockUploadSessionSweep AdvisoryLockKey = 0x5C100039
+
+	// LockUsageGroupSeedReconcile guards the nightly pooled-group budget seed
+	// reconciliation job ("usage-group-seed-reconcile", ptone/scion#9243),
+	// ensuring at most one replica scans for missing/incomplete seeds at a time.
+	LockUsageGroupSeedReconcile AdvisoryLockKey = 0x5C10003A
+
+	// LockDeletionHoldRetry guards the 1-minute deletion custody-hold retry
+	// singleton ("deletion-hold-retry", ptone/scion#9254), ensuring at most
+	// one replica re-dispatches held agent deletes per tick.
+	LockDeletionHoldRetry AdvisoryLockKey = 0x5C10003B
+
+	// LockAnalyticsExport guards the periodic Hub-to-object-storage analytics
+	// export singleton ("analytics-export", ptone/scion#9262), ensuring at most
+	// one replica exports batches and advances export cursors per tick.
+	LockAnalyticsExport AdvisoryLockKey = 0x5C10003C
+
+	// LockCloudLoggingUsageForwarder guards the periodic Cloud Logging
+	// agent.usage forwarder singleton ("cloud-logging-usage-forwarder",
+	// ptone/scion#9262), ensuring at most one replica forwards committed
+	// usage_events and advances the forwarder cursor per tick.
+	LockCloudLoggingUsageForwarder AdvisoryLockKey = 0x5C10003D
+
+	// LockRuleProposalExpiry guards the periodic rule-proposal expiry sweeper
+	// ("rule-proposal-expiry", ptone/scion#10465), ensuring at most one replica
+	// per tick transitions overdue pending proposals to expired.
+	LockRuleProposalExpiry AdvisoryLockKey = 0x5C10003E
+
+	// LockPricingConfig serializes Hub pricing override and alias mutations
+	// (PricingConfigStore.LockPricingConfig, ptone/scion#9266) across replicas
+	// via a transaction-scoped pg_advisory_xact_lock on PostgreSQL so full-set
+	// resolver validation and writes never race under READ COMMITTED.
+	LockPricingConfig AdvisoryLockKey = 0x5C10003F
+
+	// LockTrajectoryManifestRepair guards the periodic trajectory segment
+	// manifest repair sweeper ("trajectory-manifest-repair", ptone/scion#10808),
+	// ensuring at most one replica per tick repairs missing manifests and
+	// reconciles legacy pending rows.
+	LockTrajectoryManifestRepair AdvisoryLockKey = 0x5C100040
+
+	// LockSCIMTokenIssuance serializes SCIM bearer token issuance inside WithTx
+	// (GoogleCloudPlatform/scion#6159) via a transaction-scoped
+	// pg_advisory_xact_lock on PostgreSQL so the active-token cap check and
+	// insert are atomic across replicas.
+	LockSCIMTokenIssuance AdvisoryLockKey = 0x5C100041
+
+	// LockChatSearchTrigramIndex serializes the startup background build of
+	// the PostgreSQL pg_trgm GIN index on messages.msg (ptone/scion#7587) so
+	// concurrent Hub replicas do not race to run CREATE INDEX CONCURRENTLY.
+	LockChatSearchTrigramIndex AdvisoryLockKey = 0x5C100042
+
+	// LockMaintenanceClaimReaper guards the periodic maintenance claim liveness
+	// reaper ("maintenance-claim-reaper", ptone/scion#10827), ensuring at most
+	// one replica per tick aborts running maintenance operations and runs whose
+	// claiming hub instance is no longer live.
+	LockMaintenanceClaimReaper AdvisoryLockKey = 0x5C100043
+
+	// LockJiraHealthCheck guards the periodic Jira Cloud health sweep (Phase A4)
+	// and serializes site-change / disconnect operational-settings writes
+	// against the sweep (ptone/scion#10054, §3.3).
+	// Deliberately sits at the top of the singleton range so it does not collide with sequentially allocated keys.
+	LockJiraHealthCheck AdvisoryLockKey = 0x5C1000FF
+
 	// LockPendingSecretOwnerWrite is the CLASS ID for the per-owner pending
 	// secret write lock: a transaction-scoped
 	// pg_advisory_xact_lock(classid, objid) with objid
@@ -396,6 +479,49 @@ const (
 	// (1000) waiting-fire caps. In the per-object range; not taken through
 	// AdvisoryLocker.
 	LockTriggerOfflineQueue AdvisoryLockKey = 0x5C101009
+
+	// LockCommandRequestQuota is the CLASS ID for per-agent pending command-request
+	// cap serialization (ptone/scion#9285, design §4.5): a transaction-scoped
+	// pg_advisory_xact_lock(classid, objid) with objid StableProjectHash(agentID),
+	// taken by CreateCommandRequestPrompt before counting and inserting so
+	// concurrent sends with distinct keys cannot bypass the 10-pending cap on
+	// PostgreSQL under READ COMMITTED. In the per-object range; not taken through
+	// AdvisoryLocker.
+	LockCommandRequestQuota AdvisoryLockKey = 0x5C10100B
+
+	// LockUsageGroupEpisode is the CLASS ID for per-group pooled-budget
+	// charging-episode serialization (Tokenomics P3.3, ptone/scion#9243, D6a):
+	// a transaction-scoped pg_advisory_xact_lock(classid, objid) with objid
+	// StableProjectHash(groupID), taken by OpenUsageGroupChargingEpisode,
+	// CloseUsageGroupChargingEpisodeIfInactive, and
+	// ExecuteUsageGroupEpisodeSeedPass. In the per-object range; not taken
+	// through AdvisoryLocker.
+	LockUsageGroupEpisode AdvisoryLockKey = 0x5C10100C
+
+	// LockJiraASAMutation is the CLASS ID for per-ASA credential and row
+	// mutation serialization (ptone/scion#10054, Phase A2): taken through
+	// AdvisoryLocker.TryAdvisoryLockObject(ctx, LockJiraASAMutation,
+	// StableProjectHash(asaID)) by PUT and DELETE handlers across Hub replicas
+	// so secret writes/deletes and row OCC checks/deletes cannot interleave.
+	LockJiraASAMutation AdvisoryLockKey = 0x5C10100D
+
+	// LockTrajectoryGeneration is the CLASS ID for per-generation snapshot/export
+	// metadata consistency serialization (ptone/scion#10613): a transaction-scoped
+	// pg_advisory_xact_lock(classid, objid) with objid derived from
+	// (agent_id, run_id, harness, native_relative_path, generation), taken by
+	// PrepareTrajectorySegment so concurrent prepares for the same generation
+	// cannot record inconsistent artifact_size, artifact_sha256, or
+	// snapshot_method under PostgreSQL READ COMMITTED. In the per-object range;
+	// not taken through AdvisoryLocker.
+	LockTrajectoryGeneration AdvisoryLockKey = 0x5C10100E
+
+	// LockSecretMutation is the CLASS ID for per-secret Secret Manager and DB
+	// mutation serialization (ptone/scion#11107): taken through
+	// AdvisoryLocker.TryAdvisoryLockObject(ctx, LockSecretMutation,
+	// StableProjectHash(smName)) by GCPBackend.Set, GCPBackend.Delete, and
+	// MigrateLocalToGCP across Hub replicas so external Secret Manager writes
+	// and DB row updates/deletes for the same secret cannot interleave.
+	LockSecretMutation AdvisoryLockKey = 0x5C10100F
 )
 
 // AdvisoryLocker is implemented by backends that can take a cluster-wide

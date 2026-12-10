@@ -20,11 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
-	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
@@ -96,7 +95,7 @@ func (h *artifactHost) ControlsAgent(ctx context.Context, agentID string) bool {
 //  1. live row (exists, DeletedAt.IsZero())
 //  2. same project (agent.ProjectID == homeScope)
 //  3. caller controls agent (issuerControlsAgent)
-//  4. good standing (agentStanding == nil) and no reincarnation in flight
+//  4. good standing (agentStanding == nil), not being deleted, and no reincarnation in flight
 //  5. non-empty DelegatingUser(agent.ID) (becomes new sponsor_ref)
 func (h *artifactHost) eligibleTransferTarget(ctx context.Context, userID, homeScope string, agent *store.Agent) (sponsor string, ok bool, reason string, err error) {
 	if agent == nil || !agent.DeletedAt.IsZero() {
@@ -108,11 +107,11 @@ func (h *artifactHost) eligibleTransferTarget(ctx context.Context, userID, homeS
 	if !issuerControlsAgent(agent, userID) {
 		return "", false, artifacts.TargetReasonNotControlled, nil
 	}
-	if reincarnationInFlight(agent) {
+	if agent.DeletionState != store.DeletionStateNone || reincarnationInFlight(agent) {
 		return "", false, artifacts.TargetReasonStanding, nil
 	}
 	if stErr := h.server.agentStanding(ctx, agent.ID); stErr != nil {
-		if errors.Is(stErr, errAgentNotInStanding) {
+		if errors.Is(stErr, authz.ErrAgentNotInStanding) {
 			return "", false, artifacts.TargetReasonStanding, nil
 		}
 		return "", false, "", stErr
@@ -207,20 +206,26 @@ func (h *artifactHost) RecordTransfer(ctx context.Context, artifactID, fromOwner
 	}
 	beforeSummary, _ := json.Marshal(map[string]any{"owner": fromOwner})
 	afterSummary, _ := json.Marshal(map[string]any{"owner": toOwner, "authority": authority})
-	h.server.emitMutationAudit(ctx, &store.MutationAuditRecord{
+	rec := &store.MutationAuditRecord{
 		MutationType:  mutationTypeArtifactOwnershipTransfer,
 		TargetType:    "artifact",
 		TargetID:      artifactID,
 		BeforeSummary: string(beforeSummary),
 		AfterSummary:  string(afterSummary),
-	})
+	}
+	if authority == artifacts.AuthorityAncestorSuccession {
+		rec.ActorPrincipalKind = artifacts.ActorKindSystem
+		rec.ActorPrincipalID = authority
+	}
+	h.server.emitMutationAudit(ctx, rec)
 }
 
 // notifyArtifactTransfer delivers best-effort system notices after a committed
 // ownership transfer: always to the new owner agent, and to the former owner
-// agent when it was live. Uses the review-notice dispatch path
-// (SystemCategoryArtifactReview): auto-wakes only system-suspended agents,
-// never wakes user-suspended agents, and withholds from held agents.
+// agent when it was live. Uses SystemCategoryArtifactOwnershipTransferred
+// (event type artifact.ownership-transferred) with the same delivery policy as
+// review notices: auto-wakes only system-suspended agents, never wakes
+// user-suspended agents, and withholds from held agents.
 func (s *Server) notifyArtifactTransfer(ctx context.Context, n artifacts.TransferNotice) artifacts.TransferNoticeResult {
 	var res artifacts.TransferNoticeResult
 	if s == nil || s.store == nil {
@@ -267,7 +272,7 @@ func (s *Server) deliverTransferNoticeToAgent(ctx context.Context, artifactID, a
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("artifacts: transfer notice panicked",
-				"artifact_id", artifactID, "agent_id", agentID, "panic", fmt.Sprint(r))
+				"artifact_id", artifactID, "agent_id", agentID, "panic_type", fmt.Sprintf("%T", r))
 			delivered = false
 		}
 	}()
@@ -275,7 +280,7 @@ func (s *Server) deliverTransferNoticeToAgent(ctx context.Context, artifactID, a
 	if err != nil || agent == nil || !agent.DeletedAt.IsZero() || reincarnationInFlight(agent) {
 		return false
 	}
-	if heldNoticeWithheld(ctx, s.store, s.recordLog(), agent, heldNoticeArtifactReview) {
+	if heldNoticeWithheld(ctx, s.store, s.recordLog(), agent, heldNoticeArtifactTransfer) {
 		return false
 	}
 	// System-suspended: auto-wake in the background and deliver once woken.
@@ -288,16 +293,21 @@ func (s *Server) deliverTransferNoticeToAgent(ctx context.Context, artifactID, a
 	}
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), artifactReviewNoticeTimeout)
 	defer cancel()
-	if err := s.dispatchTransferNotice(dctx, agent, text); err != nil {
+	if _, storeMsg, err := s.dispatchTransferNotice(dctx, agent, text, nil, false); err != nil {
 		var idleErr *errAgentIdleSuspending
 		if errors.As(err, &idleErr) {
 			target := idleErr.agent
 			if target == nil {
 				target = agent
 			}
-			if s.canAutoWakeActionAsker(ctx, target) && s.queueAutoWake(target, s.artifactTransferAutoWakeItem(artifactID, target.ID, text)) {
+			if s.canAutoWakeActionAsker(ctx, target) && s.queueAutoWake(target, s.artifactTransferAutoWakeItemWithMessage(artifactID, target.ID, text, storeMsg)) {
 				return true
 			}
+		}
+		if storeMsg != nil {
+			fctx, fcancel := finalizationContext(ctx)
+			_ = s.markFailed(fctx, storeMsg.ID, err.Error())
+			fcancel()
 		}
 		slog.WarnContext(ctx, "artifacts: transfer notice not delivered",
 			"artifact_id", artifactID, "agent_id", agentID, "error", err)
@@ -307,39 +317,79 @@ func (s *Server) deliverTransferNoticeToAgent(ctx context.Context, artifactID, a
 }
 
 func (s *Server) artifactTransferAutoWakeItem(artifactID, agentID, text string) autoWakeItem {
+	return s.artifactTransferAutoWakeItemWithMessage(artifactID, agentID, text, nil)
+}
+
+func (s *Server) artifactTransferAutoWakeItemWithMessage(artifactID, agentID, text string, existingMsg *store.Message) autoWakeItem {
 	return autoWakeItem{
-		deliver: func(ctx context.Context, woken *store.Agent) {
+		deliver: func(ctx context.Context, woken *store.Agent, stillInitializing bool) {
 			dctx, cancel := context.WithTimeout(ctx, chatWakeDeliveryBudget)
 			defer cancel()
-			if err := s.dispatchTransferNotice(dctx, woken, text); err != nil {
+			if _, storeMsg, err := s.dispatchTransferNotice(dctx, woken, text, existingMsg, stillInitializing); err != nil {
+				if storeMsg != nil {
+					fctx, fcancel := finalizationContext(ctx)
+					_ = s.markFailed(fctx, storeMsg.ID, err.Error())
+					fcancel()
+				}
 				slog.WarnContext(dctx, "artifacts: failed to deliver transfer notice after auto-wake",
 					"artifact_id", artifactID, "agent_id", woken.ID, "error", err)
 			}
 		},
 		fail: func(ctx context.Context, dmErr *AgentDMError) {
+			if existingMsg != nil {
+				fctx, fcancel := finalizationContext(ctx)
+				_ = s.markFailed(fctx, existingMsg.ID, dmErr.Message)
+				fcancel()
+			}
 			slog.WarnContext(ctx, "artifacts: auto-wake failed for transfer notice",
 				"artifact_id", artifactID, "agent_id", agentID, "code", dmErr.Code, "error", dmErr.Message)
 		},
 	}
 }
 
-func (s *Server) dispatchTransferNotice(ctx context.Context, agent *store.Agent, text string) error {
+func (s *Server) dispatchTransferNotice(ctx context.Context, agent *store.Agent, text string, existingMsg *store.Message, stillInitializing bool) (bool, *store.Message, error) {
 	if agent == nil || !agent.DeletedAt.IsZero() || reincarnationInFlight(agent) {
-		return fmt.Errorf("agent unavailable")
+		return false, existingMsg, fmt.Errorf("agent unavailable")
 	}
-	if heldNoticeWithheld(ctx, s.store, s.recordLog(), agent, heldNoticeArtifactReview) {
-		return nil
+	if heldNoticeWithheld(ctx, s.store, s.recordLog(), agent, heldNoticeArtifactTransfer) {
+		if existingMsg != nil {
+			fctx, fcancel := finalizationContext(ctx)
+			_ = s.markFailed(fctx, existingMsg.ID, holdFailReasonSenderUnauthorized)
+			fcancel()
+		}
+		return false, existingMsg, nil
 	}
 	dispatcher := s.GetDispatcher()
 	if dispatcher == nil {
-		return fmt.Errorf("no dispatcher available")
+		return false, existingMsg, fmt.Errorf("no dispatcher available")
 	}
-	msg := messages.NewSystemMessage("system", "agent:"+agent.Slug, text, messages.SystemCategoryArtifactReview)
-	msg.RecipientID = agent.ID
-	var ts time.Time
-	if t, err := time.Parse(time.RFC3339, msg.Timestamp); err == nil {
-		ts = t
+	msg := newArtifactTransferNoticeStructuredMessage(agent, text, existingMsg)
+	storeMsg := existingMsg
+	if storeMsg == nil {
+		var persistErr error
+		storeMsg, persistErr = s.persistArtifactNoticeMessage(ctx, agent, text, msg)
+		if persistErr != nil {
+			return false, nil, persistErr
+		}
 	}
-	msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{Msg: msg, CreatedAt: ts})
-	return dispatchWithBrokerRetry(ctx, s.deliveryMarker(), s.recordLog(), dispatcher, agent, text, false, msg)
+	msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
+		MessageID:     storeMsg.ID,
+		Msg:           msg,
+		CreatedAt:     storeMsg.CreatedAt,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, agent, storeMsg.ID),
+	})
+	dctx := withDispatchMessageID(ctx, storeMsg.ID)
+	if stillInitializing {
+		held, holdErr := s.holdMessageAwaitingReady(dctx, agent, storeMsg.ID, storeMsg)
+		if holdErr != nil {
+			return false, storeMsg, holdErr
+		}
+		if held {
+			return true, storeMsg, nil
+		}
+	}
+	held, err := s.holdOrDispatch(dctx, agent, storeMsg.ID, storeMsg, func() error {
+		return dispatchWithBrokerRetry(dctx, s.deliveryMarker(), s.recordLog(), dispatcher, agent, text, false, msg)
+	})
+	return held, storeMsg, err
 }

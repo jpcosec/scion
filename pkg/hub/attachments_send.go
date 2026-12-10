@@ -181,7 +181,6 @@ func attachmentDeliveries(messageID string, refs []AttachmentRef) []messages.Att
 		out = append(out, messages.AttachmentDelivery{
 			ArtifactID: ref.ID, MessageID: messageID, Name: ref.Name,
 			MimeType: ref.MimeType, Size: ref.Size, SHA256: ref.sha256,
-			ProjectedPath: ref.projectedPath, ProjectedMount: ref.projectedMount,
 		})
 	}
 	return out
@@ -366,7 +365,7 @@ func (s *Server) validateMessageAttachments(ctx context.Context, target *store.A
 	}
 	if token := chatToken(ctx); token != nil {
 		check := s.newSelfScopeCheck(ctx, token, permInboxWrite)
-		if target == nil || !check.allows(tokenBoundaryProject(token)) || !check.allows(target.ProjectID) {
+		if target == nil || !check.Allows(tokenBoundaryProject(token)) || !check.Allows(target.ProjectID) {
 			logReferenceRefused(ctx, route, "token may not send attachments to this agent's project", token)
 			return nil, "", false
 		}

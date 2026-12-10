@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/urlredact"
 	"github.com/google/uuid"
 )
 
@@ -51,15 +54,28 @@ type AuthLoginResponse struct {
 
 // UserResponse is the user info returned in auth responses.
 type UserResponse struct {
-	ID           string `json:"id"`
-	Email        string `json:"email"`
-	DisplayName  string `json:"displayName"`
-	Role         string `json:"role"`
-	AvatarURL    string `json:"avatarUrl,omitempty"`
-	ViewAsMember bool   `json:"viewAsMember,omitempty"`
+	ID            string `json:"id"`
+	Email         string `json:"email"`
+	DisplayName   string `json:"displayName"`
+	Role          string `json:"role"`
+	AvatarURL     string `json:"avatarUrl,omitempty"`
+	ViewAsMember  bool   `json:"viewAsMember,omitempty"`
+	PrincipalKind string `json:"principalKind,omitempty"`
 
 	// Preferences is populated only by handleAuthMe, from a live store read.
 	Preferences *store.UserPreferences `json:"preferences,omitempty"`
+
+	// CredentialKind and CredentialScope are populated only by handleAuthMe,
+	// describing the presenting credential as seen by the hub. They never
+	// carry secret material, token hashes, or token IDs.
+	CredentialKind  string `json:"credentialKind,omitempty"`
+	CredentialScope string `json:"credentialScope,omitempty"`
+
+	// HubPublicURL is the Hub's user-facing public web URL
+	// (server.hub.public_url / HubEndpoints().Public, trailing slash trimmed),
+	// populated only by handleAuthMe so non-admin CLI callers can build
+	// browser-reachable web links even when connecting via an internal alias.
+	HubPublicURL string `json:"hubPublicUrl,omitempty"`
 }
 
 // AuthTokenRequest is the request body for /api/v1/auth/token.
@@ -575,7 +591,7 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 	// Only an active account renews its tokens. An invited row (for
 	// example the same email re-invited after the token's user was
 	// removed) becomes active at first sign-in, not through refresh.
-	if user != nil && user.Status != store.UserStatusActive {
+	if user != nil && !userAccountActive(user) {
 		slog.Warn("Refresh rejected: user is not active", "email", claims.Email, "user_id", user.ID)
 		writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized,
 			"invalid refresh token", nil)
@@ -627,16 +643,20 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 							"email", claims.Email, "user_id", user.ID, "role", role, "error", err)
 					}
 				}
+				s.InvalidatePooledGroupCacheForUser(user.ID)
 				s.publishConduitAuthzChanged(conduitAuthzMatch{UserID: user.ID})
 			}
 		}
 	}
 
-	// Prefer the freshly-read user's ID: on delete-and-recreate of the same
-	// email, the token's ID refers to the dead record.
+	// Prefer the freshly-read user's ID and DisplayName: on delete-and-recreate
+	// of the same email, the token's ID refers to the dead record, and on a
+	// display-name rename, the refresh token's claim may be stale.
 	userID := claims.UserID
+	displayName := claims.DisplayName
 	if user != nil {
 		userID = user.ID
+		displayName = user.DisplayName
 	}
 
 	// The new pair carries the presented refresh token's own session
@@ -645,7 +665,7 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 	accessToken, refreshToken, expiresIn, err := s.userTokenService.MintTokenPair(UserTokenSubject{
 		UserID:            userID,
 		Email:             claims.Email,
-		DisplayName:       claims.DisplayName,
+		DisplayName:       displayName,
 		Role:              role,
 		SessionGeneration: claims.SessionGeneration,
 		ClientType:        claims.ClientType,
@@ -771,6 +791,10 @@ func (s *Server) handleAuthValidate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// maxAuthLogoutBodyBytes bounds POST /api/v1/auth/logout, a public route
+// (RoutePublic) that accepts at most an optional refreshToken JSON object.
+const maxAuthLogoutBodyBytes int64 = 4 << 10
+
 // handleAuthLogout handles POST /api/v1/auth/logout.
 // In proxy mode, this is a no-op (the proxy owns the session).
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -781,7 +805,14 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req AuthLogoutRequest
-	_ = json.NewDecoder(r.Body).Decode(&req) // Empty body is fine for logout.
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAuthLogoutBodyBytes)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
+		// Empty or non-JSON body is fine for logout.
+	}
 
 	// TODO: In production, add the refresh token to a blacklist
 	// For now, just acknowledge the logout
@@ -804,17 +835,24 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		Unauthorized(w)
 		return
 	}
-	if _, ok := selfReadCredential(r.Context(), identity, "user.self.profile"); !ok {
+	token, ok := selfReadCredential(r.Context(), identity, "user.self.profile")
+	if !ok {
 		refuseSelfReadCredential(w, r, identity, "user")
 		return
 	}
+	credKind, credScope := authMeCredentialMeta(r.Context(), identity, token)
+	hubPublicURL := normalizeAuthMePublicURL(s.HubEndpoints().Public)
 	// Check for agent identity first — agent tokens don't implement UserIdentity
 	// but should still be recognized as authenticated callers.
 	if agentIdent := GetAgentIdentityFromContext(r.Context()); agentIdent != nil {
 		writeJSON(w, http.StatusOK, UserResponse{
-			ID:          agentIdent.ID(),
-			DisplayName: "agent:" + agentIdent.ID(),
-			Role:        "agent",
+			ID:              agentIdent.ID(),
+			DisplayName:     "agent:" + agentIdent.ID(),
+			Role:            "agent",
+			PrincipalKind:   identity.Type(),
+			CredentialKind:  credKind,
+			CredentialScope: credScope,
+			HubPublicURL:    hubPublicURL,
 		})
 		return
 	}
@@ -825,14 +863,97 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	displayName := user.DisplayName()
+	var prefs *store.UserPreferences
+	if profile, ok := loadUserProfile(r.Context(), s.store, user.ID()); ok {
+		displayName = profile.DisplayName
+		prefs = profile.Preferences
+	}
+
 	writeJSON(w, http.StatusOK, UserResponse{
-		ID:           user.ID(),
-		Email:        user.Email(),
-		DisplayName:  user.DisplayName(),
-		Role:         user.Role(),
-		ViewAsMember: authUserViewAsMember(user),
-		Preferences:  loadUserPreferences(r.Context(), s.store, user.ID()),
+		ID:              user.ID(),
+		Email:           user.Email(),
+		DisplayName:     displayName,
+		Role:            user.Role(),
+		ViewAsMember:    authUserViewAsMember(user),
+		PrincipalKind:   identity.Type(),
+		Preferences:     prefs,
+		CredentialKind:  credKind,
+		CredentialScope: credScope,
+		HubPublicURL:    hubPublicURL,
 	})
+}
+
+// normalizeAuthMePublicURL normalizes raw to a bare http or https origin
+// (scheme://host[:port]) with no userinfo, path, query, or fragment. It
+// returns "" when raw is empty or cannot be normalized to an HTTP(S) origin.
+func normalizeAuthMePublicURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, ok := urlredact.HostAndPath(raw)
+	if !ok || u.Opaque != "" || u.Host == "" || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || strings.Contains(host, "%") {
+		return ""
+	}
+	if net.ParseIP(host) == nil {
+		for i := 0; i < len(host); i++ {
+			if !isLowerHostnameByte(host[i]) {
+				return ""
+			}
+		}
+	}
+	authority := host
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return ""
+		}
+		authority = net.JoinHostPort(host, strconv.Itoa(port))
+	} else if strings.Contains(host, ":") {
+		authority = "[" + host + "]"
+	}
+	return scheme + "://" + authority
+}
+
+func isLowerHostnameByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+}
+
+// authMeCredentialMeta derives the non-secret credential kind and scope for
+// GET /api/v1/auth/me from the authenticated request context and identity.
+func authMeCredentialMeta(ctx context.Context, identity Identity, token *ScopedUserIdentity) (kind, scope string) {
+	credKind := requestCredentialKind(ctx, identity)
+	kind = string(credKind)
+	switch credKind {
+	case CredentialKindInteractive, CredentialKindDev:
+		scope = string(BoundaryKindHub)
+	case CredentialKindUAT:
+		if token != nil {
+			b := token.Boundary()
+			if b.Valid() {
+				switch b.Kind {
+				case BoundaryKindHub:
+					scope = string(BoundaryKindHub)
+				case BoundaryKindProject:
+					scope = string(BoundaryKindProject) + ":" + b.ProjectID
+				}
+			}
+		}
+	case CredentialKindAgentJWT:
+		if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil && agentIdent.ProjectID() != "" {
+			scope = string(BoundaryKindProject) + ":" + agentIdent.ProjectID()
+		}
+	}
+	return kind, scope
 }
 
 // AdminStatusResponse is the response for GET /api/v1/auth/admin-status.
@@ -884,7 +1005,7 @@ func (s *Server) handleAuthAdminStatus(w http.ResponseWriter, r *http.Request) {
 		// Resolve effective permissions from all system-scoped role bindings
 		// for this user. This handles both the built-in hub-admin role and
 		// any custom roles with partial permissions.
-		effective, err := s.authzService.getEffectivePermissions(
+		effective, err := s.authzService.GetEffectivePermissions(
 			r.Context(),
 			store.RoleBindingPrincipalUser, user.ID(),
 			store.RoleScopeSystem, "",
@@ -1732,7 +1853,7 @@ func (s *Server) provisionUser(ctx context.Context, info *ExternalUserInfo) (*st
 			ID:          generateID(),
 			Email:       info.Email,
 			DisplayName: info.DisplayName,
-			AvatarURL:   info.AvatarURL,
+			AvatarURL:   sanitizeAvatarURL(info.AvatarURL),
 			Role:        s.getUserRole(ctx, info.Email, "", ""),
 			Status:      "active",
 			Created:     time.Now(),
@@ -1800,11 +1921,16 @@ func (s *Server) signInPolicyDeps() signInPolicyDeps {
 			// demote when AdminEmails is nil/empty.
 			return s.getUserRole(ctx, email, currentRole, userID)
 		},
+		withTx:                  s.store.WithTx,
 		UpdateUser:              s.store.UpdateUser,
 		ensureSuperAdminBinding: s.ensureSuperAdminBinding,
 		deleteSuperAdminBinding: s.deleteSuperAdminBinding,
 		syncGrants: func(ctx context.Context, userID, role string) error {
-			return syncHubRoleGrants(ctx, s.store, userID, role, store.SystemReconcileCreatedBy)
+			err := syncHubRoleGrants(ctx, s.store, userID, role, store.SystemReconcileCreatedBy)
+			if err == nil {
+				s.InvalidatePooledGroupCacheForUser(userID)
+			}
+			return err
 		},
 		applyDefaultGrants: func(ctx context.Context, userID, role string) error {
 			return applyDefaultUserRoleGrants(ctx, s.store, userID, role, s.DefaultUserRole(), s.CustomDefaultRoleEnabled())
@@ -2070,6 +2196,16 @@ func (s *Server) handleInviteRedeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check authorized domains before reading the request body.
+	authorizedDomains := s.AuthorizedDomains()
+	if len(authorizedDomains) > 0 {
+		if !isEmailInDomains(strings.ToLower(user.Email()), authorizedDomains) {
+			writeError(w, http.StatusForbidden, "unauthorized_domain",
+				"your email domain is not authorized to join this hub", nil)
+			return
+		}
+	}
+
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -2086,16 +2222,6 @@ func (s *Server) handleInviteRedeem(w http.ResponseWriter, r *http.Request) {
 	if s.inviteService == nil {
 		InternalError(w)
 		return
-	}
-
-	// Check authorized domains before allowing redemption
-	authorizedDomains := s.AuthorizedDomains()
-	if len(authorizedDomains) > 0 {
-		if !isEmailInDomains(strings.ToLower(user.Email()), authorizedDomains) {
-			writeError(w, http.StatusForbidden, "unauthorized_domain",
-				"your email domain is not authorized to join this hub", nil)
-			return
-		}
 	}
 
 	invite, err := s.inviteService.RedeemCode(r.Context(), req.Code, user.Email(), user.ID())
@@ -2239,7 +2365,7 @@ func scopeEligibilityNote(permissionID string, kind permissions.MintEligibilityK
 	if permissionID == "agent.port_access" {
 		return "checked on each target: your own agents and their descendants, plus agents in projects where your role grants agent.port_access (project owners and admins)"
 	}
-	return "checked on each target: your own agents and their descendants"
+	return "checked on each target: with built-in project roles, your own agents and their descendants (or any agent where a binding grants agent.attach)"
 }
 
 // dedupStrings returns ss with duplicates removed, order preserved.
@@ -2368,7 +2494,28 @@ func (s *Server) handleAuthScopes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	options := permissions.UATScopeOptions(false)
+	rawOptions := permissions.UATScopeOptions(false)
+	// E2: omit selectors whose permission is gated by a disabled experiment
+	// before the CanMintSelector eligibility batch and before returning the
+	// response, so disabled selectors never appear or act as an eligibility oracle.
+	options := make([]permissions.Permission, 0, len(rawOptions))
+	for _, opt := range rawOptions {
+		gatedOff := s.uatPermissionGateOff(opt.ID)
+		if !gatedOff {
+			if mapping, ok := permissions.ResolveSelector(opt.UATScope); ok {
+				for _, permID := range mapping.PermissionIDs {
+					if s.uatPermissionGateOff(permID) {
+						gatedOff = true
+						break
+					}
+				}
+			}
+		}
+		if gatedOff {
+			continue
+		}
+		options = append(options, opt)
+	}
 
 	var eligByScope map[string]SelectorEligibility
 	if boundary != nil {

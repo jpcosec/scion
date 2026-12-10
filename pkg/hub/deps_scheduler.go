@@ -1,0 +1,462 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package hub
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authzkernel"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/firepayload"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubdeps"
+	"github.com/GoogleCloudPlatform/scion/pkg/store"
+)
+
+// errNilSchedulerServer is returned by fail-closed error-returning
+// schedulerDeps methods when *Server is nil.
+var errNilSchedulerServer = errors.New("scheduler server is nil")
+
+// schedulerDeps is the live view of *Server that implements schedulerServiceDeps
+// (ptone/scion#4279, R2-2):
+//   - reads *Server fields at call time (never snapshots);
+//   - never returns a typed nil inside an interface;
+//   - value receiver, zero allocations (except NewExecRevealer which allocates a
+//     per-request revealer identically to Server.newExecRevealer);
+//   - no package state or side effects;
+//   - nil *Server fails closed.
+type schedulerDeps struct {
+	s *Server
+}
+
+var (
+	_ schedulerServiceDeps = schedulerDeps{}
+	_ SchedulerEngine      = (*Scheduler)(nil)
+	_ firepayload.Revealer = (*execRevealer)(nil)
+	_ firepayload.Revealer = noOpExecRevealer{}
+)
+
+// noOpExecRevealer is a zero-alloc fail-closed firepayload.Revealer returned
+// when *Server or its store is nil. Its exec redaction matches noExecRevealer
+// byte-for-byte.
+type noOpExecRevealer struct{}
+
+func (noOpExecRevealer) PayloadFor(eventType, raw string) string {
+	if eventType != firepayload.ScheduledEventTypeExec && !firepayload.PayloadHasExecContent(raw) {
+		return raw
+	}
+	return firepayload.RedactExecPayload(raw)
+}
+
+func (noOpExecRevealer) ResolveCreator(string) (string, string) { return "", "" }
+
+func (noOpExecRevealer) PreloadCreators([]store.Schedule) {}
+
+func (noOpExecRevealer) Reveals(string) bool { return false }
+
+func (d schedulerDeps) Store() store.Store {
+	if d.s == nil {
+		return nil
+	}
+	return d.s.store
+}
+
+func (d schedulerDeps) Callers() hubdeps.Callers {
+	return baseDeps{}
+}
+
+func (d schedulerDeps) Engine() SchedulerEngine {
+	if d.s == nil || d.s.scheduler == nil {
+		return nil
+	}
+	return d.s.scheduler
+}
+
+func (d schedulerDeps) Config() SchedulerConfig {
+	if d.s == nil {
+		return SchedulerConfig{}
+	}
+	return SchedulerConfig{
+		ScheduleMinInterval:         d.s.config.ScheduleMinInterval,
+		ScheduleMaxActivePerProject: d.s.config.ScheduleMaxActivePerProject,
+	}
+}
+
+func (d schedulerDeps) ExecSchedulesEnabled() bool {
+	if d.s == nil {
+		return false
+	}
+	return d.s.execSchedulesEnabled()
+}
+
+func (d schedulerDeps) AuthorizeScheduleAuthoringCredential(w http.ResponseWriter, r *http.Request) bool {
+	if d.s == nil {
+		return false
+	}
+	return authorizeScheduleAuthoringCredential(w, r)
+}
+
+func (d schedulerDeps) AuthorizeScheduledEventAccess(w http.ResponseWriter, r *http.Request, projectID string, action authzkernel.Action) bool {
+	if d.s == nil {
+		return false
+	}
+	return d.s.authorizeScheduledEventAccess(w, r, projectID, action)
+}
+
+func (d schedulerDeps) AuthorizeScheduledEventRow(w http.ResponseWriter, r *http.Request, projectID string, action authzkernel.Action, row firepayload.ScheduledRowView) bool {
+	if d.s == nil {
+		return false
+	}
+	return d.s.authorizeScheduledEventRow(w, r, projectID, action, &scheduledEventRow{
+		attribution: row.Attribution,
+		edit:        row.Edit,
+	})
+}
+
+func (d schedulerDeps) ScheduledEventAccess(ctx context.Context, projectID string, action authzkernel.Action, row firepayload.ScheduledRowView) firepayload.ScheduledAccessView {
+	if d.s == nil {
+		return firepayload.ScheduledAccessView{Reason: "scheduler server is nil"}
+	}
+	res := d.s.scheduledEventAccessDecision(ctx, projectID, action, &scheduledEventRow{
+		attribution: row.Attribution,
+		edit:        row.Edit,
+	})
+	return firepayload.ScheduledAccessView{
+		Allowed:        res.allowed,
+		Reason:         res.reason,
+		ByPolicy:       res.byPolicy,
+		NotHeldByAgent: res.notHeldByAgent,
+	}
+}
+
+func (d schedulerDeps) AuthorizeScheduledDispatchAgentAuthoring(w http.ResponseWriter, r *http.Request) bool {
+	if d.s == nil {
+		return false
+	}
+	return d.s.authorizeScheduledDispatchAgentAuthoring(w, r)
+}
+
+func (d schedulerDeps) AuthorizeAgentCreate(w http.ResponseWriter, r *http.Request, projectID string) bool {
+	if d.s == nil {
+		return false
+	}
+	return d.s.authorizeAgentCreate(w, r, projectID)
+}
+
+func (d schedulerDeps) AuthorizeScheduledMessageAuthoring(w http.ResponseWriter, r *http.Request, projectID, rawPayload, agentID, agentName string) bool {
+	if d.s == nil {
+		return false
+	}
+	return d.s.authorizeScheduledMessageAuthoring(w, r, projectID, rawPayload, agentID, agentName)
+}
+
+func (d schedulerDeps) AuthorizeScheduledExecAuthoring(w http.ResponseWriter, r *http.Request, projectID string, p *firepayload.ScheduledExecPayload) (*store.Agent, bool) {
+	if d.s == nil {
+		return nil, false
+	}
+	return d.s.authorizeScheduledExecAuthoring(w, r, projectID, p)
+}
+
+func (d schedulerDeps) RevisionAuthorityCeiling(w http.ResponseWriter, r *http.Request, projectID string, action authzkernel.Action) (store.EffectCeiling, bool) {
+	if d.s == nil {
+		return store.EffectCeiling{}, false
+	}
+	return d.s.revisionAuthorityCeiling(w, r, projectID, action)
+}
+
+func (d schedulerDeps) ValidateAndRejectScheduledPayload(w http.ResponseWriter, r *http.Request, eventType, payload string) bool {
+	if d.s == nil {
+		return false
+	}
+	return d.s.validateAndRejectScheduledPayload(w, r, eventType, payload)
+}
+
+func (d schedulerDeps) TemplateRefAllowed(v string) bool {
+	if d.s == nil {
+		return false
+	}
+	return templateRefAllowed(v)
+}
+
+func (d schedulerDeps) TemplateRefRefusal() string {
+	return templateRefRefusal
+}
+
+func (d schedulerDeps) NewInitiatorAttribution(ctx context.Context) store.InitiatorAttribution {
+	if d.s == nil {
+		return store.InitiatorAttribution{}
+	}
+	return newInitiatorAttribution(ctx)
+}
+
+func (d schedulerDeps) NewSchedulingAudit(ctx context.Context, mutationType, targetType, targetID string) *store.MutationAuditRecord {
+	if d.s == nil {
+		return nil
+	}
+	return newSchedulingAudit(ctx, mutationType, targetType, targetID)
+}
+
+func (d schedulerDeps) AuditScheduledEventExecAuthoring(ctx context.Context, action, projectID, eventID string, p *firepayload.ScheduledExecPayload, fallbackTargetAgentID string) {
+	if d.s == nil {
+		return
+	}
+	if p == nil {
+		a := newScheduledExecAuthoringAudit(ctx, action, projectID, eventID, &scheduledExecPayload{AgentID: fallbackTargetAgentID})
+		a.CommandSHA256, a.Argc, a.Argv0, a.ShellForm, a.TimeoutSeconds = "", 0, "", false, 0
+		d.s.auditScheduledExec(ctx, a)
+		return
+	}
+	d.s.auditScheduledExec(ctx, newScheduledExecAuthoringAudit(ctx, action, projectID, eventID, p))
+}
+
+func (d schedulerDeps) ScheduledExecMaxPerProject() int {
+	return scheduledExecMaxPerProject
+}
+
+func (d schedulerDeps) CheckScheduledExecQuota(snap store.ScheduledExecQuotaSnapshot, targetID, excludeScheduleID string) error {
+	if d.s == nil {
+		return errNilSchedulerServer
+	}
+	return scheduledExecQuotaCheck(snap, targetID, excludeScheduleID)
+}
+
+func (d schedulerDeps) IsScheduledExecQuotaError(err error) bool {
+	return errors.Is(err, errScheduledExecQuota)
+}
+
+func (d schedulerDeps) ListOptionsFromQuery(query url.Values) store.ListOptions {
+	return listOptionsFromQuery(query)
+}
+
+func (d schedulerDeps) NewExecRevealer(ctx context.Context) firepayload.Revealer {
+	if d.s == nil || d.s.store == nil {
+		return noOpExecRevealer{}
+	}
+	return d.s.newExecRevealer(ctx)
+}
+
+func (d schedulerDeps) Logger() *slog.Logger {
+	if d.s == nil || d.s.agentLifecycleLog == nil {
+		return slog.Default()
+	}
+	return d.s.agentLifecycleLog
+}
+
+func (d schedulerDeps) ScheduledInitiator(attr store.InitiatorAttribution) firepayload.ScheduledInitiator {
+	if d.s == nil {
+		return firepayload.ScheduledInitiator{
+			CredentialKind: store.InitiatorCredentialKindLegacyUnknown,
+			LegacyUnknown:  true,
+		}
+	}
+	return d.s.scheduledInitiator(attr)
+}
+
+func (d schedulerDeps) AuthorizeScheduledExecAuthoringOpts(w http.ResponseWriter, r *http.Request, projectID string, p *firepayload.ScheduledExecPayload, excludeScheduleID string, checkQuota bool) (*store.Agent, bool) {
+	if d.s == nil {
+		return nil, false
+	}
+	return d.s.authorizeScheduledExecAuthoringOpts(w, r, projectID, p, excludeScheduleID, checkQuota)
+}
+
+func (d schedulerDeps) AuthorizeStoredExecTargetForUpdate(w http.ResponseWriter, r *http.Request, projectID, prevTargetID string) (bool, bool) {
+	if d.s == nil {
+		return false, false
+	}
+	return d.s.authorizeStoredExecTargetForUpdate(w, r, projectID, prevTargetID)
+}
+
+func (d schedulerDeps) ReattributeInitiator(ctx context.Context, prev store.InitiatorAttribution) store.InitiatorAttribution {
+	if d.s == nil {
+		return store.InitiatorAttribution{}
+	}
+	return reattributeInitiator(ctx, prev)
+}
+
+func (d schedulerDeps) AuditScheduleExecMutation(ctx context.Context, action string, sc store.Schedule) {
+	if d.s == nil {
+		return
+	}
+	d.s.auditScheduleExecMutation(ctx, action, sc)
+}
+
+func (d schedulerDeps) AuditScheduleExecAuthoring(ctx context.Context, action string, sc store.Schedule, p *firepayload.ScheduledExecPayload) {
+	if d.s == nil {
+		return
+	}
+	d.s.auditScheduledExec(ctx, newScheduleExecAuthoringAudit(ctx, action, sc, p))
+}
+
+func (d schedulerDeps) StampSchedule(ctx context.Context, sc *store.Schedule) error {
+	if d.s == nil || d.s.store == nil {
+		return errFixtureRootUnresolved
+	}
+	return stampSchedule(ctx, d.s.store, sc, fixturePrincipalFromContext(ctx))
+}
+
+func (d schedulerDeps) WriteFixtureRootError(w http.ResponseWriter, err error) bool {
+	return writeFixtureRootError(w, err)
+}
+
+func (d schedulerDeps) AuthorizeScheduledEventAccessOr(w http.ResponseWriter, r *http.Request, projectID string, action authzkernel.Action, fallback func() bool) bool {
+	if d.s == nil {
+		return false
+	}
+	return d.s.authorizeScheduledEventRowOr(w, r, projectID, action, nil, fallback)
+}
+
+func (d schedulerDeps) SessionCredentialAllowed(ctx context.Context) bool {
+	if d.s == nil {
+		return false
+	}
+	return sessionCredentialAllowed(ctx)
+}
+
+func (d schedulerDeps) ScheduleFireDetaches(sched store.Schedule, evt store.ScheduledEvent) bool {
+	if d.s == nil {
+		return false
+	}
+	return d.s.scheduleFireDetaches(sched, evt)
+}
+
+func (d schedulerDeps) RunScheduleNow(ctx context.Context, sched store.Schedule, evt store.ScheduledEvent, detachedFire bool) RunNowOutcome {
+	if d.s == nil || d.s.store == nil {
+		return RunNowOutcome{
+			Status:  RunNowStatusUnavailable,
+			Message: "Scheduler service unavailable",
+		}
+	}
+	return runManualScheduleFire(ctx, d.s, sched, evt, detachedFire)
+}
+
+func runManualScheduleFire(ctx context.Context, s *Server, sched store.Schedule, evt store.ScheduledEvent, detachedFire bool) RunNowOutcome {
+	// Prevent concurrent manual runs on the same schedule from double-firing.
+	// For exec schedules, CreateScheduledExecRun also enforces a DB-level
+	// overlap lease across replicas and against concurrent cron ticks.
+	if !s.acquireManualScheduleRun(sched.ID) {
+		return RunNowOutcome{Status: RunNowStatusConflict}
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			s.releaseManualScheduleRun(sched.ID)
+		}
+	}
+	defer release()
+
+	if err := s.store.CreateScheduledEvent(ctx, &evt); err != nil {
+		return RunNowOutcome{Status: RunNowStatusStoreError, Err: err}
+	}
+
+	now := evt.FireAt
+	execFire := sched.EventType == scheduledEventTypeExec
+	log := slog.With("subsystem", "scheduler",
+		"schedule_id", sched.ID, "schedule_name", sched.Name,
+		"project_id", sched.ProjectID, "manual", true, "event_id", evt.ID)
+
+	if detachedFire {
+		run := &detachedFireRun{eventID: evt.ID, scheduleID: sched.ID, ranAt: now, isExec: execFire}
+		s.runningDetachedFires.add(run)
+		schedCopy := sched
+		evtCopy := evt
+		if s.scheduledDetachedFires.goTracked(func(trackCtx context.Context) {
+			defer s.releaseManualScheduleRun(schedCopy.ID)
+			defer s.runningDetachedFires.remove(run)
+			fireCtx, cancelFire := context.WithCancel(context.Background())
+			defer cancelFire()
+			stop := context.AfterFunc(trackCtx, cancelFire)
+			defer stop()
+			s.runScheduleFire(withScheduledFireAbort(fireCtx, trackCtx), log, schedCopy, evtCopy, now, time.Time{}, run)
+		}) {
+			// Ownership of the manual-run slot passed to the detached goroutine.
+			released = true
+			return RunNowOutcome{Status: RunNowStatusAccepted, Event: evt}
+		}
+		s.runningDetachedFires.remove(run)
+		recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), scheduledEventRecordTimeout)
+		defer cancelRecord()
+		if execFire {
+			log.Warn("manual schedule run: " + execReasonShuttingDown)
+			_, _ = s.store.CompleteUnadmittedExecEvent(recordCtx, evt.ID, store.ScheduledEventFailed, execReasonShuttingDown, sched.ID, now)
+		} else {
+			msg := errScheduledWakeShuttingDown.Error()
+			log.Warn("manual schedule run: " + msg)
+			_, _ = s.store.CompleteFiringScheduledEvent(recordCtx, evt.ID, store.ScheduledEventFailed, now, msg, sched.ID, now)
+		}
+		return RunNowOutcome{Status: RunNowStatusUnavailable, Message: "hub is shutting down"}
+	}
+
+	// Detach from request cancellation so a client disconnect after the event
+	// is persisted or delivered cannot abort status/run-count recording and
+	// strand the manual event in "pending" (which loadPersistedTimers would
+	// replay on restart). Values on ctx are preserved.
+	fireCtx := context.WithoutCancel(ctx)
+	s.runScheduleFire(fireCtx, log, sched, evt, now, time.Time{}, nil)
+	reloaded, err := s.store.GetScheduledEvent(fireCtx, evt.ID)
+	if err == nil && reloaded != nil {
+		evt = *reloaded
+	}
+	return RunNowOutcome{Status: RunNowStatusCompleted, Event: evt}
+}
+
+func (s *Server) schedSvc() schedulerService {
+	return newSchedulerService(schedulerDeps{s: s})
+}
+
+// --- Thin *Server forwarders to schedulerService ---
+
+func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request, projectID, schedulePath string) {
+	s.schedSvc().HandleSchedules(w, r, projectID, schedulePath)
+}
+
+func (s *Server) handleScheduledEvents(w http.ResponseWriter, r *http.Request, projectID, eventPath string) {
+	s.schedSvc().HandleScheduledEvents(w, r, projectID, eventPath)
+}
+
+func (s *Server) scheduledEventResponses(ctx context.Context, rev firepayload.Revealer, events []store.ScheduledEvent) []ScheduledEventResponse {
+	return s.schedSvc().ScheduledEventResponses(ctx, rev, events)
+}
+
+func (s *Server) scheduledEventResponse(ctx context.Context, rev firepayload.Revealer, evt store.ScheduledEvent) ScheduledEventResponse {
+	return s.schedSvc().ScheduledEventResponse(ctx, rev, evt)
+}
+
+func (s *Server) pauseSchedulesAuthoredByAgent(ctx context.Context, agent *store.Agent) {
+	s.schedSvc().PauseSchedulesAuthoredByAgent(ctx, agent)
+}
+
+func (s *Server) pauseSchedulesTargetingAgent(ctx context.Context, agent *store.Agent) {
+	s.schedSvc().PauseSchedulesTargetingAgent(ctx, agent)
+}
+
+func (s *Server) pauseSchedulesAuthoredByUser(ctx context.Context, userID string) {
+	s.schedSvc().PauseSchedulesAuthoredByUser(ctx, userID)
+}
+
+func (s *Server) pauseScheduleIfAuthorityGone(ctx context.Context, sched store.Schedule, log *slog.Logger) bool {
+	return s.schedSvc().PauseScheduleIfAuthorityGone(ctx, sched, log)
+}
+
+func (s *Server) pauseScheduleIfTargetGone(ctx context.Context, sched store.Schedule, log *slog.Logger) bool {
+	return s.schedSvc().PauseScheduleIfTargetGone(ctx, sched, log)
+}
+
+func (s *Server) pauseZonePrefixedSchedules(ctx context.Context) {
+	s.schedSvc().PauseZonePrefixedSchedules(ctx)
+}

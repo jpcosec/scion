@@ -18,14 +18,18 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -110,13 +114,13 @@ func TestNoUsableRoleMessage(t *testing.T) {
 func TestReadonlyRoleRequiredPermissionsHaveUATSelectors(t *testing.T) {
 	checked := 0
 	for _, scope := range ScopesForRole(AgentRoleReadOnly) {
-		if ceilingOptionalRoleScopes[scope] {
+		if authz.CeilingOptionalRoleScopes[scope] {
 			continue
 		}
 		coverage := agentScopeCoverage([]AgentTokenScope{scope})
 		require.NotEmpty(t, coverage, "readonly scope %s covers no registry permission", scope)
 		for _, permID := range coverage {
-			if selfOperationSet[permID] {
+			if authz.SelfOperationSet[permID] {
 				continue
 			}
 			p, ok := registryPermission(permID)
@@ -160,8 +164,8 @@ func TestUATExplicitRoleNoneAllowedNoAuth(t *testing.T) {
 	assert.True(t, req.NoAuth)
 	assert.Empty(t, req.ResolvedSecrets, "no LLM credential or secret file")
 	assert.Equal(t, "ghp_x", req.ResolvedEnv["GITHUB_TOKEN"])
-	assert.NotContains(t, req.ResolvedEnv, "API_KEY")
-	assert.NotContains(t, req.ResolvedEnv, "PROJECT_SECRET")
+	testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, "API_KEY")
+	testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, "PROJECT_SECRET")
 }
 
 // agent:create plus the seven read selectors, project default full, no
@@ -181,7 +185,7 @@ func TestUATMinimalCeilingCapsToBaseline(t *testing.T) {
 	// Without the dev-auth mint override, the child's first token carries
 	// exactly the baseline scopes: project:read and the four self operations.
 	m := &mintFixture{srv: f.srv, store: f.store, projectID: f.proj.ID}
-	f.srv.authzService.mintDevAuthOverride = false
+	f.srv.setTestMintDevAuthOverride(false)
 	token, err := f.srv.issueAgentTokenForTest(context.Background(), agent)
 	require.NoError(t, err)
 	baseline := []AgentTokenScope{
@@ -209,7 +213,7 @@ func TestUATMinimalCeilingCapsToBaseline(t *testing.T) {
 
 	// With the dev-auth mint override, the role is raised to full before the
 	// ceiling filter, so the first mint equals the refreshed set.
-	f.srv.authzService.mintDevAuthOverride = true
+	f.srv.setTestMintDevAuthOverride(true)
 	agent.AppliedConfig.AgentRole = string(AgentRoleBaseline)
 	require.NoError(t, f.store.UpdateAgent(context.Background(), agent))
 	devToken, err := f.srv.issueAgentTokenForTest(context.Background(), agent)
@@ -258,14 +262,169 @@ func TestRoleCapRunsBeforeNoAuthMapping(t *testing.T) {
 	assert.False(t, client.lastCreateReq.NoAuth)
 }
 
-// An explicit role over the UAT ceiling: 403 at the delegation ceiling, no
-// agent row, no edge.
+// An explicit role over the UAT ceiling: 403 at the delegation ceiling naming
+// the missing selectors (and the gate-off hint when project:secret_read is
+// disabled), carrying details.missingSelectors, with no agent row and no edge.
 func TestUATExplicitRoleOverCeilingForbidden(t *testing.T) {
 	f := newUATCreateFixture(t, "uat-over")
-	rec := f.create(t, f.uat(t, minimalSelectors(t)...), CreateAgentRequest{Name: "uat-over", AgentRole: string(AgentRoleFull)})
-	assert.Equal(t, `the credential's scopes do not cover agent role "full"; request a role the token covers, request role=none explicitly, or create from a session`,
-		assertCeilingDenial(t, rec), "the explicit-role message is unchanged")
+	sels := minimalSelectors(t)
+	rec := f.create(t, f.uat(t, sels...), CreateAgentRequest{Name: "uat-over", AgentRole: string(AgentRoleFull)})
+	msg := assertCeilingDenial(t, rec)
+
+	hop := uatHopEffectCeiling(store.DelegationPrincipalUser, f.creator.ID,
+		store.AuthorityProvenance{
+			ProvenanceVersion:    store.ProvenanceVersionV1,
+			SourcePrincipalKind:  store.DelegationPrincipalUser,
+			SourcePrincipalID:    f.creator.ID,
+			SourceCredentialKind: store.SourceCredentialUAT,
+			SourceCredentialID:   "tok-over",
+		},
+		uatCeilingFromSelectors(t, sels...))
+	wantMissing := missingRoleSelectors(hop, AgentRoleFull)
+	require.Contains(t, wantMissing, permissions.UATScopeProjectSecretRead)
+	assert.Equal(t,
+		`the credential's scopes do not cover agent role "full"; it also needs the selectors `+
+			strings.Join(wantMissing, ", ")+
+			`; add them, request a role the token covers, request role=none explicitly, or create from a session`+
+			`; project:secret_read is not enabled on this hub (experiment hub.uat_secret_read_selector)`,
+		msg)
+
+	apiErr := decodeTargetAPIError(t, rec)
+	rawMissing, ok := apiErr.Details["missingSelectors"].([]interface{})
+	require.True(t, ok, "details.missingSelectors must be a string list: %#v", apiErr.Details)
+	gotMissing := make([]string, 0, len(rawMissing))
+	for _, v := range rawMissing {
+		s, ok := v.(string)
+		require.True(t, ok)
+		gotMissing = append(gotMissing, s)
+	}
+	assert.Equal(t, wantMissing, gotMissing)
 	assertCreateWroteNothing(t, f.store, f.proj.ID, "uat-over", f.creator.ID)
+}
+
+// RoleCeilingDenialMessage and RoleCapWarning name missing selectors for bounded
+// ceilings and fall back cleanly for non-bounded ceilings or no-op caps.
+func TestRoleCeilingDenialMessageAndCapWarning(t *testing.T) {
+	msg, missing := roleCeilingDenialMessage(store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, AgentRoleFull, "agent role")
+	assert.Nil(t, missing)
+	assert.Equal(t, `the credential's scopes do not cover agent role "full"; request a role the token covers, request role=none explicitly, or create from a session`, msg)
+
+	msg, missing = roleCeilingDenialMessage(boundedCeiling(), AgentRoleReadOnly, "the agent's role")
+	assert.Equal(t, readonlyRoleUATSelectors(t), missing)
+	assert.Equal(t,
+		`the credential's scopes do not cover the agent's role "readonly"; it also needs the selectors `+
+			strings.Join(readonlyRoleUATSelectors(t), ", ")+
+			`; add them, request a role the token covers, request role=none explicitly, or create from a session`,
+		msg)
+
+	warn, capMissing := roleCapWarning(boundedCeiling(), AgentRoleBaseline, AgentRoleBaseline)
+	assert.Empty(t, warn)
+	assert.Nil(t, capMissing)
+
+	warn, capMissing = roleCapWarning(store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, AgentRoleFull, AgentRoleBaseline)
+	assert.Nil(t, capMissing)
+	assert.Equal(t, `agent role capped from "full" to "baseline" by the credential's delegation ceiling`, warn)
+
+	warn, capMissing = roleCapWarning(boundedCeiling(), AgentRoleReadOnly, AgentRoleNone)
+	assert.Equal(t, readonlyRoleUATSelectors(t), capMissing)
+	assert.Equal(t,
+		`agent role capped from "readonly" to "none": the token lacks the selectors `+
+			strings.Join(readonlyRoleUATSelectors(t), ", "),
+		warn)
+}
+
+// AC7 (create diagnostics): explicit-role 403s name missing selectors and carry
+// details.missingSelectors (with the gate-off hint only when the experiment is
+// disabled); defaulted role caps return 201 with a warnings[] entry naming from,
+// to, and the missing selectors (plus the gate-off hint only when disabled).
+func TestUATCreateDiagnostics_MissingSelectorsAndCapWarning(t *testing.T) {
+	t.Run("explicit full 403 flag on omits gate-off hint", func(t *testing.T) {
+		f := newUATCreateFixture(t, "uat-diag-on")
+		setExperimentOverrides(t, f.srv, map[string]bool{experiments.UATSecretReadSelector: true})
+
+		// Token has every full-role selector except project:secret_read.
+		emptyHop := uatHopEffectCeiling(store.DelegationPrincipalUser, f.creator.ID,
+			store.AuthorityProvenance{
+				ProvenanceVersion:    store.ProvenanceVersionV1,
+				SourcePrincipalKind:  store.DelegationPrincipalUser,
+				SourcePrincipalID:    f.creator.ID,
+				SourceCredentialKind: store.SourceCredentialUAT,
+				SourceCredentialID:   "tok-diag-on",
+			},
+			boundedCeiling())
+		allButSecretRead := make([]string, 0)
+		for _, sel := range missingRoleSelectors(emptyHop, AgentRoleFull) {
+			if sel != permissions.UATScopeProjectSecretRead {
+				allButSecretRead = append(allButSecretRead, sel)
+			}
+		}
+
+		rec := f.create(t, f.uat(t, allButSecretRead...), CreateAgentRequest{Name: "uat-diag-on", AgentRole: string(AgentRoleFull)})
+		msg := assertCeilingDenial(t, rec)
+		assert.Equal(t,
+			`the credential's scopes do not cover agent role "full"; it also needs the selectors project:secret_read; add them, request a role the token covers, request role=none explicitly, or create from a session`,
+			msg)
+		assert.NotContains(t, msg, "is not enabled on this hub")
+
+		apiErr := decodeTargetAPIError(t, rec)
+		assert.Equal(t, []interface{}{permissions.UATScopeProjectSecretRead}, apiErr.Details["missingSelectors"])
+		assertCreateWroteNothing(t, f.store, f.proj.ID, "uat-diag-on", f.creator.ID)
+	})
+
+	t.Run("defaulted cap returns 201 with warning (flag off vs flag on)", func(t *testing.T) {
+		f := newUATCreateFixture(t, "uat-cap-warn")
+		f.setProjectAnnotation(t, projectSettingDefaultAgentRole, string(AgentRoleFull))
+
+		emptyHop := uatHopEffectCeiling(store.DelegationPrincipalUser, f.creator.ID,
+			store.AuthorityProvenance{
+				ProvenanceVersion:    store.ProvenanceVersionV1,
+				SourcePrincipalKind:  store.DelegationPrincipalUser,
+				SourcePrincipalID:    f.creator.ID,
+				SourceCredentialKind: store.SourceCredentialUAT,
+				SourceCredentialID:   "tok-cap-warn",
+			},
+			boundedCeiling())
+		allButSecretRead := make([]string, 0)
+		for _, sel := range missingRoleSelectors(emptyHop, AgentRoleFull) {
+			if sel != permissions.UATScopeProjectSecretRead {
+				allButSecretRead = append(allButSecretRead, sel)
+			}
+		}
+
+		// Flag off: capped full -> baseline, warning names from, to, missing selector, and gate-off hint.
+		rec := f.create(t, f.uat(t, allButSecretRead...), CreateAgentRequest{Name: "uat-cap-off"})
+		agent, _ := f.createdAgent(t, rec, "uat-cap-off")
+		assert.Equal(t, string(AgentRoleBaseline), agent.AppliedConfig.AgentRole)
+		var respOff CreateAgentResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &respOff))
+		assert.Contains(t, respOff.Warnings,
+			`agent role capped from "full" to "baseline": the token lacks the selectors project:secret_read; project:secret_read is not enabled on this hub (experiment hub.uat_secret_read_selector)`)
+
+		// Flag on: token still lacks project:secret_read, so capped full -> baseline,
+		// warning names from, to, and project:secret_read, WITHOUT the gate-off hint.
+		setExperimentOverrides(t, f.srv, map[string]bool{experiments.UATSecretReadSelector: true})
+		rec = f.create(t, f.uat(t, allButSecretRead...), CreateAgentRequest{Name: "uat-cap-on"})
+		agent, _ = f.createdAgent(t, rec, "uat-cap-on")
+		assert.Equal(t, string(AgentRoleBaseline), agent.AppliedConfig.AgentRole)
+		var respOn CreateAgentResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &respOn))
+		assert.Contains(t, respOn.Warnings,
+			`agent role capped from "full" to "baseline": the token lacks the selectors project:secret_read`)
+		for _, w := range respOn.Warnings {
+			assert.NotContains(t, w, "is not enabled on this hub")
+		}
+
+		// Control: when defaulted role is not capped, no cap warning is emitted.
+		f.setProjectAnnotation(t, projectSettingDefaultAgentRole, string(AgentRoleBaseline))
+		rec = f.create(t, f.uat(t, allButSecretRead...), CreateAgentRequest{Name: "uat-no-cap"})
+		agent, _ = f.createdAgent(t, rec, "uat-no-cap")
+		assert.Equal(t, string(AgentRoleBaseline), agent.AppliedConfig.AgentRole)
+		var respNoCap CreateAgentResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &respNoCap))
+		for _, w := range respNoCap.Warnings {
+			assert.NotContains(t, w, "agent role capped")
+		}
+	})
 }
 
 // A UAT without gcp_service_account:assign, with the project default
@@ -307,7 +466,7 @@ func TestUATChildPatchedSAOmitsGCPScope(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, agent.AppliedConfig.GCPIdentity)
 	gcpScope := GCPTokenScopeForSA(sa.ID)
-	require.Contains(t, f.srv.authzService.mintCandidateScopes(agent), gcpScope, "the SA is a mint candidate")
+	require.Contains(t, f.srv.authzService.MintCandidateScopes(agent), gcpScope, "the SA is a mint candidate")
 
 	tok, err := f.srv.issueAgentTokenForTest(context.Background(), agent)
 	require.NoError(t, err)
@@ -344,7 +503,7 @@ func TestUATChildHostPassthroughSAOmitsGCPScope(t *testing.T) {
 	assert.Equal(t, store.GCPMetadataModeAssign, gcpID.MetadataMode)
 	assert.Equal(t, hostSAEmail, gcpID.ServiceAccountEmail)
 	gcpScope := GCPTokenScopeForSA(gcpID.ServiceAccountID)
-	require.Contains(t, srv.authzService.mintCandidateScopes(agent), gcpScope)
+	require.Contains(t, srv.authzService.MintCandidateScopes(agent), gcpScope)
 
 	tok, err := srv.issueAgentTokenForTest(context.Background(), agent)
 	require.NoError(t, err)
@@ -373,7 +532,7 @@ func TestSessionChildGetsPrincipalCeiling(t *testing.T) {
 	assert.ElementsMatch(t, ScopesForRole(AgentRoleFull), claims.Scopes, "the role's scopes, unfiltered")
 
 	var cause DenyCause
-	allowed, reason, err := f.srv.authzService.walkDelegationChainWithCause(context.Background(),
+	allowed, reason, err := f.srv.authzService.WalkDelegationChainWithCause(context.Background(),
 		Resource{Type: "agent", ParentType: "project", ParentID: f.proj.ID}, ActionCreate, "agent.create",
 		agent.ID, true, store.RoleScopeProject, f.proj.ID, nil, &cause)
 	require.NoError(t, err)
@@ -389,7 +548,7 @@ func TestUATUnknownCeilingVersionDeniesCreate(t *testing.T) {
 	f := newUATCreateFixture(t, "uat-v99")
 	uat := NewScopedUserIdentityWithCeiling(authUser(f.creator), f.proj.ID, minimalSelectors(t), "uat-v99",
 		permissions.FrozenPermissionCeiling{Version: 99, PermissionIDs: uatCeilingFromSelectors(t, minimalSelectors(t)...).PermissionIDs})
-	_, _, err := f.srv.authzService.sourceEffectCeiling(context.Background(), uat)
+	_, _, err := f.srv.authzService.SourceEffectCeiling(context.Background(), uat)
 	cause, structural := ceilingDenyCauseForError(err)
 	require.True(t, structural)
 	assert.Equal(t, DenyCauseCeilingUnrecorded, cause)
@@ -434,8 +593,8 @@ func TestDevTypeNotRecognizedDeniesCreate(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, "dev", id.Type())
-			_, _, err := f.srv.authzService.sourceEffectCeiling(context.Background(), id)
-			assert.ErrorIs(t, err, errSourceNotAllowed)
+			_, _, err := f.srv.authzService.SourceEffectCeiling(context.Background(), id)
+			assert.ErrorIs(t, err, authz.ErrSourceNotAllowed)
 			cause, structural := ceilingDenyCauseForError(err)
 			assert.True(t, structural)
 			assert.Equal(t, DenyCauseCeilingSourceNotAllowed, cause)
@@ -472,8 +631,8 @@ func TestUnknownIdentityKindDeniesCreate(t *testing.T) {
 	}
 	for name, id := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := f.srv.authzService.sourceEffectCeiling(context.Background(), id)
-			require.ErrorIs(t, err, errSourceNotAllowed)
+			_, _, err := f.srv.authzService.SourceEffectCeiling(context.Background(), id)
+			require.ErrorIs(t, err, authz.ErrSourceNotAllowed)
 			cause, structural := ceilingDenyCauseForError(err)
 			assert.True(t, structural)
 			assert.Equal(t, DenyCauseCeilingSourceNotAllowed, cause)

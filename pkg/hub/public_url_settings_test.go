@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -33,6 +34,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/urlredact"
 )
 
 func storedEndpointsPublicURL(t *testing.T, fake *fakeHubSettingStore) (string, bool) {
@@ -80,7 +82,7 @@ func TestPutServerConfigDB_PublicURLRejected(t *testing.T) {
 // pending a restart.
 func TestPutServerConfigDB_PublicURLNormalized(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	srv, fake, ops := newTestDBServerWithStore(t, &settingsAuditStore{})
+	srv, fake, ops := newTestDBServerWithStore(t, newSettingsAuditStore().asStore())
 	rr := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"public_url":"HTTPS://hub.example.com/"}}}`)
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 	got, ok := storedEndpointsPublicURL(t, fake)
@@ -106,8 +108,8 @@ func newBootstrapPublicURLServer(t *testing.T, fileURL string, seeded bool) (*Se
 	ops := NewOperationalSettings(fake, newFileKoanf(t, map[string]any{config.PublicURLKey: fileURL}), emptyKoanf())
 	_, err := ops.Refresh(context.Background())
 	require.NoError(t, err)
-	audits := &settingsAuditStore{}
-	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: audits}
+	audits := newSettingsAuditStore()
+	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: audits.asStore()}
 	srv.SetOperationalSettings(ops)
 	return srv, fake, ops, audits
 }
@@ -218,38 +220,47 @@ func newManagedPublicURLServer(t *testing.T, bootURL, savedURL, pin string) (*Se
 	ops := NewOperationalSettings(fake, newFileKoanf(t, map[string]any{config.PublicURLKey: bootURL}), emptyKoanf())
 	_, err := ops.Refresh(context.Background())
 	require.NoError(t, err)
-	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: &settingsAuditStore{}}
+	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: newSettingsAuditStore().asStore()}
 	source := "file"
 	if pin != "" {
 		source = "env"
 	}
-	srv.config.HubEndpoints = &HubEndpoints{Operator: bootURL, OperatorSource: source, Pin: pin, Public: bootURL, PublicSource: source}
+	srv.config.HubEndpoints = &HubEndpoints{Operator: bootURL, OperatorSource: source, Public: bootURL, PublicSource: source}
 	srv.SetOperationalSettings(ops)
 	return srv, ops
 }
 
-// TestGetServerConfigDB_PinnedPublicURLNotSuperseded checks that a saved
-// public URL is not reported as superseding the bootstrap value while an
-// operator setting pins the endpoint (the pinned value wins), and is
-// reported when nothing pins it (ptone/scion#3905).
-func TestGetServerConfigDB_PinnedPublicURLNotSuperseded(t *testing.T) {
+// TestGetServerConfigDB_SavedPublicURLSupersedesBootstrapAndOmitsPinnedBy
+// checks that a saved public URL differing from bootstrap is reported as
+// superseded and that public_url_status omits pinned_by.
+func TestGetServerConfigDB_SavedPublicURLSupersedesBootstrapAndOmitsPinnedBy(t *testing.T) {
 	const bootURL, savedURL = "https://env.example.com", "https://saved.example.com"
 
 	srv, ops := newManagedPublicURLServer(t, bootURL, savedURL, "SCION_SERVER_HUB_ENDPOINT")
-	assert.False(t, publicURLSuperseded(getServerConfigDB(t, srv, ops)),
-		"a pinned public URL is not superseded by the database value")
+	rr := httptest.NewRecorder()
+	srv.handleGetServerConfigDB(rr, adminRequest(http.MethodGet, "/api/v1/admin/server-config", ""), ops)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var raw struct {
+		PublicURLStatus map[string]any `json:"public_url_status"`
+	}
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &raw))
+	assert.NotContains(t, raw.PublicURLStatus, "pinned_by", "public_url_status must not emit pinned_by")
+
+	var resp ServerConfigDBResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+	assert.True(t, publicURLSuperseded(resp),
+		"the saved public URL supersedes the bootstrap value")
 
 	srv, ops = newManagedPublicURLServer(t, bootURL, savedURL, "")
 	assert.True(t, publicURLSuperseded(getServerConfigDB(t, srv, ops)),
-		"without a pin the saved value supersedes the bootstrap value")
+		"the saved value supersedes the bootstrap value")
 }
 
-// TestGetServerConfigDB_PinnedPublicURLKeepsSiblingsSuperseded checks that a
-// pin drops only the public URL from the superseded endpoints keys: another
-// endpoints key the database value supersedes is still listed. The hub owns
-// this filter; the admin page shows the list as it is sent
-// (ptone/scion#4707).
-func TestGetServerConfigDB_PinnedPublicURLKeepsSiblingsSuperseded(t *testing.T) {
+// TestGetServerConfigDB_EndpointsSupersededListsAllChangedKeys checks that
+// computeSupersededKeys reports both public_url and sibling endpoints keys
+// when saved DB values differ from bootstrap.
+func TestGetServerConfigDB_EndpointsSupersededListsAllChangedKeys(t *testing.T) {
 	const bootURL = "https://env.example.com"
 	t.Setenv("HOME", t.TempDir())
 	fake := newFakeHubSettingStore()
@@ -261,17 +272,17 @@ func TestGetServerConfigDB_PinnedPublicURLKeepsSiblingsSuperseded(t *testing.T) 
 	}), emptyKoanf())
 	_, err := ops.Refresh(context.Background())
 	require.NoError(t, err)
-	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: &settingsAuditStore{}}
-	srv.config.HubEndpoints = &HubEndpoints{Operator: bootURL, OperatorSource: "env", Pin: "SCION_SERVER_HUB_ENDPOINT", Public: bootURL, PublicSource: "env"}
+	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: newSettingsAuditStore().asStore()}
+	srv.config.HubEndpoints = &HubEndpoints{Operator: bootURL, OperatorSource: "file", Public: bootURL, PublicSource: "file"}
 	srv.SetOperationalSettings(ops)
 
 	resp := getServerConfigDB(t, srv, ops)
-	assert.False(t, publicURLSuperseded(resp), "a pinned public URL is not superseded")
+	assert.True(t, publicURLSuperseded(resp), "saved public URL supersedes bootstrap")
 	var keys []string
 	for _, sk := range resp.SupersededKeys["endpoints"] {
 		keys = append(keys, sk.Key)
 	}
-	assert.Equal(t, []string{"image_registry"}, keys, "the other superseded endpoints key is still listed")
+	assert.ElementsMatch(t, []string{config.PublicURLKey, "image_registry"}, keys)
 }
 
 // TestPutServerConfigDB_ClearedPublicURLNotSuperseded checks that clearing
@@ -361,6 +372,185 @@ func TestPublicURLWrites_Audited(t *testing.T) {
 		"https://two.example.com": "",
 	}, pairs)
 	assert.Empty(t, publicURLAudits(t, st, gcpIAMNotAppliedMutation))
+}
+
+// TestPublicURLWrites_AuditRedactsStoredValue checks that a stored public_url
+// containing user info, path, or query string (or an unparseable value) is
+// summarized to scheme://host[:port] (or urlredact.Mask) in audit records and
+// audit log lines on save, section reset, and not-applied conflict, without
+// altering the stored setting itself.
+func TestPublicURLWrites_AuditRedactsStoredValue(t *testing.T) {
+	const secret, token, pathToken = "s3cr3t-tok", "q-tok-123", "t-abc123"
+	cases := []struct {
+		name, stored, wantBefore string
+	}{
+		{
+			name:       "userinfo_port_path_query",
+			stored:     "https://ops:" + secret + "@hub.example.com:8443/" + pathToken + "?token=" + token,
+			wantBefore: "https://hub.example.com:8443",
+		},
+		{
+			name:       "unparseable",
+			stored:     "https://ops:" + secret + "@hub example.com/" + pathToken + "?token=" + token,
+			wantBefore: urlredact.Mask,
+		},
+	}
+
+	seedStored := func(t *testing.T, fake *fakeHubSettingStore, ops *OperationalSettings, stored string) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]string{"public_url": stored})
+		require.NoError(t, err)
+		_, err = fake.UpsertHubSetting(context.Background(), "endpoints", raw, "admin@example.com", -1, "managed")
+		require.NoError(t, err)
+		_, err = ops.Refresh(context.Background())
+		require.NoError(t, err)
+	}
+
+	assertNoLeaks := func(t *testing.T, rec *store.MutationAuditRecord, logOut, stored string) {
+		t.Helper()
+		whole, err := json.Marshal(rec)
+		require.NoError(t, err)
+		for _, raw := range []string{secret, token, pathToken, stored} {
+			assert.NotContains(t, string(whole), raw, "audit record leaked raw stored value")
+			assert.NotContains(t, logOut, raw, "log output leaked raw stored value")
+		}
+	}
+
+	findAuditLogLine := func(t *testing.T, logOut string) string {
+		t.Helper()
+		for _, line := range strings.Split(logOut, "\n") {
+			if strings.Contains(line, "Hub endpoint setting changed") {
+				return line
+			}
+		}
+		return ""
+	}
+
+	for _, tc := range cases {
+		t.Run("save/"+tc.name, func(t *testing.T) {
+			srv, fake, ops, st, _ := publicURLAuditFixture(t)
+			seedStored(t, fake, ops, tc.stored)
+			logs := captureSlogDefault(t)
+
+			rr := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"public_url":"https://new.example.com:8443"}}}`)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+			recs := publicURLAudits(t, st, gcpIAMAuditMutation)
+			require.Len(t, recs, 1)
+			assert.Equal(t, tc.wantBefore, recs[0].BeforeSummary)
+			assert.Equal(t, "https://new.example.com:8443", recs[0].AfterSummary)
+
+			auditLine := findAuditLogLine(t, logs.String())
+			require.NotEmpty(t, auditLine, "expected audit log line")
+			assert.Contains(t, auditLine, "old="+tc.wantBefore)
+			assert.Contains(t, auditLine, "new=https://new.example.com:8443")
+			assertNoLeaks(t, recs[0], logs.String(), tc.stored)
+		})
+
+		t.Run("reset/"+tc.name, func(t *testing.T) {
+			srv, fake, ops, st, _ := publicURLAuditFixture(t)
+			seedStored(t, fake, ops, tc.stored)
+			logs := captureSlogDefault(t)
+
+			rr := resetEndpoints(t, srv)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+			recs := publicURLAudits(t, st, gcpIAMAuditMutation)
+			require.Len(t, recs, 1)
+			assert.Equal(t, tc.wantBefore, recs[0].BeforeSummary)
+			assert.Equal(t, "", recs[0].AfterSummary)
+
+			auditLine := findAuditLogLine(t, logs.String())
+			require.NotEmpty(t, auditLine, "expected audit log line")
+			assert.Contains(t, auditLine, "old="+tc.wantBefore)
+			assertNoLeaks(t, recs[0], logs.String(), tc.stored)
+		})
+
+		t.Run("conflict_preserves_stored/"+tc.name, func(t *testing.T) {
+			srv, fake, ops, st, _ := publicURLAuditFixture(t)
+			seedStored(t, fake, ops, tc.stored)
+			logs := captureSlogDefault(t)
+
+			rr := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"public_url":"https://new.example.com:8443"}},"expected_revisions":{"endpoints":99}}`)
+			require.Equal(t, http.StatusConflict, rr.Code, rr.Body.String())
+
+			gotStored, ok := storedEndpointsPublicURL(t, fake)
+			require.True(t, ok)
+			assert.Equal(t, tc.stored, gotStored, "stored setting itself must remain unchanged")
+
+			notApplied := publicURLAudits(t, st, gcpIAMNotAppliedMutation)
+			require.Len(t, notApplied, 1)
+			assert.Equal(t, tc.wantBefore, notApplied[0].BeforeSummary)
+			assert.Equal(t, "https://new.example.com:8443", notApplied[0].AfterSummary)
+			assertNoLeaks(t, notApplied[0], logs.String(), tc.stored)
+		})
+	}
+}
+
+// TestAuditEndpointURLChange_SummarizesRawValues checks that calling
+// auditEndpointURLChange and auditEndpointURLNotApplied directly with raw URL
+// values still summarizes public_url and content_url in both audit records and
+// logs, while preserving non-URL boolean values for content_url_allow_same_site.
+func TestAuditEndpointURLChange_SummarizesRawValues(t *testing.T) {
+	const (
+		beforePass = "fake-before-pass"
+		beforeTok  = "fake-before-tok"
+		afterPass  = "fake-after-pass"
+		afterTok   = "fake-after-tok"
+		rawBefore  = "https://ops:" + beforePass + "@old.example.com:8443/oldpath?token=" + beforeTok
+		rawAfter   = "https://ops:" + afterPass + "@new.example.com:8443/newpath?token=" + afterTok
+		wantBefore = "https://old.example.com:8443"
+		wantAfter  = "https://new.example.com:8443"
+	)
+
+	actorCtx := func() context.Context {
+		return adminRequest(http.MethodPut, "/api/v1/admin/server-config", "").Context()
+	}
+
+	for _, key := range []string{config.PublicURLKey, config.ContentURLKey} {
+		t.Run(key, func(t *testing.T) {
+			srv, _, _, st, _ := publicURLAuditFixture(t)
+			logs := captureSlogDefault(t)
+
+			err := srv.auditEndpointURLChange(actorCtx(), key, gcpIAMSurfaceSave, rawBefore, rawAfter)
+			require.NoError(t, err)
+			srv.auditEndpointURLNotApplied(actorCtx(), key, gcpIAMSurfaceSave, rawBefore, rawAfter, errors.New("write failed"))
+
+			applied, _, err := st.ListMutationAudits(context.Background(), store.MutationAuditFilter{MutationType: gcpIAMAuditMutation})
+			require.NoError(t, err)
+			require.Len(t, applied, 1)
+			assert.Equal(t, wantBefore, applied[0].BeforeSummary)
+			assert.Equal(t, wantAfter, applied[0].AfterSummary)
+
+			notApplied, _, err := st.ListMutationAudits(context.Background(), store.MutationAuditFilter{MutationType: gcpIAMNotAppliedMutation})
+			require.NoError(t, err)
+			require.Len(t, notApplied, 1)
+			assert.Equal(t, wantBefore, notApplied[0].BeforeSummary)
+			assert.Equal(t, wantAfter, notApplied[0].AfterSummary)
+
+			logOut := logs.String()
+			assert.Contains(t, logOut, "old="+wantBefore)
+			assert.Contains(t, logOut, "new="+wantAfter)
+			for _, forbidden := range []string{beforePass, beforeTok, afterPass, afterTok, "/oldpath", "/newpath", rawBefore, rawAfter} {
+				assert.NotContains(t, logOut, forbidden)
+			}
+		})
+	}
+
+	t.Run(config.ContentURLAllowSameSiteKey+"_preserved", func(t *testing.T) {
+		srv, _, _, st, _ := publicURLAuditFixture(t)
+		logs := captureSlogDefault(t)
+
+		err := srv.auditEndpointURLChange(actorCtx(), config.ContentURLAllowSameSiteKey, gcpIAMSurfaceSave, "false", "true")
+		require.NoError(t, err)
+
+		applied, _, err := st.ListMutationAudits(context.Background(), store.MutationAuditFilter{MutationType: gcpIAMAuditMutation})
+		require.NoError(t, err)
+		require.Len(t, applied, 1)
+		assert.Equal(t, "false", applied[0].BeforeSummary)
+		assert.Equal(t, "true", applied[0].AfterSummary)
+		assert.Contains(t, logs.String(), "old=false new=true")
+	})
 }
 
 // TestPublicURLWrites_ConflictRecordsNotApplied checks that a save that
@@ -519,7 +709,7 @@ func newSeededPublicURLServer(t *testing.T, seedURL, fileURL, operator string, s
 		require.NoError(t, os.WriteFile(filepath.Join(scionDir, "settings.yaml"), []byte(content), 0o644))
 		base = HubEndpoints{Operator: fileURL, OperatorSource: "file"}
 	}
-	bootK := config.LoadBootstrapKoanf()
+	bootK := config.LoadServerSeedBootstrapKoanf("", nil)
 	wantBoot := seedURL
 	if fileURL != "" {
 		wantBoot = fileURL
@@ -535,7 +725,7 @@ func newSeededPublicURLServer(t *testing.T, seedURL, fileURL, operator string, s
 		require.NoError(t, err)
 	}
 	ops := NewOperationalSettings(fake, bootK, emptyKoanf())
-	ops.SetUnseededBootstrap(config.LoadUnseededBootstrapKoanfWithConfigPath(""))
+	ops.SetUnseededBootstrap(config.LoadFileBootstrapKoanf(""))
 	_, err := ops.Refresh(ctx)
 	require.NoError(t, err)
 
@@ -544,8 +734,8 @@ func newSeededPublicURLServer(t *testing.T, seedURL, fileURL, operator string, s
 	require.Empty(t, stored, "startup ignores seeded rows")
 	endpoints, _ := resolveForTest(t, base, stored)
 
-	audits := &settingsAuditStore{}
-	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: audits}
+	audits := newSettingsAuditStore()
+	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: audits.asStore()}
 	srv.config.HubEndpoints = &endpoints
 	srv.SetOperationalSettings(ops)
 	return srv, fake, ops, audits
@@ -688,10 +878,6 @@ func TestGetServerConfigDB_SavedPublicURLSupersedesFileUnderSeed(t *testing.T) {
 			sk, listed := publicURLSupersededKey(getServerConfigDB(t, srv, ops))
 			require.True(t, listed, "the saved value supersedes the settings.yaml value")
 			assert.Equal(t, SupersededKey{Key: config.PublicURLKey, Source: "yaml"}, sk)
-
-			srv.config.HubEndpoints.Pin = "SCION_SERVER_HUB_ENDPOINT"
-			_, listed = publicURLSupersededKey(getServerConfigDB(t, srv, ops))
-			assert.False(t, listed, "a pinned public URL is not superseded")
 		})
 	}
 }

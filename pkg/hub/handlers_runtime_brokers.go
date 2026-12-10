@@ -84,6 +84,10 @@ func (s *Server) handleRuntimeBrokers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listRuntimeBrokers(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if GetAgentIdentityFromContext(ctx) != nil {
+		Forbidden(w)
+		return
+	}
 	query := r.URL.Query()
 
 	projectID := query.Get("projectId")
@@ -994,9 +998,15 @@ type brokerHeartbeatRequest struct {
 	Projects []brokerProjectHeartbeat `json:"projects,omitempty"`
 	// Version is the broker's build token (version.Short()), refreshing the
 	// stored version when the heartbeat comes from the broker itself.
-	// Omitted by an older broker, in which case the stored version is left
-	// unchanged (see hubclient.BrokerHeartbeat.Version).
+	// When omitted, empty, or unusable (for example "dev"), a self-heartbeat
+	// clears the stored version so a stale tag is not kept (ptone/scion#6382;
+	// see hubclient.BrokerHeartbeat.Version).
 	Version string `json:"version,omitempty"`
+	// HostOS is the broker's host operating system (runtime.GOOS), refreshing
+	// the stored host OS only when the heartbeat comes from the broker itself.
+	// Normalised to a bounded lowercase ASCII token; omitted, empty, or
+	// invalid input clears any stale value on a self-heartbeat.
+	HostOS string `json:"hostOs,omitempty"`
 	// Capabilities refreshes the broker's stored capabilities on every
 	// heartbeat (design §3.4 Amendment A2.2(b); see
 	// hubclient.BrokerHeartbeat.Capabilities). Omitted by an old broker, in
@@ -1136,12 +1146,6 @@ type brokerHeartbeatResponse struct {
 	ProfileSAMappingsHashes    bool `json:"profileSAMappingsHashes,omitempty"`
 	ProfileSAMappingsRequested bool `json:"profileSAMappingsRequested,omitempty"`
 }
-
-// profileSAReportConfirmInterval is the least time between two writes that
-// only move a profile's MappingsReportedAt forward because a heartbeat's
-// hash confirmed the stored report, so confirmations do not write the
-// broker row on every heartbeat.
-const profileSAReportConfirmInterval = 5 * time.Minute
 
 // applyProfileSAMappings applies a heartbeat's GCP service account reports
 // (full reports and per-profile hashes) to the broker's stored profiles. It
@@ -1286,6 +1290,7 @@ type brokerAgentHeartbeat struct {
 	Status          string `json:"status"` // Session status (WORKING, THINKING, etc.)
 	Phase           string `json:"phase,omitempty"`
 	Activity        string `json:"activity,omitempty"`
+	InitRunID       string `json:"initRunId,omitempty"` // Per-run nonce written by sciontool init alongside Activity (ptone/scion#10319)
 	ContainerStatus string `json:"containerStatus,omitempty"`
 	Message         string `json:"message,omitempty"`     // Error or status message from agent
 	HarnessAuth     string `json:"harnessAuth,omitempty"` // Resolved auth method from container labels
@@ -1417,8 +1422,7 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 	}
 
 	var heartbeat brokerHeartbeatRequest
-	if err := readJSON(r, &heartbeat); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxBrokerSignedJSONBodySize, brokerSignedBodyTooLargeMsg, &heartbeat) {
 		return
 	}
 	// This Hub reads the report hashes and asks for the full report when
@@ -1487,12 +1491,20 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 	// ProfileSAMappings likewise. Health (the broker's self-reported
 	// health) follows the same rule; it is stored next to Status and never
 	// changes it, so a degraded broker stays online and keeps reconciling.
-	// Version follows the same rule, but only from the broker itself: a
-	// user heartbeat never sets it, and an omitted or empty version keeps
-	// the stored one (ptone/scion#5972).
+	// Version is refreshed only from the broker itself: a user heartbeat
+	// never sets or clears it, while a self-heartbeat whose version is
+	// omitted, empty, or normalizes to empty (for example "dev") clears any
+	// stale stored version so the hub reports it as unknown rather than
+	// comparing an old tag (ptone/scion#5972, ptone/scion#6382).
 	heartbeatVersion := ""
+	heartbeatHostOS := ""
 	if brokerSelf {
 		heartbeatVersion = brokerVersionToken(heartbeat.Version)
+		heartbeatHostOS = api.NormalizeBrokerHostOS(heartbeat.HostOS)
+	} else if heartbeat.HostOS != "" {
+		s.agentLifecycleLog.Warn("heartbeat: ignoring hostOs sent with a request identity other than the broker itself",
+			"broker_id", id)
+		heartbeat.HostOS = ""
 	}
 	// Workload Identity targets decide which IAM member a mint binds, so
 	// they come only from the broker's own credentials (design §3.8: only
@@ -1503,7 +1515,7 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 			"broker_id", id)
 		heartbeat.WorkloadIdentityTargets = nil
 	}
-	if heartbeatVersion != "" || heartbeat.Capabilities != nil || heartbeat.WorkspaceStorage != nil || heartbeat.DefaultProfile != nil || heartbeat.Health != nil || len(heartbeat.ProfileAttach) > 0 || len(heartbeat.ProfileSAMappings) > 0 || len(heartbeat.ProfileSAMappingsHashes) > 0 || heartbeat.WorkloadIdentityTargets != nil {
+	if brokerSelf || heartbeat.Capabilities != nil || heartbeat.WorkspaceStorage != nil || heartbeat.DefaultProfile != nil || heartbeat.Health != nil || len(heartbeat.ProfileAttach) > 0 || len(heartbeat.ProfileSAMappings) > 0 || len(heartbeat.ProfileSAMappingsHashes) > 0 || heartbeat.WorkloadIdentityTargets != nil {
 		if broker, err := loadHeartbeatBroker(); err != nil {
 			s.agentLifecycleLog.Warn("heartbeat: failed to load broker to refresh broker state",
 				"broker_id", id, "error", err)
@@ -1525,14 +1537,15 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 			if heartbeat.WorkloadIdentityTargets != nil {
 				var dropped workloadIdentityTargetDrops
 				wiTargets, dropped = normalizeWorkloadIdentityTargets(*heartbeat.WorkloadIdentityTargets, broker.IsFlat())
-				if dropped.profiles > 0 {
+				droppedProfiles, droppedInvalid, droppedOverCap := dropped.Counts()
+				if droppedProfiles > 0 {
 					s.agentLifecycleLog.Warn("heartbeat: ignoring the profile of Workload Identity targets reported for a flat Runtime Broker",
 						"broker_id", id)
 				}
-				if dropped.invalid > 0 || dropped.overCap > 0 {
+				if droppedInvalid > 0 || droppedOverCap > 0 {
 					// Counts only: the rejected values are not logged.
 					s.agentLifecycleLog.Warn("heartbeat: ignoring malformed or excess Workload Identity targets reported by a Runtime Broker",
-						"broker_id", id, "invalid", dropped.invalid, "over_cap", dropped.overCap, "max", maxWorkloadIdentityTargets)
+						"broker_id", id, "invalid", droppedInvalid, "over_cap", droppedOverCap, "max", maxWorkloadIdentityTargets)
 				}
 			}
 			// A broker older than templateTiers ignores the telemetry tiers
@@ -1552,8 +1565,12 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 			refresh := func(b *store.RuntimeBroker) bool {
 				healthChanged, saRequested = false, false
 				changed := false
-				if heartbeatVersion != "" && b.Version != heartbeatVersion {
+				if brokerSelf && b.Version != heartbeatVersion {
 					b.Version = heartbeatVersion
+					changed = true
+				}
+				if brokerSelf && b.HostOS != heartbeatHostOS {
+					b.HostOS = heartbeatHostOS
 					changed = true
 				}
 				if heartbeat.Capabilities != nil && !reflect.DeepEqual(b.Capabilities, heartbeat.Capabilities) {
@@ -1681,8 +1698,8 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 			// them directly. Fall back to container-status derivation for
 			// backward compatibility with older brokers.
 			// ReportRunID lets the store drop a report of an older run
-			// (ptone/scion#4853); Result tells this handler whether the
-			// write halted the agent.
+			// (ptone/scion#4853); Result reports the locked-row prior and
+			// written phases, run ID, and whether the write halted the agent.
 			var statusResult store.AgentStatusResult
 			statusUpdate := store.AgentStatusUpdate{
 				ContainerStatus: agentHB.ContainerStatus,
@@ -1724,9 +1741,8 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 			// /start). Like the terminal case, suppress any phase change and any
 			// terminal activity (crashed, etc.) from the heartbeat. Only explicit
 			// start/stop lifecycle actions may leave the suspended phase. This is
-			// the handler-side fast path (keeping reconcileBrokerQuotaOnPhaseChange
-			// below from acting on the reported phase); UpdateAgentStatus repeats
-			// the check on the locked row (ptone/scion#8256).
+			// the handler-side fast path avoiding a phase update that
+			// UpdateAgentStatus would drop on the locked row (ptone/scion#8256).
 			agentSuspended := agent.Phase == string(state.PhaseSuspended)
 
 			// Reincarnation in flight is sticky like suspension (design §3.4
@@ -1743,15 +1759,15 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 				statusUpdate.Message = ""
 			}
 
-			// A delete in progress is sticky the same way (design
-			// ptone/scion#2483 §2.1): the delete engine owns the status
-			// fields while its lease is live. ContainerStatus and the
-			// Heartbeat/LastSeen bump still apply. UpdateAgentStatus repeats
-			// this check inside its transaction, but suppressing the phase
-			// here is what keeps reconcileBrokerQuotaOnPhaseChange below from
-			// acting on the reported phase. (Soft-deleted rows never get here:
-			// GetAgentBySlug skips them.)
-			agentDeleting := deletionActive(agent)
+			// A delete in progress or held awaiting trajectory capture harvest
+			// is sticky the same way (design ptone/scion#2483 §2.1, P6.2 H3):
+			// the delete engine owns the status fields while its lease is live
+			// or while the row is held. ContainerStatus and the
+			// Heartbeat/LastSeen bump still apply. Suppressing the phase here is
+			// the handler-side fast path avoiding a phase update that
+			// UpdateAgentStatus would drop on the locked row. (Soft-deleted rows
+			// never get here: GetAgentBySlug skips them.)
+			agentDeleting := deleteOwnsStatus(agent)
 			if agentDeleting {
 				statusUpdate.Message = ""
 			}
@@ -1971,6 +1987,20 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 					if curPhase.IsActivePhase() && hbPhase.IsActivePhase() &&
 						hbPhase.Ordinal() < curPhase.Ordinal() {
 						// Suppress the regression — keep the hub's phase.
+					} else if hbPhase == state.PhaseSuspended && agent.IdleSuspendClaimActive {
+						// Keep Hub lifecycle/recovery as the authoritative writer of
+						// Phase="suspended" + SuspendReason + credential revocation
+						// while an idle-suspend claim is in progress (either active
+						// on another Hub replica, or expired awaiting sweep/on-demand
+						// recovery). report.observed above already recorded
+						// ObservedPresentTerminal so the intent-stop backstop leaves
+						// the checkpointed actor alone; storing Phase="stopped" lets
+						// recordIdleSuspendCommit, ListExpiredIdleSuspendClaims, and
+						// recoverExpiredIdleClaimOnDemand settle the claim cleanly.
+						statusUpdate.Phase = string(state.PhaseStopped)
+						if statusUpdate.ContainerStatus == string(state.PhaseSuspended) {
+							statusUpdate.ContainerStatus = "stopped"
+						}
 					} else {
 						statusUpdate.Phase = agentHB.Phase
 					}
@@ -1980,7 +2010,11 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 					// on every heartbeat and prevent stalled detection from
 					// ever triggering.
 					if agentHB.Activity != agent.Activity {
-						if agent.Activity == string(state.ActivityStalled) {
+						if !heartbeatMayApplyActivity(agent.Activity, agentHB.Activity, agentHB.InitRunID) {
+							// Heartbeat may promote out of ""/initializing to a
+							// ready activity only with a non-empty InitRunID
+							// (ptone/scion#10319).
+						} else if agent.Activity == string(state.ActivityStalled) {
 							// The agent is currently marked stalled. Only clear the
 							// stall if the broker reports a genuinely different
 							// activity than what caused the stall. If the broker is
@@ -2148,6 +2182,19 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 			if s.heartbeatPhaseGuarded(agent, statusUpdate.Phase) {
 				statusUpdate.Phase = ""
 			}
+			// A routine heartbeat that neither changes phase nor activity
+			// (nor backfills an exit reason/code) must not re-inject a stale
+			// detail.message that the Hub already cleared or replaced
+			// (ptone/scion#11061). AUTH_LOST notices are exempt because the
+			// container cannot reach the Hub directly to report them.
+			if statusUpdate.Message != "" && !strings.HasPrefix(statusUpdate.Message, "AUTH_LOST:") {
+				phaseChanged := statusUpdate.Phase != "" && statusUpdate.Phase != agent.Phase
+				activityChanged := statusUpdate.Activity != "" && statusUpdate.Activity != agent.Activity
+				exitBackfill := statusUpdate.ExitReason != "" || statusUpdate.ExitCode != nil
+				if !phaseChanged && !activityChanged && !exitBackfill {
+					statusUpdate.Message = ""
+				}
+			}
 			// Restart window: before a restart has recorded its new run, a
 			// report of the current run (or of none) comes from the run
 			// being replaced. The store drops its status fields on the
@@ -2159,26 +2206,49 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 			// (NoStartKindClaim).
 			guardRestartWindowReport(agent, &statusUpdate, statusUpdate)
 
-			// Reconcile the max_agents_per_broker reservation against the
-			// phase this heartbeat will actually persist — e.g. release on an
-			// observed crash/exit, or best-effort re-reserve on an observed
-			// out-of-band restart (ptone/scion#1963). A report of another
-			// run changes nothing (the store's run check), so it leaves the
-			// reservation alone too.
-			if !reportOfOtherRun(agentHB.RunID, agent.RunID) {
-				s.reconcileBrokerQuotaOnPhaseChange(ctx, agent, agent.Phase, statusUpdate.Phase)
-				s.reconcileProjectQuotaOnPhaseChange(ctx, agent, agent.Phase, statusUpdate.Phase)
+			// Guard the terminal-phase hold against TOCTOU (ptone/scion#10145):
+			// any heartbeat that is not itself reporting a terminal phase (or
+			// that read the row in a terminal phase) must only commit if the
+			// locked row still holds the phase the snapshot guards evaluated.
+			// A racing stop/error/halt/suspend therefore cannot be flipped back
+			// to running (nor receive a live containerStatus), while a terminal
+			// heartbeat observing an exited container can still settle a row
+			// that concurrently moved from created/starting to running.
+			if agentInTerminalPhase || !store.IsTerminalPhase(statusUpdate.Phase) {
+				statusUpdate.IfPhase = agent.Phase
 			}
 
 			// Update the agent's status
 			if err := s.store.UpdateAgentStatus(ctx, agent.ID, statusUpdate); err != nil {
-				// Log error but continue processing other agents
-				slog.Error("Failed to update agent status from heartbeat",
-					"agent_id", agent.ID,
-					"agentSlug", agentHB.Slug,
-					"project_id", project.ProjectID,
-					"error", err)
+				if errors.Is(err, store.ErrPhaseMismatch) {
+					slog.Debug("Skipped heartbeat status update after concurrent phase change",
+						"agent_id", agent.ID,
+						"agentSlug", agentHB.Slug,
+						"project_id", project.ProjectID,
+						"expected_phase", statusUpdate.IfPhase)
+				} else {
+					// Log error but continue processing other agents
+					slog.Error("Failed to update agent status from heartbeat",
+						"agent_id", agent.ID,
+						"agentSlug", agentHB.Slug,
+						"project_id", project.ProjectID,
+						"error", err)
+				}
 			} else {
+				// Reconcile the max_agents_per_broker and max_agents_per_project
+				// reservations against the phase the store actually persisted on
+				// the locked row — e.g. release on an observed crash/exit, or
+				// best-effort re-reserve on an observed out-of-band restart
+				// (ptone/scion#1963, ptone/scion#5788). If a store-level guard
+				// (reincarnation in flight, delete hold, run check, restart
+				// window, sticky suspended/halted) dropped the phase,
+				// WrittenPhase is empty and reservations are left untouched.
+				if statusResult.WrittenPhase != "" && statusResult.WrittenPhase != statusResult.PriorPhase {
+					reconcileAgent := *agent
+					reconcileAgent.RunID = statusResult.RunID
+					s.reconcileBrokerQuotaAfterPhaseWrite(ctx, &reconcileAgent, statusResult.PriorPhase, statusResult.WrittenPhase)
+					s.reconcileProjectQuotaAfterPhaseWrite(ctx, &reconcileAgent, statusResult.PriorPhase, statusResult.WrittenPhase)
+				}
 				// Publish SSE event so the frontend receives activity updates.
 				// A row soft-deleted between the slug lookup and this re-read
 				// (a delete finishing concurrently) publishes nothing.
@@ -2212,8 +2282,23 @@ func (s *Server) handleBrokerHeartbeat(w http.ResponseWriter, r *http.Request, i
 				// runtime (ptone/scion#7928).
 				s.stopRunOnLimitsExceeded(ctx, agent, statusUpdate)
 				if updated, err := s.store.GetAgent(ctx, agent.ID); err == nil && updated.DeletedAt.IsZero() {
-					if !heldMessageTargetPhaseEligible(updated.Phase) {
+					if !agentSuspended && updated.Phase == string(state.PhaseSuspended) &&
+						updated.SuspendReason == "" && !updated.IdleSuspendClaimActive &&
+						updated.RunID == agent.RunID && updated.StartClaimID == "" {
+						// An unplanned runtime suspension (or a suspend whose Hub caller
+						// failed before recording) moved the row into PhaseSuspended with
+						// no active/pending idle-suspend claim: revoke active credentials
+						// and run delegation grants so a checkpointed guest never retains
+						// live Hub credentials.
+						revokeAgentCredentialsBestEffort(ctx, s.store, updated.ID, "agent_suspended")
+						s.revokeSuspendedRunDelegationGrantsBestEffort(ctx, updated.ID, agent.RunID)
+					}
+					if !heldMessageTargetPhaseEligible(updated.Phase) && !updated.IdleSuspendClaimActive {
 						s.expireHeldMessagesForAgent(ctx, updated.ID, holdFailReasonAgentStopped)
+					}
+					if agentShouldRedriveOnStatusChange(agent, updated) {
+						s.clearNotReadyBackoff(updated.ID)
+						s.scheduleHeldMessageRedrive(updated.ID)
 					}
 					if agentStatusVisiblyChanged(agent, updated) {
 						s.events.PublishAgentStatus(ctx, updated)
@@ -2332,24 +2417,19 @@ func (s *Server) getBrokerProjects(w http.ResponseWriter, r *http.Request, broke
 		return
 	}
 
-	// Resolve project records up front: needed both for the response body
-	// and for the per-project read filter below. A project that no longer
-	// exists (its provider record not yet cleaned up) is left unenriched —
+	// Resolve project records up front in a single batched read (chunked only
+	// if a broker provides for more than brokerProviderProjectsBatchSize
+	// projects): needed both for the response body and for the per-project
+	// read filter below. A project that no longer exists (its provider record
+	// not yet cleaned up) is absent from projectsByID and left unenriched —
 	// listed by ID and LocalPath only, still subject to the read filter
-	// below, with no name or git remote — rather than an error; any other
-	// store error — a connection failure, for example — is propagated
-	// instead of silently producing an incomplete list.
-	projectsByID := make(map[string]*store.Project, len(providers))
-	for _, p := range providers {
-		project, err := s.store.GetProject(ctx, p.ProjectID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			writeErrorFromErr(w, err, "")
-			return
-		}
-		projectsByID[p.ProjectID] = project
+	// below, with no name or git remote — rather than an error; any store
+	// error — a connection failure, for example — is propagated instead of
+	// silently producing an incomplete list.
+	projectsByID, err := s.loadProviderProjects(ctx, providers)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
 	}
 
 	// Cross-project disclosure guard: broker.read authorizes reading the
@@ -2420,6 +2500,55 @@ func (s *Server) getBrokerProjects(w http.ResponseWriter, r *http.Request, broke
 	writeJSON(w, http.StatusOK, ListBrokerProjectsResponse{
 		Projects: projects,
 	})
+}
+
+// brokerProviderProjectsBatchSize bounds each ListProjectSummaries batch when
+// resolving a broker's providing projects. Kept below the store's
+// maxProjectListLimit (1000) so every ID in a batch fits in one page.
+const brokerProviderProjectsBatchSize = 500
+
+// loadProviderProjects resolves the store.Project records for a broker's
+// providing projects using batched ListProjectSummaries reads instead of one
+// GetProject per provider. Projects that no longer exist are absent from the
+// returned map; any store error is returned immediately.
+func (s *Server) loadProviderProjects(ctx context.Context, providers []store.ProjectProvider) (map[string]*store.Project, error) {
+	if len(providers) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, 0, len(providers))
+	seen := make(map[string]struct{}, len(providers))
+	for _, p := range providers {
+		if p.ProjectID == "" {
+			continue
+		}
+		if _, dup := seen[p.ProjectID]; dup {
+			continue
+		}
+		seen[p.ProjectID] = struct{}{}
+		ids = append(ids, p.ProjectID)
+	}
+	projectsByID := make(map[string]*store.Project, len(ids))
+	for start := 0; start < len(ids); start += brokerProviderProjectsBatchSize {
+		end := start + brokerProviderProjectsBatchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch := ids[start:end]
+		res, err := s.store.ListProjectSummaries(ctx,
+			store.ProjectFilter{MemberProjectIDs: batch},
+			store.ListOptions{Limit: len(batch), SkipTotalCount: true},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if res == nil {
+			continue
+		}
+		for i := range res.Items {
+			projectsByID[res.Items[i].ID] = &res.Items[i]
+		}
+	}
+	return projectsByID, nil
 }
 
 // isValidExitReason reports whether reason is a valid ExitReason value.
@@ -2512,4 +2641,20 @@ func exitStatusMessage(reason state.ExitReason, exitCode *int) string {
 		}
 		return ""
 	}
+}
+
+// heartbeatMayApplyActivity enforces the RC1 heartbeat precedence rule
+// (ptone/scion#10319): a broker heartbeat may promote Activity out of "" or
+// initializing into a ready activity (AcceptsInput() == true) only when the
+// heartbeat carries a non-empty InitRunID written by the current sciontool
+// init run. Moving to "" or initializing, or transitioning between activities
+// once the agent is already out of ""/initializing, is unchanged.
+func heartbeatMayApplyActivity(curActivity, hbActivity, initRunID string) bool {
+	if curActivity != "" && curActivity != string(state.ActivityInitializing) {
+		return true
+	}
+	if !(state.AgentState{Phase: state.PhaseRunning, Activity: state.Activity(hbActivity)}).AcceptsInput() {
+		return true
+	}
+	return initRunID != ""
 }

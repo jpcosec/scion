@@ -20,6 +20,8 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/durablequeue"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/source"
+	"github.com/GoogleCloudPlatform/scion/pkg/rulefacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -46,6 +48,34 @@ const (
 
 	// Fallback label for any unrecognized closed-set value.
 	triggerMetricLabelOther = "other"
+
+	// Closed-set source delivery result labels (scion.hub.trigger.source.deliveries).
+	SourceDeliveryResultAccepted       = "accepted"
+	SourceDeliveryResultDuplicate      = "duplicate"
+	SourceDeliveryResultSelfIgnored    = "self_ignored"
+	SourceDeliveryResultTargetMismatch = "target_mismatch"
+	SourceDeliveryResultRateLimited    = "rate_limited"
+	SourceDeliveryResultUnsupported    = "unsupported"
+	SourceDeliveryResultSkipped        = "skipped"
+	SourceDeliveryResultError          = "error"
+
+	// Closed-set provider action post status labels (scion.hub.trigger.provider_action.posts).
+	ProviderActionPostStatusPosted       = "posted"
+	ProviderActionPostStatusDeduplicated = "deduplicated"
+	ProviderActionPostStatusRefused      = "refused"
+	ProviderActionPostStatusRateLimited  = "rate_limited"
+	ProviderActionPostStatusFailed       = "failed"
+	ProviderActionPostStatusAckPosted    = "ack_posted"
+	ProviderActionPostStatusAckFailed    = "ack_failed"
+
+	// Closed-set subject claim state labels (scion.hub.trigger.subject_claims).
+	SubjectClaimStateActive   = "active"
+	SubjectClaimStateReleased = "released"
+
+	// Closed-set chat trigger event origin labels (trigger_chat_events_total).
+	ChatEventOriginUser   = "user"
+	ChatEventOriginAgent  = "agent"
+	ChatEventOriginBridge = "bridge"
 )
 
 func triggerQueueOutcomes() []string {
@@ -137,12 +167,10 @@ func normalizeQueueDropOutcome(reason string) string {
 }
 
 func normalizeTriggerSourceKindLabel(sourceKind string) string {
-	switch sourceKind {
-	case store.TriggerSourceKindWebhook, store.TriggerSourceKindGitHub:
-		return sourceKind
-	default:
-		return triggerMetricLabelOther
+	if policy, ok := trigger.LookupSourceKind(sourceKind); ok && policy.MetricsLabel != "" {
+		return policy.MetricsLabel
 	}
+	return triggerMetricLabelOther
 }
 
 func normalizeTriggerIngressResultLabel(result string) string {
@@ -200,15 +228,86 @@ func normalizeTriggerFireSkipReasonLabel(status, skipReason string) string {
 	return trigger.FireSkipReasonOther
 }
 
+func normalizeSourceDeliveryResultLabel(result string) string {
+	switch result {
+	case SourceDeliveryResultAccepted,
+		SourceDeliveryResultDuplicate,
+		SourceDeliveryResultSelfIgnored,
+		SourceDeliveryResultTargetMismatch,
+		SourceDeliveryResultRateLimited,
+		SourceDeliveryResultUnsupported,
+		SourceDeliveryResultSkipped,
+		SourceDeliveryResultError:
+		return result
+	default:
+		return triggerMetricLabelOther
+	}
+}
+
+func normalizeProviderActionKindLabel(kind string) string {
+	switch kind {
+	case store.TriggerActionGitHubComment:
+		return kind
+	default:
+		return triggerMetricLabelOther
+	}
+}
+
+func normalizeProviderActionPostStatusLabel(status string) string {
+	switch status {
+	case ProviderActionPostStatusPosted,
+		ProviderActionPostStatusDeduplicated,
+		ProviderActionPostStatusRefused,
+		ProviderActionPostStatusRateLimited,
+		ProviderActionPostStatusFailed,
+		ProviderActionPostStatusAckPosted,
+		ProviderActionPostStatusAckFailed:
+		return status
+	default:
+		return triggerMetricLabelOther
+	}
+}
+
+func normalizeSubjectClaimStateLabel(state string) string {
+	switch state {
+	case SubjectClaimStateActive, SubjectClaimStateReleased:
+		return state
+	default:
+		return triggerMetricLabelOther
+	}
+}
+
+func normalizeChatEventOriginLabel(origin string) string {
+	switch origin {
+	case ChatEventOriginUser, ChatEventOriginAgent, ChatEventOriginBridge:
+		return origin
+	default:
+		return triggerMetricLabelOther
+	}
+}
+
+func normalizeChatEventKindLabel(kind string) string {
+	switch rulefacts.MessageKind(kind) {
+	case rulefacts.KindText, rulefacts.KindEvent, rulefacts.KindReaction:
+		return kind
+	default:
+		return triggerMetricLabelOther
+	}
+}
+
 // TriggerMetricsRecorder records durable queue, trigger ingress, trigger fire,
-// and firing-row reaper metrics. Implementations must be safe for concurrent
-// use.
+// source delivery, provider action post, subject claim, and firing-row reaper
+// metrics. Implementations must be safe for concurrent use.
 type TriggerMetricsRecorder interface {
 	durablequeue.QueueMetrics
 	durablequeue.Metrics
 	trigger.IngressMetrics
 	trigger.IngressPayloadMetrics
 	trigger.DispatcherMetrics
+	source.RouteMetrics
+	trigger.SubjectClaimsMetrics
+	RecordProviderActionPost(kind, status string)
+	RecordChatEvent(origin, kind string)
 	RecordReaperRun(reaped int, at time.Time, err error)
 }
 
@@ -249,15 +348,19 @@ type TriggerSnapshotMetrics struct {
 	since time.Time
 	mu    sync.Mutex
 
-	queues          map[string]*queueKindSnapshotState
-	ingress         map[string]map[string]int64
-	payloadBytes    map[string]*payloadBytesHistogramState
-	firesByStatus   map[string]int64
-	firesByAction   map[string]map[string]int64
-	skippedByReason map[string]int64
-	reaperReaped    int64
-	reaperRuns      map[string]int64
-	reaperLastRunAt *time.Time
+	queues              map[string]*queueKindSnapshotState
+	ingress             map[string]map[string]int64
+	payloadBytes        map[string]*payloadBytesHistogramState
+	firesByStatus       map[string]int64
+	firesByAction       map[string]map[string]int64
+	skippedByReason     map[string]int64
+	sourceDeliveries    map[string]map[string]int64
+	providerActionPosts map[string]map[string]int64
+	chatEvents          map[string]map[string]int64
+	subjectClaims       map[string]int64
+	reaperReaped        int64
+	reaperRuns          map[string]int64
+	reaperLastRunAt     *time.Time
 }
 
 var _ TriggerMetricsRecorder = (*TriggerSnapshotMetrics)(nil)
@@ -266,14 +369,18 @@ var _ TriggerMetricsRecorder = (*TriggerSnapshotMetrics)(nil)
 // recorder, recording its construction time as Since.
 func NewTriggerSnapshotMetrics() *TriggerSnapshotMetrics {
 	return &TriggerSnapshotMetrics{
-		since:           time.Now().UTC(),
-		queues:          make(map[string]*queueKindSnapshotState),
-		ingress:         make(map[string]map[string]int64),
-		payloadBytes:    make(map[string]*payloadBytesHistogramState),
-		firesByStatus:   make(map[string]int64),
-		firesByAction:   make(map[string]map[string]int64),
-		skippedByReason: make(map[string]int64),
-		reaperRuns:      make(map[string]int64),
+		since:               time.Now().UTC(),
+		queues:              make(map[string]*queueKindSnapshotState),
+		ingress:             make(map[string]map[string]int64),
+		payloadBytes:        make(map[string]*payloadBytesHistogramState),
+		firesByStatus:       make(map[string]int64),
+		firesByAction:       make(map[string]map[string]int64),
+		skippedByReason:     make(map[string]int64),
+		sourceDeliveries:    make(map[string]map[string]int64),
+		providerActionPosts: make(map[string]map[string]int64),
+		chatEvents:          make(map[string]map[string]int64),
+		subjectClaims:       make(map[string]int64),
+		reaperRuns:          make(map[string]int64),
 	}
 }
 
@@ -404,6 +511,61 @@ func (m *TriggerSnapshotMetrics) RecordTriggerFire(actionType, status, skipReaso
 	}
 }
 
+// RecordDelivery implements source.RouteMetrics.
+func (m *TriggerSnapshotMetrics) RecordDelivery(sourceKind, result string) {
+	sk := normalizeTriggerSourceKindLabel(sourceKind)
+	res := normalizeSourceDeliveryResultLabel(result)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byRes, ok := m.sourceDeliveries[sk]
+	if !ok {
+		byRes = make(map[string]int64)
+		m.sourceDeliveries[sk] = byRes
+	}
+	byRes[res]++
+}
+
+// RecordProviderActionPost implements TriggerMetricsRecorder.
+func (m *TriggerSnapshotMetrics) RecordProviderActionPost(kind, status string) {
+	k := normalizeProviderActionKindLabel(kind)
+	st := normalizeProviderActionPostStatusLabel(status)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byStatus, ok := m.providerActionPosts[k]
+	if !ok {
+		byStatus = make(map[string]int64)
+		m.providerActionPosts[k] = byStatus
+	}
+	byStatus[st]++
+}
+
+// RecordChatEvent implements TriggerMetricsRecorder for trigger_chat_events_total{origin,kind}.
+func (m *TriggerSnapshotMetrics) RecordChatEvent(origin, kind string) {
+	o := normalizeChatEventOriginLabel(origin)
+	k := normalizeChatEventKindLabel(kind)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byKind, ok := m.chatEvents[o]
+	if !ok {
+		byKind = make(map[string]int64)
+		m.chatEvents[o] = byKind
+	}
+	byKind[k]++
+}
+
+// RecordSubjectClaim implements trigger.SubjectClaimsMetrics.
+// The counter is per-process, so crash-recovery reaping, abandoned-claim
+// takeover, and DB cascades are not counted.
+func (m *TriggerSnapshotMetrics) RecordSubjectClaim(state string, delta int64) {
+	if delta == 0 {
+		return
+	}
+	st := normalizeSubjectClaimStateLabel(state)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.subjectClaims[st] += delta
+}
+
 // RecordReaperRun implements TriggerMetricsRecorder.
 func (m *TriggerSnapshotMetrics) RecordReaperRun(reaped int, at time.Time, err error) {
 	m.mu.Lock()
@@ -455,12 +617,16 @@ type TriggerPayloadBytesHistogramSnapshot struct {
 // TriggerMetricsSnapshot is the GET /metrics JSON section for triggers and the
 // durable queue (served as "triggers" when hub.triggers is enabled).
 type TriggerMetricsSnapshot struct {
-	Since        string                                          `json:"since"`
-	Queues       map[string]TriggerQueueMetricsSnapshot          `json:"queues"`
-	Ingress      map[string]map[string]int64                     `json:"ingress"`
-	PayloadBytes map[string]TriggerPayloadBytesHistogramSnapshot `json:"payloadBytes"`
-	Fires        TriggerFiresMetricsSnapshot                     `json:"fires"`
-	Reaper       TriggerReaperMetricsSnapshot                    `json:"reaper"`
+	Since               string                                          `json:"since"`
+	Queues              map[string]TriggerQueueMetricsSnapshot          `json:"queues"`
+	Ingress             map[string]map[string]int64                     `json:"ingress"`
+	PayloadBytes        map[string]TriggerPayloadBytesHistogramSnapshot `json:"payloadBytes"`
+	Fires               TriggerFiresMetricsSnapshot                     `json:"fires"`
+	SourceDeliveries    map[string]map[string]int64                     `json:"sourceDeliveries,omitempty"`
+	ProviderActionPosts map[string]map[string]int64                     `json:"providerActionPosts,omitempty"`
+	ChatEvents          map[string]map[string]int64                     `json:"chatEvents,omitempty"`
+	SubjectClaims       map[string]int64                                `json:"subjectClaims,omitempty"`
+	Reaper              TriggerReaperMetricsSnapshot                    `json:"reaper"`
 }
 
 // GetSnapshot returns a point-in-time snapshot with deterministic closed-set keys.
@@ -564,6 +730,43 @@ func (m *TriggerSnapshotMetrics) GetSnapshot() *TriggerMetricsSnapshot {
 		snap.Fires.SkippedByReason[r] = m.skippedByReason[r]
 	}
 
+	if len(m.sourceDeliveries) > 0 {
+		snap.SourceDeliveries = make(map[string]map[string]int64, len(m.sourceDeliveries))
+		for sk, byRes := range m.sourceDeliveries {
+			cp := make(map[string]int64, len(byRes))
+			for res, v := range byRes {
+				cp[res] = v
+			}
+			snap.SourceDeliveries[sk] = cp
+		}
+	}
+	if len(m.providerActionPosts) > 0 {
+		snap.ProviderActionPosts = make(map[string]map[string]int64, len(m.providerActionPosts))
+		for k, bySt := range m.providerActionPosts {
+			cp := make(map[string]int64, len(bySt))
+			for st, v := range bySt {
+				cp[st] = v
+			}
+			snap.ProviderActionPosts[k] = cp
+		}
+	}
+	if len(m.chatEvents) > 0 {
+		snap.ChatEvents = make(map[string]map[string]int64, len(m.chatEvents))
+		for o, byKind := range m.chatEvents {
+			cp := make(map[string]int64, len(byKind))
+			for k, v := range byKind {
+				cp[k] = v
+			}
+			snap.ChatEvents[o] = cp
+		}
+	}
+	if len(m.subjectClaims) > 0 {
+		snap.SubjectClaims = make(map[string]int64, len(m.subjectClaims))
+		for st, v := range m.subjectClaims {
+			snap.SubjectClaims[st] = v
+		}
+	}
+
 	for _, o := range triggerReaperOutcomes() {
 		snap.Reaper.RunsTotal[o] = m.reaperRuns[o]
 	}
@@ -660,6 +863,30 @@ func (m serverTriggerMetrics) ObserveIngressPayloadBytes(sourceKind string, byte
 func (m serverTriggerMetrics) RecordTriggerFire(actionType, status, skipReason string) {
 	if rec := m.recorder(); rec != nil {
 		rec.RecordTriggerFire(actionType, status, skipReason)
+	}
+}
+
+func (m serverTriggerMetrics) RecordDelivery(sourceKind, result string) {
+	if rec := m.recorder(); rec != nil {
+		rec.RecordDelivery(sourceKind, result)
+	}
+}
+
+func (m serverTriggerMetrics) RecordProviderActionPost(kind, status string) {
+	if rec := m.recorder(); rec != nil {
+		rec.RecordProviderActionPost(kind, status)
+	}
+}
+
+func (m serverTriggerMetrics) RecordChatEvent(origin, kind string) {
+	if rec := m.recorder(); rec != nil {
+		rec.RecordChatEvent(origin, kind)
+	}
+}
+
+func (m serverTriggerMetrics) RecordSubjectClaim(state string, delta int64) {
+	if rec := m.recorder(); rec != nil {
+		rec.RecordSubjectClaim(state, delta)
 	}
 }
 

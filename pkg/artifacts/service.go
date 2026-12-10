@@ -119,13 +119,11 @@ type Service struct {
 	// logFn yields the decision logger (SetLogger; auditlog.go).
 	logFn func() *slog.Logger
 
-	// archiveEnabled says whether the archive route is on
-	// (SetArchiveEnabled); archiveSlots caps concurrent archives, and
-	// archiveNow overrides the archive clock in tests (archive.go).
-	archiveEnabled func(context.Context) bool
-	archiveOnce    sync.Once
-	archiveSlots   *archiveSlots
-	archiveNow     func() time.Time
+	// archiveSlots caps concurrent archives, and archiveNow overrides the
+	// archive clock in tests (archive.go).
+	archiveOnce  sync.Once
+	archiveSlots *archiveSlots
+	archiveNow   func() time.Time
 
 	// nowFn overrides time.Now in tests; nil means time.Now.
 	nowFn func() time.Time
@@ -207,12 +205,16 @@ func NewService(host Host) *Service {
 // review's summary note; the host addresses the owner as itself, never as
 // the reviewer.
 type ReviewNotice struct {
-	ArtifactID   string
-	Seq          int
-	ScopeKind    string
-	ScopeRef     string
-	OwnerKind    string
-	OwnerRef     string
+	ArtifactID string
+	Seq        int
+	ScopeKind  string
+	ScopeRef   string
+	OwnerKind  string
+	OwnerRef   string
+	// SponsorRef is the artifact's recorded delegating user (Artifact.SponsorRef,
+	// ptone/scion#6028), passed so the hub can route review notices to the
+	// steward when an owning agent has been deleted (ptone/scion#7135).
+	SponsorRef   string
 	ReviewerKind string
 	ReviewerRef  string
 	// Note is the review version's summary note as the reviewer wrote it
@@ -299,6 +301,7 @@ func (s *Service) notifyReviewWithDelivery(ctx context.Context, w http.ResponseW
 	notice := ReviewNotice{
 		ArtifactID: a.ID, Seq: v.Seq, ScopeKind: a.ScopeKind, ScopeRef: a.ScopeRef,
 		OwnerKind: a.OwnerKind, OwnerRef: a.OwnerRef,
+		SponsorRef:   a.SponsorRef,
 		ReviewerKind: v.CreatedByKind, ReviewerRef: v.CreatedByRef,
 		Note:             v.Note,
 		SubmitAuthorized: access.allowsKind(VersionKindReview) && access != accessOwner,
@@ -490,7 +493,7 @@ func (s *Service) RegisterRoutes(mux Mux, guard Guard) {
 // ServeHTTP routes a request:
 //
 //	POST /api/v1/artifacts?name=<file>[&title=][&scope=]    single-file publish
-//	POST /api/v1/artifacts                                  create a pending version (JSON manifest)
+//	POST /api/v1/artifacts                                  create a pending version (JSON manifest) or publish fromAttachment by reference
 //	GET  /api/v1/artifacts?mine=1[&q=][&review_on_latest=1][&owner=me][&limit=][&cursor=]
 //	                                                        artifacts the caller owns, is granted, or shares a project with
 //	GET  /api/v1/artifacts/{id}                             metadata of the current version
@@ -502,7 +505,7 @@ func (s *Service) RegisterRoutes(mux Mux, guard Guard) {
 //	POST /api/v1/artifacts/{id}/versions/{seq}/view         a view capability for an HTML entry
 //	GET  /api/v1/artifacts/view/{capability}/{path}         a file of the version a capability names
 //	GET  /api/v1/artifacts/{id}/versions/{seq}/files/{path} a file of version seq
-//	GET  /api/v1/artifacts/{id}/versions/{seq}/archive      the files of version seq as one zip (SetArchiveEnabled)
+//	GET  /api/v1/artifacts/{id}/versions/{seq}/archive      the files of version seq as one zip (FeatureArchive)
 //	PUT  /api/v1/artifacts/{id}/versions/{seq}/files/{path} upload a file of a pending version
 //	PATCH /api/v1/artifacts/{id}                            set the expiry, move to another project
 //	DELETE /api/v1/artifacts/{id}                           delete (soft delete) the artifact
@@ -514,6 +517,7 @@ func (s *Service) RegisterRoutes(mux Mux, guard Guard) {
 //	DELETE /api/v1/artifacts/{id}/links/{linkId}            revoke a share link
 //	PUT  /api/v1/artifacts/{id}/review-sessions/{sid}       heartbeat of an open review tab
 //	DELETE /api/v1/artifacts/{id}/review-sessions/{sid}     the review was closed, or its page left
+//	GET  /api/v1/artifacts/review-drafts                    metadata list of the caller's saved review drafts
 //	GET  /api/v1/artifacts/{id}/review-draft                the caller's saved draft review of the artifact
 //	PUT  /api/v1/artifacts/{id}/review-draft                create or replace the caller's saved draft review
 //	DELETE /api/v1/artifacts/{id}/review-draft              delete the caller's saved draft review
@@ -559,6 +563,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleView(w, r, segs[1:])
+		return
+	}
+	if len(segs) == 1 && segs[0] == reviewDraftsSegment {
+		s.handleListReviewDrafts(w, r)
 		return
 	}
 	id := segs[0]
@@ -635,11 +643,20 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleTransferTargets(w, r, id)
 	case len(segs) == 2 && segs[1] == reviewRequestsSegment:
+		switch {
+		case isRead(r.Method):
+			s.handleListReviewRequests(w, r, id)
+		case r.Method == http.MethodPost:
+			s.handleCreateReviewRequests(w, r, id)
+		default:
+			writeMethodNotAllowed(w, http.MethodGet, http.MethodHead, http.MethodPost)
+		}
+	case len(segs) == 4 && segs[1] == reviewRequestsSegment && segs[3] == "withdraw":
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(w, http.MethodPost)
 			return
 		}
-		s.handleCreateReviewRequests(w, r, id)
+		s.handleWithdrawReviewRequest(w, r, id, segs[2])
 	case len(segs) == 3 && segs[1] == reviewRequestSegment && segs[2] == "dismiss":
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(w, http.MethodPost)

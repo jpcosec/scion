@@ -14,9 +14,19 @@
  * limitations under the License.
  */
 
+import {
+  jiraIntegrationEnabled,
+  scimProvisioningEnabled,
+  scmMultiProviderEnabled,
+} from '../../utils/feature-flags.js';
+
 export interface IntegrationTabContext {
   canReadIntegrations: boolean;
   canReadGitHubApp: boolean;
+  canReadJira: boolean;
+  canReadSCIM: boolean;
+  canReadSCMProviders: boolean;
+  canRegisterSkills: boolean;
 }
 
 export interface IntegrationTab {
@@ -25,6 +35,8 @@ export interface IntegrationTab {
   icon: string;
   tag: string;
   load: () => Promise<unknown>;
+  detailTag?: string;
+  detailLoad?: () => Promise<unknown>;
   visible: (ctx: IntegrationTabContext) => boolean;
 }
 
@@ -50,6 +62,41 @@ export const INTEGRATION_TABS: readonly IntegrationTab[] = [
     load: () => import('./admin-integrations-github.js'),
     visible: (ctx) => ctx.canReadGitHubApp,
   },
+  {
+    id: 'jira',
+    label: 'Jira',
+    icon: 'list-check',
+    tag: 'scion-admin-integrations-jira',
+    load: () => import('./admin-integrations-jira.js'),
+    visible: (ctx) => jiraIntegrationEnabled() && ctx.canReadIntegrations && ctx.canReadJira,
+  },
+  {
+    id: 'scim',
+    label: 'SCIM',
+    icon: 'person-badge',
+    tag: 'scion-admin-integrations-scim',
+    load: () => import('./admin-integrations-scim.js'),
+    visible: (ctx) => scimProvisioningEnabled() && ctx.canReadSCIM,
+  },
+  {
+    id: 'scm-providers',
+    label: 'Git Providers',
+    icon: 'git',
+    tag: 'scion-admin-integrations-scm-providers',
+    load: () => import('./admin-integrations-scm-providers.js'),
+    visible: (ctx) =>
+      scmMultiProviderEnabled() && ctx.canReadIntegrations && ctx.canReadSCMProviders,
+  },
+  {
+    id: 'skill-registries',
+    label: 'Skill Registries',
+    icon: 'cloud-arrow-down',
+    tag: 'scion-page-admin-skill-registries',
+    load: () => import('./admin-skill-registries.js'),
+    detailTag: 'scion-page-admin-skill-registry-detail',
+    detailLoad: () => import('./admin-skill-registry-detail.js'),
+    visible: (ctx) => ctx.canRegisterSkills,
+  },
 ];
 
 export const INTEGRATION_TAB_IDS = new Set(INTEGRATION_TABS.map((t) => t.id));
@@ -67,10 +114,19 @@ function safeDecodeURIComponent(value: string): string | null {
 }
 
 /**
- * Legacy redirect helper: an old /admin/integrations/{name} URL where {name}
- * is not a registered tab id redirects to /admin/integrations/chat/{name}.
+ * Legacy redirect helper:
+ * - /admin/skill-registries[/:id] -> /admin/integrations/skill-registries[/:id]
+ * - /admin/integrations/{name} where {name} is not a registered tab id -> /admin/integrations/chat/{name}
  */
 export function legacyIntegrationRedirect(pathname: string): string | null {
+  if (pathname === '/admin/skill-registries') {
+    return '/admin/integrations/skill-registries';
+  }
+  const skillRegMatch = pathname.match(/^\/admin\/skill-registries\/([^/]+)$/);
+  if (skillRegMatch) {
+    if (safeDecodeURIComponent(skillRegMatch[1]) === null) return null;
+    return `/admin/integrations/skill-registries/${skillRegMatch[1]}`;
+  }
   const match = pathname.match(/^\/admin\/integrations\/([^/]+)$/);
   if (!match) return null;
   const segment = safeDecodeURIComponent(match[1]);
@@ -81,7 +137,7 @@ export function legacyIntegrationRedirect(pathname: string): string | null {
 /**
  * Parses an /admin/integrations route into its tab id and optional sub-path
  * (e.g. /admin/integrations/chat/telegram -> { tabId: 'chat', subPath: 'telegram' }).
- * Only the chat tab supports detail sub-paths.
+ * The chat and skill-registries tabs support detail sub-paths.
  */
 export function parseIntegrationsRoute(pathname: string): {
   tabId: string | null;
@@ -96,7 +152,7 @@ export function parseIntegrationsRoute(pathname: string): {
     }
     return {
       tabId,
-      subPath: tabId === 'chat' ? subPath : null,
+      subPath: tabId === 'chat' || tabId === 'skill-registries' ? subPath : null,
     };
   }
   const tabMatch = pathname.match(/^\/admin\/integrations\/([^/]+)$/);

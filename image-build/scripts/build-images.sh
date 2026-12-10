@@ -74,7 +74,7 @@ Options:
                           scion-base  - just scion-base (uses existing core-base:<tag>)
                           harnesses   - all catalog harness images with Dockerfiles
                                         (uses existing scion-base:<tag>)
-                          hub         - just scion-hub (uses existing scion-base:<tag>)
+                          hub         - just scion-hub-dev (uses existing scion-base:<tag>)
                           common      - scion-base + harnesses + hub (skip core-base)
                           all         - full rebuild including core-base
                           thick-prep  - just the thick base prep layer (amd64 only)
@@ -84,13 +84,13 @@ Options:
                           thick       - full thick rebuild: thick-prep + scion-base +
                                         harnesses + hub (amd64 only, uses Cloud
                                         Workstations base instead of core-base)
-                        Individual step IDs (e.g. scion-claude, scion-hub,
+                        Individual step IDs (e.g. scion-claude, scion-hub-dev,
                         scion-omni) are also accepted by local-docker and
                         local-podman. Under cloud-build, only individual
                         harness step IDs (e.g. scion-claude, scion-codex)
                         work this way, submitting a generated single-step
                         config instead of the group's static
-                        cloudbuild-*.yaml; scion-hub, scion-omni, and other
+                        cloudbuild-*.yaml; scion-hub-dev, scion-omni, and other
                         non-harness step IDs are not mapped there, so use
                         their group target (hub, omni) with cloud-build
                         instead. Use the group target "all" with --dry-run
@@ -413,21 +413,255 @@ if [[ "${BUILDER_MODE}" == "per-image" ]]; then
   echo "Platforms: ${PLATFORMS:-<native>}"
   echo "Push:     ${PUSH}"
 fi
+# cloud_build_config_images <config>
+#
+# Echoes the deduplicated list of image names built by a Cloud Build YAML
+# config (one per line, in step order). Parses the `steps:` sequence in POSIX
+# awk (no external YAML parser dependency) to handle both block and flow
+# `args:` lists, single/double/unquoted scalars, inline comments, and
+# zero-indented step items. Extracts image names from `-t`/`--tag` arguments
+# of `build` steps (ignoring `--build-arg BASE_IMAGE=...` reads and non-build
+# steps), falling back to `id: build-<name>` when a step has no `-t` flag.
+cloud_build_config_images() {
+  awk '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function strip_comment(s,    i, n, c, q) {
+      q = ""
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (q == "") {
+          if (c == "\047" || c == "\"") {
+            q = c
+          } else if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:]]/)) {
+            return substr(s, 1, i - 1)
+          }
+        } else if (q == "\047") {
+          if (c == "\047") {
+            if (i < n && substr(s, i + 1, 1) == "\047") { i++ } else { q = "" }
+          }
+        } else if (q == "\"") {
+          if (c == "\\") { i++ } else if (c == "\"") { q = "" }
+        }
+      }
+      return s
+    }
+    function unquote(s,    first, last) {
+      s = trim(s)
+      if (length(s) >= 2) {
+        first = substr(s, 1, 1)
+        last = substr(s, length(s), 1)
+        if (first == "\047" && last == "\047") {
+          s = substr(s, 2, length(s) - 2)
+          gsub(/\047\047/, "\047", s)
+          return s
+        }
+        if (first == "\"" && last == "\"") {
+          s = substr(s, 2, length(s) - 2)
+          gsub(/\\"/, "\"", s)
+          gsub(/\\\\/, "\\", s)
+          return s
+        }
+      }
+      return s
+    }
+    function record_image(name) {
+      if (name != "" && !(name in seen)) {
+        seen[name] = 1
+        print name
+      }
+    }
+    function image_from_ref(ref,    s) {
+      s = ref
+      sub(/^.*\//, "", s)
+      sub(/[:@].*$/, "", s)
+      return s
+    }
+    function parse_flow_args(s,    i, n, c, q, tok, in_tok) {
+      n = length(s)
+      q = ""
+      tok = ""
+      in_tok = 0
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (q == "") {
+          if (c == "]") {
+            if (in_tok) { arg_count++; step_args[arg_count] = trim(tok); tok = ""; in_tok = 0 }
+            in_flow = 0
+            return
+          } else if (c == "\047" || c == "\"") {
+            q = c
+            in_tok = 1
+          } else if (c == ",") {
+            if (in_tok) { arg_count++; step_args[arg_count] = trim(tok); tok = ""; in_tok = 0 }
+          } else if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:]]/)) {
+            break
+          } else if (c ~ /[[:space:]]/) {
+            if (in_tok) { tok = tok c }
+          } else {
+            tok = tok c
+            in_tok = 1
+          }
+        } else if (q == "\047") {
+          if (c == "\047") {
+            if (i < n && substr(s, i + 1, 1) == "\047") { tok = tok "\047"; i++ } else { q = "" }
+          } else {
+            tok = tok c
+          }
+        } else if (q == "\"") {
+          if (c == "\\" && i < n) {
+            i++
+            tok = tok substr(s, i, 1)
+          } else if (c == "\"") {
+            q = ""
+          } else {
+            tok = tok c
+          }
+        }
+      }
+      if (in_tok && trim(tok) != "") {
+        arg_count++
+        step_args[arg_count] = trim(tok)
+      }
+    }
+    function flush_step(    i, is_build, found_tag, a, ref) {
+      if (!has_step) return
+      is_build = 0
+      for (i = 1; i <= arg_count; i++) {
+        if (step_args[i] == "build") { is_build = 1; break }
+      }
+      found_tag = 0
+      if (is_build) {
+        for (i = 1; i <= arg_count; i++) {
+          a = step_args[i]
+          ref = ""
+          if ((a == "-t" || a == "--tag") && i < arg_count) {
+            i++
+            ref = step_args[i]
+          } else if (substr(a, 1, 6) == "--tag=") {
+            ref = substr(a, 7)
+          } else if (substr(a, 1, 3) == "-t=") {
+            ref = substr(a, 4)
+          }
+          if (ref != "") {
+            record_image(image_from_ref(ref))
+            found_tag = 1
+          }
+        }
+      }
+      if (!found_tag && substr(step_id, 1, 6) == "build-") {
+        record_image(substr(step_id, 7))
+      }
+      has_step = 0
+      step_id = ""
+      arg_count = 0
+      in_args_block = 0
+      in_flow = 0
+    }
+    BEGIN {
+      in_steps = 0
+      step_indent = -1
+      has_step = 0
+      step_id = ""
+      arg_count = 0
+      in_args_block = 0
+      args_indent = -1
+      in_flow = 0
+    }
+    {
+      sub(/\r$/, "")
+      if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+
+      match($0, /^[[:space:]]*/)
+      indent = RLENGTH
+      rest = substr($0, indent + 1)
+
+      if (!in_steps) {
+        if (indent == 0 && rest ~ /^steps:[[:space:]]*(#.*)?$/) {
+          in_steps = 1
+        }
+        next
+      }
+
+      if (indent == 0 && rest !~ /^-[[:space:]]/) {
+        flush_step()
+        in_steps = 0
+        next
+      }
+
+      if (in_flow) {
+        parse_flow_args(rest)
+        next
+      }
+
+      if (in_args_block) {
+        if (indent > args_indent || (indent == args_indent && rest ~ /^-[[:space:]]/)) {
+          if (rest ~ /^-[[:space:]]/) {
+            val = unquote(strip_comment(substr(rest, 2)))
+            arg_count++
+            step_args[arg_count] = val
+            next
+          }
+        }
+        in_args_block = 0
+      }
+
+      started_on_dash = 0
+      if (rest ~ /^-[[:space:]]/ && (step_indent < 0 || indent == step_indent)) {
+        flush_step()
+        step_indent = indent
+        has_step = 1
+        started_on_dash = 1
+        rest = trim(substr(rest, 2))
+      }
+
+      if (!has_step) next
+
+      if (rest ~ /^id:[[:space:]]*/) {
+        val = rest
+        sub(/^id:[[:space:]]*/, "", val)
+        step_id = unquote(strip_comment(val))
+      } else if (rest ~ /^args:[[:space:]]*/) {
+        val = rest
+        sub(/^args:[[:space:]]*/, "", val)
+        val = trim(strip_comment(val))
+        if (val == "") {
+          in_args_block = 1
+          args_indent = (started_on_dash ? indent + 1 : indent)
+        } else if (substr(val, 1, 1) == "[") {
+          in_flow = 1
+          parse_flow_args(substr(val, 2))
+        }
+      }
+    }
+    END {
+      flush_step()
+    }
+  ' "$1"
+}
+
+TARGET_CONFIG=""
+TARGET_BUILD_IMAGES=()
 if [[ "${BUILDER_MODE}" == "target" ]]; then
   # In target mode the builder submits one config for the whole target, and
   # that config can build more images than STEPS lists (e.g. thick-prep
   # maps to cloudbuild-thick.yaml, which builds the full thick chain). Show
-  # the config and the image build steps it contains (ids "build-<image>";
-  # setup steps such as verify-registry are skipped). Same declare -F guard
-  # as warn_if_scion_base_not_in_run below.
-  TARGET_CONFIG=""
+  # the config and the image builds it contains. Same declare -F guard as
+  # warn_if_scion_base_not_in_run below.
   TARGET_BUILDS=""
   if declare -F cloud_build_config_for_target >/dev/null \
     && TARGET_CONFIG="$(cloud_build_config_for_target "${TARGET}" 2>/dev/null)" \
     && [[ -f "${TARGET_CONFIG}" ]]; then
-    TARGET_BUILDS="$(sed -n "s/^[[:space:]]*id:[[:space:]]*'build-\([^']*\)'.*/\1/p" \
-      "${TARGET_CONFIG}" 2>/dev/null | tr '\n' ' ' || true)"
-    TARGET_BUILDS="${TARGET_BUILDS% }"
+    while IFS= read -r img; do
+      [[ -n "${img}" ]] && TARGET_BUILD_IMAGES+=("${img}")
+    done < <(cloud_build_config_images "${TARGET_CONFIG}" 2>/dev/null || true)
+    if [[ ${#TARGET_BUILD_IMAGES[@]} -gt 0 ]]; then
+      TARGET_BUILDS="${TARGET_BUILD_IMAGES[*]}"
+    fi
   fi
   if [[ -n "${TARGET_BUILDS}" ]]; then
     echo "Config:   ${TARGET_CONFIG#"${REPO_ROOT}"/}"
@@ -461,6 +695,41 @@ warn_if_release_tag_not_used() {
   echo "" >&2
 }
 warn_if_release_tag_not_used
+
+# warn_if_cloud_build_has_unlisted_images
+#
+# In target mode (cloud-build), the selected Cloud Build config can build
+# images that are not in the target's per-image step list (STEPS), for
+# example cloudbuild-thick.yaml for --target thick-prep or
+# cloudbuild-omni.yaml for --target omni. Emit a low-priority, non-fatal
+# warning on stderr naming each extra image so the caller knows what else
+# will be built (ptone/scion#4565).
+warn_if_cloud_build_has_unlisted_images() {
+  if [[ "${BUILDER_MODE}" != "target" || ${#TARGET_BUILD_IMAGES[@]} -eq 0 ]]; then
+    return 0
+  fi
+  local -a extra=()
+  local img s found
+  for img in "${TARGET_BUILD_IMAGES[@]}"; do
+    found="false"
+    for s in "${STEPS[@]}"; do
+      if [[ "${img}" == "${s}" ]]; then
+        found="true"
+        break
+      fi
+    done
+    if [[ "${found}" != "true" ]]; then
+      extra+=("${img}")
+    fi
+  done
+  if [[ ${#extra[@]} -eq 0 ]]; then
+    return 0
+  fi
+  local config_display="${TARGET_CONFIG#"${REPO_ROOT}"/}"
+  echo "Warning: ${config_display} for --target ${TARGET} also builds image(s) not in the per-image step list: ${extra[*]}" >&2
+  echo "" >&2
+}
+warn_if_cloud_build_has_unlisted_images
 
 # required_base_for_target <target>
 #
@@ -957,11 +1226,105 @@ compute_tags() {
   echo "${tags}"
 }
 
+# RUNTIME_STOPPED_PATTERN: error signatures indicating the local container
+# runtime (Docker/BuildKit or Podman) stopped, restarted, or became unreachable
+# during a build. Kept narrow so ordinary Dockerfile RUN, compiler, or registry
+# errors do not trigger the runtime-stopped hint.
+#
+# Sources:
+#   - BuildKit / grpc-go: moby/buildkit client/solve.go ("failed to receive
+#     status") + grpc-go transport/http2_client.go ("rpc error: code =
+#     Unavailable desc = error reading from server: EOF", "transport is
+#     closing", "connection error:").
+#   - Docker CLI / buildx: docker/cli cli/command/cli.go & client/errors.go
+#     ("Cannot connect to the Docker daemon", "Is the docker daemon running",
+#     "failed to connect to the docker API", "error during connect: ...").
+#   - Podman: containers/podman cmd/podman/root.go & pkg/bindings/connection.go
+#     ("Cannot connect to Podman", "unable to connect to Podman socket",
+#     "failed to connect to Podman", "Is the podman machine running",
+#     "connection to the podman service", podman.sock disconnect/refused).
+RUNTIME_STOPPED_PATTERN='failed to receive status:.*rpc error: code = Unavailable|rpc error: code = Unavailable desc = (error reading from server: EOF|transport is closing|connection error:)|Cannot connect to the Docker daemon|Is the docker daemon running|failed to connect to the docker API|error during connect:.*(docker\.sock|docker_engine|/_ping|connection refused|no such file or directory|EOF)|Cannot connect to Podman|unable to connect to Podman socket|failed to connect to Podman|Is the podman machine running|connection to the podman service|podman\.sock.*(connection refused|no such file or directory|EOF|broken pipe|reset by peer)'
+
+output_indicates_runtime_stopped() {
+  local log_file="$1"
+  [[ -s "${log_file}" ]] && grep -qiE "${RUNTIME_STOPPED_PATTERN}" "${log_file}"
+}
+
+rerun_cmd_for_step() {
+  local step="$1"
+  local prefix=""
+  if [[ "${THICK_BUILD}" == "true" ]]; then
+    prefix="${prefix}THICK_BUILD=true "
+  fi
+  if [[ "${OMNI_BUILD}" == "true" ]]; then
+    prefix="${prefix}OMNI_BUILD=true "
+  fi
+  local -a cmd=("$0")
+  if [[ "${BUILDER}" != "local-docker" ]]; then
+    cmd+=(--builder "${BUILDER}")
+  fi
+  if [[ "${REGISTRY_EXPLICIT}" == "true" ]]; then
+    cmd+=(--registry "${REGISTRY}")
+  fi
+  cmd+=(--target "${step}")
+  if [[ "${TAG_EXPLICIT}" == "true" ]]; then
+    cmd+=(--tag "${TAG}")
+  fi
+  if [[ "${BINARIES}" != "source" ]]; then
+    cmd+=(--binaries "${BINARIES}")
+  fi
+  if [[ "${PLATFORM_EXPLICIT}" == "true" ]]; then
+    cmd+=(--platform "${PLATFORM}")
+  fi
+  if [[ "${PUSH}" == "true" ]]; then
+    cmd+=(--push)
+  fi
+  if [[ "${ALLOW_STALE_BASE}" == "true" ]]; then
+    cmd+=(--allow-stale-base)
+  fi
+  if [[ "${STRICT_BASE}" == "true" ]]; then
+    cmd+=(--strict-base)
+  fi
+  local out="" arg
+  for arg in "${cmd[@]}"; do
+    if [[ -n "${out}" ]]; then
+      out="${out} "
+    fi
+    out="${out}$(printf '%q' "${arg}")"
+  done
+  printf '%s%s\n' "${prefix}" "${out}"
+}
+
+print_runtime_stopped_hint() {
+  local step="$1"
+  local runtime="Docker"
+  if [[ "${BUILDER}" == "local-podman" ]]; then
+    runtime="Podman"
+  fi
+  local rerun
+  rerun="$(rerun_cmd_for_step "${step}")"
+  echo "" >&2
+  echo "Hint: the container runtime (${runtime}) appears to have stopped or restarted while building '${step}'." >&2
+  echo "  Check that ${runtime} is running, then rerun the failed target:" >&2
+  echo "    ${rerun}" >&2
+}
+
 FAILED_STEPS=()
 
 if [[ "${BUILDER_MODE}" == "target" ]]; then
   builder_run_target "${TARGET}" "${REGISTRY}" "${TAG}" "${PUSH}"
 else
+  STEP_LOG_FILE=""
+  cleanup_step_log() {
+    if [[ -n "${STEP_LOG_FILE}" ]]; then
+      rm -f -- "${STEP_LOG_FILE}"
+      STEP_LOG_FILE=""
+    fi
+  }
+  trap cleanup_step_log EXIT
+  trap 'cleanup_step_log; exit 130' INT
+  trap 'cleanup_step_log; exit 143' TERM
+
   for step in "${STEPS[@]}"; do
     image_name="$(step_image_name "${step}")"
     dockerfile="$(step_dockerfile "${step}")"
@@ -978,29 +1341,61 @@ else
       build_arg_flags+=(--build-arg "${line}")
     done < <(step_build_args "${step}")
 
-    if [[ "${CONTINUE_ON_ERROR}" == "true" ]]; then
-      set +e
+    if [[ "${DRY_RUN}" == "true" ]]; then
+      DRY_RUN="${DRY_RUN}" \
+      builder_build \
+        --image-name "${image_name}" \
+        --context-dir "${context_dir}" \
+        --dockerfile "${dockerfile}" \
+        --tags "${tags}" \
+        --platforms "${PLATFORMS}" \
+        ${build_arg_flags[@]+"${build_arg_flags[@]}"} \
+        --push "${PUSH}" \
+        --load "${LOAD}"
+      continue
     fi
 
-    DRY_RUN="${DRY_RUN}" \
-    builder_build \
-      --image-name "${image_name}" \
-      --context-dir "${context_dir}" \
-      --dockerfile "${dockerfile}" \
-      --tags "${tags}" \
-      --platforms "${PLATFORMS}" \
-      ${build_arg_flags[@]+"${build_arg_flags[@]}"} \
-      --push "${PUSH}" \
-      --load "${LOAD}"
-    build_rc=$?
+    step_log="$(mktemp "${TMPDIR:-/tmp}/build-images-step.XXXXXX")"
+    STEP_LOG_FILE="${step_log}"
+    build_rc=0
+    set +e
+    {
+      # Keep set -e inside the subshell so builder_build aborts immediately
+      # on the failing docker/podman command instead of continuing to its
+      # trailing "done." echo and masking the exit code.
+      (
+        set -e
+        DRY_RUN="${DRY_RUN}" \
+        builder_build \
+          --image-name "${image_name}" \
+          --context-dir "${context_dir}" \
+          --dockerfile "${dockerfile}" \
+          --tags "${tags}" \
+          --platforms "${PLATFORMS}" \
+          ${build_arg_flags[@]+"${build_arg_flags[@]}"} \
+          --push "${PUSH}" \
+          --load "${LOAD}"
+      ) 2>&1 1>&3 3>&- | tee "${step_log}" >&2
+      build_rc="${PIPESTATUS[0]}"
+    } 3>&1
+    set -e
 
-    if [[ "${CONTINUE_ON_ERROR}" == "true" ]]; then
-      set -e
-      if [[ ${build_rc} -ne 0 ]]; then
+    if [[ ${build_rc} -ne 0 ]]; then
+      if output_indicates_runtime_stopped "${step_log}"; then
+        print_runtime_stopped_hint "${step}"
+      fi
+      rm -f -- "${step_log}"
+      STEP_LOG_FILE=""
+      if [[ "${CONTINUE_ON_ERROR}" == "true" ]]; then
         echo ""
         echo "Error: step '${step}' failed (exit ${build_rc}). Continuing..." >&2
         FAILED_STEPS+=("${step}")
+      else
+        exit "${build_rc}"
       fi
+    else
+      rm -f -- "${step_log}"
+      STEP_LOG_FILE=""
     fi
   done
 fi

@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/tmuxdeliver"
 	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
@@ -163,15 +164,17 @@ type AgentLaunchReportInfo struct {
 	// the broker build (sent only when the start resolved the
 	// configuration). Older brokers omit them, and the hub then records
 	// nothing.
-	TemplateHash          string   `json:"templateHash,omitempty"`
-	Harness               string   `json:"harness,omitempty"`
-	Model                 string   `json:"model,omitempty"`
-	HarnessConfigRevision string   `json:"harnessConfigRevision,omitempty"`
-	BrokerBuild           string   `json:"brokerBuild,omitempty"`
-	MaxTurns              int      `json:"maxTurns,omitempty"`
-	MaxModelCalls         int      `json:"maxModelCalls,omitempty"`
-	MaxDuration           string   `json:"maxDuration,omitempty"`
-	LimitsClampedBy       []string `json:"limitsClampedBy,omitempty"`
+	TemplateHash          string                       `json:"templateHash,omitempty"`
+	Harness               string                       `json:"harness,omitempty"`
+	Model                 string                       `json:"model,omitempty"`
+	HarnessConfigRevision string                       `json:"harnessConfigRevision,omitempty"`
+	BrokerBuild           string                       `json:"brokerBuild,omitempty"`
+	MaxTurns              int                          `json:"maxTurns,omitempty"`
+	MaxModelCalls         int                          `json:"maxModelCalls,omitempty"`
+	MaxDuration           string                       `json:"maxDuration,omitempty"`
+	RunDeadline           string                       `json:"runDeadline,omitempty"`
+	LimitsClampedBy       []string                     `json:"limitsClampedBy,omitempty"`
+	KubernetesIdentity    *api.AgentKubernetesIdentity `json:"kubernetesIdentity,omitempty"`
 }
 
 // AgentLaunchReportResult is ApplyLaunchReport's answer (design §3.2),
@@ -220,11 +223,12 @@ const MessageFailureCodeAwaitingSession = "awaiting_session"
 
 // MessageFailure is one buffered delivery that failed on the broker.
 type MessageFailure struct {
-	MessageID string `json:"messageId"`
-	AgentID   string `json:"agentId,omitempty"`
-	ProjectID string `json:"projectId,omitempty"`
-	Code      string `json:"code,omitempty"`
-	Reason    string `json:"reason,omitempty"`
+	MessageID string                 `json:"messageId"`
+	AgentID   string                 `json:"agentId,omitempty"`
+	ProjectID string                 `json:"projectId,omitempty"`
+	Code      string                 `json:"code,omitempty"`
+	Reason    string                 `json:"reason,omitempty"`
+	ReadyDiag *tmuxdeliver.ReadyDiag `json:"readyDiag,omitempty"`
 }
 
 // AttachmentOutcome is the outcome of one attachment delivered with a message
@@ -244,6 +248,13 @@ type MessageDelivery struct {
 	MessageID string `json:"messageId"`
 	AgentID   string `json:"agentId,omitempty"`
 	ProjectID string `json:"projectId,omitempty"`
+	// Outcome fields (ptone/scion#4484 / #9749). Optional and additive;
+	// older hubs ignore unknown JSON fields.
+	Outcome  string `json:"outcome,omitempty"`
+	Stage    string `json:"stage,omitempty"`
+	Verified *bool  `json:"verified,omitempty"`
+	Verify   string `json:"verify,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
 }
 
 // MessageFailuresReport is the body of a message-failures report.
@@ -313,6 +324,10 @@ type BrokerHeartbeat struct {
 	// sends itself (ptone/scion#5972). Omitted when empty; an older Hub
 	// ignores it.
 	Version string `json:"version,omitempty"`
+	// HostOS is the broker's host operating system (runtime.GOOS). The Hub
+	// normalises and refreshes the stored host OS from it on a heartbeat the
+	// broker sends itself. Compatibility metadata only; omitted when empty.
+	HostOS string `json:"hostOs,omitempty"`
 	// Capabilities refreshes the broker's reported capabilities on every
 	// heartbeat (design §3.4 Amendment A2.2(b)). Chosen over a hub->broker live /info query:
 	// no such query path exists today, and adding one would mean a new
@@ -472,6 +487,7 @@ type AgentHeartbeat struct {
 	Status          string `json:"status"`
 	Phase           string `json:"phase,omitempty"`
 	Activity        string `json:"activity,omitempty"`
+	InitRunID       string `json:"initRunId,omitempty"` // Per-run nonce from agent-info.json written by sciontool init (ptone/scion#10319)
 	ContainerStatus string `json:"containerStatus,omitempty"`
 	Message         string `json:"message,omitempty"`     // Error or status message from agent-info.json
 	HarnessAuth     string `json:"harnessAuth,omitempty"` // Resolved auth method from container labels
@@ -588,6 +604,7 @@ type JoinBrokerRequest struct {
 	JoinToken    string          `json:"joinToken"`
 	Hostname     string          `json:"hostname"`
 	Version      string          `json:"version"`
+	HostOS       string          `json:"hostOs,omitempty"`
 	Capabilities []string        `json:"capabilities,omitempty"`
 	Profiles     []BrokerProfile `json:"profiles,omitempty"`
 	// WorkspaceStorage is the broker's workspace storage descriptor at

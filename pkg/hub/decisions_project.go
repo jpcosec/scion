@@ -109,6 +109,8 @@ type ProjectDecisionPromptView struct {
 	CanAnswer             bool                      `json:"canAnswer"`
 	DisabledReason        string                    `json:"disabledReason,omitempty"`
 	WaitingReasons        map[string]string         `json:"waitingReasons,omitempty"`
+	Artifacts             []chatArtifactRef         `json:"artifacts,omitempty"`
+	ArtifactsUnavailable  bool                      `json:"artifactsUnavailable,omitempty"`
 	Decisions             []DecisionView            `json:"decisions"`
 }
 
@@ -139,6 +141,7 @@ type ProjectDecisionLogEntryView struct {
 	ChoiceID               string                     `json:"choiceId"`
 	Label                  string                     `json:"label"`
 	OtherText              string                     `json:"otherText,omitempty"`
+	Comment                string                     `json:"comment,omitempty"`
 	MatchedDefault         bool                       `json:"matchedDefault"`
 	PreviousChoiceLabel    string                     `json:"previousChoiceLabel,omitempty"`
 	PreviousOtherText      string                     `json:"previousOtherText,omitempty"`
@@ -293,12 +296,13 @@ func (s *Server) decisionViewsFor(ctx context.Context, ds []*store.Decision) []D
 		}
 	}
 	replacedBy := s.decisionRows(ctx, replacedByIDs)
+	liveNames := s.liveUserDisplayNames(ctx, collectDecisionUserIDs(ds...))
 	out := make([]DecisionView, 0, len(ds))
 	for _, d := range ds {
 		if d == nil {
 			continue
 		}
-		out = append(out, decisionView(d, replacedBy[d.ReplacedByID], s.decisionDismissMinAge()))
+		out = append(out, decisionViewWithLive(d, replacedBy[d.ReplacedByID], s.decisionDismissMinAge(), liveNames))
 	}
 	return out
 }
@@ -635,8 +639,24 @@ func (s *Server) buildProjectReadableScope(
 			name = agentID
 		}
 		scope.conversationLabel[dmKey] = "DM with " + name
-		scope.conversationAvailable[dmKey] = scope.liveAgents[agentID] != nil
+		// A participant's own DM remains readable in chat even after the peer
+		// agent is deleted (unlike soft-deleted topics, which return 404);
+		// non-participants and unauthorized tokens are excluded above.
+		scope.conversationAvailable[dmKey] = true
 		scope.userCanPost[dmKey] = true
+	}
+
+	// 4. Include synthetic project rule-proposals channel for users holding
+	// trigger.create when hub.rule_proposals is enabled (ptone/scion#10465).
+	if s.ruleProposalsEnabled() && s.triggerAccessDecision(ctx, project.ID, ActionCreate, nil).allowed {
+		rpKey := ruleProposalChatKey(project.ID)
+		if !seenKeys[rpKey] {
+			seenKeys[rpKey] = true
+			scope.chatKeys = append(scope.chatKeys, rpKey)
+		}
+		scope.conversationLabel[rpKey] = "Rule proposals"
+		scope.conversationAvailable[rpKey] = true
+		scope.userCanPost[rpKey] = true
 	}
 
 	return scope
@@ -1208,7 +1228,7 @@ func pendingPromptMatches(set *decisionScopeSet, p *store.ProjectDecisionPrompt,
 		if contains(d.Question) || contains(d.Key) || contains(d.AskerAgentName) {
 			return true
 		}
-		if a := d.EffectiveAnswer(); a != nil && (contains(a.ChoiceLabel) || contains(a.OtherText)) {
+		if a := d.EffectiveAnswer(); a != nil && (contains(a.ChoiceLabel) || contains(a.OtherText) || contains(a.Comment)) {
 			return true
 		}
 	}
@@ -1493,21 +1513,29 @@ func (s *Server) buildProjectDecisionPromptViews(
 		return []ProjectDecisionPromptView{}
 	}
 	var replacedByIDs []string
+	var promptMsgIDs []string
+	var allDecisions []*store.Decision
 	for _, item := range page {
+		if item.promptAvail && item.raw.MessageID != "" {
+			promptMsgIDs = append(promptMsgIDs, item.raw.MessageID)
+		}
 		for _, d := range item.raw.Decisions {
+			allDecisions = append(allDecisions, d)
 			if d.ReplacedByID != "" {
 				replacedByIDs = append(replacedByIDs, d.ReplacedByID)
 			}
 		}
 	}
 	replacedBy := s.decisionRows(ctx, replacedByIDs)
+	liveNames := s.liveUserDisplayNames(ctx, collectDecisionUserIDs(allDecisions...))
+	artifactViews, artifactsUnavailable := s.messageArtifactViews(ctx, promptMsgIDs)
 
 	out := make([]ProjectDecisionPromptView, 0, len(page))
 	for _, item := range page {
 		p := item.raw
 		decViews := make([]DecisionView, 0, len(p.Decisions))
 		for _, d := range p.Decisions {
-			decViews = append(decViews, decisionView(d, replacedBy[d.ReplacedByID], s.decisionDismissMinAge()))
+			decViews = append(decViews, decisionViewWithLive(d, replacedBy[d.ReplacedByID], s.decisionDismissMinAge(), liveNames))
 		}
 		askerName := p.AskerAgentName
 		if askerName == "" {
@@ -1528,6 +1556,8 @@ func (s *Server) buildProjectDecisionPromptViews(
 			CanAnswer:             item.canAnswer,
 			DisabledReason:        item.disabledReason,
 			WaitingReasons:        item.waitingReasons,
+			Artifacts:             artifactViews[p.MessageID],
+			ArtifactsUnavailable:  artifactsUnavailable && item.promptAvail,
 			Decisions:             decViews,
 		})
 	}
@@ -1609,6 +1639,20 @@ func (s *Server) buildProjectDecisionLogViews(
 		return fallback
 	}
 
+	var answerUserIDs []string
+	for _, e := range entries {
+		if e == nil {
+			continue
+		}
+		if e.Answer != nil && e.Answer.AnsweredByUserID != "" {
+			answerUserIDs = append(answerUserIDs, e.Answer.AnsweredByUserID)
+		}
+		if e.InterpretedAnswer != nil && e.InterpretedAnswer.AnsweredByUserID != "" {
+			answerUserIDs = append(answerUserIDs, e.InterpretedAnswer.AnsweredByUserID)
+		}
+	}
+	liveNames := s.liveUserDisplayNames(ctx, answerUserIDs)
+
 	out := make([]ProjectDecisionLogEntryView, 0, len(entries))
 	for _, e := range entries {
 		if e == nil || e.Answer == nil || e.Decision == nil {
@@ -1669,13 +1713,14 @@ func (s *Server) buildProjectDecisionLogViews(
 			ChoiceID:               a.ChoiceID,
 			Label:                  a.ChoiceLabel,
 			OtherText:              a.OtherText,
+			Comment:                a.Comment,
 			MatchedDefault:         a.MatchedDefault,
 			PreviousChoiceLabel:    e.PreviousChoiceLabel,
 			PreviousOtherText:      e.PreviousOtherText,
-			InterpretedAnswer:      answerView(e.InterpretedAnswer),
+			InterpretedAnswer:      answerViewWithLive(e.InterpretedAnswer, liveNames),
 			AwaitingConfirmation:   e.AwaitingConfirmation,
 			AnsweredByUserID:       a.AnsweredByUserID,
-			AnsweredByName:         answererDisplayName(a),
+			AnsweredByName:         answererDisplayNameWithLive(a, liveNames),
 			Provenance:             a.Provenance,
 			Outcome:                a.Outcome,
 			DismissReason:          a.DismissReason,

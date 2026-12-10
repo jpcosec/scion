@@ -27,7 +27,9 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,8 +46,8 @@ func TestAdoptLegacyTZ(t *testing.T) {
 	assert.True(t, adoptLegacyTZ(ac))
 	assert.Equal(t, "Europe/Paris", ac.ExplicitTimezone, "Env wins over a diverged InlineConfig copy")
 	assert.True(t, ac.ExplicitTimezoneLegacy)
-	assert.NotContains(t, ac.Env, "TZ")
-	assert.NotContains(t, ac.InlineConfig.Env, "TZ")
+	testutil.AssertEnvMapNotContainsKey(t, ac.Env, "TZ")
+	testutil.AssertEnvMapNotContainsKey(t, ac.InlineConfig.Env, "TZ")
 	assert.Equal(t, "bar", ac.Env["FOO"])
 	assert.False(t, adoptLegacyTZ(ac), "adoption is idempotent")
 
@@ -53,17 +55,17 @@ func TestAdoptLegacyTZ(t *testing.T) {
 	adoptLegacyTZ(pinned)
 	assert.Equal(t, "UTC", pinned.ExplicitTimezone, "an existing pin is never overwritten")
 	assert.False(t, pinned.ExplicitTimezoneLegacy)
-	assert.NotContains(t, pinned.Env, "TZ")
+	testutil.AssertEnvMapNotContainsKey(t, pinned.Env, "TZ")
 
 	unpinned := &store.AgentAppliedConfig{ExplicitTimezoneUnpinned: true, Env: map[string]string{"TZ": "Europe/Paris"}}
 	adoptLegacyTZ(unpinned)
 	assert.Empty(t, unpinned.ExplicitTimezone, "an unpin tombstone blocks re-pinning")
-	assert.NotContains(t, unpinned.Env, "TZ")
+	testutil.AssertEnvMapNotContainsKey(t, unpinned.Env, "TZ")
 
 	empty := &store.AgentAppliedConfig{Env: map[string]string{"TZ": ""}}
 	adoptLegacyTZ(empty)
 	assert.Empty(t, empty.ExplicitTimezone)
-	assert.NotContains(t, empty.Env, "TZ", "an empty TZ record is stripped too")
+	testutil.AssertEnvMapNotContainsKey(t, empty.Env, "TZ", "an empty TZ record is stripped too")
 }
 
 func TestCaptureCreateTZ(t *testing.T) {
@@ -71,7 +73,7 @@ func TestCaptureCreateTZ(t *testing.T) {
 	captureCreateTZ(ac, "Asia/Tokyo")
 	assert.Equal(t, "Europe/Paris", ac.ExplicitTimezone, "the agent's env beats the harness config")
 	assert.False(t, ac.ExplicitTimezoneLegacy, "a create capture is an explicit pin")
-	assert.NotContains(t, ac.Env, "TZ")
+	testutil.AssertEnvMapNotContainsKey(t, ac.Env, "TZ")
 
 	hcOnly := &store.AgentAppliedConfig{}
 	captureCreateTZ(hcOnly, "Asia/Tokyo")
@@ -84,12 +86,12 @@ func TestCaptureCreateTZ(t *testing.T) {
 	kept := &store.AgentAppliedConfig{ExplicitTimezone: "UTC", Env: map[string]string{"TZ": "Europe/Paris"}}
 	captureCreateTZ(kept, "Asia/Tokyo")
 	assert.Equal(t, "UTC", kept.ExplicitTimezone)
-	assert.NotContains(t, kept.Env, "TZ")
+	testutil.AssertEnvMapNotContainsKey(t, kept.Env, "TZ")
 
 	unpinned := &store.AgentAppliedConfig{ExplicitTimezoneUnpinned: true, InlineConfig: &api.ScionConfig{Env: map[string]string{"TZ": "Europe/Paris"}}}
 	captureCreateTZ(unpinned, "Asia/Tokyo")
 	assert.Empty(t, unpinned.ExplicitTimezone)
-	assert.NotContains(t, unpinned.InlineConfig.Env, "TZ")
+	testutil.AssertEnvMapNotContainsKey(t, unpinned.InlineConfig.Env, "TZ")
 }
 
 func TestApplyExplicitTimezoneEdit(t *testing.T) {
@@ -209,23 +211,28 @@ func TestCreateAgent_CapturesTimezone(t *testing.T) {
 	}
 }
 
-// tzTemplateStore resolves any template slug to a global template whose
+// newTZTemplateStore resolves any template slug to a global template whose
 // agent config env carries TZ, for the scheduled-spawn create path.
-type tzTemplateStore struct {
-	*mockScheduledEventStore
-}
-
-func (r *tzTemplateStore) GetTemplateBySlug(_ context.Context, slug, _, _ string) (*store.Template, error) {
-	return &store.Template{
-		ID:          "tmpl-tz",
-		Slug:        slug,
-		Name:        slug,
-		Harness:     "claude",
-		ContentHash: "d00dfeed",
-		Status:      "active",
-		Scope:       store.TemplateScopeGlobal,
-		AgentConfig: &api.ScionConfig{Harness: "claude", Env: map[string]string{"TZ": "Asia/Kathmandu"}},
-	}, nil
+func newTZTemplateStore(ms *mockScheduledEventStore) store.Store {
+	hs := &hubstorefakes.HookStore{
+		Store: ms.asStore(),
+		OnGetTemplateBySlug: func(_ context.Context, slug, _, _ string) (*store.Template, error) {
+			return &store.Template{
+				ID:          "tmpl-tz",
+				Slug:        slug,
+				Name:        slug,
+				Harness:     "claude",
+				ContentHash: "d00dfeed",
+				Status:      "active",
+				Scope:       store.TemplateScopeGlobal,
+				AgentConfig: &api.ScionConfig{Harness: "claude", Env: map[string]string{"TZ": "Asia/Kathmandu"}},
+			}, nil
+		},
+	}
+	hs.OnWithTx = func(_ context.Context, fn func(tx store.Store) error) error {
+		return fn(hs)
+	}
+	return hs
 }
 
 // TestDispatchAgentEventHandler_CapturesTimezone covers writer (a) on the
@@ -236,7 +243,7 @@ func TestDispatchAgentEventHandler_CapturesTimezone(t *testing.T) {
 	ms := newMockStore()
 	ms.projects["project-1"] = &store.Project{ID: "project-1", Name: "test-project"}
 	creatorID := seedFullRoleDispatchCreator(ms, "project-1")
-	srv := newEventHandlerTestServer(&tzTemplateStore{ms})
+	srv := newEventHandlerTestServer(newTZTemplateStore(ms))
 
 	err := fireScheduledActionForTest(context.Background(), srv, "dispatch_agent", withMockAgentRevision(store.ScheduledEvent{
 		ID:        "dispatch-tz-1",
@@ -535,7 +542,7 @@ func TestPatchAgent_ExplicitTimezone(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Europe/Paris", got.AppliedConfig.ExplicitTimezone)
 		assert.Equal(t, "bar", got.AppliedConfig.Env["FOO"])
-		assert.NotContains(t, got.AppliedConfig.Env, "TZ")
+		testutil.AssertEnvMapNotContainsKey(t, got.AppliedConfig.Env, "TZ")
 	})
 
 	t.Run("legacy env TZ is adopted on PATCH", func(t *testing.T) {
@@ -591,10 +598,10 @@ func TestPatchAgent_ConfigEnvTZIgnored(t *testing.T) {
 			ac := got.AppliedConfig
 			assert.Empty(t, ac.ExplicitTimezone)
 			assert.Empty(t, legacyEnvTZ(ac))
-			assert.NotContains(t, ac.Env, "TZ")
+			testutil.AssertEnvMapNotContainsKey(t, ac.Env, "TZ")
 			assert.Equal(t, "bar", ac.Env["FOO"], "other env keys still apply")
 			require.NotNil(t, ac.CreateInputs.InlineConfig)
-			assert.NotContains(t, ac.CreateInputs.InlineConfig.Env, "TZ", "an ignored TZ must not be recorded for reincarnate")
+			testutil.AssertEnvMapNotContainsKey(t, ac.CreateInputs.InlineConfig.Env, "TZ", "an ignored TZ must not be recorded for reincarnate")
 
 			project, err := s.GetProject(ctx, got.ProjectID)
 			require.NoError(t, err)
@@ -698,7 +705,7 @@ func TestGetAgent_AdoptsLegacyTZInResponse(t *testing.T) {
 	require.NotNil(t, resp.AppliedConfig)
 	assert.Equal(t, "Europe/Paris", resp.AppliedConfig.ExplicitTimezone)
 	assert.True(t, resp.AppliedConfig.ExplicitTimezoneLegacy)
-	assert.NotContains(t, resp.AppliedConfig.Env, "TZ")
+	testutil.AssertEnvMapNotContainsKey(t, resp.AppliedConfig.Env, "TZ")
 
 	stored, err := s.GetAgent(context.Background(), agent.ID)
 	require.NoError(t, err)

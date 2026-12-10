@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/tmuxdeliver"
 	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/router"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
@@ -95,6 +96,22 @@ func (s *Server) handleBrokerAgentDeliver(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	agent, err := s.store.GetAgent(ctx, agentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			NotFound(w, "Agent")
+			return
+		}
+		writeErrorFromErr(w, err, "")
+		return
+	}
+	if agent.RuntimeBrokerID != brokerID {
+		logAuthzDenial(r, GetIdentityFromContext(ctx), Resource{Type: permissions.ResourceBroker, ID: brokerID}, ActionUpdate,
+			"deliver for an agent not assigned to this broker")
+		Forbidden(w)
+		return
+	}
+
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxDeliverRequestBody))
 	if err != nil {
 		writeDeliverAnswer(w, http.StatusRequestEntityTooLarge, agentcontrol.DeliverResponse{Outcome: agentcontrol.OutcomeTooLarge, Field: agentcontrol.FieldBody})
@@ -120,23 +137,7 @@ func (s *Server) handleBrokerAgentDeliver(w http.ResponseWriter, r *http.Request
 		if errors.As(err, &fe) {
 			field = fe.Field
 		}
-		writeDeliverAnswer(w, http.StatusBadRequest, agentcontrol.DeliverResponse{Outcome: agentcontrol.OutcomeInvalid, Field: field})
-		return
-	}
-
-	agent, err := s.store.GetAgent(ctx, agentID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			NotFound(w, "Agent")
-			return
-		}
-		writeErrorFromErr(w, err, "")
-		return
-	}
-	if agent.RuntimeBrokerID != brokerID {
-		logAuthzDenial(r, GetIdentityFromContext(ctx), Resource{Type: permissions.ResourceBroker, ID: brokerID}, ActionUpdate,
-			"deliver for an agent not assigned to this broker")
-		Forbidden(w)
+		writeDeliverAnswer(w, http.StatusBadRequest, agentcontrol.DeliverResponse{Outcome: agentcontrol.OutcomeInvalid, Reason: agentcontrol.ReasonHubRejected, Field: field})
 		return
 	}
 
@@ -145,7 +146,7 @@ func (s *Server) handleBrokerAgentDeliver(w http.ResponseWriter, r *http.Request
 	req.BrokerID = brokerID
 	req.NotAfterUnixMS = sent.Add(agentcontrol.DeliverNotAfter).UnixMilli()
 	if err := req.Validate(); err != nil {
-		writeDeliverAnswer(w, http.StatusBadRequest, agentcontrol.DeliverResponse{Outcome: agentcontrol.OutcomeInvalid, Field: agentcontrol.FieldBrokerID})
+		writeDeliverAnswer(w, http.StatusBadRequest, agentcontrol.DeliverResponse{Outcome: agentcontrol.OutcomeInvalid, Reason: agentcontrol.ReasonHubRejected, Field: agentcontrol.FieldBrokerID})
 		return
 	}
 
@@ -156,7 +157,7 @@ func (s *Server) handleBrokerAgentDeliver(w http.ResponseWriter, r *http.Request
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		log.Warn("message delivery refused: a message row is missing or addressed to another agent")
-		writeDeliverAnswer(w, http.StatusBadRequest, agentcontrol.DeliverResponse{Outcome: agentcontrol.OutcomeInvalid, Field: agentcontrol.FieldMessageIDs})
+		writeDeliverAnswer(w, http.StatusBadRequest, agentcontrol.DeliverResponse{Outcome: agentcontrol.OutcomeInvalid, Reason: agentcontrol.ReasonHubRejected, Field: agentcontrol.FieldMessageIDs})
 		return
 	case errors.Is(err, store.ErrDeliveryContended):
 		// Nothing was bound and nothing sent: the broker may retry.
@@ -229,15 +230,46 @@ func (s *Server) handleBrokerAgentDeliver(w http.ResponseWriter, r *http.Request
 		return
 	}
 	resp, derr := agentcontrol.DecodeDeliverResponse(respBody)
-	// Reason is hub-owned (no_session / not_advertised); strip any agent-sent
-	// value so an agent 503 passed through can never spoof no_session (A2-S6).
+	// Reason and Held are hub-owned (no_session / not_advertised / hub_rejected /
+	// held); strip any agent-sent values so an agent response passed through can
+	// never spoof them (A2-S6, ptone/scion#11062). ReadyDiag is agent-owned and
+	// is preserved after sanitization (design §4.3, ptone/scion#11376).
 	resp.Reason = ""
+	resp.Held = false
+	if resp.ReadyDiag != nil {
+		readyReason, readyDetail := sanitizeReadyDiag(resp.ReadyDiag)
+		if readyReason == "" && readyDetail == "" {
+			resp.ReadyDiag = nil
+		} else {
+			resp.ReadyDiag = &tmuxdeliver.ReadyDiag{
+				Reason:  readyReason,
+				Detail:  readyDetail,
+				Cleared: resp.ReadyDiag.Cleared,
+			}
+		}
+	}
 	switch {
 	case status == http.StatusOK && derr == nil && resp.Outcome == agentcontrol.OutcomeDelivered:
 		s.finishDelivery(r, req, store.MessageDispatchDelivered, storedOutcome(resp))
+		s.resetReadinessStreak(r.Context(), agent.ID)
+	case status == http.StatusOK && derr == nil && resp.Outcome == agentcontrol.OutcomeUnconfirmed:
+		s.finishDelivery(r, req, store.MessageDispatchPartial, storedOutcome(resp))
+		s.resetReadinessStreak(r.Context(), agent.ID)
 	case status == http.StatusOK && derr == nil && resp.Outcome == agentcontrol.OutcomePartial,
 		status == http.StatusConflict && resp.Outcome == agentcontrol.OutcomeInProgress:
 		s.finishDelivery(r, req, store.MessageDispatchPartial, storedOutcome(agentcontrol.DeliverResponse{Outcome: agentcontrol.OutcomePartial, Stage: resp.Stage}))
+		if status == http.StatusOK && derr == nil && resp.Outcome == agentcontrol.OutcomePartial {
+			s.resetReadinessStreak(r.Context(), agent.ID)
+		}
+	case status == http.StatusUnprocessableEntity && derr == nil && resp.Outcome == agentcontrol.OutcomeNotReady:
+		// Harness did not become ready within the readiness window; nothing
+		// was pasted. Unbind and place the rows in the P2A ready hold so they
+		// redrive once readiness/activity changes or after backoff (design
+		// §3.2, §3.3, ptone/scion#11062).
+		s.unbindDelivery(r, req)
+		if s.holdDeliveryAwaitingReady(r, agent.ID, agent.RunID, agent.ProjectID, brokerID, req.MessageIDs, resp.ReadyDiag) {
+			resp.Held = true
+		}
 	case status == http.StatusConflict && resp.Outcome == agentcontrol.OutcomeBusy,
 		status == http.StatusBadRequest, status == http.StatusNotFound, status == http.StatusRequestTimeout,
 		status == http.StatusRequestEntityTooLarge, status == http.StatusUnprocessableEntity,
@@ -270,10 +302,61 @@ func deliverTextBytes(req *agentcontrol.DeliverRequest) int {
 }
 
 // storedOutcome renders the delivery_outcome stored on the rows: the
-// outcome and stage only, never text.
+// outcome, stage, verification fields and attempt count only, never text.
 func storedOutcome(resp agentcontrol.DeliverResponse) string {
-	b, _ := json.Marshal(agentcontrol.DeliverResponse{Outcome: resp.Outcome, Stage: resp.Stage})
+	b, _ := json.Marshal(agentcontrol.DeliverResponse{
+		Outcome:  resp.Outcome,
+		Stage:    resp.Stage,
+		Verified: resp.Verified,
+		Verify:   resp.Verify,
+		Attempts: resp.Attempts,
+	})
 	return string(b)
+}
+
+// holdDeliveryAwaitingReady places each unbound message row into the P2A
+// hold_kind=ready hold after a Conduit not_ready response (design §3.2/§3.3).
+// It records a per-agent not_ready redrive backoff rather than immediately
+// re-driving (ptone/scion#11062) so a HARNESS_ERROR or interactive-prompt agent
+// waits for a readiness/activity change or backoff before retrying. Returns
+// true when every row in messageIDs was placed in hold.
+func (s *Server) holdDeliveryAwaitingReady(r *http.Request, agentID, runID, projectID, brokerID string, messageIDs []string, diag *tmuxdeliver.ReadyDiag) bool {
+	ctx, cancel := finalizationContext(r.Context())
+	defer cancel()
+	readyReason, readyDetail := sanitizeReadyDiag(diag)
+	s.recordReadinessStreakNotReady(ctx, agentID, runID, readyReason, readyDetail)
+	outcomeBytes, _ := json.Marshal(store.DeliveryOutcome{
+		Outcome:     agentcontrol.OutcomeNotReady,
+		Stage:       agentcontrol.StageReady,
+		ReadyReason: readyReason,
+	})
+	deliveryOutcome := string(outcomeBytes)
+	heldCount := 0
+	for _, msgID := range messageIDs {
+		held, err := s.store.HoldMessageAwaitingSession(ctx, store.HoldMessageParams{
+			MessageID:       msgID,
+			AgentID:         agentID,
+			HoldTTL:         s.messageReadyHoldTTL(),
+			MaxHeld:         s.heldMessagesCap(),
+			HoldKind:        store.MessageHoldKindReady,
+			DeliveryOutcome: deliveryOutcome,
+		})
+		if err != nil {
+			s.messageLog.Error("message delivery: hold awaiting ready CAS failed",
+				"broker_id", brokerID, "message_id", msgID, "agent_id", agentID, "error", err)
+			continue
+		}
+		if held {
+			heldCount++
+			s.messageLog.Info("message held awaiting agent readiness (conduit)",
+				"message_id", msgID, "agent_id", agentID, "project_id", projectID, "broker_id", brokerID,
+				"ready_reason", readyReason, "ready_detail", readyDetail)
+		}
+	}
+	if heldCount > 0 {
+		s.recordNotReadyBackoff(agentID)
+	}
+	return len(messageIDs) > 0 && heldCount == len(messageIDs)
 }
 
 // unbindDelivery returns the rows to dispatched after the hub's call proved

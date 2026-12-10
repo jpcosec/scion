@@ -70,8 +70,9 @@ type ServerConfigResponse struct {
 	DefaultThinkingLevel *int   `json:"default_thinking_level,omitempty"`
 
 	// Default agent authorization
-	DefaultMaxAgentRole string `json:"default_max_agent_role,omitempty"`
-	DefaultAgentRole    string `json:"default_agent_role,omitempty"`
+	DefaultMaxAgentRole          string `json:"default_max_agent_role,omitempty"`
+	DefaultAgentRole             string `json:"default_agent_role,omitempty"`
+	DefaultInstallationAgentRole string `json:"default_installation_agent_role,omitempty"`
 
 	// Default runtime broker (hub-level)
 	DefaultRuntimeBroker string `json:"default_runtime_broker,omitempty"`
@@ -145,10 +146,21 @@ type ServerConfigResponse struct {
 	// be applied and is falling back to "member" (ptone/scion#8288).
 	DefaultUserRoleWarning *DefaultUserRoleWarning `json:"default_user_role_warning,omitempty"`
 
+	// TelemetryEnforcedWarning is populated, read-only, when the stored DB
+	// telemetry row has enforced=true but failed validation, so telemetry
+	// enforcement is inactive until the row is corrected.
+	TelemetryEnforcedWarning string `json:"telemetry_enforced_warning,omitempty"`
+
 	// EligibleDefaultRoles lists, read-only, custom system-scope role
 	// definitions eligible for server.auth.default_user_role when the
 	// hub.custom_default_user_role experiment is enabled (ptone/scion#8288).
 	EligibleDefaultRoles []EligibleDefaultRole `json:"eligible_default_roles,omitempty"`
+
+	// IneligibleDefaultRoles lists, read-only, custom system-scope role
+	// definitions that cannot be selected for server.auth.default_user_role
+	// (along with their blocking permissions and reason) when the
+	// hub.custom_default_user_role experiment is enabled (ptone/scion#10375).
+	IneligibleDefaultRoles []IneligibleDefaultRole `json:"ineligible_default_roles,omitempty"`
 }
 
 // ServerConfigUpdateRequest is the payload for updating settings.
@@ -176,8 +188,9 @@ type ServerConfigUpdateRequest struct {
 	DefaultThinkingLevel *int    `json:"default_thinking_level,omitempty"`
 
 	// Default agent authorization
-	DefaultMaxAgentRole *string `json:"default_max_agent_role,omitempty"`
-	DefaultAgentRole    *string `json:"default_agent_role,omitempty"`
+	DefaultMaxAgentRole          *string `json:"default_max_agent_role,omitempty"`
+	DefaultAgentRole             *string `json:"default_agent_role,omitempty"`
+	DefaultInstallationAgentRole *string `json:"default_installation_agent_role,omitempty"`
 
 	// Default runtime broker (hub-level)
 	DefaultRuntimeBroker *string `json:"default_runtime_broker,omitempty"`
@@ -341,6 +354,13 @@ func (s *Server) handleAdminServerConfigSectionReset(w http.ResponseWriter, r *h
 			"use PUT /api/v1/admin/decision-retention with explicit nulls to reset its fields", nil)
 		return
 	}
+	// Likewise "scim": PUT /api/v1/admin/scim/config is its only write
+	// path (rejectSCIMSettingsWrite).
+	if sectionName == opsettings.SCIMSectionName {
+		writeError(w, http.StatusBadRequest, "validation_failed",
+			"use PUT /api/v1/admin/scim/config", nil)
+		return
+	}
 	// While the test admin tier is on, federation settings are refused on
 	// every write path, resets included (G8).
 	if sectionName == "federation" && s.testAdminTierOn() {
@@ -397,7 +417,7 @@ func (s *Server) handleAdminServerConfigSectionReset(w http.ResponseWriter, r *h
 	endpointAudits := &endpointURLAudits{s: s, ctx: r.Context(), surface: gcpIAMSurfaceReset}
 	if sectionName == "endpoints" {
 		if publicURLBefore := storedManagedPublicURL(ops); publicURLBefore != "" {
-			if err := endpointAudits.record(config.PublicURLKey, publicURLBefore, ""); err != nil {
+			if err := endpointAudits.record(config.PublicURLKey, endpointURLForAudit(publicURLBefore), ""); err != nil {
 				slog.Error("Failed to record public URL change", "error", err)
 				writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 					"Failed to reset section", nil)
@@ -514,7 +534,7 @@ func buildServerConfigFileResponse(startup *config.V1ServerConfig) (*ServerConfi
 				SchemaVersion:  "1",
 			}
 			envK := config.LoadEnvKoanf()
-			if envOverrides := withoutNeverAPIWritableKeys(opsettings.DetectEnvOverrides(envK)); len(envOverrides) > 0 {
+			if envOverrides := withoutNeverAPIWritableKeys(opsettings.DetectLayer0EnvOverrides(envK)); len(envOverrides) > 0 {
 				sort.Strings(envOverrides)
 				resp.EnvOverrides = envOverrides
 			}
@@ -545,7 +565,7 @@ func buildServerConfigFileResponse(startup *config.V1ServerConfig) (*ServerConfi
 	// Env overrides — detect SCION_SERVER_* env vars so the admin UI can
 	// show env-pinned fields in file mode too (H1), with their values.
 	envK := config.LoadEnvKoanf()
-	if envOverrides := withoutNeverAPIWritableKeys(opsettings.DetectEnvOverrides(envK)); len(envOverrides) > 0 {
+	if envOverrides := withoutNeverAPIWritableKeys(opsettings.DetectLayer0EnvOverrides(envK)); len(envOverrides) > 0 {
 		sort.Strings(envOverrides)
 		resp.EnvOverrides = envOverrides
 	}
@@ -617,6 +637,10 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	if writeTokenRefusedSettingsKeys(w, r.Context(), tokenRefusedServerConfigKeys(rawBody)) {
 		return
 	}
+	// The scim section has its own write path (PUT /api/v1/admin/scim/config).
+	if rejectSCIMSettingsWrite(w, rawBody) {
+		return
+	}
 	// server.broker.instances: presence comes from the raw body (the typed
 	// decode cannot tell an absent key from []); an explicit value is
 	// validated before anything is written.
@@ -634,6 +658,12 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if rejectInvalidThinkingLevel(w, req.DefaultThinkingLevel) {
 		return
+	}
+	if req.DefaultMaxDuration != nil {
+		if err := api.ValidateDurationLimit("default_max_duration", *req.DefaultMaxDuration); err != nil {
+			writeSettingsFieldError(w, "default_max_duration", err.Error())
+			return
+		}
 	}
 	if rejectNullFederation(w, rawBody) {
 		return
@@ -661,7 +691,7 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	// The content host: the same check as the DB path, against the running
 	// agent endpoint and the one this save sends (S2).
-	if !validateContentURLRequest(w, &req, s.HubEndpoints().Public, contentURLAllowSameSiteAfter(&req, s.contentURLAllowSameSiteLiveValue()), s.config.AgentEndpoint, requestAgentEndpoint(&req)) {
+	if !validateContentURLRequest(w, &req, s.HubEndpoints().Public, contentURLAllowSameSiteAfter(&req, s.contentURLAllowSameSiteLiveValue()), s.config.PublicIngress.URL, s.config.AgentEndpoint, requestAgentEndpoint(&req)) {
 		return
 	}
 
@@ -675,8 +705,9 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 
 	// The per-runtime and per-profile storage overrides are removed
 	// (server.project_storage decides storage; volumes: replaces node-local
-	// overrides), and the storage blocks in the request must resolve to
-	// one server.project_storage.
+	// overrides). Storage blocks under server are validated after the deep
+	// merge (validateMergedServerSections) so partial-section updates are
+	// checked against the merged result.
 	if errs := config.RemovedStorageOverrideErrors(req.Runtimes, req.Profiles, nil); len(errs) > 0 {
 		writeSettingsValidationErrors(w, errs)
 		return
@@ -690,12 +721,6 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	if len(qErrs) > 0 {
 		writeSettingsValidationErrors(w, qErrs)
 		return
-	}
-	if req.Server != nil {
-		if _, _, err := config.SynthesizeProjectStorage(req.Server.ProjectStorage, req.Server.WorkspaceStorage, req.Server.SharedDirStorage, req.Server.HomeStorage); err != nil {
-			writeSettingsValidation(w, err.Error(), projectStorageEntries(err), nil)
-			return
-		}
 	}
 
 	// A save that sends authorized_domains or admin_emails may not leave
@@ -805,17 +830,33 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// telemetry.trajectory.allow_project_opt_out is opsettings-only
+	// (database-backed hubs) and gated by experiment
+	// tokenomics.trajectory_capture (ptone/scion#9250).
+	if req.Telemetry != nil && req.Telemetry.Trajectory != nil && req.Telemetry.Trajectory.AllowProjectOptOut != nil {
+		if !s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
+			writeTrajectoryCaptureExperimentDisabled(w, "telemetry.trajectory.allow_project_opt_out")
+			return
+		}
+		writeSettingsFieldError(w, "telemetry.trajectory.allow_project_opt_out", "telemetry.trajectory.allow_project_opt_out is only supported on database-backed hubs")
+		return
+	}
+
+	rawServer := rawServerObject(rawBody)
 	// GET masks secrets and clients send the GET body back on save: restore
 	// every still-masked field before anything is written. The stored view
 	// is decoded from the same read that is merged and written below, so the
-	// restore and the write see the same file contents.
+	// restore and the write see the same file contents. Because server
+	// sections are deep-merged, a masked placeholder sent in a partial
+	// section is checked against the merged block rather than the partial
+	// request alone.
 	if req.Server != nil {
 		stored, err := serverConfigFromRaw(raw)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to parse existing settings", nil)
 			return
 		}
-		if err := restoreMaskedServerSecrets(req.Server, stored); err != nil {
+		if err := restoreMaskedServerSecretsFile(req.Server, stored, rawServer); err != nil {
 			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil)
 			return
 		}
@@ -840,7 +881,6 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	// server.broker.instances is kept unless the body set it explicitly.
 	storedInstances := storedBrokerInstances(raw)
 	storedSecretNames := storedSystemOneSecretNames(raw)
-	rawServer := rawServerObject(rawBody)
 	runtimeMergeWarnings := applySettingsUpdatesFromBody(raw, &req, rawBody)
 	carryOverBrokerInstances(raw, storedInstances, instancesPresent, instances)
 	carryOverSystemOneSecretNames(raw, storedSecretNames)
@@ -873,6 +913,17 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if req.Server.Jira != nil {
+			jiraDoc, mErr := json.Marshal(req.Server.Jira)
+			if mErr != nil {
+				writeSettingsFieldError(w, "server.jira", fmt.Sprintf("invalid jira settings: %v", mErr))
+				return
+			}
+			if errs := opsettings.Validate("jira", jiraDoc); len(errs) > 0 {
+				writeSettingsValidation(w, "", sectionValidationEntries("jira", errs), nil)
+				return
+			}
+		}
 	}
 
 	// telemetry.cloud.tls unit rule, same as the DB-mode handler: checked
@@ -885,6 +936,12 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := config.ValidateV1TelemetryTLS(tls); err != nil {
 			writeSettingsFieldError(w, "telemetry.cloud.tls", err.Error())
+			return
+		}
+	}
+	if req.Telemetry != nil && req.Telemetry.Retention != nil {
+		if err := config.ValidateV1TelemetryRetention(req.Telemetry.Retention); err != nil {
+			writeSettingsFieldError(w, "telemetry.retention", err.Error())
 			return
 		}
 	}
@@ -904,16 +961,11 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 
 	// Validate the effective hub default GCP identity: the merged result, so
 	// a PUT that changes only one of the pair is checked against the other's
-	// stored value, with each key the environment sets taken from the
-	// environment, because in this mode the environment value is the one in
-	// effect (ptone/scion#3071). Same checks as the DB-mode handler.
-	var gcpIdentityWarning string
+	// stored value (ptone/scion#3071). Same checks as the DB-mode handler.
 	if req.DefaultGCPIdentityMode != nil || req.DefaultGCPIdentityServiceAccountID != nil {
-		envK := config.LoadEnvKoanf()
-		if !s.validateHubDefaultGCPIdentity(w, r.Context(), effectiveFileGCPIdentity(envK, raw)) {
+		if !s.validateHubDefaultGCPIdentity(w, r.Context(), effectiveFileGCPIdentity(raw)) {
 			return
 		}
-		gcpIdentityWarning = s.storedGCPIdentityPinWarning(r.Context(), envK, raw)
 	}
 
 	// Validate the hub default timezone (IANA name check) before writing.
@@ -967,11 +1019,11 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 	if req.HarnessConfigs != nil {
 		saveWarnings = append(saveWarnings, harnessArgsIgnoredSaveWarnings(req.HarnessConfigs)...)
 	}
+	if req.HarnessConfigs != nil || req.Profiles != nil {
+		saveWarnings = append(saveWarnings, shellHarnessIgnoredSaveWarnings(req.HarnessConfigs, req.Profiles)...)
+	}
 	saveWarnings = append(saveWarnings, resourceQuantityWarnings(qWarnings)...)
 	saveWarnings = append(saveWarnings, runtimeMergeWarnings...)
-	if gcpIdentityWarning != "" {
-		saveWarnings = append(saveWarnings, gcpIdentityWarning)
-	}
 
 	// A change to the content host in effect is recorded before the write,
 	// as in database mode; if the record cannot be written, nothing is
@@ -1013,7 +1065,8 @@ func (s *Server) handlePutServerConfig(w http.ResponseWriter, r *http.Request) {
 		"user", user(GetUserIdentityFromContext(r.Context())),
 	)
 
-	// Attempt to reload applicable runtime settings
+	// Attempt to reload applicable runtime settings (ApplySnapshot also
+	// reconciles the hub-members binding for server.auth.default_user_role).
 	reloadResults := s.reloadSettings()
 
 	resp := map[string]interface{}{
@@ -1045,6 +1098,19 @@ func safeToEvictSaveWarnings(runtimes map[string]config.V1RuntimeConfig, profile
 // by both the file-mode and DB-mode PUT handlers.
 func harnessArgsIgnoredSaveWarnings(harnessConfigs map[string]config.HarnessConfigEntry) []string {
 	warnings := config.HarnessArgsIgnoredWarnings(harnessConfigs)
+	for _, msg := range warnings {
+		slog.Warn("Server config saved with an ignored setting", "warning", msg)
+	}
+	return warnings
+}
+
+// shellHarnessIgnoredSaveWarnings returns, and logs, a warning for any
+// harness_configs.shell or profiles.<name>.harness_overrides.shell entry. The
+// entry is saved and ignored at agent start; this is the same rule as config
+// validate and settings load. Used by both the file-mode and DB-mode PUT
+// handlers.
+func shellHarnessIgnoredSaveWarnings(harnessConfigs map[string]config.HarnessConfigEntry, profiles map[string]config.V1ProfileConfig) []string {
+	warnings := config.ShellHarnessIgnoredWarnings(harnessConfigs, profiles)
 	for _, msg := range warnings {
 		slog.Warn("Server config saved with an ignored setting", "warning", msg)
 	}
@@ -1211,6 +1277,7 @@ func applySettingsUpdatesFromBody(raw map[string]interface{}, req *ServerConfigU
 	}
 	setOrDeleteString(raw, "default_max_agent_role", req.DefaultMaxAgentRole)
 	setOrDeleteString(raw, "default_agent_role", req.DefaultAgentRole)
+	setOrDeleteString(raw, "default_installation_agent_role", req.DefaultInstallationAgentRole)
 	setOrDeleteString(raw, "default_runtime_broker", req.DefaultRuntimeBroker)
 	if req.DefaultTimezone != nil {
 		if *req.DefaultTimezone != "" {

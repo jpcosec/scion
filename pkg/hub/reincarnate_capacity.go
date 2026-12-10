@@ -64,9 +64,18 @@ func (s *Server) reserveReincarnationCapacity(ctx context.Context, agent *store.
 	}
 	created, err := s.checkAndReserveProjectQuota(ctx, agent)
 	if err != nil {
-		rctx, cancel := detachedCleanupContext(ctx, quotaReleaseTimeout)
-		s.rollbackBrokerQuota(rctx, agent, brokerCreated)
-		cancel()
+		if brokerCreated {
+			rctx, cancel := detachedCleanupContext(ctx, quotaReleaseTimeout)
+			_, _ = s.releaseBrokerQuotaIf(rctx, agent, store.AgentReleaseCond{
+				ExpectedRunID:      agent.RunID,
+				NoStartKindClaim:   true,
+				NotCounted:         true,
+				LegacyRunningGrace: legacyRunningCreatedGrace,
+				CountPreDispatch:   !s.launchCommitQuotaAllowed(rctx),
+				ReservationID:      c.brokerReservationID,
+			})
+			cancel()
+		}
 		return nil, err
 	}
 	if created {
@@ -108,10 +117,12 @@ func (s *Server) releaseReservationIfIdleAt(ctx context.Context, limitName, agen
 		return
 	}
 	if _, err := s.store.ReleaseReservationIfAgent(ctx, def.ID, agentID, store.AgentReleaseCond{
-		ExpectedRunID:    runID,
-		NoStartKindClaim: true,
-		NotCounted:       true,
-		ReservationID:    reservationID,
+		ExpectedRunID:      runID,
+		NoStartKindClaim:   true,
+		NotCounted:         true,
+		LegacyRunningGrace: legacyRunningCreatedGrace,
+		CountPreDispatch:   !s.launchCommitQuotaAllowed(ctx),
+		ReservationID:      reservationID,
 	}); err != nil && !errors.Is(err, store.ErrNotFound) {
 		s.agentLifecycleLog.Warn("quota: reincarnation capacity release failed",
 			"limit", limitName, "agent_id", agentID, "reservation_id", reservationID, "error", err)
@@ -124,9 +135,7 @@ func (s *Server) releaseReservationIfIdleAt(ctx context.Context, limitName, agen
 // releases the rows the reincarnation created (owned). With idle set (a
 // refused move) it releases the agent's idle broker and project slots
 // instead: the atomic broker transfer leaves a source slot the agent held in
-// place, and the failed move's reconcile (reconcileFailedMove, through
-// ensureBrokerReservationOn) restores a source slot without the cap check,
-// also for an agent that held none; this reincarnation created neither.
+// place, and this reincarnation did not create it.
 // Every release is conditional on the agent, as read at release time,
 // holding no capacity and no start-kind claim, so a start that claimed it
 // since keeps them.

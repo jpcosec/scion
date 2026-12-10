@@ -29,6 +29,7 @@
 
 import { LitElement, html, css, nothing, type PropertyValues } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from './dialog-keyboard.js';
 
 import { can, type AssignableProjectRole } from '../../shared/types.js';
 import { apiFetch, extractApiError, parseApiError } from '../../client/api.js';
@@ -121,6 +122,7 @@ interface ProjectMembershipRow {
 
 @customElement('scion-invite-users-dialog')
 export class ScionInviteUsersDialog extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   @property({ type: Boolean })
   open = false;
 
@@ -158,6 +160,8 @@ export class ScionInviteUsersDialog extends LitElement {
   private lastBatchRequest: InviteBatchRequest | null = null;
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     :host {
       display: block;
     }
@@ -681,10 +685,15 @@ export class ScionInviteUsersDialog extends LitElement {
         body: JSON.stringify(body),
       });
       if (response.status === 409) {
-        const { details } = await parseApiError(response, '');
-        const reason = typeof details?.reason === 'string' ? details.reason : undefined;
+        const parsed = await parseApiError(response, '');
+        const reason =
+          typeof parsed.details?.reason === 'string' ? parsed.details.reason : undefined;
         let message = 'User already exists.';
-        if (reason === 'pending_user_exists') {
+        if (reason === 'scim_enabled') {
+          message =
+            parsed.message ||
+            'Manual user provisioning is disabled while SCIM provisioning is enabled.';
+        } else if (reason === 'pending_user_exists') {
           message = 'A pending record for this email exists with different details.';
         } else if (reason === 'user_suspended_exists') {
           message = 'This email belongs to a suspended user.';
@@ -1082,7 +1091,7 @@ export class ScionInviteUsersDialog extends LitElement {
         ${this.renderProjectsSection()}
 
         <p class="invite-role-hint">
-          Role is assigned at first sign-in using the hub default (Admin &gt; Server Config).
+          Role is assigned at first sign-in using the hub default (Admin &gt; Access Settings).
         </p>
 
         ${capErr

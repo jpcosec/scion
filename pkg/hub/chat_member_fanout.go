@@ -18,11 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -82,7 +82,7 @@ func (s *Server) fanOutThreadMessageToMembersAsync(ctx context.Context, msg *sto
 		defer func() {
 			if rec := recover(); rec != nil {
 				s.messageLog.Error("chat member fan-out: panic",
-					"thread", msg.ThreadID, "panic", fmt.Sprint(rec))
+					"conversation_id", msg.ConversationID, "panic_type", fmt.Sprintf("%T", rec))
 			}
 		}()
 		ctx, cancel := context.WithTimeout(ctx, s.chatMemberFanout.withDefaults().timeout)
@@ -112,7 +112,7 @@ func (s *Server) recordThreadMembersThenFanOutAsync(ctx context.Context, m threa
 		defer func() {
 			if rec := recover(); rec != nil {
 				s.messageLog.Error("thread membership and fan-out: panic",
-					"thread", m.ThreadKey, "panic", fmt.Sprint(rec))
+					"thread", m.ThreadKey, "panic_type", fmt.Sprintf("%T", rec))
 			}
 		}()
 		if record {
@@ -167,7 +167,7 @@ func (s *Server) recordThreadMembersThenFanOutStagedAsync(
 		defer func() {
 			if rec := recover(); rec != nil {
 				s.messageLog.Error("thread membership and staged fan-out: panic",
-					"thread", m.ThreadKey, "panic", fmt.Sprint(rec))
+					"thread", m.ThreadKey, "panic_type", fmt.Sprintf("%T", rec))
 			}
 		}()
 		if record {
@@ -200,12 +200,10 @@ func (s *Server) recordThreadMembersThenFanOutStagedAsync(
 	}
 }
 
-// isWebThreadMessage reports whether msg is a web chat message in a project
-// topic thread: the messages PublishUserMessage sends on
-// project.<id>.chat.message.
+// isWebThreadMessage reports whether msg is a web chat message with a
+// project and conversation that may belong to a project topic thread.
 func isWebThreadMessage(msg *store.Message) bool {
-	return msg != nil && msg.Channel == "web" && msg.ProjectID != "" && msg.ThreadID != "" &&
-		!strings.HasPrefix(msg.ThreadID, "dm:") && !strings.HasPrefix(msg.ThreadID, "agent:")
+	return msg != nil && msg.Channel == "web" && msg.ProjectID != "" && msg.ConversationID != ""
 }
 
 // fanOutThreadMessageToMembers publishes a thread message on
@@ -230,37 +228,38 @@ func (s *Server) fanOutThreadMessageToMembers(ctx context.Context, msg *store.Me
 		return
 	}
 
-	// GetTopic excludes soft-deleted topics.
-	topic, err := wcs.GetTopic(ctx, msg.ThreadID)
-	if err != nil || topic == nil {
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			s.messageLog.Warn("chat member fan-out: topic lookup failed",
-				"thread", msg.ThreadID, "error", err)
-		}
-		return
-	}
-	if topic.DeletedAt != nil || topic.ProjectID != msg.ProjectID || topic.ConversationID == "" {
-		return
-	}
-	if msg.ConversationID != "" && msg.ConversationID != topic.ConversationID {
-		return
-	}
-	conv, err := s.store.GetConversation(ctx, topic.ConversationID)
+	conv, err := s.store.GetConversation(ctx, msg.ConversationID)
 	if err != nil || conv == nil {
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			s.messageLog.Warn("chat member fan-out: conversation lookup failed",
-				"thread", msg.ThreadID, "error", err)
+				"conversation", msg.ConversationID, "error", err)
 		}
 		return
 	}
 	if conv.Kind != "group" || conv.ProjectID == nil || *conv.ProjectID != msg.ProjectID || conv.DeletedAt != nil {
 		return
 	}
+	_, topicID, parseErr := messaging.ParseThreadConversationExternalRef(conv.ExternalRef)
+	if parseErr != nil || topicID == "" {
+		return
+	}
+	// GetTopic excludes soft-deleted topics.
+	topic, err := wcs.GetTopic(ctx, topicID)
+	if err != nil || topic == nil {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.messageLog.Warn("chat member fan-out: topic lookup failed",
+				"topic", topicID, "error", err)
+		}
+		return
+	}
+	if topic.DeletedAt != nil || topic.ProjectID != msg.ProjectID || topic.ConversationID != conv.ID {
+		return
+	}
 
 	participants, err := s.store.ListParticipants(ctx, conv.ID)
 	if err != nil {
 		s.messageLog.Warn("chat member fan-out: participant lookup failed",
-			"thread", msg.ThreadID, "error", err)
+			"conversation_id", msg.ConversationID, "error", err)
 		return
 	}
 	if len(participants) == 0 {
@@ -269,7 +268,7 @@ func (s *Server) fanOutThreadMessageToMembers(ctx context.Context, msg *store.Me
 	project, err := s.store.GetProject(ctx, msg.ProjectID)
 	if err != nil || project == nil {
 		s.messageLog.Warn("chat member fan-out: project lookup failed",
-			"thread", msg.ThreadID, "error", err)
+			"conversation_id", msg.ConversationID, "error", err)
 		return
 	}
 	resource := projectResource(project)
@@ -286,7 +285,7 @@ func (s *Server) fanOutThreadMessageToMembers(ctx context.Context, msg *store.Me
 		// say so rather than silently skipping the remaining members.
 		if err := ctx.Err(); err != nil {
 			s.messageLog.Warn("chat member fan-out: ran out of time; publishing to members found so far",
-				"thread", msg.ThreadID, "recipients", len(recipients), "error", err)
+				"conversation_id", msg.ConversationID, "recipients", len(recipients), "error", err)
 			break
 		}
 		u, err := s.store.GetUser(ctx, p.PrincipalID)
@@ -299,7 +298,7 @@ func (s *Server) fanOutThreadMessageToMembers(ctx context.Context, msg *store.Me
 		}
 		if len(recipients) >= bound {
 			s.messageLog.Warn("chat member fan-out: members over bound; truncating",
-				"thread", msg.ThreadID, "bound", bound)
+				"conversation_id", msg.ConversationID, "bound", bound)
 			break
 		}
 		recipients = append(recipients, u.ID)

@@ -100,12 +100,28 @@ type FirePayloadValidator interface {
 	ValidatePayload(req hubfire.FireRequest) error
 }
 
+// FireDeliveryGateOwner is an optional capability implemented by FireActions
+// that invoke req.BeforeDelivery internally (after action-specific offline or
+// waiting checks and immediately before their first irreversible delivery
+// effect, ptone/scion#10607). Actions that do not implement this interface (or
+// return false) have req.BeforeDelivery invoked by the core right before Fire.
+type FireDeliveryGateOwner interface {
+	OwnsBeforeDelivery() bool
+}
+
 // FireErrorSanitizer is an optional capability implemented by FireActions that
 // supply their own allowlisted generic failure reasons and fallback text for
 // trigger_fires.error sanitization so provider-specific strings stay out of the
 // generic fire core.
 type FireErrorSanitizer interface {
 	SanitizedReasons() (known []string, fallback string)
+}
+
+// FirePreFireGuarded is an optional capability implemented by FireActions that
+// declare whether they are subject to trigger pre-fire replay/loop guards
+// (stale-event refusal and PreFireRefuser checks).
+type FirePreFireGuarded interface {
+	SubjectToPreFireGuards() bool
 }
 
 // FirePreauthorizer is an optional capability implemented by FireActions that
@@ -162,9 +178,17 @@ func (r *actionRegistry) Types() []string {
 	return out
 }
 
-// RegisterAction registers a FireAction on the server's fire-core registry.
+// RegisterAction registers a FireAction on the server's fire-core registry and
+// propagates any declared pre-fire guard policy to trigger.RegisterActionPolicy.
 func (s *Server) RegisterAction(a FireAction) {
 	s.actions.Register(a)
+	if a != nil {
+		if g, ok := a.(FirePreFireGuarded); ok {
+			trigger.RegisterActionPolicy(a.Type(), trigger.ActionPolicy{
+				SubjectToPreFireGuards: g.SubjectToPreFireGuards(),
+			})
+		}
+	}
 }
 
 // LookupAction returns the FireAction registered on s for actionType.
@@ -350,6 +374,33 @@ func (s *Server) fireActionWithRawError(ctx context.Context, req hubfire.FireReq
 			}, nil
 		}
 	}
+	if req.BeforeDelivery != nil {
+		ownsGate := false
+		if g, ok := action.(FireDeliveryGateOwner); ok && g.OwnsBeforeDelivery() {
+			ownsGate = true
+		}
+		if !ownsGate {
+			// Q2 / #10607 rebase-carry (ptone/scion#10466): authority check
+			// runs strictly BEFORE the BeforeDelivery marker write so a refused
+			// fire never commits delivery_started_at.
+			if refused, rErr := s.recheckActionSystemOneAuthority(ctx, nil, req); rErr != nil {
+				return hubfire.FireOutcome{
+					Status: hubfire.FireStatusFailed,
+					Error:  rErr.Error(),
+				}, rErr
+			} else if refused {
+				return hubfire.FireOutcome{
+					Status: hubfire.FireStatusRefused,
+					Error:  trigger.ErrFireRecordedAuthorityRefused,
+				}, nil
+			}
+			if bdErr := req.BeforeDelivery(ctx); bdErr != nil {
+				return hubfire.FireOutcome{
+					Status: hubfire.FireStatusLeaseLost,
+				}, nil
+			}
+		}
+	}
 	out, err := action.Fire(ctx, req, authorized)
 	if err != nil {
 		if reason, ok := asScheduledSkip(err); ok {
@@ -371,4 +422,108 @@ func (s *Server) fireActionWithRawError(ctx context.Context, req hubfire.FireReq
 		out.Status = hubfire.FireStatusFired
 	}
 	return out, nil
+}
+
+// fireActionPreviewResult carries the dry-run validation and recorded-authority
+// outcome from previewFireAction without invoking action.Fire or emitting
+// fire-refusal audit records.
+type fireActionPreviewResult struct {
+	Validate  string // "ok" | "failed"
+	Authority string // "ok" | "refused" | "skipped"
+	Note      string
+}
+
+// previewFireAction runs payload validation, optional preauthorization,
+// recorded-authority resolution, and action.Authorize without executing
+// action.Fire or emitting audit/log side effects. Kept in firecore_action.go
+// so resolveRecordedAuthority stays strictly contained inside
+// firecore_*/action_*.go.
+func (s *Server) previewFireAction(ctx context.Context, req hubfire.FireRequest) fireActionPreviewResult {
+	ctx = withDryRunPreview(ctx)
+	if s == nil {
+		return fireActionPreviewResult{
+			Validate: "failed",
+			Note:     "server not configured",
+		}
+	}
+	action, ok := s.LookupAction(req.ActionType)
+	if !ok {
+		return fireActionPreviewResult{
+			Validate:  "failed",
+			Authority: "skipped",
+			Note:      "unknown action type",
+		}
+	}
+
+	if pv, ok := action.(FirePayloadValidator); ok {
+		if err := pv.ValidatePayload(req); err != nil {
+			return fireActionPreviewResult{
+				Validate:  "failed",
+				Authority: "skipped",
+				Note:      "invalid action payload",
+			}
+		}
+	}
+
+	if pa, ok := action.(FirePreauthorizer); ok {
+		refusal, err := pa.Preauthorize(ctx, req)
+		if err != nil {
+			if reason, skipped := asScheduledSkip(err); skipped {
+				return fireActionPreviewResult{
+					Validate:  "ok",
+					Authority: "skipped",
+					Note:      reason,
+				}
+			}
+			return fireActionPreviewResult{
+				Validate:  "failed",
+				Authority: "skipped",
+				Note:      "preauthorization check failed",
+			}
+		}
+		if refusal != nil {
+			return fireActionPreviewResult{
+				Validate:  "ok",
+				Authority: "refused",
+				Note:      refusal.Reason,
+			}
+		}
+	}
+
+	auth, identity, err := s.resolveRecordedAuthority(ctx, req.Authority, req.ProjectID, action.Permission())
+	if err != nil {
+		return fireActionPreviewResult{
+			Validate:  "ok",
+			Authority: "refused",
+			Note:      fireAuthorityRefusalText(req, err),
+		}
+	}
+
+	_, refusal, err := action.Authorize(ctx, req, auth, identity)
+	if err != nil {
+		if reason, skipped := asScheduledSkip(err); skipped {
+			return fireActionPreviewResult{
+				Validate:  "ok",
+				Authority: "ok",
+				Note:      reason,
+			}
+		}
+		return fireActionPreviewResult{
+			Validate:  "ok",
+			Authority: "refused",
+			Note:      "authority check failed",
+		}
+	}
+	if refusal != nil {
+		return fireActionPreviewResult{
+			Validate:  "ok",
+			Authority: "refused",
+			Note:      refusal.Reason,
+		}
+	}
+
+	return fireActionPreviewResult{
+		Validate:  "ok",
+		Authority: "ok",
+	}
 }

@@ -40,223 +40,16 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/ruleengine"
-	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/enttest"
+	"github.com/GoogleCloudPlatform/scion/pkg/systemone"
 	"github.com/GoogleCloudPlatform/scion/pkg/triggerrule"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-type triggersTestFixture struct {
-	srv          *Server
-	store        store.Store
-	projectID    string
-	otherProjID  string
-	owner        *store.User
-	admin        *store.User
-	member       *store.User
-	viewer       *store.User
-	ownerAuth    UserIdentity
-	adminAuth    UserIdentity
-	memberAuth   UserIdentity
-	viewerAuth   UserIdentity
-	agentA       *store.Agent
-	agentB       *store.Agent
-	agentNone    *store.Agent
-	targetAgent  *store.Agent
-	agentAAuth   AgentIdentity
-	agentBAuth   AgentIdentity
-	agentNoneJWT AgentIdentity
-}
-
-func enableTriggersExperimentForTest(t *testing.T, srv *Server, enabled bool) {
-	t.Helper()
-	var active []experiments.Experiment
-	for _, e := range srv.experimentRegistry().All() {
-		if e.Name == experiments.Triggers {
-			e.Default = enabled
-		}
-		active = append(active, e)
-	}
-	reg, err := experiments.NewRegistry(active, nil)
-	require.NoError(t, err)
-	srv.experiments = reg
-	srv.reconcileTriggerDrainer(context.Background())
-}
-
-func setupTriggersTestFixture(t *testing.T) *triggersTestFixture {
-	t.Helper()
-	srv, s := testServer(t)
-	return setupTriggersTestFixtureOnServer(t, srv, s)
-}
-
-func setupTriggersTestFixtureOnServer(t *testing.T, srv *Server, s store.Store) *triggersTestFixture {
-	t.Helper()
-	srv.SetHubID("test-hub-triggers")
-	srv.SetSecretBackend(secret.NewLocalBackendWithCipher(s, srv.hubID, srv.cipher))
-	srv.config.HubEndpoint = "https://hub-public.example.com"
-	enableTriggersExperimentForTest(t, srv, true)
-
-	ctx := context.Background()
-	now := time.Now().UTC()
-
-	mkUser := func(tag string) (*store.User, UserIdentity) {
-		u := &store.User{
-			ID:          tid("trig-" + tag),
-			Email:       tag + "@triggers.example.com",
-			DisplayName: "Trig " + tag,
-			Role:        store.UserRoleMember,
-			Status:      "active",
-			Created:     now,
-		}
-		require.NoError(t, s.CreateUser(ctx, u))
-		return u, NewAuthenticatedUser(u.ID, u.Email, u.DisplayName, u.Role, "api")
-	}
-
-	owner, ownerAuth := mkUser("owner")
-	admin, adminAuth := mkUser("admin")
-	member, memberAuth := mkUser("member")
-	viewer, viewerAuth := mkUser("viewer")
-
-	proj := &store.Project{
-		ID:      tid("trig-proj-1"),
-		Name:    "Triggers Test Project",
-		Slug:    "triggers-test-project",
-		OwnerID: owner.ID,
-	}
-	require.NoError(t, s.CreateProject(ctx, proj))
-
-	otherProj := &store.Project{
-		ID:      tid("trig-proj-2"),
-		Name:    "Triggers Other Project",
-		Slug:    "triggers-other-project",
-		OwnerID: owner.ID,
-	}
-	require.NoError(t, s.CreateProject(ctx, otherProj))
-	require.NoError(t, srv.createProjectOwnerRoleBinding(ctx, otherProj.ID, owner.ID))
-
-	bindRole := func(userID, roleName string) {
-		rd, err := s.GetRoleDefinitionByName(ctx, roleName, store.RoleScopeProject)
-		require.NoError(t, err)
-		_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{
-			RoleDefinitionID: rd.ID,
-			PrincipalType:    store.RoleBindingPrincipalUser,
-			PrincipalID:      userID,
-			ScopeType:        store.RoleScopeProject,
-			ScopeID:          proj.ID,
-			CreatedBy:        owner.ID,
-			CreatedAt:        now,
-		})
-		require.NoError(t, err)
-	}
-	bindRole(owner.ID, store.ProjectRoleOwner)
-	bindRole(admin.ID, store.ProjectRoleAdmin)
-	bindRole(member.ID, store.ProjectRoleMember)
-	bindRole(viewer.ID, store.ProjectRoleViewer)
-
-	mkAgent := func(slug string, scopes ...AgentTokenScope) (*store.Agent, AgentIdentity) {
-		ag := &store.Agent{
-			ID:        tid("trig-agent-" + slug),
-			Slug:      slug,
-			Name:      slug,
-			ProjectID: proj.ID,
-			Phase:     string(state.PhaseRunning),
-			CreatedBy: owner.ID,
-			OwnerID:   owner.ID,
-			Ancestry:  []string{owner.ID},
-		}
-		require.NoError(t, s.CreateAgent(ctx, ag))
-		require.NoError(t, s.CreateDelegationEdge(ctx, &store.DelegationEdge{
-			ID:            api.NewUUID(),
-			DelegatorType: store.DelegationPrincipalUser,
-			DelegatorID:   owner.ID,
-			DelegateType:  store.DelegationPrincipalAgent,
-			DelegateID:    ag.ID,
-			ScopeType:     store.RoleScopeProject,
-			ScopeID:       proj.ID,
-			Role:          string(AgentRoleBaseline),
-			EffectCeiling: store.EffectCeiling{Kind: store.EffectCeilingPrincipal},
-			Active:        true,
-			CreatedAt:     now,
-		}))
-		jwtID := &agentIdentityWrapper{&AgentTokenClaims{
-			Claims:    jwt.Claims{Subject: ag.ID},
-			ProjectID: proj.ID,
-			Scopes:    scopes,
-		}}
-		return ag, jwtID
-	}
-
-	agentA, agentAAuth := mkAgent("agent-a", ScopeProjectRead)
-	agentB, agentBAuth := mkAgent("agent-b", ScopeProjectRead)
-	agentNone, agentNoneJWT := mkAgent("agent-none")
-	targetAgent, _ := mkAgent("lead", ScopeProjectRead)
-
-	return &triggersTestFixture{
-		srv:          srv,
-		store:        s,
-		projectID:    proj.ID,
-		otherProjID:  otherProj.ID,
-		owner:        owner,
-		admin:        admin,
-		member:       member,
-		viewer:       viewer,
-		ownerAuth:    ownerAuth,
-		adminAuth:    adminAuth,
-		memberAuth:   memberAuth,
-		viewerAuth:   viewerAuth,
-		agentA:       agentA,
-		agentB:       agentB,
-		agentNone:    agentNone,
-		targetAgent:  targetAgent,
-		agentAAuth:   agentAAuth,
-		agentBAuth:   agentBAuth,
-		agentNoneJWT: agentNoneJWT,
-	}
-}
-
-func (f *triggersTestFixture) doWebhookEndpoint(t *testing.T, identity Identity, subPath, method string, body any) *httptest.ResponseRecorder {
-	t.Helper()
-	routeSubPath, query, hasQuery := strings.Cut(subPath, "?")
-	path := "/api/v1/projects/" + f.projectID + "/webhook-endpoints"
-	if routeSubPath != "" {
-		path += "/" + routeSubPath
-	}
-	if hasQuery {
-		path += "?" + query
-	}
-	req := authoredRequest(t, identity, method, path, body)
-	rec := httptest.NewRecorder()
-	f.srv.handleWebhookEndpoints(rec, req, f.projectID, routeSubPath)
-	return rec
-}
-
-func (f *triggersTestFixture) doTriggerWithHeaders(t *testing.T, identity Identity, subPath, method string, body any, headers map[string]string) *httptest.ResponseRecorder {
-	t.Helper()
-	routeSubPath, query, hasQuery := strings.Cut(subPath, "?")
-	path := "/api/v1/projects/" + f.projectID + "/triggers"
-	if routeSubPath != "" {
-		path += "/" + routeSubPath
-	}
-	if hasQuery {
-		path += "?" + query
-	}
-	req := authoredRequest(t, identity, method, path, body)
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	rec := httptest.NewRecorder()
-	f.srv.handleTriggers(rec, req, f.projectID, routeSubPath)
-	return rec
-}
-
-func (f *triggersTestFixture) doTrigger(t *testing.T, identity Identity, subPath, method string, body any) *httptest.ResponseRecorder {
-	t.Helper()
-	return f.doTriggerWithHeaders(t, identity, subPath, method, body, nil)
-}
 
 func TestTriggersExperimentOff_AllRoutesReturn404(t *testing.T) {
 	f := setupTriggersTestFixture(t)
@@ -626,37 +419,41 @@ func TestTriggersLifecycle_UpdateCASPauseResumeAndRevision(t *testing.T) {
 	require.Equal(t, http.StatusConflict, staleRec.Code, staleRec.Body.String())
 	assert.Equal(t, ErrCodeRevisionConflict, decodeErrorCode(t, staleRec.Body.Bytes()))
 
-	// Metadata-only PATCH by admin preserves revision=1 and original owner attribution.
+	// Metadata-only PATCH by admin bumps revision=2 while preserving authorizationRevision=1 and original owner attribution.
 	newDesc := "metadata-only"
 	metaRec := f.doTriggerWithHeaders(t, f.adminAuth, tr.ID, http.MethodPatch,
 		UpdateTriggerRequest{Description: &newDesc}, map[string]string{"If-Match": `"1"`})
 	require.Equal(t, http.StatusOK, metaRec.Code, metaRec.Body.String())
-	assert.Equal(t, `"1"`, metaRec.Header().Get("ETag"))
+	assert.Equal(t, `"2"`, metaRec.Header().Get("ETag"))
 	storedAfterMeta, err := f.store.GetTrigger(ctx, tr.ID)
 	require.NoError(t, err)
+	assert.Equal(t, int64(2), storedAfterMeta.Revision)
 	assert.Equal(t, 1, storedAfterMeta.AuthorizationRevision)
 	assert.Equal(t, f.owner.ID, storedAfterMeta.InitiatorPrincipalID, "metadata-only PATCH must preserve initiator attribution")
 
-	// Dispatch-affecting PATCH by admin bumps revision=2 and re-attributes to admin.
+	// Dispatch-affecting PATCH by admin bumps revision=3, authorizationRevision=2, and re-attributes to admin.
 	patchedTypes := []string{"webhook.deploy.*"}
 	dispatchRec := f.doTriggerWithHeaders(t, f.adminAuth, tr.ID, http.MethodPatch, UpdateTriggerRequest{
 		Match: &TriggerMatchPatchSpec{Types: &patchedTypes},
-	}, map[string]string{"If-Match": `"1"`})
+	}, map[string]string{"If-Match": `"2"`})
 	require.Equal(t, http.StatusOK, dispatchRec.Code, dispatchRec.Body.String())
-	assert.Equal(t, `"2"`, dispatchRec.Header().Get("ETag"))
+	assert.Equal(t, `"3"`, dispatchRec.Header().Get("ETag"))
 	storedAfterDispatch, err := f.store.GetTrigger(ctx, tr.ID)
 	require.NoError(t, err)
+	assert.Equal(t, int64(3), storedAfterDispatch.Revision)
 	assert.Equal(t, 2, storedAfterDispatch.AuthorizationRevision)
 	assert.Equal(t, f.admin.ID, storedAfterDispatch.InitiatorPrincipalID, "dispatch-affecting PATCH must re-attribute to editor")
 
-	// Pause + Resume by owner bumps revision=3 and re-attributes back to owner.
+	// Pause bumps revision=4; Resume by owner bumps revision=5, authorizationRevision=3, and re-attributes back to owner.
 	pauseRec := f.doTrigger(t, f.adminAuth, tr.ID+"/pause", http.MethodPost, nil)
 	require.Equal(t, http.StatusOK, pauseRec.Code, pauseRec.Body.String())
+	assert.Equal(t, `"4"`, pauseRec.Header().Get("ETag"))
 	resumeRec := f.doTrigger(t, f.ownerAuth, tr.ID+"/resume", http.MethodPost, nil)
 	require.Equal(t, http.StatusOK, resumeRec.Code, resumeRec.Body.String())
-	assert.Equal(t, `"3"`, resumeRec.Header().Get("ETag"))
+	assert.Equal(t, `"5"`, resumeRec.Header().Get("ETag"))
 	storedAfterResume, err := f.store.GetTrigger(ctx, tr.ID)
 	require.NoError(t, err)
+	assert.Equal(t, int64(5), storedAfterResume.Revision)
 	assert.Equal(t, 3, storedAfterResume.AuthorizationRevision)
 	assert.Equal(t, f.owner.ID, storedAfterResume.InitiatorPrincipalID)
 	assert.Equal(t, store.TriggerStatusActive, storedAfterResume.Status)
@@ -1497,9 +1294,9 @@ func (t *triggerTxOrderTx) CreateTrigger(ctx context.Context, trigger *store.Tri
 	return t.Store.CreateTrigger(ctx, trigger)
 }
 
-func (t *triggerTxOrderTx) UpdateTrigger(ctx context.Context, trigger *store.Trigger, fields store.TriggerFieldMask, expectedRevision int, expectedRevisionKnown bool, newAttribution *store.InitiatorAttribution) error {
+func (t *triggerTxOrderTx) UpdateTrigger(ctx context.Context, trigger *store.Trigger, fields store.TriggerFieldMask, expectedRevision int64, newAttribution *store.InitiatorAttribution) error {
 	*t.ops = append(*t.ops, "UpdateTrigger")
-	return t.Store.UpdateTrigger(ctx, trigger, fields, expectedRevision, expectedRevisionKnown, newAttribution)
+	return t.Store.UpdateTrigger(ctx, trigger, fields, expectedRevision, newAttribution)
 }
 
 func assertOpOrder(t *testing.T, txOps []string, first, second string) {
@@ -1688,21 +1485,6 @@ func TestTriggers_EndpointDeleteRaceOrdering(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, ep1.ID, stored.SourceID)
 	})
-}
-
-type triggerRuleErrorBody struct {
-	Code    string         `json:"code"`
-	Message string         `json:"message"`
-	Details map[string]any `json:"details"`
-}
-
-func decodeTriggerRuleError(t *testing.T, rec *httptest.ResponseRecorder) triggerRuleErrorBody {
-	t.Helper()
-	var env struct {
-		Error triggerRuleErrorBody `json:"error"`
-	}
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env), "body=%s", rec.Body.String())
-	return env.Error
 }
 
 func TestTriggersAuthoring_CELValidRulesCreatePatchResume(t *testing.T) {
@@ -1995,18 +1777,19 @@ func TestTriggersAuthoring_UnsupportedDialectReturns400Never500(t *testing.T) {
 	var ep WebhookEndpointCreatedResponse
 	require.NoError(t, json.Unmarshal(epRec.Body.Bytes(), &ep))
 
-	// Create with unknown ("rego") and denied ("system_one") dialects on match and subject,
+	// Create with unknown ("rego") and experiment-off ("system_one") dialects on match and subject,
 	// with both empty and non-empty expr -> always 400 ErrCodeInvalidRule, never 500.
 	for i, tc := range []struct {
-		slot    string
-		dialect string
-		expr    string
+		slot       string
+		dialect    string
+		expr       string
+		wantReason string
 	}{
-		{"match", "rego", ""},
-		{"match", "rego", "true"},
-		{"match", "system_one", "check deploy"},
-		{"subject", "rego", ""},
-		{"subject", "system_one", "derive subject"},
+		{"match", "rego", "", ruleengine.ReasonDialectNotAllowed},
+		{"match", "rego", "true", ruleengine.ReasonDialectNotAllowed},
+		{"match", "system_one", "check deploy", ruleengine.ReasonUnknownDialect},
+		{"subject", "rego", "", ruleengine.ReasonDialectNotAllowed},
+		{"subject", "system_one", "derive subject", ruleengine.ReasonUnknownDialect},
 	} {
 		req := CreateTriggerRequest{
 			Name:   fmt.Sprintf("bad-dialect-%d", i),
@@ -2025,8 +1808,8 @@ func TestTriggersAuthoring_UnsupportedDialectReturns400Never500(t *testing.T) {
 		assert.Equal(t, tc.slot, eb.Details["field"])
 		assert.Equal(t, tc.dialect, eb.Details["dialect"])
 		assert.Equal(t, "trigger", eb.Details["consumer"])
-		assert.Equal(t, ruleengine.ReasonDialectNotAllowed, eb.Details["reason"])
-		assert.Contains(t, eb.Message, ruleengine.ReasonDialectNotAllowed)
+		assert.Equal(t, tc.wantReason, eb.Details["reason"])
+		assert.Contains(t, eb.Message, tc.wantReason)
 	}
 
 	// PATCH into unsupported dialect -> 400 ErrCodeInvalidRule with ReasonDialectNotAllowed.
@@ -2039,16 +1822,16 @@ func TestTriggersAuthoring_UnsupportedDialectReturns400Never500(t *testing.T) {
 	var okTr TriggerResponse
 	require.NoError(t, json.Unmarshal(okRec.Body.Bytes(), &okTr))
 
-	sysOne := "system_one"
+	regoDialect := "rego"
 	patchRec := f.doTrigger(t, f.ownerAuth, okTr.ID, http.MethodPatch, UpdateTriggerRequest{
-		Match: &TriggerMatchPatchSpec{Dialect: &sysOne},
+		Match: &TriggerMatchPatchSpec{Dialect: &regoDialect},
 	})
 	require.Equal(t, http.StatusBadRequest, patchRec.Code, patchRec.Body.String())
 	patchErr := decodeTriggerRuleError(t, patchRec)
 	assert.Equal(t, ErrCodeInvalidRule, patchErr.Code)
 	assert.Equal(t, ruleengine.ReasonDialectNotAllowed, patchErr.Details["reason"])
 
-	// Resume on a stored paused trigger with a disallowed dialect or broken rule -> 400 (never 500), stays paused.
+	// Resume on a stored paused trigger with a disallowed/disabled dialect or broken rule -> 400 (never 500), stays paused.
 	now := time.Now().UTC()
 	pausedBadDialectID := api.NewUUID()
 	require.NoError(t, f.store.CreateTrigger(ctx, &store.Trigger{
@@ -2081,7 +1864,7 @@ func TestTriggersAuthoring_UnsupportedDialectReturns400Never500(t *testing.T) {
 	resumeErr := decodeTriggerRuleError(t, resumeBadDialect)
 	assert.Equal(t, ErrCodeInvalidRule, resumeErr.Code)
 	assert.Equal(t, "system_one", resumeErr.Details["dialect"])
-	assert.Equal(t, ruleengine.ReasonDialectNotAllowed, resumeErr.Details["reason"])
+	assert.Equal(t, ruleengine.ReasonUnknownDialect, resumeErr.Details["reason"])
 
 	stillPaused, err := f.store.GetTrigger(ctx, pausedBadDialectID)
 	require.NoError(t, err)
@@ -2959,6 +2742,10 @@ func TestTriggersAuthoring_CorruptStoredMatchRulesFailsClosed(t *testing.T) {
 		e1 := elems[0].(map[string]any)
 		assert.Equal(t, float64(1), e1["element"])
 		assert.Equal(t, "corrupt_storage", e1["category"])
+		assert.NotContains(t, eb.Details, "line", "corrupt_storage details must omit placeholder line (ptone/scion#11120)")
+		assert.NotContains(t, eb.Details, "column", "corrupt_storage details must omit placeholder column (ptone/scion#11120)")
+		assert.NotContains(t, e1, "line", "corrupt_storage element must omit placeholder line (ptone/scion#11120)")
+		assert.NotContains(t, e1, "column", "corrupt_storage element must omit placeholder column (ptone/scion#11120)")
 	}
 
 	// 2. Dispatch-relevant PATCHes without replacing match.rules are refused 400 invalid_rule.
@@ -2999,6 +2786,31 @@ func TestTriggersAuthoring_CorruptStoredMatchRulesFailsClosed(t *testing.T) {
 
 	resumeOKRec := f.doTrigger(t, f.ownerAuth, created.ID+"/resume", http.MethodPost, nil)
 	require.Equal(t, http.StatusOK, resumeOKRec.Code, resumeOKRec.Body.String())
+}
+
+// TestWriteCorruptTriggerMatchRulesError_OmitsPositionKeys verifies ptone/scion#11120:
+// storage-corruption match-rules errors must not emit placeholder line/column
+// position keys in details or details.elements[0].
+func TestWriteCorruptTriggerMatchRulesError_OmitsPositionKeys(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeCorruptTriggerMatchRulesError(rec)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	eb := decodeTriggerRuleError(t, rec)
+	assert.Equal(t, ErrCodeInvalidRule, eb.Code)
+	assert.Equal(t, "corrupt_storage", eb.Details["category"])
+	assert.NotContains(t, eb.Details, "line")
+	assert.NotContains(t, eb.Details, "column")
+
+	elems, ok := eb.Details["elements"].([]any)
+	require.True(t, ok)
+	require.Len(t, elems, 1)
+	e1, ok := elems[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(1), e1["element"])
+	assert.Equal(t, "corrupt_storage", e1["category"])
+	assert.NotContains(t, e1, "line")
+	assert.NotContains(t, e1, "column")
 }
 
 func TestTriggersAuthoring_ScalarMatchColumnsNeverWrittenNonEmptyGuard(t *testing.T) {
@@ -3190,7 +3002,7 @@ func TestTriggersAuthoring_MatchRulesCompileAllFailingElementsAndCaps(t *testing
 		e2 := rawElems[1].(map[string]any)
 		assert.Equal(t, float64(3), e2["element"])
 		assert.Equal(t, "system_one", e2["dialect"])
-		assert.Equal(t, ruleengine.ReasonDialectNotAllowed, e2["reason"])
+		assert.Equal(t, ruleengine.ReasonUnknownDialect, e2["reason"])
 
 		e3 := rawElems[2].(map[string]any)
 		assert.Equal(t, float64(4), e3["element"])
@@ -3938,4 +3750,1220 @@ func TestTriggersAuthoring_SubjectModeSkipCreatePatchAndResume(t *testing.T) {
 	stored, err := f.store.GetTrigger(ctx, created.ID)
 	require.NoError(t, err)
 	assert.Equal(t, store.TriggerSubjectModeSkip, stored.SubjectMode)
+}
+
+func TestTriggerDialects_ReasonsAndClosedShape(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ctx := context.Background()
+
+	// 1. Default hub configuration: cel is granted/admitted; system_one is granted
+	//    to consumer "trigger" (T2) with hub.system_one OFF by default -> experiment_off.
+	rec := f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	caps := assertClosedTriggerDialectShape(t, rec.Body.Bytes())
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: ruleengine.DialectCEL, Admitted: true},
+		{Dialect: systemone.DialectName, Admitted: false, Reason: TriggerDialectReasonExperimentOff},
+	}, caps)
+
+	// 1b. Ungranted dialect on consumer "trigger" -> not_granted.
+	origRules := f.srv.rules
+	ungrantedEng, _, engErr := newRuleEngine()
+	require.NoError(t, engErr)
+	require.NoError(t, ungrantedEng.Register(systemone.NewDialect(systemone.DialectConfig{})))
+	require.NoError(t, ungrantedEng.AllowConsumerDialects(triggerrule.ConsumerName, ruleengine.Grant(ruleengine.DialectCEL)))
+	f.srv.rules = ungrantedEng
+	recNotGranted := f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil)
+	f.srv.rules = origRules
+	require.Equal(t, http.StatusOK, recNotGranted.Code, recNotGranted.Body.String())
+	capsNotGranted := assertClosedTriggerDialectShape(t, recNotGranted.Body.Bytes())
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: ruleengine.DialectCEL, Admitted: true},
+		{Dialect: systemone.DialectName, Admitted: false, Reason: TriggerDialectReasonNotGranted},
+	}, capsNotGranted)
+
+	// Seed an enabled and a disabled System One instance in the store.
+	require.NoError(t, f.store.CreateSystemOneInstance(ctx, &store.SystemOneInstance{
+		ID:       uuid.NewString(),
+		Name:     "s1-enabled",
+		Adapter:  "typesafe",
+		Model:    "jev-1.14.0",
+		Endpoint: "https://api.typesafe.ai",
+		Auth:     store.SystemOneInstanceAuth{Kind: store.SystemOneAuthKindAPIKey, SecretName: "systemone.instance.enabled"},
+		Enabled:  true,
+	}))
+	require.NoError(t, f.store.CreateSystemOneInstance(ctx, &store.SystemOneInstance{
+		ID:       uuid.NewString(),
+		Name:     "s1-disabled",
+		Adapter:  "typesafe",
+		Model:    "jev-1.14.0",
+		Endpoint: "https://api.typesafe.ai",
+		Auth:     store.SystemOneInstanceAuth{Kind: store.SystemOneAuthKindAPIKey, SecretName: "systemone.instance.disabled"},
+		Enabled:  false,
+	}))
+
+	// Grant system_one (with IO) to consumer "trigger" and allowlist the enabled instance.
+	require.NoError(t, f.srv.rules.AllowConsumerDialects(
+		triggerrule.ConsumerName,
+		ruleengine.Grant(ruleengine.DialectCEL),
+		ruleengine.GrantIO(systemone.DialectName),
+	))
+	_, _, err := f.store.SetProjectSystemOneInstances(ctx, f.projectID, []string{"s1-enabled"})
+	require.NoError(t, err)
+
+	// 2. Granted + usable instance present, but hub.system_one experiment OFF -> experiment_off.
+	setExperimentDefaultForTest(t, f.srv, experiments.SystemOne, false)
+	recExpOff := f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, recExpOff.Code, recExpOff.Body.String())
+	capsExpOff := assertClosedTriggerDialectShape(t, recExpOff.Body.Bytes())
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: ruleengine.DialectCEL, Admitted: true},
+		{Dialect: systemone.DialectName, Admitted: false, Reason: TriggerDialectReasonExperimentOff},
+	}, capsExpOff)
+
+	// 3. Granted + hub.system_one ON + empty project allowlist -> no_usable_instance.
+	setExperimentDefaultForTest(t, f.srv, experiments.SystemOne, true)
+	_, _, err = f.store.SetProjectSystemOneInstances(ctx, f.projectID, []string{})
+	require.NoError(t, err)
+	recNoInst := f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, recNoInst.Code, recNoInst.Body.String())
+	capsNoInst := assertClosedTriggerDialectShape(t, recNoInst.Body.Bytes())
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: ruleengine.DialectCEL, Admitted: true},
+		{Dialect: systemone.DialectName, Admitted: false, Reason: TriggerDialectReasonNoUsableInstance},
+	}, capsNoInst)
+
+	// 4. Granted + hub.system_one ON + only disabled instance allowlisted -> no_usable_instance.
+	_, _, err = f.store.SetProjectSystemOneInstances(ctx, f.projectID, []string{"s1-disabled"})
+	require.NoError(t, err)
+	recDisabledInst := f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, recDisabledInst.Code, recDisabledInst.Body.String())
+	capsDisabledInst := assertClosedTriggerDialectShape(t, recDisabledInst.Body.Bytes())
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: ruleengine.DialectCEL, Admitted: true},
+		{Dialect: systemone.DialectName, Admitted: false, Reason: TriggerDialectReasonNoUsableInstance},
+	}, capsDisabledInst)
+
+	// 5. Granted + hub.system_one ON + enabled instance allowlisted -> admitted: true (no reason).
+	_, _, err = f.store.SetProjectSystemOneInstances(ctx, f.projectID, []string{"s1-disabled", "s1-enabled"})
+	require.NoError(t, err)
+	recAdmitted := f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, recAdmitted.Code, recAdmitted.Body.String())
+	capsAdmitted := assertClosedTriggerDialectShape(t, recAdmitted.Body.Bytes())
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: ruleengine.DialectCEL, Admitted: true},
+		{Dialect: systemone.DialectName, Admitted: true},
+	}, capsAdmitted)
+}
+
+func TestTriggerDialects_AuthzAndExperimentGate(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ctx := context.Background()
+
+	// Unauthenticated -> 401.
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+f.projectID+"/triggers/dialects", nil)
+	recUnauth := httptest.NewRecorder()
+	f.srv.Handler().ServeHTTP(recUnauth, reqUnauth)
+	assert.Equal(t, http.StatusUnauthorized, recUnauth.Code)
+
+	// Method not allowed -> 405.
+	assert.Equal(t, http.StatusMethodNotAllowed, f.doTrigger(t, f.ownerAuth, "dialects", http.MethodPost, nil).Code)
+
+	// Project roles: owner, admin, member have trigger.read -> 200; viewer lacks it -> 403.
+	assert.Equal(t, http.StatusOK, f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil).Code)
+	assert.Equal(t, http.StatusOK, f.doTrigger(t, f.adminAuth, "dialects", http.MethodGet, nil).Code)
+	assert.Equal(t, http.StatusOK, f.doTrigger(t, f.memberAuth, "dialects", http.MethodGet, nil).Code)
+	assert.Equal(t, http.StatusForbidden, f.doTrigger(t, f.viewerAuth, "dialects", http.MethodGet, nil).Code)
+
+	// Scoped UATs.
+	projBoundary := TokenBoundary{Kind: BoundaryKindProject, ProjectID: f.projectID}
+	wrongProjBoundary := TokenBoundary{Kind: BoundaryKindProject, ProjectID: f.otherProjID}
+	readUAT := scheduleTestUAT(t, f.ownerAuth, projBoundary, "trigger:read")
+	noTriggerUAT := scheduleTestUAT(t, f.ownerAuth, projBoundary, "project:read")
+	wrongProjUAT := scheduleTestUAT(t, f.ownerAuth, wrongProjBoundary, "trigger:read")
+	assert.Equal(t, http.StatusOK, f.doTrigger(t, readUAT, "dialects", http.MethodGet, nil).Code)
+	assert.Equal(t, http.StatusForbidden, f.doTrigger(t, noTriggerUAT, "dialects", http.MethodGet, nil).Code)
+	assert.Equal(t, http.StatusForbidden, f.doTrigger(t, wrongProjUAT, "dialects", http.MethodGet, nil).Code)
+
+	// Agent in project with project:read -> 200; agent without project:read -> 403; cross-project agent -> 403.
+	assert.Equal(t, http.StatusOK, f.doTrigger(t, f.agentAAuth, "dialects", http.MethodGet, nil).Code)
+	assert.Equal(t, http.StatusForbidden, f.doTrigger(t, f.agentNoneJWT, "dialects", http.MethodGet, nil).Code)
+
+	otherAgent := &store.Agent{
+		ID:        tid("trig-agent-other-proj"),
+		Slug:      "other-proj-agent",
+		Name:      "other-proj-agent",
+		ProjectID: f.otherProjID,
+		Phase:     string(state.PhaseRunning),
+		Created:   time.Now().UTC(),
+		Updated:   time.Now().UTC(),
+	}
+	require.NoError(t, f.store.CreateAgent(ctx, otherAgent))
+	otherAgentAuth := &agentIdentityWrapper{&AgentTokenClaims{
+		Claims:    jwt.Claims{Subject: otherAgent.ID},
+		ProjectID: f.otherProjID,
+		Scopes:    []AgentTokenScope{ScopeProjectRead},
+	}}
+	assert.Equal(t, http.StatusForbidden, f.doTrigger(t, otherAgentAuth, "dialects", http.MethodGet, nil).Code)
+
+	// hub.triggers experiment OFF -> 404.
+	enableTriggersExperimentForTest(t, f.srv, false)
+	assert.Equal(t, http.StatusNotFound, f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil).Code)
+}
+
+type fakeUnpublishedTriggerDialect struct {
+	name string
+}
+
+func (d fakeUnpublishedTriggerDialect) Name() string { return d.name }
+
+func (d fakeUnpublishedTriggerDialect) Compile(_ context.Context, rule string, kind ruleengine.Kind, env ruleengine.EnvironmentRef) (ruleengine.Compiled, error) {
+	return ruleengine.NewCompiled(env.Name, d.name, kind, rule), nil
+}
+
+func (d fakeUnpublishedTriggerDialect) Evaluate(_ context.Context, _ ruleengine.Compiled, _ ruleengine.Input, _ ruleengine.Budget) (ruleengine.Decision, error) {
+	return ruleengine.Decision{Kind: ruleengine.KindFilter, Bool: true}, nil
+}
+
+func (d fakeUnpublishedTriggerDialect) Declares() ruleengine.Capabilities {
+	return ruleengine.Capabilities{MaxEvalTime: time.Second}
+}
+
+func TestTriggerDialects_OmitsUnpublishedRegisteredDialects(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ctx := context.Background()
+
+	const (
+		syntheticDialect   = "system_one_synthetic"
+		unpublishedDialect = "test_unpublished_dialect"
+	)
+	require.NoError(t, f.srv.rules.Register(fakeUnpublishedTriggerDialect{name: unpublishedDialect}))
+	require.NoError(t, f.srv.rules.AllowConsumerDialects(
+		"test_unpublished_consumer",
+		ruleengine.Grant(unpublishedDialect),
+	))
+	require.Contains(t, f.srv.rules.Dialects(), syntheticDialect)
+	require.Contains(t, f.srv.rules.Dialects(), unpublishedDialect)
+
+	// Default hub state: both unpublished dialects are omitted; published set reports cel admitted, system_one experiment_off (T2).
+	rec := f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), syntheticDialect)
+	assert.NotContains(t, rec.Body.String(), unpublishedDialect)
+	caps := assertClosedTriggerDialectShape(t, rec.Body.Bytes())
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: ruleengine.DialectCEL, Admitted: true},
+		{Dialect: systemone.DialectName, Admitted: false, Reason: TriggerDialectReasonExperimentOff},
+	}, caps)
+
+	// Admitted system_one state: both unpublished dialects remain omitted; cel and system_one are both admitted.
+	require.NoError(t, f.store.CreateSystemOneInstance(ctx, &store.SystemOneInstance{
+		ID:       uuid.NewString(),
+		Name:     "s1-enabled",
+		Adapter:  "typesafe",
+		Model:    "jev-1.14.0",
+		Endpoint: "https://api.typesafe.ai",
+		Auth:     store.SystemOneInstanceAuth{Kind: store.SystemOneAuthKindAPIKey, SecretName: "systemone.instance.enabled"},
+		Enabled:  true,
+	}))
+	require.NoError(t, f.srv.rules.AllowConsumerDialects(
+		triggerrule.ConsumerName,
+		ruleengine.Grant(ruleengine.DialectCEL),
+		ruleengine.GrantIO(systemone.DialectName),
+	))
+	_, _, err := f.store.SetProjectSystemOneInstances(ctx, f.projectID, []string{"s1-enabled"})
+	require.NoError(t, err)
+	setExperimentDefaultForTest(t, f.srv, experiments.SystemOne, true)
+
+	recAdmitted := f.doTrigger(t, f.ownerAuth, "dialects", http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, recAdmitted.Code, recAdmitted.Body.String())
+	assert.NotContains(t, recAdmitted.Body.String(), syntheticDialect)
+	assert.NotContains(t, recAdmitted.Body.String(), unpublishedDialect)
+	capsAdmitted := assertClosedTriggerDialectShape(t, recAdmitted.Body.Bytes())
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: ruleengine.DialectCEL, Admitted: true},
+		{Dialect: systemone.DialectName, Admitted: true},
+	}, capsAdmitted)
+}
+
+func TestTriggerAuthoring_V3ScopeNamingAndDynAdvisoryWarnings(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	epRec := f.doWebhookEndpoint(t, f.ownerAuth, "", http.MethodPost, CreateWebhookEndpointRequest{Name: "v3-ux"})
+	require.Equal(t, http.StatusCreated, epRec.Code, epRec.Body.String())
+	var ep WebhookEndpointCreatedResponse
+	require.NoError(t, json.Unmarshal(epRec.Body.Bytes(), &ep))
+
+	// 1. Scope-naming 400 invalid_rule with line/column/path for match rule.
+	badMatchRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "scope-invisible-match",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Match: &TriggerMatchSpec{
+			Rules: []TriggerMatchRuleSpec{
+				{Dialect: ruleengine.DialectCEL, Expr: `"alice" in event.message.context.conversation.unmentioned_agent_slugs`},
+			},
+		},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusBadRequest, badMatchRec.Code, badMatchRec.Body.String())
+	eb := decodeTriggerRuleError(t, badMatchRec)
+	assert.Equal(t, ErrCodeInvalidRule, eb.Code)
+	elems, ok := eb.Details["elements"].([]any)
+	require.True(t, ok, "expected elements array in details: %+v", eb.Details)
+	require.Len(t, elems, 1)
+	el0, ok := elems[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(1), el0["element"])
+	assert.Equal(t, float64(1), el0["line"])
+	assert.Greater(t, el0["column"], float64(1))
+	assert.Equal(t, "event.message.context.conversation.unmentioned_agent_slugs", el0["path"])
+	assert.Equal(t, "event.message.context.conversation.unmentioned_agent_slugs is not visible in trigger_chat (content-only field)", el0["message"])
+
+	// 2. Scope-naming 400 invalid_rule with line/column/path for subject rule.
+	badSubjRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:    "scope-invisible-subject",
+		Source:  TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Subject: &TriggerSubjectSpec{Dialect: ruleengine.DialectCEL, Expr: `event.message.context.conversation.unmentioned_agent_slugs[0]`},
+		Action:  TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusBadRequest, badSubjRec.Code, badSubjRec.Body.String())
+	sb := decodeTriggerRuleError(t, badSubjRec)
+	assert.Equal(t, ErrCodeInvalidRule, sb.Code)
+	assert.Equal(t, "subject", sb.Details["field"])
+	assert.Equal(t, float64(1), sb.Details["line"])
+	assert.Greater(t, sb.Details["column"], float64(1))
+	assert.Equal(t, "event.message.context.conversation.unmentioned_agent_slugs", sb.Details["path"])
+	assert.Contains(t, sb.Details["message"], "is not visible in trigger_chat")
+
+	// 2b. Invalid subject dialect omits placeholder line/column position keys.
+	badSubjDialectRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:    "invalid-subject-dialect",
+		Source:  TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Subject: &TriggerSubjectSpec{Dialect: "bad dialect!", Expr: `event.subject`},
+		Action:  TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusBadRequest, badSubjDialectRec.Code, badSubjDialectRec.Body.String())
+	sbd := decodeTriggerRuleError(t, badSubjDialectRec)
+	assert.Equal(t, ErrCodeInvalidRule, sbd.Code)
+	assert.Equal(t, "subject", sbd.Details["field"])
+	assert.Equal(t, "dialect", sbd.Details["category"])
+	assert.NotContains(t, sbd.Details, "line")
+	assert.NotContains(t, sbd.Details, "column")
+
+	// 2c. Invalid match-rule dialect omits placeholder line/column position keys.
+	badMatchDialectRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "invalid-match-dialect",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Match: &TriggerMatchSpec{
+			Rules: []TriggerMatchRuleSpec{
+				{Dialect: "bad dialect!", Expr: `event.type == "webhook.received"`},
+			},
+		},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusBadRequest, badMatchDialectRec.Code, badMatchDialectRec.Body.String())
+	mbd := decodeTriggerRuleError(t, badMatchDialectRec)
+	assert.Equal(t, ErrCodeInvalidRule, mbd.Code)
+	mbdElems, ok := mbd.Details["elements"].([]any)
+	require.True(t, ok, "expected elements array in details: %+v", mbd.Details)
+	require.Len(t, mbdElems, 1)
+	mbd0, ok := mbdElems[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(1), mbd0["element"])
+	assert.Equal(t, "dialect", mbd0["category"])
+	assert.NotContains(t, mbd0, "line")
+	assert.NotContains(t, mbd0, "column")
+
+	// 3. dyn() on declared object type returns HTTP 201 (advisory, NOT 400) with warnings[].
+	dynRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "dyn-advisory-create",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Match: &TriggerMatchSpec{
+			Rules: []TriggerMatchRuleSpec{
+				{Dialect: ruleengine.DialectCEL, Expr: `dyn(event.message).kind == "text"`},
+			},
+		},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusCreated, dynRec.Code, dynRec.Body.String())
+	var created TriggerResponse
+	require.NoError(t, json.Unmarshal(dynRec.Body.Bytes(), &created))
+	require.Len(t, created.Warnings, 1)
+	assert.Equal(t, "match", created.Warnings[0].Slot)
+	assert.Equal(t, 1, created.Warnings[0].Element)
+	assert.Equal(t, "dyn_on_declared_object", created.Warnings[0].Code)
+	assert.Equal(t, 1, created.Warnings[0].Line)
+	assert.GreaterOrEqual(t, created.Warnings[0].Column, 1)
+	assert.Contains(t, created.Warnings[0].Message, "static field checking is lost")
+
+	// 3b. GET /triggers/{id} on the saved dyn() trigger omits the warnings key (save-only).
+	getRec := f.doTrigger(t, f.ownerAuth, created.ID, http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, getRec.Code, getRec.Body.String())
+	var rawGet map[string]any
+	require.NoError(t, json.Unmarshal(getRec.Body.Bytes(), &rawGet))
+	assert.NotContains(t, rawGet, "warnings", "GET /triggers/{id} must not emit advisory warnings")
+
+	// 4. PATCH removing dyn() returns HTTP 200 with no warnings.
+	cleanRules := []TriggerMatchRuleSpec{
+		{Dialect: ruleengine.DialectCEL, Expr: `event.message.kind == "text"`},
+	}
+	patchRec := f.doTrigger(t, f.ownerAuth, created.ID, http.MethodPatch, UpdateTriggerRequest{
+		Match: &TriggerMatchPatchSpec{Rules: &cleanRules},
+	})
+	require.Equal(t, http.StatusOK, patchRec.Code, patchRec.Body.String())
+	var patched TriggerResponse
+	require.NoError(t, json.Unmarshal(patchRec.Body.Bytes(), &patched))
+	assert.Empty(t, patched.Warnings)
+}
+
+func decodeRevisionConflictDetails(t *testing.T, body []byte) (string, int64, bool) {
+	t.Helper()
+	var env struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(body, &env), "body=%s", string(body))
+	if env.Error.Details == nil {
+		return env.Error.Code, 0, false
+	}
+	raw, ok := env.Error.Details["currentRevision"]
+	if !ok {
+		return env.Error.Code, 0, false
+	}
+	num, ok := raw.(float64)
+	if !ok {
+		return env.Error.Code, 0, false
+	}
+	return env.Error.Code, int64(num), true
+}
+
+// TestTriggersRevision_AC2_TwoNameOnlyUpdatesSameIfMatch verifies AC 2:
+// two name-only PATCHes carrying the same If-Match result in 200 for the first
+// and 409 revision_conflict with currentRevision for the second.
+func TestTriggersRevision_AC2_TwoNameOnlyUpdatesSameIfMatch(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ep := f.mustCreateEndpoint(t, f.ownerAuth, "ac2-ep")
+
+	createRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "ac2-orig",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusCreated, createRec.Code, createRec.Body.String())
+	var created TriggerResponse
+	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &created))
+	assert.Equal(t, int64(1), created.Revision)
+	assert.Equal(t, `"1"`, createRec.Header().Get("ETag"))
+
+	// First name-only update with If-Match: "1" succeeds -> revision 2, authz 1.
+	name1 := "ac2-first"
+	rec1 := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodPatch,
+		UpdateTriggerRequest{Name: &name1}, map[string]string{"If-Match": `"1"`})
+	require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+	assert.Equal(t, `"2"`, rec1.Header().Get("ETag"))
+	var resp1 TriggerResponse
+	require.NoError(t, json.Unmarshal(rec1.Body.Bytes(), &resp1))
+	assert.Equal(t, int64(2), resp1.Revision)
+	assert.Equal(t, 1, resp1.AuthorizationRevision)
+
+	// Second name-only update with the same If-Match: "1" -> 409 revision_conflict with currentRevision=2.
+	name2 := "ac2-second"
+	rec2 := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodPatch,
+		UpdateTriggerRequest{Name: &name2}, map[string]string{"If-Match": `"1"`})
+	require.Equal(t, http.StatusConflict, rec2.Code, rec2.Body.String())
+	code, curRev, hasCur := decodeRevisionConflictDetails(t, rec2.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur, "409 body must include details.currentRevision: %s", rec2.Body.String())
+	assert.Equal(t, int64(2), curRev)
+}
+
+// TestTriggersRevision_AC4_ETagAndAuthzLineage verifies AC 4: ETag equals
+// "<revision>" on create/get/update/pause/resume (never pre-write value), and
+// authorizationRevision is unchanged on name-only edits and bumped on
+// dispatch-relevant edits.
+func TestTriggersRevision_AC4_ETagAndAuthzLineage(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ep := f.mustCreateEndpoint(t, f.ownerAuth, "ac4-ep")
+
+	// Create -> ETag "1", revision 1, authz 1.
+	createRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "ac4-tr",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "v1"},
+	})
+	require.Equal(t, http.StatusCreated, createRec.Code, createRec.Body.String())
+	assert.Equal(t, `"1"`, createRec.Header().Get("ETag"))
+	var tr TriggerResponse
+	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &tr))
+	assert.Equal(t, int64(1), tr.Revision)
+	assert.Equal(t, 1, tr.AuthorizationRevision)
+
+	// GET -> ETag "1", revision 1.
+	getRec := f.doTrigger(t, f.ownerAuth, tr.ID, http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, getRec.Code, getRec.Body.String())
+	assert.Equal(t, `"1"`, getRec.Header().Get("ETag"))
+
+	// Name-only PATCH -> ETag "2", revision 2, authz still 1.
+	renamed := "ac4-tr-renamed"
+	patchMetaRec := f.doTriggerWithHeaders(t, f.ownerAuth, tr.ID, http.MethodPatch,
+		UpdateTriggerRequest{Name: &renamed}, map[string]string{"If-Match": `"1"`})
+	require.Equal(t, http.StatusOK, patchMetaRec.Code, patchMetaRec.Body.String())
+	assert.Equal(t, `"2"`, patchMetaRec.Header().Get("ETag"))
+	var afterMeta TriggerResponse
+	require.NoError(t, json.Unmarshal(patchMetaRec.Body.Bytes(), &afterMeta))
+	assert.Equal(t, int64(2), afterMeta.Revision)
+	assert.Equal(t, 1, afterMeta.AuthorizationRevision)
+
+	// Dispatch-relevant PATCH -> ETag "3", revision 3, authz bumped to 2.
+	types := []string{"webhook.release.*"}
+	patchDispatchRec := f.doTriggerWithHeaders(t, f.ownerAuth, tr.ID, http.MethodPatch,
+		UpdateTriggerRequest{Match: &TriggerMatchPatchSpec{Types: &types}},
+		map[string]string{"If-Match": `"2"`})
+	require.Equal(t, http.StatusOK, patchDispatchRec.Code, patchDispatchRec.Body.String())
+	assert.Equal(t, `"3"`, patchDispatchRec.Header().Get("ETag"))
+	var afterDispatch TriggerResponse
+	require.NoError(t, json.Unmarshal(patchDispatchRec.Body.Bytes(), &afterDispatch))
+	assert.Equal(t, int64(3), afterDispatch.Revision)
+	assert.Equal(t, 2, afterDispatch.AuthorizationRevision)
+
+	// Pause -> ETag "4", revision 4, authz still 2.
+	pauseRec := f.doTrigger(t, f.ownerAuth, tr.ID+"/pause", http.MethodPost, nil)
+	require.Equal(t, http.StatusOK, pauseRec.Code, pauseRec.Body.String())
+	assert.Equal(t, `"4"`, pauseRec.Header().Get("ETag"))
+	var afterPause TriggerResponse
+	require.NoError(t, json.Unmarshal(pauseRec.Body.Bytes(), &afterPause))
+	assert.Equal(t, int64(4), afterPause.Revision)
+	assert.Equal(t, 2, afterPause.AuthorizationRevision)
+
+	// Resume -> ETag "5", revision 5, authz bumped to 3.
+	resumeRec := f.doTrigger(t, f.ownerAuth, tr.ID+"/resume", http.MethodPost, nil)
+	require.Equal(t, http.StatusOK, resumeRec.Code, resumeRec.Body.String())
+	assert.Equal(t, `"5"`, resumeRec.Header().Get("ETag"))
+	var afterResume TriggerResponse
+	require.NoError(t, json.Unmarshal(resumeRec.Body.Bytes(), &afterResume))
+	assert.Equal(t, int64(5), afterResume.Revision)
+	assert.Equal(t, 3, afterResume.AuthorizationRevision)
+}
+
+// TestTriggersRevision_R6_PostRollbackCurrentRevision verifies R-6 (and kills
+// mutant c): when an in-tx CAS fails because a concurrent writer advanced the
+// row after the handler's initial read, 409 revision_conflict reports
+// currentRevision from a post-rollback re-read, never the stale pre-tx value.
+func TestTriggersRevision_R6_PostRollbackCurrentRevision(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ctx := context.Background()
+	ep := f.mustCreateEndpoint(t, f.ownerAuth, "r6-ep")
+
+	createRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "r6-tr",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusCreated, createRec.Code, createRec.Body.String())
+	var created TriggerResponse
+	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &created))
+
+	// Load the trigger at revision 1, then simulate two concurrent writes before
+	// the core's transaction executes so the DB is at revision 3 while tr.Revision is 1.
+	tr, err := f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tr.Revision)
+
+	advanceRowToRev3 := func(ctx context.Context) {
+		cur, gErr := f.store.GetTrigger(ctx, created.ID)
+		require.NoError(t, gErr)
+		cur.Description = "concurrent-1"
+		require.NoError(t, f.store.UpdateTrigger(ctx, cur, store.TriggerFieldMask{Description: true}, cur.Revision, nil))
+		cur.Description = "concurrent-2"
+		require.NoError(t, f.store.UpdateTrigger(ctx, cur, store.TriggerFieldMask{Description: true}, cur.Revision, nil))
+		require.Equal(t, int64(3), cur.Revision)
+	}
+
+	newDesc := "losing-writer"
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/projects/"+f.projectID+"/triggers/"+created.ID, nil)
+	req = req.WithContext(contextWithIdentity(req.Context(), f.ownerAuth))
+	rec := httptest.NewRecorder()
+
+	_, ok := f.srv.updateTriggerCore(rec, req, f.projectID, tr, &UpdateTriggerRequest{Description: &newDesc}, tr.Revision, &TriggerTxHooks{
+		BeforeTx: advanceRowToRev3,
+	})
+	require.False(t, ok)
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	code, curRev, hasCur := decodeRevisionConflictDetails(t, rec.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur, "409 body must include details.currentRevision: %s", rec.Body.String())
+	assert.Equal(t, int64(3), curRev, "currentRevision must come from post-rollback re-read (3), not pre-tx tr.Revision (1)")
+
+	// Same post-rollback re-read check on pauseTriggerCore when row is deleted concurrently -> 404.
+	trAt3, err := f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	reqPause := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+f.projectID+"/triggers/"+created.ID+"/pause", nil)
+	reqPause = reqPause.WithContext(contextWithIdentity(reqPause.Context(), f.ownerAuth))
+	recPause := httptest.NewRecorder()
+	_, ok = f.srv.pauseTriggerCore(recPause, reqPause, f.projectID, trAt3, trAt3.Revision, &TriggerTxHooks{
+		BeforeTx: func(ctx context.Context) {
+			require.NoError(t, f.store.DeleteTrigger(ctx, created.ID, 0))
+		},
+	})
+	require.False(t, ok)
+	assert.Equal(t, http.StatusNotFound, recPause.Code, recPause.Body.String())
+}
+
+// TestTriggersRevision_AC10_CLIEditThenWebEditAndFormDetach verifies AC 10 (C-1)
+// at the Hub API layer: after a CLI name-only edit (revision=2, authz=1),
+// subsequent web edit and form-detach PATCHes carrying expectedRevision=revision
+// both return 200, while sending authorizationRevision returns 409.
+func TestTriggersRevision_AC10_CLIEditThenWebEditAndFormDetach(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ep := f.mustCreateEndpoint(t, f.ownerAuth, "ac10-ep")
+
+	// Create trigger with a match.form preset -> revision 1, authz 1.
+	createRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "ac10-preset",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Match: &TriggerMatchSpec{
+			Types: []string{"webhook.received"},
+			Form:  json.RawMessage(`{"preset":"webhook.any"}`),
+		},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusCreated, createRec.Code, createRec.Body.String())
+	var created TriggerResponse
+	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &created))
+	require.Equal(t, int64(1), created.Revision)
+	require.Equal(t, 1, created.AuthorizationRevision)
+
+	// Step 1: CLI name-only edit -> revision 2, authz still 1.
+	newName := "ac10-preset-cli-renamed"
+	rev1 := created.Revision
+	cliRec := f.doTrigger(t, f.ownerAuth, created.ID, http.MethodPatch, UpdateTriggerRequest{
+		Name:             &newName,
+		ExpectedRevision: &rev1,
+	})
+	require.Equal(t, http.StatusOK, cliRec.Code, cliRec.Body.String())
+	var afterCLI TriggerResponse
+	require.NoError(t, json.Unmarshal(cliRec.Body.Bytes(), &afterCLI))
+	require.Equal(t, int64(2), afterCLI.Revision)
+	require.Equal(t, 1, afterCLI.AuthorizationRevision)
+
+	// Negative control: sending authorizationRevision (1) instead of revision (2) -> 409.
+	staleAuthz := int64(afterCLI.AuthorizationRevision)
+	badDesc := "stale-authz-edit"
+	badRec := f.doTrigger(t, f.ownerAuth, created.ID, http.MethodPatch, UpdateTriggerRequest{
+		Description:      &badDesc,
+		ExpectedRevision: &staleAuthz,
+	})
+	require.Equal(t, http.StatusConflict, badRec.Code, badRec.Body.String())
+	code, curRev, hasCur := decodeRevisionConflictDetails(t, badRec.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur)
+	assert.Equal(t, int64(2), curRev)
+
+	// Step 2: Web edit sending expectedRevision = revision (2) -> 200, revision 3.
+	webDesc := "edited-in-web"
+	rev2 := afterCLI.Revision
+	webEditRec := f.doTrigger(t, f.ownerAuth, created.ID, http.MethodPatch, UpdateTriggerRequest{
+		Description:      &webDesc,
+		ExpectedRevision: &rev2,
+	})
+	require.Equal(t, http.StatusOK, webEditRec.Code, webEditRec.Body.String())
+	var afterWebEdit TriggerResponse
+	require.NoError(t, json.Unmarshal(webEditRec.Body.Bytes(), &afterWebEdit))
+	assert.Equal(t, int64(3), afterWebEdit.Revision)
+
+	// Step 3: Web form-detach sending expectedRevision = revision (3) and match.form = null -> 200, revision 4.
+	detachBody := map[string]any{
+		"match":            map[string]any{"form": nil},
+		"expectedRevision": afterWebEdit.Revision,
+	}
+	detachRec := f.doTrigger(t, f.ownerAuth, created.ID, http.MethodPatch, detachBody)
+	require.Equal(t, http.StatusOK, detachRec.Code, detachRec.Body.String())
+	var afterDetach TriggerResponse
+	require.NoError(t, json.Unmarshal(detachRec.Body.Bytes(), &afterDetach))
+	assert.Equal(t, int64(4), afterDetach.Revision)
+	assert.Empty(t, afterDetach.Match.Form)
+}
+
+// TestTriggersRevision_WriteConflict_ProjectScopeAndReadAccess verifies LOW-2
+// (§11.3): writeTriggerRevisionConflict enforces project scope on the re-read
+// (mismatch -> 404 without leaking currentRevision) and re-applies the read
+// access decision (denied -> 409 revision_conflict WITHOUT currentRevision;
+// allowed -> 409 revision_conflict WITH currentRevision).
+func TestTriggersRevision_WriteConflict_ProjectScopeAndReadAccess(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ctx := context.Background()
+	ep := f.mustCreateEndpoint(t, f.ownerAuth, "low2-ep")
+
+	// Create an agent-held trigger in f.projectID.
+	tr := &store.Trigger{
+		ID:             api.NewUUID(),
+		ProjectID:      f.projectID,
+		Name:           "low2-agent-tr",
+		SourceKind:     store.TriggerSourceKindWebhook,
+		SourceID:       ep.ID,
+		MatchTypes:     []string{"webhook.received"},
+		MatchDialect:   store.TriggerDialectCEL,
+		ActionType:     store.TriggerActionMessage,
+		ActionPayload:  `{"agentId":"` + f.targetAgent.ID + `","agentName":"` + f.targetAgent.Slug + `","message":"hi"}`,
+		SubjectDialect: store.TriggerDialectCEL,
+		SubjectMode:    store.TriggerSubjectModeNew,
+		Status:         store.TriggerStatusActive,
+		CreatedBy:      f.agentA.ID,
+		InitiatorAttribution: store.InitiatorAttribution{
+			AttributionVersion:      1,
+			InitiatorPrincipalKind:  store.DelegationPrincipalAgent,
+			InitiatorPrincipalID:    f.agentA.ID,
+			InitiatorCredentialKind: store.InitiatorCredentialKindAgent,
+			AuthorizationRevision:   1,
+		},
+		AuthorityCeiling: store.EffectCeiling{
+			Version: 1,
+			Kind:    store.EffectCeilingPrincipal,
+		},
+	}
+	require.NoError(t, f.store.CreateTrigger(ctx, tr))
+
+	// 1. Project-scope mismatch on re-read -> 404 Not Found (never 409 / no currentRevision).
+	ownerCtx := contextWithIdentity(ctx, f.ownerAuth)
+	recMismatch := httptest.NewRecorder()
+	f.srv.writeTriggerRevisionConflict(recMismatch, ownerCtx, f.otherProjID, tr.ID, "conflict")
+	require.Equal(t, http.StatusNotFound, recMismatch.Code, recMismatch.Body.String())
+	assert.NotContains(t, recMismatch.Body.String(), "currentRevision")
+
+	// 2. Control: agent still holds the trigger after a concurrent metadata-only edit ->
+	//    pauseTriggerCore returns 409 revision_conflict WITH currentRevision=2.
+	trRev1, err := f.store.GetTrigger(ctx, tr.ID)
+	require.NoError(t, err)
+	reqControl := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+f.projectID+"/triggers/"+tr.ID+"/pause", nil)
+	reqControl = reqControl.WithContext(contextWithIdentity(reqControl.Context(), f.agentAAuth))
+	recControl := httptest.NewRecorder()
+	_, ok := f.srv.pauseTriggerCore(recControl, reqControl, f.projectID, trRev1, trRev1.Revision, &TriggerTxHooks{
+		BeforeTx: func(hookCtx context.Context) {
+			cur, gErr := f.store.GetTrigger(hookCtx, tr.ID)
+			require.NoError(t, gErr)
+			cur.Description = "meta-edit-same-holder"
+			require.NoError(t, f.store.UpdateTrigger(hookCtx, cur, store.TriggerFieldMask{Description: true}, cur.Revision, nil))
+		},
+	})
+	require.False(t, ok)
+	require.Equal(t, http.StatusConflict, recControl.Code, recControl.Body.String())
+	code, curRev, hasCur := decodeRevisionConflictDetails(t, recControl.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur, "allowed reader must receive currentRevision: %s", recControl.Body.String())
+	assert.Equal(t, int64(2), curRev)
+
+	// 3. Read access lost concurrently: trigger is re-attributed to f.owner while
+	//    agentA's pauseTriggerCore is in flight -> 409 revision_conflict WITHOUT currentRevision.
+	trRev2, err := f.store.GetTrigger(ctx, tr.ID)
+	require.NoError(t, err)
+	reqLost := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+f.projectID+"/triggers/"+tr.ID+"/pause", nil)
+	reqLost = reqLost.WithContext(contextWithIdentity(reqLost.Context(), f.agentAAuth))
+	recLost := httptest.NewRecorder()
+	_, ok = f.srv.pauseTriggerCore(recLost, reqLost, f.projectID, trRev2, trRev2.Revision, &TriggerTxHooks{
+		BeforeTx: func(hookCtx context.Context) {
+			cur, gErr := f.store.GetTrigger(hookCtx, tr.ID)
+			require.NoError(t, gErr)
+			ownerAttr := store.InitiatorAttribution{
+				AttributionVersion:      1,
+				InitiatorPrincipalKind:  store.DelegationPrincipalUser,
+				InitiatorPrincipalID:    f.owner.ID,
+				InitiatorCredentialKind: store.InitiatorCredentialKindSession,
+				AuthorizationRevision:   cur.InitiatorAttribution.AuthorizationRevision + 1,
+			}
+			require.NoError(t, f.store.UpdateTrigger(hookCtx, cur, store.TriggerFieldMask{}, cur.Revision, &ownerAttr))
+		},
+	})
+	require.False(t, ok)
+	require.Equal(t, http.StatusConflict, recLost.Code, recLost.Body.String())
+	code, _, hasCur = decodeRevisionConflictDetails(t, recLost.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	assert.False(t, hasCur, "caller that lost read access must NOT receive currentRevision: %s", recLost.Body.String())
+
+	// 4. Caller with no identity / no read permission -> 409 revision_conflict WITHOUT currentRevision.
+	recNoAuth := httptest.NewRecorder()
+	f.srv.writeTriggerRevisionConflict(recNoAuth, ctx, f.projectID, tr.ID, "conflict")
+	require.Equal(t, http.StatusConflict, recNoAuth.Code, recNoAuth.Body.String())
+	code, _, hasCur = decodeRevisionConflictDetails(t, recNoAuth.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	assert.False(t, hasCur, "unauthenticated context must NOT receive currentRevision: %s", recNoAuth.Body.String())
+}
+
+// TestTriggersRevision_AC3_PauseResumeDeleteIfMatch verifies AC 3 and AC 4 on
+// pause, resume, and delete: stale If-Match returns 409 revision_conflict with
+// currentRevision and leaves the row unchanged; malformed If-Match returns 400;
+// matching If-Match succeeds with ETag equal to the new revision; absent
+// If-Match succeeds against the current row.
+func TestTriggersRevision_AC3_PauseResumeDeleteIfMatch(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ctx := context.Background()
+	ep := f.mustCreateEndpoint(t, f.ownerAuth, "ac3-ep")
+
+	createRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "ac3-tr",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusCreated, createRec.Code, createRec.Body.String())
+	var created TriggerResponse
+	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &created))
+	require.Equal(t, int64(1), created.Revision)
+
+	// Advance to revision 2 via a name-only PATCH so rev 1 is stale.
+	renamed := "ac3-tr-v2"
+	patchRec := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodPatch,
+		UpdateTriggerRequest{Name: &renamed}, map[string]string{"If-Match": `"1"`})
+	require.Equal(t, http.StatusOK, patchRec.Code, patchRec.Body.String())
+	require.Equal(t, `"2"`, patchRec.Header().Get("ETag"))
+
+	// --- Pause ---
+	for _, bad := range []string{`"not-a-rev"`, `"0"`, `"-1"`, `"*"`} {
+		rec := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/pause", http.MethodPost, nil,
+			map[string]string{"If-Match": bad})
+		require.Equal(t, http.StatusBadRequest, rec.Code, "bad If-Match=%s body=%s", bad, rec.Body.String())
+		assert.NotContains(t, rec.Body.String(), created.ID)
+		assert.NotContains(t, rec.Body.String(), renamed)
+		assert.NotContains(t, rec.Body.String(), "currentRevision")
+		assert.NotContains(t, rec.Body.String(), "not-a-rev")
+	}
+	row, err := f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerStatusActive, row.Status)
+	assert.Equal(t, int64(2), row.Revision)
+
+	// Stale If-Match on pause -> 409 revision_conflict with currentRevision=2; row unchanged.
+	stalePause := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/pause", http.MethodPost, nil,
+		map[string]string{"If-Match": `"1"`})
+	require.Equal(t, http.StatusConflict, stalePause.Code, stalePause.Body.String())
+	code, curRev, hasCur := decodeRevisionConflictDetails(t, stalePause.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur, "409 body must include details.currentRevision: %s", stalePause.Body.String())
+	assert.Equal(t, int64(2), curRev)
+	row, err = f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerStatusActive, row.Status)
+	assert.Equal(t, int64(2), row.Revision)
+
+	// Matching If-Match on pause -> 200 OK, ETag "3", revision 3, status paused.
+	okPause := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/pause", http.MethodPost, nil,
+		map[string]string{"If-Match": `"2"`})
+	require.Equal(t, http.StatusOK, okPause.Code, okPause.Body.String())
+	assert.Equal(t, `"3"`, okPause.Header().Get("ETag"))
+	var pausedResp TriggerResponse
+	require.NoError(t, json.Unmarshal(okPause.Body.Bytes(), &pausedResp))
+	assert.Equal(t, store.TriggerStatusPaused, pausedResp.Status)
+	assert.Equal(t, int64(3), pausedResp.Revision)
+
+	// Stale If-Match on already-paused trigger -> 409 revision_conflict (not 400); row unchanged.
+	stalePauseAfter := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/pause", http.MethodPost, nil,
+		map[string]string{"If-Match": `"2"`})
+	require.Equal(t, http.StatusConflict, stalePauseAfter.Code, stalePauseAfter.Body.String())
+	code, curRev, hasCur = decodeRevisionConflictDetails(t, stalePauseAfter.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur)
+	assert.Equal(t, int64(3), curRev)
+	row, err = f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerStatusPaused, row.Status)
+	assert.Equal(t, int64(3), row.Revision)
+
+	// Matching and absent If-Match on already-paused trigger -> 400 validation error; row unchanged.
+	alreadyPaused := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/pause", http.MethodPost, nil,
+		map[string]string{"If-Match": `"3"`})
+	require.Equal(t, http.StatusBadRequest, alreadyPaused.Code, alreadyPaused.Body.String())
+	alreadyPausedNoHdr := f.doTrigger(t, f.ownerAuth, created.ID+"/pause", http.MethodPost, nil)
+	require.Equal(t, http.StatusBadRequest, alreadyPausedNoHdr.Code, alreadyPausedNoHdr.Body.String())
+	row, err = f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerStatusPaused, row.Status)
+	assert.Equal(t, int64(3), row.Revision)
+
+	// --- Resume ---
+	for _, bad := range []string{`"bogus"`, `"0"`, `"-2"`, `"*"`} {
+		rec := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/resume", http.MethodPost, nil,
+			map[string]string{"If-Match": bad})
+		require.Equal(t, http.StatusBadRequest, rec.Code, "bad If-Match=%s body=%s", bad, rec.Body.String())
+		assert.NotContains(t, rec.Body.String(), created.ID)
+		assert.NotContains(t, rec.Body.String(), renamed)
+		assert.NotContains(t, rec.Body.String(), "currentRevision")
+		assert.NotContains(t, rec.Body.String(), "bogus")
+	}
+	row, err = f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerStatusPaused, row.Status)
+	assert.Equal(t, int64(3), row.Revision)
+
+	// Stale If-Match on resume -> 409 revision_conflict with currentRevision=3; row unchanged.
+	staleResume := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/resume", http.MethodPost, nil,
+		map[string]string{"If-Match": `"2"`})
+	require.Equal(t, http.StatusConflict, staleResume.Code, staleResume.Body.String())
+	code, curRev, hasCur = decodeRevisionConflictDetails(t, staleResume.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur, "409 body must include details.currentRevision: %s", staleResume.Body.String())
+	assert.Equal(t, int64(3), curRev)
+	row, err = f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerStatusPaused, row.Status)
+	assert.Equal(t, int64(3), row.Revision)
+
+	// Matching If-Match on resume -> 200 OK, ETag "4" (new revision, never pre-write "3"), status active.
+	okResume := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/resume", http.MethodPost, nil,
+		map[string]string{"If-Match": `"3"`})
+	require.Equal(t, http.StatusOK, okResume.Code, okResume.Body.String())
+	assert.Equal(t, `"4"`, okResume.Header().Get("ETag"))
+	var resumedResp TriggerResponse
+	require.NoError(t, json.Unmarshal(okResume.Body.Bytes(), &resumedResp))
+	assert.Equal(t, store.TriggerStatusActive, resumedResp.Status)
+	assert.Equal(t, int64(4), resumedResp.Revision)
+
+	// Stale If-Match on already-active trigger -> 409 revision_conflict (not 400); row unchanged.
+	staleResumeAfter := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/resume", http.MethodPost, nil,
+		map[string]string{"If-Match": `"3"`})
+	require.Equal(t, http.StatusConflict, staleResumeAfter.Code, staleResumeAfter.Body.String())
+	code, curRev, hasCur = decodeRevisionConflictDetails(t, staleResumeAfter.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur)
+	assert.Equal(t, int64(4), curRev)
+	row, err = f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerStatusActive, row.Status)
+	assert.Equal(t, int64(4), row.Revision)
+
+	// Matching and absent If-Match on already-active trigger -> 400 validation error; row unchanged.
+	alreadyActive := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID+"/resume", http.MethodPost, nil,
+		map[string]string{"If-Match": `"4"`})
+	require.Equal(t, http.StatusBadRequest, alreadyActive.Code, alreadyActive.Body.String())
+	alreadyActiveNoHdr := f.doTrigger(t, f.ownerAuth, created.ID+"/resume", http.MethodPost, nil)
+	require.Equal(t, http.StatusBadRequest, alreadyActiveNoHdr.Code, alreadyActiveNoHdr.Body.String())
+	row, err = f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerStatusActive, row.Status)
+	assert.Equal(t, int64(4), row.Revision)
+
+	// Absent If-Match on pause and resume -> succeed against current row with updated ETags.
+	noHdrPause := f.doTrigger(t, f.ownerAuth, created.ID+"/pause", http.MethodPost, nil)
+	require.Equal(t, http.StatusOK, noHdrPause.Code, noHdrPause.Body.String())
+	assert.Equal(t, `"5"`, noHdrPause.Header().Get("ETag"))
+
+	noHdrResume := f.doTrigger(t, f.ownerAuth, created.ID+"/resume", http.MethodPost, nil)
+	require.Equal(t, http.StatusOK, noHdrResume.Code, noHdrResume.Body.String())
+	assert.Equal(t, `"6"`, noHdrResume.Header().Get("ETag"))
+
+	// --- Delete ---
+	for _, bad := range []string{`"nope"`, `"0"`, `"-1"`, `"*"`} {
+		rec := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodDelete, nil,
+			map[string]string{"If-Match": bad})
+		require.Equal(t, http.StatusBadRequest, rec.Code, "bad If-Match=%s body=%s", bad, rec.Body.String())
+		assert.NotContains(t, rec.Body.String(), created.ID)
+		assert.NotContains(t, rec.Body.String(), renamed)
+		assert.NotContains(t, rec.Body.String(), "currentRevision")
+		assert.NotContains(t, rec.Body.String(), "nope")
+	}
+	row, err = f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.TriggerStatusActive, row.Status)
+	assert.Equal(t, int64(6), row.Revision)
+
+	// Stale If-Match on delete -> 409 revision_conflict with currentRevision=6; row still exists.
+	staleDelete := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodDelete, nil,
+		map[string]string{"If-Match": `"5"`})
+	require.Equal(t, http.StatusConflict, staleDelete.Code, staleDelete.Body.String())
+	code, curRev, hasCur = decodeRevisionConflictDetails(t, staleDelete.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur, "409 body must include details.currentRevision: %s", staleDelete.Body.String())
+	assert.Equal(t, int64(6), curRev)
+	row, err = f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), row.Revision)
+
+	// Matching If-Match on delete -> 204 No Content; row deleted.
+	okDelete := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodDelete, nil,
+		map[string]string{"If-Match": `"6"`})
+	require.Equal(t, http.StatusNoContent, okDelete.Code, okDelete.Body.String())
+	_, err = f.store.GetTrigger(ctx, created.ID)
+	assert.ErrorIs(t, err, store.ErrNotFound)
+
+	// Absent If-Match on delete -> 204 No Content against current row.
+	createRec2 := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "ac3-tr-uncond-del",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusCreated, createRec2.Code, createRec2.Body.String())
+	var created2 TriggerResponse
+	require.NoError(t, json.Unmarshal(createRec2.Body.Bytes(), &created2))
+
+	noHdrDelete := f.doTrigger(t, f.ownerAuth, created2.ID, http.MethodDelete, nil)
+	require.Equal(t, http.StatusNoContent, noHdrDelete.Code, noHdrDelete.Body.String())
+	_, err = f.store.GetTrigger(ctx, created2.ID)
+	assert.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// TestTriggersRevision_AC3_ConflictDetailGatingPauseResumeDelete verifies
+// authz-before-If-Match ordering and conflict detail gating across pause,
+// resume, and delete: cross-project (404) and unauthorized (403) callers
+// sending stale, matching, or malformed If-Match receive their authz outcome
+// with no currentRevision or header echo and the row unchanged; callers that
+// lose read access concurrently receive 409 revision_conflict without
+// currentRevision.
+func TestTriggersRevision_AC3_ConflictDetailGatingPauseResumeDelete(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ctx := context.Background()
+	ep := f.mustCreateEndpoint(t, f.agentAAuth, "ac3-gate-ep")
+
+	makeAgentTrigger := func(name, status string) *store.Trigger {
+		tr := &store.Trigger{
+			ID:             api.NewUUID(),
+			ProjectID:      f.projectID,
+			Name:           name,
+			SourceKind:     store.TriggerSourceKindWebhook,
+			SourceID:       ep.ID,
+			MatchTypes:     []string{"webhook.received"},
+			MatchDialect:   store.TriggerDialectCEL,
+			ActionType:     store.TriggerActionMessage,
+			ActionPayload:  `{"agentId":"` + f.targetAgent.ID + `","agentName":"` + f.targetAgent.Slug + `","message":"hi"}`,
+			SubjectDialect: store.TriggerDialectCEL,
+			SubjectMode:    store.TriggerSubjectModeNew,
+			Status:         status,
+			CreatedBy:      f.agentA.ID,
+			InitiatorAttribution: store.InitiatorAttribution{
+				AttributionVersion:      1,
+				InitiatorPrincipalKind:  store.DelegationPrincipalAgent,
+				InitiatorPrincipalID:    f.agentA.ID,
+				InitiatorCredentialKind: store.InitiatorCredentialKindAgent,
+				AuthorizationRevision:   1,
+			},
+			AuthorityCeiling: store.EffectCeiling{
+				Version: 1,
+				Kind:    store.EffectCeilingPrincipal,
+			},
+		}
+		require.NoError(t, f.store.CreateTrigger(ctx, tr))
+		got, err := f.store.GetTrigger(ctx, tr.ID)
+		require.NoError(t, err)
+		return got
+	}
+
+	// 1. Cross-project and unauthorized callers with stale, matching, and
+	// malformed If-Match on pause/resume/delete must receive the authz outcome
+	// (404 for cross-project, 403 for unauthorized), never 400 or 409, with
+	// no currentRevision/header echo and the row unchanged.
+	activeTr := makeAgentTrigger("ac3-authz-active-tr", store.TriggerStatusActive)
+	pausedTr := makeAgentTrigger("ac3-authz-paused-tr", store.TriggerStatusPaused)
+	headers := []struct {
+		name  string
+		value string
+	}{
+		{"stale", `"99"`},
+		{"matching", `"1"`},
+		{"malformed", `not-a-rev`},
+	}
+	verbs := []struct {
+		name    string
+		method  string
+		trigger *store.Trigger
+		suffix  string
+	}{
+		{"pause", http.MethodPost, activeTr, activeTr.ID + "/pause"},
+		{"resume", http.MethodPost, pausedTr, pausedTr.ID + "/resume"},
+		{"delete", http.MethodDelete, activeTr, activeTr.ID},
+	}
+	callers := []struct {
+		name       string
+		auth       Identity
+		projectID  string
+		wantStatus int
+	}{
+		{"cross-project", f.ownerAuth, f.otherProjID, http.StatusNotFound},
+		{"unauthorized-agent", f.agentBAuth, f.projectID, http.StatusForbidden},
+		{"unauthorized-viewer", f.viewerAuth, f.projectID, http.StatusForbidden},
+	}
+	for _, caller := range callers {
+		for _, verb := range verbs {
+			for _, hdr := range headers {
+				t.Run(caller.name+"/"+verb.name+"/"+hdr.name, func(t *testing.T) {
+					req := authoredRequest(t, caller.auth, verb.method, "/api/v1/projects/"+caller.projectID+"/triggers/"+verb.suffix, nil)
+					req.Header.Set("If-Match", hdr.value)
+					rec := httptest.NewRecorder()
+					f.srv.handleTriggers(rec, req, caller.projectID, verb.suffix)
+					require.Equal(t, caller.wantStatus, rec.Code, rec.Body.String())
+					assert.NotContains(t, rec.Body.String(), "currentRevision")
+					assert.NotContains(t, rec.Body.String(), "not-a-rev")
+
+					after, gErr := f.store.GetTrigger(ctx, verb.trigger.ID)
+					require.NoError(t, gErr, "trigger row must still exist after rejected %s", verb.name)
+					assert.Equal(t, verb.trigger.Status, after.Status)
+					assert.Equal(t, verb.trigger.Revision, after.Revision)
+				})
+			}
+		}
+	}
+
+	reattributeToOwner := func(hookCtx context.Context, triggerID string) {
+		cur, gErr := f.store.GetTrigger(hookCtx, triggerID)
+		require.NoError(t, gErr)
+		ownerAttr := store.InitiatorAttribution{
+			AttributionVersion:      1,
+			InitiatorPrincipalKind:  store.DelegationPrincipalUser,
+			InitiatorPrincipalID:    f.owner.ID,
+			InitiatorCredentialKind: store.InitiatorCredentialKindSession,
+			AuthorizationRevision:   cur.InitiatorAttribution.AuthorizationRevision + 1,
+		}
+		require.NoError(t, f.store.UpdateTrigger(hookCtx, cur, store.TriggerFieldMask{}, cur.Revision, &ownerAttr))
+	}
+
+	// 2. Concurrent read-access loss on pause, resume, delete -> 409 WITHOUT currentRevision.
+	t.Run("no-read-access/pause", func(t *testing.T) {
+		tr := makeAgentTrigger("ac3-noread-pause", store.TriggerStatusActive)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+f.projectID+"/triggers/"+tr.ID+"/pause", nil)
+		req = req.WithContext(contextWithIdentity(req.Context(), f.agentAAuth))
+		rec := httptest.NewRecorder()
+		_, ok := f.srv.pauseTriggerCore(rec, req, f.projectID, tr, tr.Revision, &TriggerTxHooks{
+			BeforeTx: func(hookCtx context.Context) { reattributeToOwner(hookCtx, tr.ID) },
+		})
+		require.False(t, ok)
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		code, _, hasCur := decodeRevisionConflictDetails(t, rec.Body.Bytes())
+		assert.Equal(t, ErrCodeRevisionConflict, code)
+		assert.False(t, hasCur, "lost read access on pause must omit currentRevision: %s", rec.Body.String())
+	})
+
+	t.Run("no-read-access/resume", func(t *testing.T) {
+		tr := makeAgentTrigger("ac3-noread-resume", store.TriggerStatusPaused)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+f.projectID+"/triggers/"+tr.ID+"/resume", nil)
+		req = req.WithContext(contextWithIdentity(req.Context(), f.agentAAuth))
+		rec := httptest.NewRecorder()
+		_, ok := f.srv.resumeTriggerCore(rec, req, f.projectID, tr, tr.Revision, &TriggerTxHooks{
+			BeforeTx: func(hookCtx context.Context) { reattributeToOwner(hookCtx, tr.ID) },
+		})
+		require.False(t, ok)
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		code, _, hasCur := decodeRevisionConflictDetails(t, rec.Body.Bytes())
+		assert.Equal(t, ErrCodeRevisionConflict, code)
+		assert.False(t, hasCur, "lost read access on resume must omit currentRevision: %s", rec.Body.String())
+	})
+
+	t.Run("no-read-access/delete", func(t *testing.T) {
+		tr := makeAgentTrigger("ac3-noread-delete", store.TriggerStatusActive)
+		req := httptest.NewRequest(http.MethodDelete, "/api/v1/projects/"+f.projectID+"/triggers/"+tr.ID, nil)
+		req = req.WithContext(contextWithIdentity(req.Context(), f.agentAAuth))
+		rec := httptest.NewRecorder()
+		ok := f.srv.deleteTriggerCore(rec, req, f.projectID, tr, tr.Revision, &TriggerTxHooks{
+			BeforeTx: func(hookCtx context.Context) { reattributeToOwner(hookCtx, tr.ID) },
+		})
+		require.False(t, ok)
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		code, _, hasCur := decodeRevisionConflictDetails(t, rec.Body.Bytes())
+		assert.Equal(t, ErrCodeRevisionConflict, code)
+		assert.False(t, hasCur, "lost read access on delete must omit currentRevision: %s", rec.Body.String())
+	})
+}
+
+func TestListTriggers_ScopeCapabilities(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+
+	// Project member holds trigger.list and trigger.create.
+	recMember := f.doTrigger(t, f.memberAuth, "", http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, recMember.Code, recMember.Body.String())
+	var memberResp ListTriggersResponse
+	require.NoError(t, json.Unmarshal(recMember.Body.Bytes(), &memberResp))
+	require.NotNil(t, memberResp.Capabilities)
+	assert.Contains(t, memberResp.Capabilities.Actions, "list")
+	assert.Contains(t, memberResp.Capabilities.Actions, "create")
+
+	// Scoped UAT with trigger:list only (no trigger:create) omits "create".
+	projBoundary := TokenBoundary{Kind: BoundaryKindProject, ProjectID: f.projectID}
+	listOnlyUAT := scheduleTestUAT(t, f.ownerAuth, projBoundary, "trigger:list")
+	recListOnly := f.doTrigger(t, listOnlyUAT, "", http.MethodGet, nil)
+	require.Equal(t, http.StatusOK, recListOnly.Code, recListOnly.Body.String())
+	var listOnlyResp ListTriggersResponse
+	require.NoError(t, json.Unmarshal(recListOnly.Body.Bytes(), &listOnlyResp))
+	require.NotNil(t, listOnlyResp.Capabilities)
+	assert.Contains(t, listOnlyResp.Capabilities.Actions, "list")
+	assert.NotContains(t, listOnlyResp.Capabilities.Actions, "create")
+
+	// Project viewer lacks trigger.list -> 403.
+	recViewer := f.doTrigger(t, f.viewerAuth, "", http.MethodGet, nil)
+	assert.Equal(t, http.StatusForbidden, recViewer.Code)
+}
+
+// TestTriggersRevision_UpdateHeaderAndBodyPrecedence verifies that PATCH checks
+// the If-Match header before the body expectedRevision field and requires both
+// to match when both are supplied:
+//   - stale If-Match + current body expectedRevision -> 409, row unchanged
+//   - current If-Match + stale body expectedRevision -> 409, row unchanged
+//   - current If-Match + current body expectedRevision -> 200 with new ETag
+func TestTriggersRevision_UpdateHeaderAndBodyPrecedence(t *testing.T) {
+	f := setupTriggersTestFixture(t)
+	ctx := context.Background()
+	ep := f.mustCreateEndpoint(t, f.ownerAuth, "prec-ep")
+
+	createRec := f.doTrigger(t, f.ownerAuth, "", http.MethodPost, CreateTriggerRequest{
+		Name:   "prec-v1",
+		Source: TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+		Action: TriggerActionSpec{Type: "message", AgentID: f.targetAgent.ID, Message: "hi"},
+	})
+	require.Equal(t, http.StatusCreated, createRec.Code, createRec.Body.String())
+	var created TriggerResponse
+	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &created))
+	require.Equal(t, int64(1), created.Revision)
+
+	// Advance to revision 2 so both stale (1) and current (2) are positive revisions.
+	nameV2 := "prec-v2"
+	advRec := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodPatch,
+		UpdateTriggerRequest{Name: &nameV2}, map[string]string{"If-Match": `"1"`})
+	require.Equal(t, http.StatusOK, advRec.Code, advRec.Body.String())
+	assert.Equal(t, `"2"`, advRec.Header().Get("ETag"))
+
+	staleRev := int64(1)
+	curRev := int64(2)
+
+	// 1. Header stale + body current -> 409 revision_conflict; row unchanged.
+	staleHdrName := "prec-stale-header"
+	recStaleHdr := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodPatch,
+		UpdateTriggerRequest{Name: &staleHdrName, ExpectedRevision: &curRev},
+		map[string]string{"If-Match": `"1"`})
+	require.Equal(t, http.StatusConflict, recStaleHdr.Code, recStaleHdr.Body.String())
+	code, reportedRev, hasCur := decodeRevisionConflictDetails(t, recStaleHdr.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur, "409 body must include details.currentRevision: %s", recStaleHdr.Body.String())
+	assert.Equal(t, int64(2), reportedRev)
+
+	rowAfterStaleHdr, err := f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "prec-v2", rowAfterStaleHdr.Name)
+	assert.Equal(t, int64(2), rowAfterStaleHdr.Revision)
+
+	// 2. Header current + body stale -> 409 revision_conflict; row unchanged.
+	staleBodyName := "prec-stale-body"
+	recStaleBody := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodPatch,
+		UpdateTriggerRequest{Name: &staleBodyName, ExpectedRevision: &staleRev},
+		map[string]string{"If-Match": `"2"`})
+	require.Equal(t, http.StatusConflict, recStaleBody.Code, recStaleBody.Body.String())
+	code, reportedRev, hasCur = decodeRevisionConflictDetails(t, recStaleBody.Body.Bytes())
+	assert.Equal(t, ErrCodeRevisionConflict, code)
+	require.True(t, hasCur, "409 body must include details.currentRevision: %s", recStaleBody.Body.String())
+	assert.Equal(t, int64(2), reportedRev)
+
+	rowAfterStaleBody, err := f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "prec-v2", rowAfterStaleBody.Name)
+	assert.Equal(t, int64(2), rowAfterStaleBody.Revision)
+
+	// 3. Both current -> 200 OK with new ETag "3" and persisted row updated.
+	nameV3 := "prec-v3"
+	recBothCur := f.doTriggerWithHeaders(t, f.ownerAuth, created.ID, http.MethodPatch,
+		UpdateTriggerRequest{Name: &nameV3, ExpectedRevision: &curRev},
+		map[string]string{"If-Match": `"2"`})
+	require.Equal(t, http.StatusOK, recBothCur.Code, recBothCur.Body.String())
+	assert.Equal(t, `"3"`, recBothCur.Header().Get("ETag"))
+	var afterBoth TriggerResponse
+	require.NoError(t, json.Unmarshal(recBothCur.Body.Bytes(), &afterBoth))
+	assert.Equal(t, int64(3), afterBoth.Revision)
+	assert.Equal(t, "prec-v3", afterBoth.Name)
+
+	rowAfterBoth, err := f.store.GetTrigger(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "prec-v3", rowAfterBoth.Name)
+	assert.Equal(t, int64(3), rowAfterBoth.Revision)
 }

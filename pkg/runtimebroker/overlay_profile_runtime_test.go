@@ -132,7 +132,7 @@ func TestOverlayProfileRuntime_SavedProfileFailsWithoutFallback(t *testing.T) {
 			f.defaultMgr.agents = append(f.defaultMgr.agents, lifecycleAgent(name, f.projectPath, ""))
 
 			w := op.run(t, f, name)
-			assertDispatchRefused(t, w, "saved runtime profile cannot be resolved", `runtime "gke" not found for profile "dangling"`)
+			assertDispatchRefused(t, w, "saved runtime profile cannot be resolved", "provisioned with", `runtime "gke" not found for profile "dangling"`)
 			assertProfileUnresolvedDetails(t, w, danglingProfile)
 			f.assertNoRuntimeUsed(t)
 		})
@@ -237,20 +237,7 @@ func TestOverlayProfileRuntime_GatherEnvCreateReportsProfileFirst(t *testing.T) 
 // on the default runtime, including when agent-info.json records that the
 // agent last ran there.
 func TestOverlayProfileRuntime_HubSentProfileFailsWithoutFallback(t *testing.T) {
-	for _, op := range []struct {
-		name, action string
-		body         func(f *lifecycleFixture) map[string]any
-	}{
-		{name: "start", action: "start", body: func(f *lifecycleFixture) map[string]any {
-			return map[string]any{"projectPath": f.projectPath, "hubEndpoint": lifecycleHubEndpoint, "profile": danglingProfile}
-		}},
-		{name: "resume", action: "start", body: func(f *lifecycleFixture) map[string]any {
-			return map[string]any{"projectPath": f.projectPath, "hubEndpoint": lifecycleHubEndpoint, "profile": danglingProfile, "resume": true}
-		}},
-		{name: "restart", action: "restart", body: func(f *lifecycleFixture) map[string]any {
-			return map[string]any{"hubEndpoint": lifecycleHubEndpoint, "profile": danglingProfile}
-		}},
-	} {
+	for _, op := range overlayDispatchesWith(map[string]any{"profile": danglingProfile}) {
 		t.Run(op.name, func(t *testing.T) {
 			f := newLifecycleFixture(t)
 			installDanglingOverlay(t, false)
@@ -258,7 +245,7 @@ func TestOverlayProfileRuntime_HubSentProfileFailsWithoutFallback(t *testing.T) 
 			writeSavedAgentInfo(t, f.projectPath, name, danglingProfile, "docker")
 			f.defaultMgr.agents = append(f.defaultMgr.agents, lifecycleAgent(name, f.projectPath, ""))
 
-			w := lifecyclePost(t, f.srv, "/api/v1/agents/"+name+"/"+op.action, op.body(f))
+			w := op.run(t, f, name)
 			assertDispatchRefused(t, w, "saved runtime profile cannot be resolved", `runtime "gke" not found for profile "dangling"`)
 			if strings.Contains(w.Body.String(), "provisioned with") {
 				t.Errorf("refusal names a provisioned profile, want the Hub-sent one: %s", w.Body.String())
@@ -267,4 +254,120 @@ func TestOverlayProfileRuntime_HubSentProfileFailsWithoutFallback(t *testing.T) 
 			f.assertNoRuntimeUsed(t)
 		})
 	}
+}
+
+// TestProfileUnresolvedStartRefusal_ReportsCurrentRunAndNotAttempted covers
+// ptone/scion#5589: when a start or restart is refused with 503 because the
+// agent's profile cannot be resolved, the response carries startAttempted=false
+// and the currentRunId of the container the runtime holds (scoped to the
+// request's project), or omits currentRunId when no container exists.
+func TestProfileUnresolvedStartRefusal_ReportsCurrentRunAndNotAttempted(t *testing.T) {
+	t.Run("start with existing container reports currentRunId and startAttempted=false", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		installDanglingOverlay(t, false)
+		const name = "unresolved-start-agent"
+		writeSavedAgentInfo(t, f.projectPath, name, danglingProfile, "docker")
+		writeProvisionedProfile(t, f.projectPath, name, danglingProfile)
+		entry := lifecycleAgent(name, f.projectPath, "proj-1")
+		entry.Labels["scion.agent"] = "true"
+		entry.RunID = "run-old"
+		f.defaultMgr.agents = append(f.defaultMgr.agents, entry)
+
+		w := lifecyclePost(t, f.srv, "/api/v1/agents/"+name+"/start?projectId=proj-1", map[string]any{
+			"projectPath": f.projectPath,
+			"runId":       "run-minted",
+		})
+		assertDispatchRefused(t, w, "saved runtime profile cannot be resolved")
+		assertProfileUnresolvedDetails(t, w, danglingProfile)
+		d := profileErrorDetails(t, w)
+		attempted, hasAttempted := d[api.BrokerErrorDetailStartAttempted]
+		if !hasAttempted || attempted != false {
+			t.Errorf("details[%q] = %v (present=%v), want false", api.BrokerErrorDetailStartAttempted, attempted, hasAttempted)
+		}
+		if got, ok := d[api.BrokerErrorDetailCurrentRunID].(string); !ok || got != "run-old" {
+			t.Errorf("details[%q] = %v (present=%v), want %q", api.BrokerErrorDetailCurrentRunID, d[api.BrokerErrorDetailCurrentRunID], ok, "run-old")
+		}
+		f.assertNoRuntimeUsed(t)
+	})
+
+	t.Run("restart with existing container reports currentRunId and startAttempted=false", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		installDanglingOverlay(t, false)
+		const name = "unresolved-restart-agent"
+		writeSavedAgentInfo(t, f.projectPath, name, danglingProfile, "docker")
+		writeProvisionedProfile(t, f.projectPath, name, danglingProfile)
+		entry := lifecycleAgent(name, f.projectPath, "proj-1")
+		entry.Labels["scion.agent"] = "true"
+		entry.RunID = "run-old"
+		f.defaultMgr.agents = append(f.defaultMgr.agents, entry)
+
+		w := lifecyclePost(t, f.srv, "/api/v1/agents/"+name+"/restart?projectId=proj-1", map[string]any{
+			"projectPath": f.projectPath,
+			"runId":       "run-minted",
+		})
+		assertDispatchRefused(t, w, "saved runtime profile cannot be resolved")
+		assertProfileUnresolvedDetails(t, w, danglingProfile)
+		d := profileErrorDetails(t, w)
+		attempted, hasAttempted := d[api.BrokerErrorDetailStartAttempted]
+		if !hasAttempted || attempted != false {
+			t.Errorf("details[%q] = %v (present=%v), want false", api.BrokerErrorDetailStartAttempted, attempted, hasAttempted)
+		}
+		if got, ok := d[api.BrokerErrorDetailCurrentRunID].(string); !ok || got != "run-old" {
+			t.Errorf("details[%q] = %v (present=%v), want %q", api.BrokerErrorDetailCurrentRunID, d[api.BrokerErrorDetailCurrentRunID], ok, "run-old")
+		}
+		f.assertNoRuntimeUsed(t)
+	})
+
+	t.Run("start without container omits currentRunId and sets startAttempted=false", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		installDanglingOverlay(t, false)
+		const name = "unresolved-no-container"
+		writeSavedAgentInfo(t, f.projectPath, name, danglingProfile, "docker")
+		writeProvisionedProfile(t, f.projectPath, name, danglingProfile)
+
+		w := lifecyclePost(t, f.srv, "/api/v1/agents/"+name+"/start?projectId=proj-1", map[string]any{
+			"projectPath": f.projectPath,
+			"runId":       "run-minted",
+		})
+		assertDispatchRefused(t, w, "saved runtime profile cannot be resolved")
+		assertProfileUnresolvedDetails(t, w, danglingProfile)
+		d := profileErrorDetails(t, w)
+		attempted, hasAttempted := d[api.BrokerErrorDetailStartAttempted]
+		if !hasAttempted || attempted != false {
+			t.Errorf("details[%q] = %v (present=%v), want false", api.BrokerErrorDetailStartAttempted, attempted, hasAttempted)
+		}
+		if got, ok := d[api.BrokerErrorDetailCurrentRunID]; ok {
+			t.Errorf("details[%q] = %v, want absent when no container exists", api.BrokerErrorDetailCurrentRunID, got)
+		}
+		f.assertNoRuntimeUsed(t)
+	})
+
+	t.Run("start currentRunId is scoped to request projectId", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		installDanglingOverlay(t, false)
+		const name = "unresolved-scoped-agent"
+		writeSavedAgentInfo(t, f.projectPath, name, danglingProfile, "docker")
+		writeProvisionedProfile(t, f.projectPath, name, danglingProfile)
+		entryA := lifecycleAgent(name, f.projectPath, "proj-a")
+		entryA.Labels["scion.agent"] = "true"
+		entryA.RunID = "run-a"
+		entryB := lifecycleAgent(name, f.projectPath, "proj-b")
+		entryB.Labels["scion.agent"] = "true"
+		entryB.RunID = "run-b"
+		f.defaultMgr.agents = append(f.defaultMgr.agents, entryA, entryB)
+
+		w := lifecyclePost(t, f.srv, "/api/v1/agents/"+name+"/start?projectId=proj-b", map[string]any{
+			"projectPath": f.projectPath,
+			"runId":       "run-minted",
+		})
+		assertDispatchRefused(t, w, "saved runtime profile cannot be resolved")
+		d := profileErrorDetails(t, w)
+		if attempted, ok := d[api.BrokerErrorDetailStartAttempted]; !ok || attempted != false {
+			t.Errorf("details[%q] = %v (present=%v), want false", api.BrokerErrorDetailStartAttempted, attempted, ok)
+		}
+		if got, ok := d[api.BrokerErrorDetailCurrentRunID].(string); !ok || got != "run-b" {
+			t.Errorf("details[%q] = %v (present=%v), want %q", api.BrokerErrorDetailCurrentRunID, d[api.BrokerErrorDetailCurrentRunID], ok, "run-b")
+		}
+		f.assertNoRuntimeUsed(t)
+	})
 }

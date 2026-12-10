@@ -25,6 +25,7 @@
 
 import { LitElement, html, css, nothing, type PropertyValues } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 
 import type { PageData, HarnessConfig } from '../../shared/types.js';
 import { can } from '../../shared/types.js';
@@ -47,8 +48,14 @@ import { HarnessConfigFileEditorDataSource } from '../shared/file-editor.js';
 import type { FileEditorDataSource, ScionFileEditor } from '../shared/file-editor.js';
 import '../shared/hash-display.js';
 import { showToast } from '../../utils/toast.js';
+import { formatInstantWithZone, formatRelative } from '../../utils/time.js';
+import { DisplayZoneController } from '../../utils/display-zone-controller.js';
 import { addLeaveGuard, navigateTo } from '../../client/navigation.js';
-import { describeSourceUrl } from '../../shared/source-url.js';
+import {
+  commitTreeUrl,
+  describeSourceUrl,
+  isTemplateSourceRefreshable,
+} from '../../shared/source-url.js';
 
 /**
  * The image to show and check for a harness-config: the image the hub last
@@ -100,6 +107,8 @@ interface ImageBuildRun {
 
 @customElement('scion-page-harness-config-detail')
 export class ScionPageHarnessConfigDetail extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
+  readonly _zone = new DisplayZoneController(this);
   @property({ type: Object })
   pageData: PageData | null = null;
 
@@ -199,6 +208,8 @@ export class ScionPageHarnessConfigDetail extends LitElement {
   private buildPollErrors = 0;
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     :host {
       display: block;
       padding: 1.5rem;
@@ -222,6 +233,7 @@ export class ScionPageHarnessConfigDetail extends LitElement {
     }
     .resource-meta-row {
       display: flex;
+      flex-wrap: wrap;
       gap: 1rem;
       margin-top: 0.5rem;
       font-size: 0.75rem;
@@ -735,6 +747,7 @@ export class ScionPageHarnessConfigDetail extends LitElement {
         <div slot="meta" class="resource-meta-row">
           <span>Scope: ${hc.scope}</span>
           <span>Status: ${hc.status}</span>
+          ${this.renderUpdated(hc.updated)}
           ${hc.contentHash
             ? html`<span class="hash-meta"
                 >Hash:
@@ -742,6 +755,7 @@ export class ScionPageHarnessConfigDetail extends LitElement {
               ></span>`
             : ''}
           ${this.renderSourceUrl(hc.sourceUrl)}
+          ${this.renderSourceCommit(hc.sourceUrl, hc.sourceCommit)}
         </div>
         ${this.reimportStatus
           ? html`<p slot="meta" class="reimport-status success">${this.reimportStatus}</p>`
@@ -789,6 +803,16 @@ export class ScionPageHarnessConfigDetail extends LitElement {
     `;
   }
 
+  private renderUpdated(updated: string | undefined): unknown {
+    if (!updated) return nothing;
+    const date = new Date(updated);
+    if (Number.isNaN(date.getTime()) || date.getUTCFullYear() < 2000) return nothing;
+    const absolute = formatInstantWithZone(updated);
+    return html`<span class="updated-meta" title=${absolute}
+      >Updated: ${formatRelative(updated)}</span
+    >`;
+  }
+
   private renderSourceUrl(sourceUrl: string | undefined): unknown {
     const shown = describeSourceUrl(sourceUrl);
     if (!shown) return '';
@@ -799,6 +823,30 @@ export class ScionPageHarnessConfigDetail extends LitElement {
       >Source:
       <a href=${shown.href} target="_blank" rel="noopener noreferrer">${shown.text}</a>
     </span>`;
+  }
+
+  private renderSourceCommit(
+    sourceUrl: string | undefined,
+    sourceCommit: string | undefined
+  ): unknown {
+    if (sourceCommit) {
+      const href = commitTreeUrl(sourceUrl, sourceCommit) ?? '';
+      return html`<span class="hash-meta source-commit-meta"
+        >Source commit:
+        <scion-hash-display
+          .hash=${sourceCommit}
+          .displayText=${sourceCommit.slice(0, 7)}
+          .href=${href}
+          max-width="9ch"
+        ></scion-hash-display
+      ></span>`;
+    }
+    if (isTemplateSourceRefreshable(sourceUrl)) {
+      return html`<span class="source-commit-empty"
+        >Source commit: not recorded — refresh from source to record</span
+      >`;
+    }
+    return '';
   }
 
   private renderFilesSection() {

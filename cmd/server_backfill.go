@@ -75,6 +75,7 @@ func init() {
 	serverBackfillCmd.Flags().StringVar(&backfillCheckpoint, "checkpoint", "",
 		"Resume from this pagination cursor (from a previous run's output; project-scoped)")
 	serverBackfillCmd.Flags().StringVar(&backfillDB, "db", "", "Database DSN (overrides config/env)")
+	serverBackfillCmd.Flags().StringVarP(&serverConfigPath, "config", "c", "", "Path to server configuration file")
 }
 
 // backfillConfigFromFlags builds the BackfillConfig from command flags.
@@ -173,7 +174,9 @@ func openBackfillStore(ctx context.Context, readOnly ...bool) (*entadapter.Compo
 	}
 
 	// --db flag overrides config.
-	maintenanceDBOverride(cfg, backfillDB)
+	if err := maintenanceDBOverride(cfg, backfillDB); err != nil {
+		return nil, err
+	}
 
 	if cfg.Database.URL == "" {
 		return nil, fmt.Errorf("no database configured: set --db, SCION_SERVER_DATABASE_URL env, or database.url in server config")
@@ -225,19 +228,21 @@ func openBackfillStore(ctx context.Context, readOnly ...bool) (*entadapter.Compo
 }
 
 // maintenanceDBOverride applies a maintenance command's --db flag to cfg:
-// a non-empty dsn replaces the configured URL, and the driver is detected
-// from its prefix (postgres:// or postgresql:// is Postgres, anything else
-// a SQLite path). An empty dsn leaves cfg as it is.
-func maintenanceDBOverride(cfg *config.GlobalConfig, dsn string) {
+// a non-empty dsn replaces the configured URL, and the driver is detected via
+// config.DetectDatabaseDriver (supporting postgres:// / postgresql:// URLs,
+// libpq keyword/value DSNs, and SQLite paths / file: URIs). An empty dsn leaves
+// cfg as it is.
+func maintenanceDBOverride(cfg *config.GlobalConfig, dsn string) error {
 	if dsn == "" {
-		return
+		return nil
+	}
+	driver, err := config.DetectDatabaseDriver(dsn)
+	if err != nil {
+		return fmt.Errorf("invalid --db value: %w", err)
 	}
 	cfg.Database.URL = dsn
-	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		cfg.Database.Driver = "postgres"
-	} else {
-		cfg.Database.Driver = "sqlite"
-	}
+	cfg.Database.Driver = driver
+	return nil
 }
 
 // migrateMaintenanceDB runs the schema migration for the maintenance

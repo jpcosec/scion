@@ -7,6 +7,32 @@ Scion reads configuration from a lot of places: templates, `settings.yaml` files
 and in your project, hub database scopes, project annotations, the agent-create request, and the
 process environment. This page is the authoritative statement of which one wins.
 
+## Hub server settings: strict two-layer model
+
+Every Hub server setting belongs to one of two layers with no exceptions:
+
+| Layer | Keys | Precedence | Storage / editing |
+| --- | --- | --- | --- |
+| **0 — Process / infrastructure** | Listeners, database DSN, auth mode, OAuth, storage, Runtime Broker, logging, proxies, and other bootstrap keys (`opsettings.ClassifyKeys` → `layer0`) | `SCION_SERVER_*` / CLI flags > `settings.yaml` > defaults | Node-local. Never stored in the database. Editable through the Admin API only on workstation hubs (which write `settings.yaml`). |
+| **1 — Hub operational** | Every section owned by the `opsettings.Registry` (`access`, `lifecycle`, `telemetry`, `endpoints`, `branding`, `agent_defaults`, `github_app`, `jira`, `scim`, `federation`, `maintenance`, `experiments`, and other cluster-wide settings) | DB `managed` > DB `seeded` (`settings.yaml` > `SCION_SEED_*` > defaults, re-synced on each boot while still `seeded`) > defaults | Database-authoritative (`hub_settings`). Managed via the Web UI (**Admin → Server Config** / **Operations Settings**) or Admin API. Setting a Layer-1 key with `SCION_SERVER_*` is rejected at Hub startup. |
+
+### Fail-fast startup enforcement on Hub processes
+
+- **Hub-enabled processes** (hosted Hub, combo server, and workstation Hub) refuse to start before opening the database if any Layer-1 `SCION_SERVER_*` environment variable is set (including canonical names, legacy aliases, map-section variables such as `SCION_SERVER_PROFILES_<name>_*`, and retired direct variables `SCION_SERVER_ADMIN_MODE` / `SCION_SERVER_MAINTENANCE_MESSAGE`). The error lists every offending variable together with its exact `SCION_SEED_*` replacement (or indicates **Web UI / Admin API only** when no seed equivalent exists, such as `maintenance` or seed-excluded telemetry keys like `SCION_SERVER_TELEMETRY_ENFORCED`).
+- **Preflight:** `scion server preflight` runs the `settings.layer1_server_env` check with the same role scoping so operators catch invalid variables before restarting.
+- **Non-Hub roles (broker-only and `--role relay`):** Startup does not fail because these processes do not read `hub_settings`. Instead, they log one `WARN` naming any ignored Layer-1 `SCION_SERVER_*` variables. On **broker-only** processes, `SCION_SERVER_HUB_ENDPOINT` remains accepted as the Hub URL to connect to (while on Hub-enabled processes it is rejected in favor of `SCION_SEED_SERVER_HUB_ENDPOINT` or the Web UI).
+- **Seed inputs and CLI flags:** `SCION_SEED_*` variables and `settings.yaml` populate absent or `seeded` rows on boot; once an admin saves a section through the Web UI or Admin API, its origin becomes `managed` and startup seeding leaves it untouched. The `--admin-emails` CLI flag is a seed input (ordered directly above `SCION_SEED_SERVER_HUB_ADMINEMAILS`, below `settings.yaml`, and never overriding a `managed` `access` row).
+- **No Layer-1 environment pins:** `server.hub.public_url`, `server.auth.authorized_domains`, and maintenance mode are no longer pinned by environment variables. `SCION_SERVER_BASE_URL` / `--base-url` remains a Layer-0 process setting (OAuth redirect base and cookie `Secure` flag) and acts only as the fallback public URL when the database has no `endpoints.public_url` value. Maintenance mode is managed solely in **Admin → Maintenance** (or the Admin API).
+
+### Break-glass admin recovery
+
+Because Layer-1 access settings are database-authoritative and cannot be overridden via `SCION_SERVER_*`, use the direct-database break-glass CLI commands when an operator is locked out of admin access or sign-in (see [Admin Settings — Break-glass admin recovery](/scion/reference/admin-settings/#break-glass-admin-recovery)):
+
+- **`scion admin promote --email <you> [--db <url>] [--config <path>]`** — promotes an existing signed-in user to admin with a protected `admin-api` binding that survives restarts even when `admin_emails` does not list them (and converts an existing config-only `system-reconcile` admin to a protected binding).
+- **`scion admin settings reset --section access [--db <url>] [--config <path>]`** — deletes the `managed` `access` row from `hub_settings` so seed values (`SCION_SEED_*` / `settings.yaml`) apply on the next Hub restart (used when `authorized_domains` or `user_access_mode` blocks sign-in).
+
+---
+
 ## The model: a template describes the job, settings describe the environment
 
 **`Changed in this release`** ([release notes](/scion/release-notes/#templates-describe-the-job-not-the-environment)).
@@ -555,15 +581,6 @@ unchanged.
 A template cannot set `SCION_AUTO_EXPOSE_PORTS`: it is a `SCION_*` key, which template env
 ignores (`Changed in this release`: template env used to be a tier of this order).
 
-Agents created by an older hub may still carry a project or hub value stamped into their inline
-config, where it looks explicit. The rerunnable maintenance migration `auto-expose-env-normalize` (run it
-from the hub admin maintenance page, or with
-`POST /api/v1/admin/maintenance/migrations/auto-expose-env-normalize/run`) removes such a stamp and re-derives the value from the project
-exactly as reincarnate would. A running agent keeps the old value in its container until
-it is next provisioned or reincarnated. A run that had to skip agents (its log reports
-`skipped N agent(s)`) still shows as completed, and the maintenance page does not offer completed
-migrations again, so re-run it with the `POST` call above.
-
 The other auto-expose variables (`SCION_AUTO_EXPOSE_MODE`, `SCION_AUTO_EXPOSE_PORTS_LIST`,
 `SCION_AUTO_EXPOSE_INTERVAL`, `SCION_AUTO_EXPOSE_MIN_PORT`) have no project or hub tier and follow
 the ordinary env rules on this page.
@@ -825,11 +842,24 @@ over every lower tier, and no default fills it.
 | --- | --- |
 | Highest | the requester's explicit CLI flags (`--model`, `--harness-config`, ...) |
 | | the agent-create request / inline config |
+| | **(`thinking_level` only)** the resolved model size alias's declared level (`model-alias-thinking-levels.yaml`), including the harness-config default `model:` alias when no rung sets a model |
 | | the project's `scion.io/default-*` annotation (e.g., `scion.io/default-harness-config`, `scion.io/default-model`, `scion.io/default-thinking-level`) |
 | | the template's `scion-agent.yaml` (for `harness_config`: only a declared `harness_config` / `default_harness_config`, never the template's `harness` type) |
 | | hub `agent_defaults` (`default_harness_config`, `default_model`, `default_thinking_level`, resolved by the hub at create; `default_max_turns`, `default_max_model_calls`, `default_max_duration`, applied by the broker on every start in a database-backed hub; in file mode the hub sends nothing and the broker's `settings.yaml` defaults apply alone) |
 | | the broker's own `settings.yaml` defaults (e.g., `default_max_turns` / `default_max_model_calls` / `default_max_duration`) |
 | Lowest | the harness-config's own `config.yaml` (for `model`; see below) |
+
+For `thinking_level`, when a harness-config bundle ships a `model-alias-thinking-levels.yaml`
+sidecar (such as Antigravity), the resolved size alias's thinking level sits between an explicit
+request `--thinking-level` and all default rungs (project, template, and Hub defaults). Concrete
+model IDs and harnesses without that sidecar skip this rung. An explicit `PATCH` to a concrete
+model clears the alias level, and `PATCH` with `thinking_level: null` returns to the alias level.
+When no Hub rung sets a model, the Hub still sends the harness-config default `model:` alias's
+thinking level (`SCION_THINKING_LEVEL`), so a model selected only on the broker side (such as a
+broker settings-profile model) inherits that Hub-sent level rather than its own alias level unless
+an explicit `--thinking-level` is supplied. Until the web UI displays the effective thinking level
+directly, the agent view continues to show the default-ladder value even when an alias level
+overrides it at dispatch.
 
 When a template declares both `harness_config` and `default_harness_config`,
 `default_harness_config` wins, on the hub and on the broker (`config.ResolveHarnessConfigName`).
@@ -1258,8 +1288,8 @@ What this means in practice:
 - Only values an admin saved count as Hub values. The values the Hub seeds from its settings file
   at startup are file values.
 - On the Hub, the file tier is the Hub's startup merge: coded defaults, then
-  `SCION_SEED_IMAGEREGISTRY`, then `settings.yaml`, then `SCION_SERVER_IMAGEREGISTRY` (each later
-  one wins). A saved Hub value beats all of them.
+  `SCION_SEED_IMAGEREGISTRY`, then `settings.yaml` (each later one wins). A saved Hub value beats
+  all of them.
 - Hub-wide reads (setup status, image pull, harness image status, maintenance builds) use the Hub
   process's own `SCION_IMAGE_REGISTRY` as the node env and do not use profile values. Under HA,
   each replica uses its own environment for these reads.
@@ -1342,7 +1372,7 @@ Notes:
   To keep `latest`, set `image_tag: latest` (`scion config set --global image_tag latest`, then
   restart the server). To turn the default off for the whole Hub, run
   `scion hub experiments disable hub.image_tag_version_default`, or switch it off under
-  **Admin → Server Config → Experiments**. The release version comes from the build's version
+  **Admin → Operations Settings → Experiments**. The release version comes from the build's version
   stamp only: a build of a tagged commit with local changes counts as that release.
 - While `hub.image_tag_setting` is off, a set `image_tag` is not applied: image references keep
   their tags, and the set value suppresses the version default. A Hub settings save that sets or changes a profile's `image_tag`, in

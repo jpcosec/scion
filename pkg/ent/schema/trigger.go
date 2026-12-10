@@ -67,9 +67,11 @@ func (Trigger) Fields() []ent.Field {
 		field.Text("match_form").
 			Optional(),
 		field.String("action_type").
-			NotEmpty(),
+			Default(""),
 		field.Text("action_payload").
 			Default("{}"),
+		field.Text("actions").
+			Default("[]"),
 		field.String("subject_dialect").
 			Default("cel"),
 		field.Text("subject_rule").
@@ -82,10 +84,20 @@ func (Trigger) Fields() []ent.Field {
 			Default(0),
 		field.Int("max_concurrent_dispatches").
 			Default(0),
+		field.Bool("include_agent_messages").
+			Default(false),
+		field.Text("notify").
+			Optional(),
 		field.String("status").
 			Default("active"),
 		field.String("status_reason").
 			Optional(),
+		// Per-mutation revision: +1 on every content or status write (never on fire counters).
+		// CAS token for ETag/If-Match and proposal base binding. authorization_revision is the
+		// authority-lineage counter and is NOT a concurrency token.
+		field.Int64("revision").
+			Default(1).
+			Comment("Monotonic per-mutation revision"),
 		field.Time("last_fire_at").
 			Optional().
 			Nillable(),

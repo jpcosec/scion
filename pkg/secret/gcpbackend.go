@@ -24,14 +24,27 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	smpb "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+)
+
+// ErrSecretLockBusy is returned when a secret mutation (Set, Delete, or
+// migration) cannot acquire the per-secret mutation lock before the wait
+// timeout expires. It never contains secret values.
+var ErrSecretLockBusy = errors.New("secret is busy with another write or migration; retry")
+
+const (
+	secretLockStripes          = 256
+	defaultSecretLockTimeout   = 10 * time.Second
+	defaultSecretLockPollDelay = 25 * time.Millisecond
 )
 
 // GCPBackend implements SecretBackend using a hybrid approach:
@@ -44,6 +57,11 @@ type GCPBackend struct {
 	replicationLocations []string
 	mu                   sync.RWMutex
 	hubName              string
+
+	secretLocksOnce  sync.Once
+	secretLocks      [secretLockStripes]chan struct{}
+	lockWaitTimeout  time.Duration // zero uses defaultSecretLockTimeout (overridable in tests)
+	lockPollInterval time.Duration // zero uses defaultSecretLockPollDelay (overridable in tests)
 }
 
 // NewGCPBackend creates a GCPBackend with a real GCP Secret Manager client.
@@ -86,15 +104,16 @@ func (b *GCPBackend) HubID() string {
 	return b.hubID
 }
 
-// SetHubName sets the human-readable hub display name.
+// SetHubName sets the hub name (a lowercase DNS label matching
+// config.HubNamePattern) used in secret labels.
 func (b *GCPBackend) SetHubName(name string) {
 	b.mu.Lock()
 	b.hubName = name
 	b.mu.Unlock()
 }
 
-// HubName returns the hub display name last set with SetHubName ("" if
-// none; labels then fall back to the hostname).
+// HubName returns the hub name (a lowercase DNS label) last set with
+// SetHubName ("" if none; secret labels then fall back to the hostname).
 func (b *GCPBackend) HubName() string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -324,7 +343,110 @@ func (b *GCPBackend) buildReplication() *smpb.Replication {
 	}
 }
 
+// secretSemaphore returns the in-process semaphore stripe for objID, lazily
+// initializing the stripe array so zero-value or test-constructed GCPBackend
+// structs never panic.
+func (b *GCPBackend) secretSemaphore(objID int32) chan struct{} {
+	b.secretLocksOnce.Do(func() {
+		for i := range b.secretLocks {
+			b.secretLocks[i] = make(chan struct{}, 1)
+		}
+	})
+	return b.secretLocks[uint32(objID)%uint32(len(b.secretLocks))]
+}
+
+// acquireSecretLock serializes Secret Manager and DB mutations for a single
+// secret across both concurrent goroutines in this Hub process (including
+// SQLite) and multiple Hub replicas on PostgreSQL via store.LockSecretMutation.
+// Both the in-process semaphore wait and the cross-replica advisory lock wait
+// share ctx cancellation and a bounded wait timeout, returning
+// ErrSecretLockBusy on timeout.
+func (b *GCPBackend) acquireSecretLock(ctx context.Context, name, scope, scopeID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	smName := b.gcpSecretName(name, scope, scopeID)
+	objID := store.StableProjectHash(smName)
+	sem := b.secretSemaphore(objID)
+
+	waitTimeout := b.lockWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = defaultSecretLockTimeout
+	}
+	pollInterval := b.lockPollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultSecretLockPollDelay
+	}
+
+	deadline := time.NewTimer(waitTimeout)
+	defer deadline.Stop()
+
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-deadline.C:
+		return nil, ErrSecretLockBusy
+	}
+
+	releaseLocal := func() { <-sem }
+
+	locker, ok := b.store.(store.AdvisoryLocker)
+	if !ok {
+		return releaseLocal, nil
+	}
+
+	pollTimer := time.NewTimer(pollInterval)
+	if !pollTimer.Stop() {
+		select {
+		case <-pollTimer.C:
+		default:
+		}
+	}
+	defer pollTimer.Stop()
+
+	for {
+		acquired, releaseAdvisory, err := locker.TryAdvisoryLockObject(ctx, store.LockSecretMutation, objID)
+		if err != nil {
+			releaseLocal()
+			return nil, fmt.Errorf("acquire secret mutation advisory lock: %w", err)
+		}
+		if acquired {
+			return func() {
+				if releaseAdvisory != nil {
+					if releaseErr := releaseAdvisory(); releaseErr != nil {
+						slog.Warn("Failed to release secret mutation advisory lock",
+							"name", name, "scope", scope, "error", releaseErr)
+					}
+				}
+				releaseLocal()
+			}, nil
+		}
+		if releaseAdvisory != nil {
+			_ = releaseAdvisory()
+		}
+
+		pollTimer.Reset(pollInterval)
+		select {
+		case <-ctx.Done():
+			releaseLocal()
+			return nil, ctx.Err()
+		case <-deadline.C:
+			releaseLocal()
+			return nil, ErrSecretLockBusy
+		case <-pollTimer.C:
+		}
+	}
+}
+
 func (b *GCPBackend) Set(ctx context.Context, input *SetSecretInput) (bool, *SecretMeta, error) {
+	release, err := b.acquireSecretLock(ctx, input.Name, input.Scope, input.ScopeID)
+	if err != nil {
+		return false, nil, err
+	}
+	defer release()
+
 	smName := b.gcpSecretName(input.Name, input.Scope, input.ScopeID)
 	fullName := fmt.Sprintf("projects/%s/secrets/%s", b.projectID, smName)
 
@@ -333,10 +455,15 @@ func (b *GCPBackend) Set(ctx context.Context, input *SetSecretInput) (bool, *Sec
 		target = input.Name
 	}
 
-	if err := b.ensureSecretAndAddVersion(ctx, smName, []byte(input.Value), buildLabels(input, target, b.resolveHubName())); err != nil {
+	verName, err := b.ensureSecretAndAddVersion(ctx, smName, []byte(input.Value), buildLabels(input, target, b.resolveHubName()))
+	if err != nil {
 		return false, nil, err
 	}
-	return b.storeRefMetadata(ctx, input, fullName)
+	created, meta, err := b.storeRefMetadata(ctx, input, fullName)
+	if meta != nil {
+		meta.BackendVersion = verName
+	}
+	return created, meta, err
 }
 
 // ErrSecretVerify reports that a value written to Secret Manager could not
@@ -344,16 +471,68 @@ func (b *GCPBackend) Set(ctx context.Context, input *SetSecretInput) (bool, *Sec
 // different value. Errors wrapping it name the secret key and scope only.
 var ErrSecretVerify = errors.New("secret manager read-back did not confirm the written value")
 
-// SetVerified is Set for a value whose only other copy is the Hub
-// database's local payload (the secret-backend migration). It adds the
-// Secret Manager version, reads the latest version back and compares it
-// with input.Value in constant time. Only on a match does it write the Hub
-// metadata row (the Secret Manager reference, with the local payload
-// cleared exactly as Set does). On a mismatch or a failed read-back it
-// returns an error wrapping ErrSecretVerify and leaves the Hub row as it
-// was, so the local payload stays readable under the local key and a later
-// run can retry. No error it returns carries a value.
-func (b *GCPBackend) SetVerified(ctx context.Context, input *SetSecretInput) (bool, *SecretMeta, error) {
+// errSecretMetadataStore marks a Hub database error during the conditional
+// metadata switch in SetVerifiedIfMatches so MigrateLocalToGCP can report a
+// metadata-update failure distinctly from a Secret Manager write failure.
+var errSecretMetadataStore = errors.New("failed to store secret metadata")
+
+// SetVerifiedIfMatches writes input.Value to Secret Manager, confirms it by
+// reading /versions/latest back in constant time, and then switches the Hub
+// metadata row only if the row's current ID, SecretRef, Version, and
+// SecretType all match expected.
+//
+// For SecretTypeInternal rows the local backup ciphertext is kept
+// (UpdateSecretRefIfMatches); for all other secret types the local payload is
+// cleared atomically with the reference switch
+// (UpdateSecretRefAndClearValueIfMatches). Every other column on the row is
+// left untouched.
+//
+// Because real GCP Secret Manager has no conditional add-version and
+// /versions/latest always resolves to the most recently created version
+// regardless of state (disabling or destroying a version breaks reads with
+// FAILED_PRECONDITION rather than falling back), SetVerifiedIfMatches does not
+// attempt to disable the version it added when the DB CAS misses. Instead, it
+// returns (false, nil) so the caller leaves the database row intact, marks the
+// run incomplete, and instructs the operator to re-set the secret.
+//
+// Returns (false, ErrSecretVerify) on a read-back failure or mismatch, leaving
+// the Hub row untouched. Returns (false, err) wrapping errSecretMetadataStore
+// on a store error during the switch. No error it returns carries a value,
+// reference, or version name.
+func (b *GCPBackend) SetVerifiedIfMatches(ctx context.Context, input *SetSecretInput, expected store.SecretRefCondition) (bool, error) {
+	release, err := b.acquireSecretLock(ctx, input.Name, input.Scope, input.ScopeID)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	return b.setVerifiedIfMatchesLocked(ctx, input, expected)
+}
+
+// setVerifiedIfMatchesLocked is the lock-held implementation of
+// SetVerifiedIfMatches, called by MigrateLocalToGCP while already holding the
+// per-secret mutation lock across its read -> decode -> SM write -> verify ->
+// DB CAS critical section.
+func (b *GCPBackend) setVerifiedIfMatchesLocked(ctx context.Context, input *SetSecretInput, expected store.SecretRefCondition) (bool, error) {
+	fullName, err := b.writeAndVerifySM(ctx, input)
+	if err != nil {
+		return false, err
+	}
+	newRef := "gcpsm:" + fullName
+	var applied bool
+	if input.SecretType == store.SecretTypeInternal {
+		applied, err = b.store.UpdateSecretRefIfMatches(ctx, input.Name, input.Scope, input.ScopeID, expected, newRef)
+	} else {
+		applied, err = b.store.UpdateSecretRefAndClearValueIfMatches(ctx, input.Name, input.Scope, input.ScopeID, expected, newRef)
+	}
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errSecretMetadataStore, err)
+	}
+	return applied, nil
+}
+
+// writeAndVerifySM adds a Secret Manager version for input, reads the latest
+// version back, and compares it with input.Value in constant time.
+func (b *GCPBackend) writeAndVerifySM(ctx context.Context, input *SetSecretInput) (string, error) {
 	smName := b.gcpSecretName(input.Name, input.Scope, input.ScopeID)
 	fullName := fmt.Sprintf("projects/%s/secrets/%s", b.projectID, smName)
 
@@ -362,18 +541,18 @@ func (b *GCPBackend) SetVerified(ctx context.Context, input *SetSecretInput) (bo
 		target = input.Name
 	}
 
-	if err := b.ensureSecretAndAddVersion(ctx, smName, []byte(input.Value), buildLabels(input, target, b.resolveHubName())); err != nil {
-		return false, nil, err
+	if _, err := b.ensureSecretAndAddVersion(ctx, smName, []byte(input.Value), buildLabels(input, target, b.resolveHubName())); err != nil {
+		return "", err
 	}
 	got, err := b.accessLatestVersion(ctx, smName)
 	if err != nil {
-		return false, nil, fmt.Errorf("secret %q (scope %s): reading back from Secret Manager failed (%s): %w",
+		return "", fmt.Errorf("secret %q (scope %s): reading back from Secret Manager failed (%s): %w",
 			input.Name, input.Scope, status.Code(err), ErrSecretVerify)
 	}
 	if subtle.ConstantTimeCompare([]byte(got), []byte(input.Value)) != 1 {
-		return false, nil, fmt.Errorf("secret %q (scope %s): %w", input.Name, input.Scope, ErrSecretVerify)
+		return "", fmt.Errorf("secret %q (scope %s): %w", input.Name, input.Scope, ErrSecretVerify)
 	}
-	return b.storeRefMetadata(ctx, input, fullName)
+	return fullName, nil
 }
 
 // storeRefMetadata writes the Hub metadata row for a value just stored in
@@ -406,7 +585,7 @@ func (b *GCPBackend) storeRefMetadata(ctx context.Context, input *SetSecretInput
 // given labels), then adds a new version carrying value. Shared by Set() and
 // the hub-prefixed name migration helpers below so container creation,
 // replication policy, and permission-error wrapping stay consistent.
-func (b *GCPBackend) ensureSecretAndAddVersion(ctx context.Context, smName string, value []byte, labels map[string]string) error {
+func (b *GCPBackend) ensureSecretAndAddVersion(ctx context.Context, smName string, value []byte, labels map[string]string) (string, error) {
 	fullName := fmt.Sprintf("projects/%s/secrets/%s", b.projectID, smName)
 
 	// Ensure the GCP SM secret exists (create if needed)
@@ -426,9 +605,9 @@ func (b *GCPBackend) ensureSecretAndAddVersion(ctx context.Context, smName strin
 			})
 			if err != nil && status.Code(err) != codes.AlreadyExists {
 				if permErr := b.wrapGCPError(err, "create secret"); permErr != nil {
-					return permErr
+					return "", permErr
 				}
-				return fmt.Errorf("failed to create GCP SM secret: %w", err)
+				return "", fmt.Errorf("failed to create GCP SM secret: %w", err)
 			}
 			// AlreadyExists: a concurrent replica of this same hub created the
 			// container first (both saw NotFound on GetSecret above and raced
@@ -438,14 +617,14 @@ func (b *GCPBackend) ensureSecretAndAddVersion(ctx context.Context, smName strin
 			// finding 11, ptone/scion#2152).
 		} else {
 			if permErr := b.wrapGCPError(err, "check secret"); permErr != nil {
-				return permErr
+				return "", permErr
 			}
-			return fmt.Errorf("failed to check GCP SM secret: %w", err)
+			return "", fmt.Errorf("failed to check GCP SM secret: %w", err)
 		}
 	}
 
 	// Add a new version with the secret value
-	_, err = b.smClient.AddSecretVersion(ctx, &smpb.AddSecretVersionRequest{
+	sv, err := b.smClient.AddSecretVersion(ctx, &smpb.AddSecretVersionRequest{
 		Parent: fullName,
 		Payload: &smpb.SecretPayload{
 			Data: value,
@@ -453,11 +632,114 @@ func (b *GCPBackend) ensureSecretAndAddVersion(ctx context.Context, smName strin
 	})
 	if err != nil {
 		if permErr := b.wrapGCPError(err, "add secret version"); permErr != nil {
-			return permErr
+			return "", permErr
 		}
-		return fmt.Errorf("failed to add GCP SM secret version: %w", err)
+		return "", fmt.Errorf("failed to add GCP SM secret version: %w", err)
 	}
-	return nil
+	if sv != nil {
+		return sv.GetName(), nil
+	}
+	return "", nil
+}
+
+var _ PriorVersionDisabler = (*GCPBackend)(nil)
+
+// DisablePriorVersions disables ENABLED Secret Manager versions of the named
+// secret strictly older than keepVersion (the version created by the caller's
+// Set). When keepVersion is empty, it is a no-op returning (0, nil) rather than
+// guessing the highest enabled version, so a concurrent rotation can never
+// disable the version committed by this request.
+func (b *GCPBackend) DisablePriorVersions(ctx context.Context, name, scope, scopeID, keepVersion string) (int, error) {
+	vm, ok := b.smClient.(smVersionManager)
+	if !ok {
+		return 0, nil
+	}
+	if keepVersion == "" {
+		return 0, nil
+	}
+
+	cutoffNum, ok := parseGCPSMVersionNumber(keepVersion)
+	if !ok {
+		return 0, fmt.Errorf("invalid keep version %q", keepVersion)
+	}
+
+	fullName := b.smSecretPath(b.gcpSecretName(name, scope, scopeID))
+	if rec, err := b.store.GetSecret(ctx, name, scope, scopeID); err == nil && rec != nil {
+		if refPath, ok := extractGCPSMPath(rec.SecretRef); ok {
+			fullName = refPath
+		}
+	}
+
+	versions, err := vm.ListSecretVersions(ctx, &smpb.ListSecretVersionsRequest{
+		Parent: fullName,
+		Filter: "state:ENABLED",
+	})
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return 0, nil
+		}
+		if permErr := b.wrapGCPError(err, "list secret versions"); permErr != nil {
+			return 0, permErr
+		}
+		return 0, fmt.Errorf("failed to list GCP SM secret versions: %w", err)
+	}
+
+	type enabledVer struct {
+		name string
+		num  int64
+	}
+	var enabled []enabledVer
+	for _, v := range versions {
+		if v == nil || v.GetState() != smpb.SecretVersion_ENABLED {
+			continue
+		}
+		num, ok := parseGCPSMVersionNumber(v.GetName())
+		if !ok {
+			continue
+		}
+		enabled = append(enabled, enabledVer{name: v.GetName(), num: num})
+	}
+	if len(enabled) <= 1 {
+		return 0, nil
+	}
+
+	var disabled int
+	var errs []error
+	for _, v := range enabled {
+		if v.num >= cutoffNum {
+			continue
+		}
+		if _, err := vm.DisableSecretVersion(ctx, &smpb.DisableSecretVersionRequest{
+			Name: v.name,
+		}); err != nil {
+			if status.Code(err) == codes.NotFound || status.Code(err) == codes.FailedPrecondition {
+				continue
+			}
+			if permErr := b.wrapGCPError(err, "disable secret version"); permErr != nil {
+				errs = append(errs, permErr)
+			} else {
+				errs = append(errs, fmt.Errorf("disable secret version %d: %w", v.num, err))
+			}
+			continue
+		}
+		disabled++
+	}
+	return disabled, errors.Join(errs...)
+}
+
+// parseGCPSMVersionNumber extracts the numeric version suffix from a GCP SM
+// secret version resource name ("projects/.../secrets/.../versions/<N>").
+func parseGCPSMVersionNumber(versionName string) (int64, bool) {
+	const marker = "/versions/"
+	idx := strings.LastIndex(versionName, marker)
+	if idx < 0 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(versionName[idx+len(marker):], 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func (b *GCPBackend) UpdateMeta(ctx context.Context, input *UpdateMetaInput) (*SecretMeta, error) {
@@ -479,6 +761,12 @@ func (b *GCPBackend) UpdateMeta(ctx context.Context, input *UpdateMetaInput) (*S
 }
 
 func (b *GCPBackend) Delete(ctx context.Context, name, scope, scopeID string) error {
+	release, err := b.acquireSecretLock(ctx, name, scope, scopeID)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	// Delete the current hub-prefixed name. A failure here (other than
 	// NotFound) is always fatal: this is the name new writes actually use.
 	prefixedName := b.gcpSecretName(name, scope, scopeID)
@@ -628,6 +916,19 @@ func (b *GCPBackend) Resolve(ctx context.Context, userID, projectID, brokerID st
 			if sc.scope == store.ScopeHub && !hubRowDeliverable(&s) {
 				continue
 			}
+			// Hosted-mode reserved non-hub secrets (name scion-telemetry-gcp-credentials
+			// of any type, or file secrets targeting .scion/telemetry-gcp-credentials.json)
+			// must be dropped BEFORE non-deliverable shadow recording and merging so an
+			// existing non-hub row (including on_demand) can neither displace nor shadow
+			// the hub-scoped telemetry credential.
+			if opts != nil && opts.DropReservedFileTargets && IsReservedNonHubSecret(sc.scope, s.Key, s.SecretType, s.Target) {
+				if sc.scope != store.ScopeUser || opts.UserScopeCheck == nil || opts.UserScopeCheck(*fromStoreSecretMeta(&s)) {
+					if opts.OnReservedFileTargetSkipped != nil {
+						opts.OnReservedFileTargetSkipped(*fromStoreSecretMeta(&s))
+					}
+				}
+				continue
+			}
 			// Non-deliverable, non-internal rows (e.g. on_demand) are never
 			// fetched and shadow lower-precedence candidates matching by name
 			// or effective env target.
@@ -750,6 +1051,12 @@ func (b *GCPBackend) Resolve(ctx context.Context, userID, projectID, brokerID st
 			// the caller must supply an explicit policy decision before any
 			// progeny value is read.
 			if opts.AuthzCheck == nil || !opts.AuthzCheck(*meta) {
+				continue
+			}
+			if opts.DropReservedFileTargets && IsReservedNonHubSecret(s.Scope, s.Key, s.SecretType, s.Target) {
+				if opts.OnReservedFileTargetSkipped != nil {
+					opts.OnReservedFileTargetSkipped(*meta)
+				}
 				continue
 			}
 
@@ -1118,7 +1425,7 @@ func (b *GCPBackend) MigrateNameForward(ctx context.Context, name, scope, scopeI
 	}
 
 	prefixedName := b.gcpSecretName(name, scope, scopeID)
-	if err := b.ensureSecretAndAddVersion(ctx, prefixedName, []byte(legacyValue), labels); err != nil {
+	if _, err := b.ensureSecretAndAddVersion(ctx, prefixedName, []byte(legacyValue), labels); err != nil {
 		return false, fmt.Errorf("failed to copy %s to prefixed GCP SM name: %w", name, err)
 	}
 	return true, nil
@@ -1165,6 +1472,24 @@ func (b *GCPBackend) LegacyStillPresent(ctx context.Context, name, scope, scopeI
 	return false, nil
 }
 
+// refStatus reports whether a DB record exists for the given secret identity,
+// whether it carries a stored gcpsm: SecretRef (as opposed to an empty or
+// non-gcpsm ref), and whether that ref already points at the current
+// hub-prefixed GCP SM name.
+func (b *GCPBackend) refStatus(ctx context.Context, name, scope, scopeID string) (hasRecord, hasStoredRef, refIsPrefixed bool, err error) {
+	rec, err := b.store.GetSecret(ctx, name, scope, scopeID)
+	if err != nil {
+		if err == store.ErrNotFound {
+			return false, false, false, nil
+		}
+		return false, false, false, err
+	}
+	_, hasStoredRef = extractGCPSMPath(rec.SecretRef)
+	prefixedName := b.gcpSecretName(name, scope, scopeID)
+	prefixedRef := "gcpsm:" + fmt.Sprintf("projects/%s/secrets/%s", b.projectID, prefixedName)
+	return true, hasStoredRef, rec.SecretRef == prefixedRef, nil
+}
+
 // RefPointsAtPrefixed reports whether a DB record exists for the given secret
 // identity and, if so, whether its SecretRef already points at the current
 // hub-prefixed GCP SM name. hasRecord is false (with refIsPrefixed
@@ -1173,16 +1498,8 @@ func (b *GCPBackend) LegacyStillPresent(ctx context.Context, name, scope, scopeI
 // whether RepairRefToPrefixed has anything to do, and by DeleteLegacySecretName
 // to refuse deleting the legacy secret while a DB record still depends on it.
 func (b *GCPBackend) RefPointsAtPrefixed(ctx context.Context, name, scope, scopeID string) (hasRecord, refIsPrefixed bool, err error) {
-	rec, err := b.store.GetSecret(ctx, name, scope, scopeID)
-	if err != nil {
-		if err == store.ErrNotFound {
-			return false, false, nil
-		}
-		return false, false, err
-	}
-	prefixedName := b.gcpSecretName(name, scope, scopeID)
-	prefixedRef := "gcpsm:" + fmt.Sprintf("projects/%s/secrets/%s", b.projectID, prefixedName)
-	return true, rec.SecretRef == prefixedRef, nil
+	hasRecord, _, refIsPrefixed, err = b.refStatus(ctx, name, scope, scopeID)
+	return hasRecord, refIsPrefixed, err
 }
 
 // DeleteLegacySecretName decides whether the legacy (pre-prefix) secret for
@@ -1270,14 +1587,19 @@ func (b *GCPBackend) canDeleteLegacyName(ctx context.Context, name, scope, scope
 	legacyFull := fmt.Sprintf("projects/%s/secrets/%s", b.projectID, legacyName)
 	prefixedName := b.gcpSecretName(name, scope, scopeID)
 
-	hasRecord, refIsPrefixed, err := b.RefPointsAtPrefixed(ctx, name, scope, scopeID)
+	hasRecord, hasStoredRef, refIsPrefixed, err := b.refStatus(ctx, name, scope, scopeID)
 	if err != nil {
 		return false, fmt.Errorf("failed to check DB record before deleting legacy secret %s: %w", legacyFull, err)
 	}
 
 	legacyValue, err := b.accessLatestVersion(ctx, legacyName)
 	if err != nil {
-		if legacyReadErrIsFatal(err, hasRecord, refIsPrefixed) {
+		// Only a record with a stored gcpsm: ref that is not yet prefixed makes
+		// an authority claim on the legacy name; a DB row with no stored gcpsm:
+		// ref (empty or non-gcpsm scheme) is classified the same as no DB row,
+		// matching planOrRepairRefAttempt's no-stored-ref PermissionDenied arm
+		// (ptone/scion#2254 item 6).
+		if legacyReadErrIsFatal(err, hasRecord && hasStoredRef, refIsPrefixed) {
 			return false, fmt.Errorf("failed to read legacy secret %s: %w", legacyFull, err)
 		}
 		return false, nil
@@ -1461,8 +1783,9 @@ const (
 //     silently skip), or if concurrent writes kept invalidating every
 //     attempt.
 func (b *GCPBackend) planOrRepairRef(ctx context.Context, name, scope, scopeID string, write bool) (action RefRepairAction, err error) {
+	wrotePrefixed := false
 	for attempt := 0; attempt < maxPlanOrRepairRefAttempts; attempt++ {
-		action, retry, err := b.planOrRepairRefAttempt(ctx, name, scope, scopeID, write)
+		action, retry, err := b.planOrRepairRefAttempt(ctx, name, scope, scopeID, write, &wrotePrefixed)
 		if !retry {
 			return action, err
 		}
@@ -1470,10 +1793,15 @@ func (b *GCPBackend) planOrRepairRef(ctx context.Context, name, scope, scopeID s
 	return "", fmt.Errorf("failed to migrate/resync %s (scope %s/%s): concurrent writes kept changing the authoritative value across %d attempts; re-run later", name, scope, scopeID, maxPlanOrRepairRefAttempts)
 }
 
-func (b *GCPBackend) planOrRepairRefAttempt(ctx context.Context, name, scope, scopeID string, write bool) (action RefRepairAction, retry bool, err error) {
+func (b *GCPBackend) planOrRepairRefAttempt(ctx context.Context, name, scope, scopeID string, write bool, wrotePrefixed *bool) (action RefRepairAction, retry bool, err error) {
 	rec, err := b.store.GetSecret(ctx, name, scope, scopeID)
 	if err != nil {
 		if err == store.ErrNotFound {
+			if *wrotePrefixed {
+				slog.Warn("secret record disappeared after an earlier attempt already wrote a version to the prefixed name; verify or clean up the secret",
+					"name", name, "scope", scope, "scope_id", scopeID)
+				return "", false, ErrConflictingWrite
+			}
 			return "", false, nil
 		}
 		return "", false, err
@@ -1483,6 +1811,11 @@ func (b *GCPBackend) planOrRepairRefAttempt(ctx context.Context, name, scope, sc
 	prefixedFull := fmt.Sprintf("projects/%s/secrets/%s", b.projectID, prefixedName)
 	prefixedRef := "gcpsm:" + prefixedFull
 	if rec.SecretRef == prefixedRef {
+		if *wrotePrefixed {
+			slog.Warn("secret ref moved to the prefixed name after an earlier attempt already wrote a version to it; its latest version may be stale and needs manual verification",
+				"name", name, "scope", scope, "scope_id", scopeID)
+			return "", false, ErrConflictingWrite
+		}
 		return "", false, nil
 	}
 
@@ -1551,9 +1884,19 @@ func (b *GCPBackend) planOrRepairRefAttempt(ctx context.Context, name, scope, sc
 	// stale information.
 	current, err := b.store.GetSecret(ctx, name, scope, scopeID)
 	if err != nil {
+		if err == store.ErrNotFound && *wrotePrefixed {
+			slog.Warn("secret record disappeared after an earlier attempt already wrote a version to the prefixed name; verify or clean up the secret",
+				"name", name, "scope", scope, "scope_id", scopeID)
+			return "", false, ErrConflictingWrite
+		}
 		return "", false, err
 	}
-	if current.SecretRef != rec.SecretRef || current.Version != rec.Version {
+	if current.SecretRef != rec.SecretRef || current.Version != rec.Version || current.ID != rec.ID {
+		if *wrotePrefixed && (current.SecretRef == prefixedRef || current.ID != rec.ID) {
+			slog.Warn("secret ref update lost a race after an earlier attempt already wrote a version to the prefixed name; its latest version may be stale and needs manual verification",
+				"name", name, "scope", scope, "scope_id", scopeID)
+			return "", false, ErrConflictingWrite
+		}
 		return "", true, nil
 	}
 
@@ -1562,9 +1905,10 @@ func (b *GCPBackend) planOrRepairRefAttempt(ctx context.Context, name, scope, sc
 		if err != nil {
 			return "", false, fmt.Errorf("failed to sync %s to prefixed GCP SM name: %w", name, err)
 		}
-		if err := b.ensureSecretAndAddVersion(ctx, prefixedName, []byte(authoritativeValue), labels); err != nil {
+		if _, err := b.ensureSecretAndAddVersion(ctx, prefixedName, []byte(authoritativeValue), labels); err != nil {
 			return "", false, fmt.Errorf("failed to sync %s to prefixed GCP SM name: %w", name, err)
 		}
+		*wrotePrefixed = true
 	}
 
 	// The CAS itself is also version-aware (matching both SecretRef and the
@@ -1575,27 +1919,47 @@ func (b *GCPBackend) planOrRepairRefAttempt(ctx context.Context, name, scope, sc
 	// and this attempt is retried rather than repointing the ref past a
 	// change it never accounted for (ptone/scion#2152 round-4 review finding
 	// 1(b)).
-	applied, err := b.store.UpdateSecretRefIfMatches(ctx, name, scope, scopeID, rec.SecretRef, rec.Version, prefixedRef)
+	applied, err := b.store.UpdateSecretRefIfMatches(ctx, name, scope, scopeID, store.SecretRefCondition{
+		ID:         rec.ID,
+		Ref:        rec.SecretRef,
+		Version:    rec.Version,
+		SecretType: rec.SecretType,
+	}, prefixedRef)
 	if err != nil {
 		return "", false, fmt.Errorf("failed to update DB ref: %w", err)
 	}
 	if !applied {
-		if action != RefRepairRepaired {
-			// We already wrote a version to the prefixed name this attempt,
-			// and the CAS then found the ref/Version had moved: a concurrent
-			// writer's ref update won the race after our write landed. A
-			// plain retry would now read rec.SecretRef == prefixedRef and
-			// return "nothing to do", silently accepting whatever the
-			// prefixed name's latest version happens to be — which may be
-			// the stale value we just wrote, permanently, with nobody told
-			// (ptone/scion#2152 round-5 review finding 2). Report it instead
-			// of retrying: this can't be resolved automatically without a
-			// mechanism this fix deliberately doesn't add, so it's surfaced
-			// for a human to verify or re-set the secret. No secret value or
-			// full GCP resource path is logged, only the scion identity.
-			slog.Warn("secret ref update lost a race after this attempt already wrote a version to the prefixed name; its latest version may be stale and needs manual verification",
-				"name", name, "scope", scope, "scope_id", scopeID)
-			return "", false, ErrConflictingWrite
+		if action != RefRepairRepaired || *wrotePrefixed {
+			// We already wrote a version to the prefixed name (in this or an
+			// earlier attempt), and the CAS then found (ID, SecretRef, Version)
+			// had changed. Re-read the record to tell a true conflict (a
+			// concurrent writer moved SecretRef to prefixedRef, deleted the
+			// record, or replaced the row under a new ID, so our
+			// AddSecretVersion may have overwritten that writer's value as
+			// latest) from a non-ref-moving write on the same row (e.g. a
+			// metadata-only UpdateSecretMeta or an old-binary rotation through
+			// a non-prefixed ref that bumped Version without moving SecretRef
+			// to prefixedRef; ptone/scion#2254 item 5). Only when SecretRef
+			// actually became prefixedRef, the record disappeared, or its row
+			// identity changed do we report ErrConflictingWrite; otherwise the
+			// hub is still reading from the non-prefixed ref and retrying with
+			// fresh reads converges safely. No secret value or full GCP
+			// resource path is logged, only the scion identity.
+			latest, getErr := b.store.GetSecret(ctx, name, scope, scopeID)
+			if getErr != nil {
+				if getErr == store.ErrNotFound {
+					slog.Warn("secret record disappeared after this attempt already wrote a version to the prefixed name; verify or clean up the secret",
+						"name", name, "scope", scope, "scope_id", scopeID)
+					return "", false, ErrConflictingWrite
+				}
+				return "", false, fmt.Errorf("failed to re-read DB record after ref update race: %w", getErr)
+			}
+			if latest.SecretRef == prefixedRef || latest.ID != rec.ID {
+				slog.Warn("secret ref update lost a race after this attempt already wrote a version to the prefixed name; its latest version may be stale and needs manual verification",
+					"name", name, "scope", scope, "scope_id", scopeID)
+				return "", false, ErrConflictingWrite
+			}
+			return "", true, nil
 		}
 		// The repaired path performs no GCP write, so a lost race here just
 		// means someone else already made some change first: retry with
@@ -1726,7 +2090,7 @@ func (b *GCPBackend) wrapGCPError(err error, operation string) error {
 	return nil
 }
 
-// resolveHubName returns the hub display name if set, falling back to the machine hostname.
+// resolveHubName returns the hub name (a lowercase DNS label) if set, falling back to the machine hostname.
 func (b *GCPBackend) resolveHubName() string {
 	b.mu.RLock()
 	name := b.hubName

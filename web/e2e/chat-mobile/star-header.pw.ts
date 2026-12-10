@@ -28,9 +28,17 @@
  */
 
 import { test, expect, type Locator, type Page } from '@playwright/test';
+import { emitEventSourceUpdate } from '../event-source-stub.js';
 import { touchScroll } from './helpers.js';
-import { PROJECT_A } from './mock-api.js';
-import { isPhone, mockThread, msgId, setupStarRail, type StarRailHub } from './star-rail-mock.js';
+import { HUMAN_MEMBER_ID, PROJECT_A } from './mock-api.js';
+import {
+  chooseFromMenu,
+  isPhone,
+  mockThread,
+  msgId,
+  setupStarRail,
+  type StarRailHub,
+} from './star-rail-mock.js';
 
 const KEY = 'topic-mock-planning';
 const URL_PATH = `/chat/space/${PROJECT_A.id}/thread/${KEY}`;
@@ -58,15 +66,18 @@ async function setup(
   // Registered last, so it answers the list before the shared star route.
   await pw.route(/\/api\/v1\/chat\/stars\?/, async (route) => {
     const q = new URL(route.request().url()).searchParams;
-    list.calls.push(q);
-    if (list.hold) await list.hold;
-    if (list.failNext > 0) {
-      list.failNext--;
-      await route.fulfill({
-        status: 500,
-        json: { error: { code: 'internal', message: 'Could not load starred messages' } },
-      });
-      return;
+    const isPresenceProbe = q.get('limit') === '1' && !q.get('cursor');
+    if (!isPresenceProbe) {
+      list.calls.push(q);
+      if (list.hold) await list.hold;
+      if (list.failNext > 0) {
+        list.failNext--;
+        await route.fulfill({
+          status: 500,
+          json: { error: { code: 'internal', message: 'Could not load starred messages' } },
+        });
+        return;
+      }
     }
     const limit = Number(q.get('limit') ?? '20');
     const offset = Number((q.get('cursor') ?? 'o-0').slice(2));
@@ -180,6 +191,65 @@ test.describe('starred messages: header list', () => {
       'aria-label',
       'Starred messages in this conversation'
     );
+  });
+
+  test('highlights the star icon when the conversation has stars, updates on star/unstar and conversation switch', async ({
+    page,
+  }) => {
+    const convWithStars = mockThread(KEY, 'Mock planning', PROJECT_A, '2026-10-22T10:00:00Z', [2]);
+    const convWithoutStars = mockThread(
+      'topic-mock-empty',
+      'Mock empty',
+      PROJECT_A,
+      '2026-10-22T09:00:00Z',
+      []
+    );
+    await setupStarRail(page, [convWithStars, convWithoutStars]);
+
+    // 1. Open conversation with a starred message -> highlighted in primary blue.
+    await page.goto(URL_PATH, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator(`#msg-${msgId(KEY, 4)}`)).toBeVisible({ timeout: 15_000 });
+    await expect(trigger(page)).toHaveClass(/\bhas-starred\b/);
+    const activeColor = await trigger(page).evaluate((el) => getComputedStyle(el).color);
+
+    // 2. Switch in-place to an unstarred conversation -> highlight clears and color becomes neutral.
+    const emptyPath = `/chat/space/${PROJECT_A.id}/thread/${convWithoutStars.key}`;
+    await page.evaluate((path) => {
+      window.history.pushState({}, '', path);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }, emptyPath);
+    await expect(page.locator(`#msg-${msgId(convWithoutStars.key, 4)}`)).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(trigger(page)).not.toHaveClass(/\bhas-starred\b/);
+    const neutralColor = await trigger(page).evaluate((el) => getComputedStyle(el).color);
+    expect(activeColor).not.toBe(neutralColor);
+
+    // 3. Star a message -> icon turns active blue.
+    const targetId = msgId(convWithoutStars.key, 4);
+    await chooseFromMenu(page, targetId, 'Star message');
+    await expect(trigger(page)).toHaveClass(/\bhas-starred\b/);
+    await expect
+      .poll(() => trigger(page).evaluate((el) => getComputedStyle(el).color))
+      .toBe(activeColor);
+
+    // 4. Unstar the last starred message -> icon returns to neutral.
+    await chooseFromMenu(page, targetId, 'Unstar message');
+    await expect(trigger(page)).not.toHaveClass(/\bhas-starred\b/);
+    await expect
+      .poll(() => trigger(page).evaluate((el) => getComputedStyle(el).color))
+      .toBe(neutralColor);
+
+    // 5. Switch in-place back to the starred conversation -> icon turns active blue again.
+    await page.evaluate((path) => {
+      window.history.pushState({}, '', path);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }, URL_PATH);
+    await expect(page.locator(`#msg-${msgId(KEY, 4)}`)).toBeVisible({ timeout: 15_000 });
+    await expect(trigger(page)).toHaveClass(/\bhas-starred\b/);
+    await expect
+      .poll(() => trigger(page).evaluate((el) => getComputedStyle(el).color))
+      .toBe(activeColor);
   });
 
   test('loading, error with Retry, and pagination to the end', async ({ page }) => {
@@ -407,5 +477,40 @@ test.describe('starred messages: keyboard', () => {
     await expect(last).toHaveAttribute('tabindex', '-1');
     await page.keyboard.press('Tab');
     expect(await focusedMessageId(page)).toBe('');
+  });
+
+  test('empty-list and inline-error Retry keep focus in the desktop panel so Escape closes it', async ({
+    page,
+  }) => {
+    const { list } = await setup(page);
+    await openConversation(page);
+
+    // 1. Empty-list Retry: initial load fails, Retry recovers, Escape closes and returns focus.
+    list.failNext = 1;
+    await trigger(page).focus();
+    await page.keyboard.press('Enter');
+    const emptyAlert = listSurface(page).locator('[role="alert"]');
+    await expect(emptyAlert).toBeVisible();
+    await emptyAlert.locator('sl-button', { hasText: 'Retry' }).click();
+    await expect(entries(page)).toHaveCount(20);
+    await page.keyboard.press('Escape');
+    await expect(listSurface(page)).toHaveCount(0);
+    expect((await deepFocus(page))?.cls).toContain('trigger');
+
+    // 2. Inline-error Retry: list is open with rows, a refresh fails, inline Retry recovers, Escape closes.
+    await page.keyboard.press('Enter');
+    await expect(entries(page)).toHaveCount(20);
+    list.failNext = 1;
+    await emitEventSourceUpdate(page, `user.${HUMAN_MEMBER_ID}.chat.stars`, {
+      action: 'changed',
+    });
+    const inlineAlert = listSurface(page).locator('.status.inline[role="alert"]');
+    await expect(inlineAlert).toBeVisible();
+    await inlineAlert.locator('sl-button', { hasText: 'Retry' }).click();
+    await expect(inlineAlert).toHaveCount(0);
+    await expect(entries(page)).toHaveCount(20);
+    await page.keyboard.press('Escape');
+    await expect(listSurface(page)).toHaveCount(0);
+    expect((await deepFocus(page))?.cls).toContain('trigger');
   });
 });

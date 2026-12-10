@@ -23,6 +23,7 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { getBranding, getBrandName, getBrandSubtitle } from '../../client/branding.js';
+import { safeSameOriginPath } from '../../client/navigation.js';
 import {
   brandMarkStyles,
   observeBranding,
@@ -368,7 +369,7 @@ export class ScionLoginPage extends LitElement {
 
     const returnTo = params.get('returnTo');
     if (returnTo) {
-      this.returnTo = returnTo;
+      this.returnTo = safeSameOriginPath(returnTo);
     }
 
     // Fetch available OAuth providers from the server
@@ -377,9 +378,8 @@ export class ScionLoginPage extends LitElement {
 
   private async fetchProviders(): Promise<void> {
     try {
-      // The sign-in bootstrap runs before a session exists, so it stays a
-      // plain request (the browser's default credentials mode) rather than
-      // the helper, whose 401 handling would redirect back to this page.
+      // Session-less sign-in bootstrap with no dependency on the API helper;
+      // stays a plain request using the browser's default credentials mode.
       // eslint-disable-next-line no-restricted-globals -- sign-in bootstrap, no session yet
       const resp = await fetch('/auth/providers');
       if (resp.ok) {
@@ -541,9 +541,10 @@ export class ScionLoginPage extends LitElement {
       `;
     }
 
+    const safeReturnTo = this.returnTo ? safeSameOriginPath(this.returnTo) : '';
     const loginUrl =
       `/auth/login/${provider.id}` +
-      (this.returnTo ? `?returnTo=${encodeURIComponent(this.returnTo)}` : '');
+      (safeReturnTo ? `?returnTo=${encodeURIComponent(safeReturnTo)}` : '');
 
     return html`
       <a

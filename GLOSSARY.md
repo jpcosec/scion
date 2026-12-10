@@ -33,7 +33,12 @@ _Avoid_: grove, group, repo, workspace
 **Template**:
 A harness-agnostic folder resource defining a generic agent — its system prompt, agent instructions, skills, services, and more — containing nothing specific to any one harness. Templates can live locally (in project or global scopes) or be managed as fully fledged Hub-level resources (user, project, and global scopes) with CRUD, CLI, SDK, and Web UI support. A default harness-config may optionally be named, but is not required.
 _Avoid_: role, blueprint, profile, config
-_See also_: Harness-config (its harness-specific counterpart), Skill
+_See also_: Harness-config (its harness-specific counterpart), Skill, Project template bundle
+
+**Project template bundle** ("bundle"):
+A portable, versioned export artifact (`.scion-project.tgz` archive, or the same directory layout in a git folder) with a `scion-project.yaml` manifest, used to export a project or Hub project template and import it as a new project or Hub project template on any Hub. Called an *exported template* in the web UI.
+_Avoid_: app package, project archive, plugin
+_See also_: Project, Template
 
 **Harness**:
 The external, vendor-supplied agent software that Scion drives, such as Claude Code, Gemini CLI, Codex, or OpenCode. Provided outside Scion; Scion only configures and runs it.
@@ -133,11 +138,6 @@ _Avoid_: home mount, config dir
 The control plane of Scion — it owns identity, auth, project registration, and state, exposes the APIs and notifications that agents and users interact with, and dispatches commands to runtime brokers. Present in both workstation and hosted mode, not only hosted.
 _Avoid_: server, master, coordinator
 
-**Hub nickname**:
-A short name for a Hub in the user's **hub list** (`~/.scion/context.yaml`), such as `local` or `prod`, managed with `scion hub add|list|rename|remove`. It is accepted wherever a Hub URL is (`--hub prod`). Lowercase letters, digits and `-`, at most 63 characters; one nickname per Hub URL. The hub list is CLI configuration only: logins stay keyed by the Hub URL, and servers use their own `server.*` endpoint settings.
-_Avoid_: hub profile, hub alias, hub name (for the nickname), hub connection (that is the Runtime Broker's registration with a Hub)
-_See also_: Hub list, Current context, Hub
-
 **Runtime Broker**:
 A service that manages the lifecycle of containerized agents on behalf of the Hub — provisioning workspaces, hydrating templates, and delegating container operations to a pluggable runtime. Brokers vary along two dimensions: whether they require host-level access to a container runtime (*node-bound* vs. *proxy*) and whether they run as a standalone process or are *embedded* in the Hub. Always write in full; "broker" alone is forbidden because it collides with Message Broker. See also *Managed Agent*, which bypasses the broker entirely via a direct cloud API integration.
 _Avoid_: broker, node, runner, worker
@@ -205,6 +205,11 @@ _Avoid_: local project, imported project, registered project
 
 **Hub list**:
 The CLI's per-user list of Hubs, each under a nickname that `--hub` accepts, kept in `~/.scion/context.yaml` and managed with `scion hub add|list|rename|remove`. A background workstation `scion server start` (with the web server on) adds the local Hub as `local` (`--foreground` does not add it). Agent containers never read it.
+
+**Hub nickname**:
+A short name for a Hub in the user's **hub list** (`~/.scion/context.yaml`), such as `local` or `prod`, managed with `scion hub add|list|rename|remove`. It is accepted wherever a Hub URL is (`--hub prod`). Lowercase letters, digits and `-`, at most 63 characters; one nickname per Hub URL. The hub list is CLI configuration only: logins stay keyed by the Hub URL, and servers use their own `server.*` endpoint settings.
+_Avoid_: hub profile, hub alias, hub name (for the nickname), hub connection (that is the Runtime Broker's registration with a Hub)
+_See also_: Hub list, Current context, Hub
 
 **Current context**:
 The Hub and project selected with `scion use` (alias of `scion project use`), stored per user in `~/.scion/context.yaml`. Commands use it only when flags, environment variables and the current project directory choose nothing more specific.
@@ -333,6 +338,9 @@ A named authority tier (one of `none`, `readonly`, `baseline`, or `full`) assign
 _Avoid_: raw template scopes, agent scopes
 _See also_: User Access Token (UAT)
 
+**Directory** (sidebar section):
+The flat sidebar section shown to non-admin users (such as hub members, viewers, and admins in "View as member" mode) when all of their visible Hub-level items are directory items (**Users**, **Groups**, **Roles**, **Quotas**), replacing the **Admin** section title; distinct from a filesystem directory such as a workspace or shared directory.
+
 **Group**:
 A named collection of Hub users, agents and nested groups used by the Hub permissions system to assign access. This is the primary meaning of "group" in Scion.
 _Avoid_: team, org, role
@@ -373,7 +381,7 @@ A message mode (`tree`) that permits messaging from the agent's origin owner plu
 _See also_: Creation tree, Owner-created root, Message Mode
 
 **Message Group**:
-A set of recipients addressed by a single send, correlated by a shared `group_id`, as opposed to a direct message to one recipient or a broadcast to all agents in a project.
+A set of recipients addressed by a single send, correlated by a shared `group_id`, as opposed to a direct message to one recipient.
 _Avoid_: group, set, group chat, room, thread
 _See also_: Group (different concept — hub users, not recipients), Thread Group (different concept — a project's threads, not recipients)
 
@@ -457,6 +465,21 @@ A structured agent-to-human message (`secret-request`) asking a human to supply 
 _Avoid_: secret prompt, credential ask, secret form message
 _See also_: Agent Scope, Secret, Decision prompt
 
+**Command request**:
+An agent's proposal, sent as a versioned message-action row (kind `command_request`), asking a named human **Approver** to run one shell script in that human's **Execution container**. Pending requests expire after 24 hours, are capped at 10 per agent, and can be updated (`--update`), withdrawn by the asking agent (`scion command request withdraw`), or approved/dismissed by the approver (`scion command request approve|dismiss`). Gated by the `hub.command_requests` experiment.
+_Avoid_: exec request, command prompt, run request
+_See also_: Command run, Approver, Execution container
+
+**Command run**:
+The single execution attempt of an approved **Command request** version (`command_runs` table). Its Conduit `run_id` equals its row ID, enforced at most once per approved version via `UNIQUE(request_id)`, and terminates as `succeeded`, `failed`, `not_started`, or `unknown`.
+_Avoid_: command execution, exec job
+_See also_: Command request, Approver, Execution container
+
+**Approver**:
+The single named human allowed to approve or dismiss a given **Command request** (the DM recipient in a direct message, or the human conversation participant named by `--approver` in a conversation or thread). The approved command runs in this person's **Execution container** under their interactive session authority.
+_Avoid_: responder (when specifically naming the single authorized approver of a command request), executor
+_See also_: Command request, Command run, Execution container
+
 ## Identity & State
 
 **Project ID**:
@@ -483,14 +506,24 @@ _Avoid_: stalled, stuck, idle, waiting
 _See also_: Activity (Blocked is one of its values)
 
 **Stalled**:
-A platform-set activity for a `running` agent whose heartbeat is still arriving (the process is alive) but that has produced no activity events within the stall threshold (`server.hub.stalled_threshold`, default 5 minutes; a value under 2 minutes falls back to the default). Indicates a hung agent. Agents whose activity is `blocked`, `idle`, `waiting_for_input`, `completed`, `limits_exceeded`, `harness_error` or `offline` are excluded, and so is an agent whose container reported live work within the threshold. A stalled agent whose container then reports live work gets its previous activity back. A tool call stops holding off the stall after 60 minutes, or after 10 minutes without progress, but its agent is still never auto-suspended. A stalled notification says how long the agent has had no activity. Distinct from `offline`, which means no heartbeat for over 2 minutes.
+A platform-set activity for a `running` agent whose heartbeat is still arriving (the process is alive) but that has produced no activity events within the stall threshold (`server.hub.stalled_threshold`, default 5 minutes; a value under 2 minutes falls back to the default). Indicates a hung agent. Agents whose activity is `blocked`, `idle`, `waiting_for_input`, `completed`, `limits_exceeded`, `harness_error`, `quota_exhausted`, `degenerate_output` or `offline` are excluded, and so is an agent whose container reported live work within the threshold. A stalled agent whose container then reports live work gets its previous activity back. A tool call stops holding off the stall after 60 minutes, or after 10 minutes without progress, but its agent is still never auto-suspended. A stalled notification says how long the agent has had no activity. Distinct from `offline`, which means no heartbeat for over 2 minutes.
 _Avoid_: stuck, hung (as a state name), offline
-_See also_: Activity, Blocked, Harness error, Auto-Suspend, Live work
+_See also_: Activity, Blocked, Harness error, Quota exhausted, Degenerate output, Auto-Suspend, Live work
 
 **Harness error**:
 The `harness_error` activity of a `running` agent whose harness process is alive at its prompt but reported that a model, API or auth error ended its turn (for example a 400 from the model provider). The reason is in the agent's message, as `<source>: <text>` (for example `model API: APIError (status 400)`), redacted and at most 300 characters. Shown as `harness error` in `scion list` and the web UI; notifies the `HARNESS_ERROR` trigger, which is in the default triggers. Cleared by the harness's next turn-progress event (a new prompt, model call or tool call), so a new message to the agent retries. Excluded from stall detection; still marked `offline` when heartbeats stop. Distinct from the `error` phase, which means the harness process is dead, and from the `ERROR` trigger, which matches only that phase.
 _Avoid_: error (for a live agent), crashed, failed
-_See also_: Activity, Phase, Stalled
+_See also_: Activity, Phase, Stalled, Quota exhausted, Degenerate output
+
+**Quota exhausted**:
+The `quota_exhausted` activity of a `running` agent whose harness process is alive at its prompt but whose model API calls failed with HTTP 429 / `RESOURCE_EXHAUSTED` quota or rate-limit exhaustion. The reason is in the agent's message (redacted and at most 300 characters), including a normalized `(retry after <duration>)` hint when the provider supplied one. Shown as `quota exhausted` in `scion list` and the web UI; notifies the `QUOTA_EXHAUSTED` trigger (in the default triggers, suggesting `scion reincarnate <agent> --harness <other>`). Shares `harness_error`'s sticky, suspend-eligible, stall-excluded, and turn-progress clearing semantics. Distinct from the Hub **Quota System** (agent/project creation limits) and `limits_exceeded` (turn/call/duration caps).
+_Avoid_: rate limit (for the activity name), limits exceeded, harness error
+_See also_: Activity, Harness error, Stalled, Quota System
+
+**Degenerate output**:
+The `degenerate_output` activity of a `running` agent whose harness process is alive but emitting degenerate repeated-token output (for example repeated `<end_of_image>` sentinel tokens or a sustained repetition loop). Detected by `sciontool init`'s pane-capture watchdog across consecutive ticks while the agent has no live subprocess work. Shown as `degenerate output` in `scion list` and the web UI; notifies the `DEGENERATE_OUTPUT` trigger (in default triggers) so the creator or lead can stop or reincarnate the agent (sending `"continue"` rarely recovers a poisoned session). Sticky until a turn-progress event arrives, eligible for idle auto-suspend (retained on suspend), and excluded from stall detection.
+_Avoid_: loop (as a state name), broken, hung
+_See also_: Activity, Harness error, Stalled
 
 **Live work**:
 Work in an agent's container that emits no activity events, such as a build, a test run or a background job the agent is waiting on. `sciontool init` samples `/proc` on each 30-second Hub heartbeat. It reports a tool call in flight: while the activity is `executing`, a process the harness started after the tool call began, whatever its CPU use. It also reports a process doing CPU work (at least 1% of one core since the previous sample). The tmux server, the pane shells, the harness's own process, sciontool and its services don't count. The Hub records it as `lastLiveWorkAt` and `lastLiveProcessAt`. An agent with live work is not marked `stalled` and is not auto-suspended. A tool call holds off the stall for at most 60 minutes, and for only 10 minutes when its processes make no progress (no change in their set, CPU time or I/O). Detection never sets an activity, except to restore the one a stall replaced. While live work runs, `sciontool init`'s API-error watchdog also holds off reporting a swallowed model API error as `harness_error`: the turn is not over.
@@ -498,7 +531,7 @@ _Avoid_: busy (as a state name)
 _See also_: Stalled, Auto-Suspend
 
 **Auto-Suspend**:
-A Hub behavior, off by default (`server.hub.auto_suspend_stalled`), that suspends an agent when it is marked `stalled`, reclaiming its container. Agents whose harness does not support session resume are skipped, and so are agents whose container reported live work in the last 90 seconds. A message sent with wake (`scion message --wake`, or accepting the web UI's wake prompt) resumes the agent and then delivers it; a message without wake is not delivered (`scion message` gets `409 agent_not_running`).
+A Hub behavior, off by default (`server.hub.auto_suspend_stalled`), that suspends an agent when it is marked `stalled`, reclaiming its container. Agents whose harness does not support session resume are skipped, and so are agents whose container reported live work in the last 90 seconds. When `lifecycle.idle_suspend` is enabled, an incoming message automatically wakes the agent; otherwise, a message sent with wake (`scion message --wake`, or accepting the web UI's wake prompt) resumes the agent and delivers it, and a message without wake is durably queued (`held: true`) until the agent resumes (up to 100 queued messages and 24 hours by default).
 _Avoid_: idle timeout, auto-stop
 _See also_: Stalled, Phase, Never suspend
 
@@ -583,29 +616,84 @@ Event-driven automation gated by the `hub.triggers` experiment (`scion trigger`)
 > **Disambiguation rule:** "Trigger" is overloaded across three Scion concepts. In the event-automation system below, **Trigger** is the canonical project-scoped rule resource (`triggers` table, `scion trigger`). In **Notifications**, always qualify the activity that fires a subscription as a *trigger activity* (or *notification trigger*). In container/harness **Lifecycle Hooks** (such as **Pre-Start Hook** or harness hook events), say *hook point* or *lifecycle hook event*, never bare "trigger".
 
 **Source** (triggers):
-An origin that emits **Events** into a project's trigger inbox, identified by `(source_kind, source_id)`. In Stage 1, a source is a project-owned **Webhook endpoint** (`source_kind: "webhook"`, managed with `scion trigger webhook`, receiving signed `POST /api/v1/hooks/{id}` requests); Stage 3 adds GitHub App repository sources (`source_kind: "github"`). Deleting a webhook endpoint automatically pauses dependent triggers with `status_reason: "source_deleted"`.
+An origin that emits **Events** into a project's trigger inbox, identified by `(source_kind, source_id)`. General webhook sources are project-owned **Webhook endpoints** (`source_kind: "webhook"`, managed with `scion trigger webhook`, receiving `POST /api/v1/hooks/{id}` requests authenticated by HMAC in `scion_v1`, `github_v1`, or `stripe_v1` mode, or by `hub_token`); GitHub App repository sources use `source_kind: "github"` (gated on `hub.github_triggers`). Deleting a webhook endpoint automatically pauses dependent triggers with `status_reason: "source_deleted"`.
 _Avoid_: producer, provider, webhook (when naming the abstract source concept rather than the `webhook` source kind)
-_See also_: Event, Trigger
+_See also_: Bound endpoint, Event, Trigger
+
+**Bound endpoint** (triggers):
+A project-owned **Webhook endpoint** linked to a specific agent (`bound_agent_id`) with a **lifetime** (`bound_lifetime`: `agent` or `persistent`). An `agent`-lifetime endpoint (the default for `scion trigger webhook create --to-self`) is deleted along with its secret and the agent's own triggers when that agent is deleted (including soft delete); a `persistent` endpoint survives deletion and becomes unbound. Binding grants the bound agent read access to the endpoint and its events, but grants no additional authoring authority.
+_Avoid_: agent-owned endpoint (endpoints are always project-owned), agent webhook
+_See also_: Source, Trigger
 
 **Event** (triggers):
-An immutable durable inbox record (`trigger_events`) captured when a **Source** delivers a payload (for example, an HMAC-verified `POST /api/v1/hooks/{id}`). Carries a canonical `type` (such as `webhook.received` or `webhook.<name>`), a `subject`, a `dedup_key` for idempotent delivery, structured `attributes`, allow-listed `headers`, and a bounded JSON `payload`, and is processed asynchronously through the Hub's durable queue (`trigger.event`). Distinct from the internal **Event Bus** (live SSE change feed) and from a one-shot *scheduled event*.
+An immutable durable inbox record (`trigger_events`) captured when a **Source** delivers a payload (for example, an HMAC-verified or `hub_token`-authenticated `POST /api/v1/hooks/{id}`). Carries a canonical `type` (such as `webhook.received` or `webhook.<name>`), a `subject`, a `dedup_key` for idempotent delivery, structured `attributes`, allow-listed `headers`, and a JSON `payload` (stored inline up to 64 KiB, or out of line in Hub-private object storage up to 1 MiB via `payload_ref`), and is processed asynchronously through the Hub's durable queue (`trigger.event`). Distinct from the internal **Event Bus** (live SSE change feed) and from a one-shot *scheduled event*.
 _Avoid_: message (for the inbound event), payload (when referring to the whole envelope/record), webhook call
 _See also_: Source, Trigger, Fire, Event Bus (distinct concept)
 
 **Trigger**:
-A project-scoped automation rule (`triggers`, managed with `scion trigger`) attached to a **Source** that matches incoming **Events** (by `match_types` and optional ordered rules) and executes an **Action** under the authoring principal's recorded authority. A trigger has a status (`active` or `paused`) and may be paused by the Hub with a structured `status_reason` (`creator_deleted`, `target_deleted`, or `source_deleted`). Distinct from a **Notification** *trigger activity* and from a **Pre-Start Hook** / lifecycle hook point.
+A project-scoped automation rule (`triggers`, managed with `scion trigger`) attached to a **Source** that matches incoming **Events** (by `match_types` and an optional ordered list of **Rule elements**) and executes 1–8 ordered **Actions** under the authoring principal's recorded authority. A trigger has a status (`active` or `paused`) and may be paused by the Hub with a structured `status_reason` (`creator_deleted`, `target_deleted`, or `source_deleted`). Distinct from a **Notification** *trigger activity* and from a **Pre-Start Hook** / lifecycle hook point.
 _Avoid_: webhook rule, automation, hook, listener
-_See also_: Source, Event, Action, Fire, Schedule, Notification (distinct — "trigger activity"), Pre-Start Hook (distinct — lifecycle hook point)
+_See also_: Source, Event, Rule element, Action, Fire, Subject claim, Schedule, Notification (distinct — "trigger activity"), Pre-Start Hook (distinct — lifecycle hook point)
+
+**Rule element** (triggers):
+One `{dialect, expr}` entry in a **Trigger**'s ordered `match.rules` (`--where`) list (1–8 elements, evaluated strictly in author order and logically AND'd with short-circuit). A plain `false` is a silent non-match; `Uncertain`, `Failed`, or budget exhaustion records a `skipped` **Fire** with `matched_through` (`n/N`) and `decided_dialect`.
+_Avoid_: filter clause, predicate row
+_See also_: Trigger, Fire
 
 **Action** (triggers / schedules):
-The Hub-executed operation a **Trigger** or **Schedule** performs when it fires, sharing one fire core and recorded-authority check. Built-in action types are `message` (deliver an event envelope to an agent, optionally waking or interrupting it), `dispatch_agent` (headless agent creation from a template), and `exec` (run a command over Conduit). Stage 1 triggers authorize `message` actions; `dispatch_agent` and `exec` are enabled for schedules and reserved for later trigger stages.
+The Hub-executed operation a **Trigger** or **Schedule** performs when it fires, sharing one fire core and recorded-authority check. Built-in action types are `message` (deliver an event envelope to an agent, optionally waking, interrupting, or queuing offline), `dispatch_agent` (headless agent creation from a template with event-context injection), `exec` (run a command over Conduit with `SCION_TRIGGER_CONTEXT`), and `github.comment` (for GitHub App sources). Triggers execute 1–8 ordered actions per matched event with failure isolation; schedules execute one action.
 _Avoid_: handler, job, step, task
 _See also_: Trigger, Fire, Schedule
 
 **Fire** (triggers / schedules):
-One execution attempt of a **Trigger** for a specific **Event** (stored as a `trigger_fires` row, unique per `(event_id, trigger_id)` for idempotency), or one execution of a **Schedule**. Moves from `firing` (with a leased horizon reaped on Hub restart) to a terminal status: `fired`, `skipped` (with a bounded reason such as rule evaluation failure or subject policy), `failed`, or `refused` (standing or authority check failed). Visible via `scion trigger history`.
+One execution attempt of one **Action** of a **Trigger** for a specific **Event** (stored as a `trigger_fires` row, unique per `(event_id, trigger_id, action_index)` for idempotency), or one execution of a **Schedule**. Moves from `firing` (with a leased horizon reaped on Hub restart) or `waiting` (**Waiting fire**) to a terminal status: `fired`, `skipped` (with a bounded reason such as rule evaluation failure, limit breach, or subject busy), `failed`, `refused` (standing, template, or authority check failed), or `expired` (**Expired fire**). Visible via `scion trigger history`.
 _Avoid_: run (for triggers; "run" is used for schedules and agent Run IDs), execution, invocation, delivery
-_See also_: Trigger, Event, Action, Run ID (distinct concept)
+_See also_: Trigger, Event, Action, Waiting fire, Expired fire, Run ID (distinct concept)
+
+**Waiting fire** (triggers):
+A non-terminal **Fire** outcome (`status: "waiting"`) produced by a `message` action configured with `offline: "queue"` when its target agent is temporarily undeliverable (`suspended`, `stopped`, `provisioning`, `starting`, `created`, or `stopping`). Retried via the `trigger.fire_retry` durable queue with exponential backoff and nudged when the target transitions into `running`, re-checking recorded authority and trigger revision on every attempt until `wait_until` (`queueTtlSeconds`, default 24 h, max 48 h).
+_Avoid_: queued event, pending fire
+_See also_: Fire, Expired fire
+
+**Expired fire** (triggers):
+A terminal **Fire** outcome (`status: "expired"`) recorded when a **Waiting fire** reaches its `wait_until` deadline (`offline queue expired`) or is dropped by queue limits (`dropped by queue limits`) before delivery. Counts as a trigger error and triggers failure notifications.
+_Avoid_: timed-out fire, dropped fire
+_See also_: Fire, Waiting fire
+
+**Subject claim** (triggers):
+A durable, atomic per-`(trigger_id, action_index, subject)` lease (`trigger_subject_claims`) acquired by a `dispatch_agent` (or `exec`) trigger with `subject.mode` set to `skip` or `reuse`. Binds to the live dispatched agent (or active exec run) so concurrent events for the same subject are skipped (`subject busy`) or routed to the live agent until that agent is deleted or enters a terminal phase (`stopped`, `error`, or `halted`). Unbound claims abandoned before creation commits become reclaimable after 5 minutes.
+_Avoid_: subject lock, dedup lock
+_See also_: Trigger, Fire
+
+**GitHub command** (triggers):
+An `@<app-slug> /<name> [args]` mention in an issue, pull request, or review comment (also accepting configured `command_mention_aliases`). The GitHub source parses it into `command` and `command_args` event attributes, and the **Project GitHub page**'s Commands table configures what each GitHub command does (including dispatching an **Installation agent**).
+_Avoid_: bare "command" (collides with **Command request**), slash command
+_See also_: Installation agent, Project GitHub page, Trigger, Source
+
+**Installation agent** (triggers):
+An agent dispatched by a `dispatch_agent` trigger with `githubToken: installation` (the default for GitHub App sources) so it acts on GitHub as the App installation rather than a user PAT. When `agentRole` is omitted, its **Agent Authorization Role** defaults to `baseline` (configurable via project annotation `scion.io/default-installation-agent-role` or Hub `agent_defaults.default_installation_agent_role`, capped by `scion.io/max-agent-role`, Hub `default_max_agent_role`, and the rule author's delegation ceiling) and is stored on the rule with `agentRoleSource`.
+_Avoid_: bot agent, app agent
+_See also_: Agent Authorization Role, GitHub command, Trigger
+
+**Primary project** (GitHub):
+The project a Hub admin pins (`PUT /api/v1/github-app/repo-routing/{owner}/{repo}`) to receive GitHub events for a repository when several projects share it. Without one, events fan out to every associated project.
+_Avoid_: main project, default project
+_See also_: Project, Source, Project GitHub page
+
+**Extra read-only repository**:
+A repository in the same GitHub App installation account that a project lists (up to 20, behind `hub.github_extra_repos` and governed by `server.github_app.extra_repos_policy`) so its agents and Hub-side `gh://` skill resolution can read it with a separate read-only installation token.
+_Avoid_: sibling token, secondary repo
+_See also_: Project GitHub page, Project
+
+**Project GitHub page**:
+The per-project page (`/projects/{id}/github`) with **Automation**, **Agent access**, and **Connection** tabs. It is the only place GitHub automation is configured (GitHub rules on the project **Triggers** page are read-only and link back here).
+_Avoid_: GitHub settings card
+_See also_: GitHub command, Extra read-only repository, Primary project
+
+**App-shaped source** (triggers):
+A trigger **Source** backed by an installed provider app (GitHub today) that shares the `pkg/hub/trigger/source` seams: installation tenancy, a shared webhook route, and provider actions.
+_Avoid_: integration source
+_See also_: Source, Trigger, Action
 
 ## Observability
 

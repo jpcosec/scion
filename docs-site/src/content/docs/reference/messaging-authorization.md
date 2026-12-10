@@ -99,14 +99,14 @@ DM but cannot reply across projects until an authorized actor grants it
 - No general membership in the other project.
 - No access to the other project's agents, files, settings, or resources.
 - No cross-Hub communication (that remains on A2A/OIDC).
-- No project group, broadcast, or plugin channel access across projects.
+- No project group or plugin channel access across projects.
 - The `any` policy does not open `none`, `owner`, `direct`, or `tree` recipients.
 
 ### Scope
 
 The first release supports cross-project agent DMs, explicitly addressed
 DM fan-out, and scheduled direct messages. Project-owned group
-conversations, native topics, project broadcasts, and plugin channels
+conversations, native topics, and plugin channels
 retain their current project boundaries. Foreign project rooms are
 unsupported in the first release; group support is an intended future
 extension.
@@ -200,18 +200,6 @@ agent adder (even in the same creation tree) is always refused.
 `none` agents never post to group conversations, and agents or other users
 cannot add them. A refused post or add returns 403 `message_denied`.
 
-Group conversations can hold agent participant rows written before these
-rules. The optional `group-participant-mode-cleanup` maintenance migration
-marks as left the active agent rows in group conversations whose agent is
-in `none`, `owner`, `direct`, or `tree` mode (or an unrecognized mode), or is
-deleted or missing. Older rows do not record who added them, so `owner`,
-`direct`, and `tree` rows a human added are removed as well. Only `owner`,
-`direct`, and `tree` agents can be added back this way, by a human allowed to
-message them: `scion conversation join conv:<conversation-id> agent <agent-id>`; a
-`none` mode agent cannot. The migration only reports
-until it is run with `{"params":{"apply":"true"}}` (`apply` must be the
-string `"true"`; a boolean `true` is ignored).
-
 ### System to Agent
 
 | Source | Target mode | Result |
@@ -225,7 +213,7 @@ string `"true"`; a boolean `true` is ignored).
 All messaging falls into one of two planes:
 
 - **Message plane**: Anything relaying another principal's free text. This
-  includes user messages, agent-to-agent messages, mentions, and broadcasts.
+  includes user messages, agent-to-agent messages, and mentions.
   Message-plane delivery obeys all mode checks.
 
 - **System plane**: Hub-generated operational notices with fixed templates.
@@ -448,7 +436,6 @@ fan-out, wake, event, or sender resolution. Both spellings and every value
 | Route | Field checked |
 |------|---------|
 | `POST /api/v1/agents/:id/message` and the project-scoped equivalent | `raw`, `structured_message.raw` |
-| `POST /api/v1/projects/:projectId/broadcast` | `raw`, `structured_message.raw` |
 | `POST /api/v1/broker/inbound`, `POST /api/v1/broker/inbound/routed` (Message Broker plugins) | `raw`, `message.raw` |
 | Scheduled events and recurring schedules (advanced `payload` JSON) | `raw` |
 
@@ -740,13 +727,13 @@ ratified by the project sponsor. Key decisions:
 |----|---------|
 | D1 | `message` is a first-class axis, split from lifecycle/attach |
 | D2 | User-side messaging grant is project-coarse (relay rule) |
-| D3 | Five-tier mode system: none, lineage, branch, project, hub |
-| D4 | Lineage mode: strict user-to-agent only, no agent-to-agent edges |
+| D3 | Six-tier mode system: none, owner, direct, tree, project, hub |
+| D4 | `owner` mode: strict user-to-agent only, no agent-to-agent edges |
 | D5 | Mode is fully orthogonal to agent role |
-| D6 | Piercing rules: super-admin pierces all; owner/ancestry pierce lineage/branch; user-identity-only |
+| D6 | Piercing rules: super-admin pierces all; owner/ancestry pierce owner/direct/tree; user-identity-only |
 | D7 | Mode changes restricted to human users and full-role agents; no UAT scope |
 | D8 | System plane exempt from all mode checks |
-| D9 | Branch mode uses 1-degree parent/child edges; relay closure = branch cell |
+| D9 | `direct` mode uses 1-degree parent/child edges; `tree` mode bonds agents in the same creation tree |
 | D10 | Modes are mutable; mutation is foundational to the design |
 | D11 | Hub mode: project cell + cross-project DMs; recipient may be project or hub mode |
 | D12 | Hub mode grant: agent caller must be full-role and already hub-mode (non-escalation) |

@@ -16,15 +16,20 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/tmuxdeliver"
+	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
@@ -76,35 +81,73 @@ func dispatchMessageIDFromContext(ctx context.Context) string {
 // more to report can split it across requests.
 const maxMessageFailuresPerReport = 50
 
-const messageFailureCodeAwaitingSession = "awaiting_session"
+const (
+	messageFailureCodeAwaitingSession       = "awaiting_session"
+	messageFailureReasonNotReady            = "not_ready"
+	messageFailureReasonContainerNotRunning = "container_not_running"
+)
 
 // Hold-until-session bounds (ptone/scion#7881; H2 confirmed). Variables so
 // tests can exercise bounds without waiting minutes.
 var (
-	messageHoldTTL            = 10 * time.Minute
-	messageHoldMaxProofAge    = 2 * time.Minute
-	maxHeldMessagesPerAgent   = 100
-	hubConduitDeliverRuntimes = map[string]bool{
+	messageHoldTTL                 = 10 * time.Minute
+	defaultMessageReadyHoldTTL     = 5 * time.Minute
+	minMessageReadyHoldTTL         = 90 * time.Second
+	defaultMessageSuspendedHoldTTL = 24 * time.Hour
+	maxMessageSuspendedHoldTTL     = 48 * time.Hour
+	messageHoldMaxProofAge         = 2 * time.Minute
+	maxHeldMessagesPerAgent        = 100
+	hubConduitDeliverRuntimes      = map[string]bool{
 		"cloudrun":           true,
 		"cloudrun-instances": true,
 	}
 )
 
-// messageDeliveryFailure is one failed delivery reported by a broker.
-type messageDeliveryFailure struct {
-	MessageID string `json:"messageId"`
-	AgentID   string `json:"agentId,omitempty"`
-	ProjectID string `json:"projectId,omitempty"`
-	Code      string `json:"code,omitempty"`
-	Reason    string `json:"reason,omitempty"`
+// messageReadyHoldTTL returns the configured TTL for hold_kind=ready messages
+// (server.hub.message_ready_hold, default 5m, floor 90s; ptone/scion#10319).
+func (s *Server) messageReadyHoldTTL() time.Duration {
+	if s != nil && s.config.MessageReadyHold > 0 {
+		if s.config.MessageReadyHold < minMessageReadyHoldTTL {
+			return minMessageReadyHoldTTL
+		}
+		return s.config.MessageReadyHold
+	}
+	return defaultMessageReadyHoldTTL
 }
 
-// messageDeliveryConfirmation is one successful session injection reported by
-// a broker (ptone/scion#9015).
+// messageSuspendedHoldTTL returns the configured TTL for hold_kind=suspended
+// messages (default 24h, capped at 48h; ptone/scion#8363).
+func (s *Server) messageSuspendedHoldTTL() time.Duration {
+	if s != nil && s.config.MessageSuspendedHold > 0 {
+		if s.config.MessageSuspendedHold > maxMessageSuspendedHoldTTL {
+			return maxMessageSuspendedHoldTTL
+		}
+		return s.config.MessageSuspendedHold
+	}
+	return defaultMessageSuspendedHoldTTL
+}
+
+// messageDeliveryFailure is one failed delivery reported by a broker.
+type messageDeliveryFailure struct {
+	MessageID string                 `json:"messageId"`
+	AgentID   string                 `json:"agentId,omitempty"`
+	ProjectID string                 `json:"projectId,omitempty"`
+	Code      string                 `json:"code,omitempty"`
+	Reason    string                 `json:"reason,omitempty"`
+	ReadyDiag *tmuxdeliver.ReadyDiag `json:"readyDiag,omitempty"`
+}
+
+// messageDeliveryConfirmation is one delivery outcome reported by a broker
+// (ptone/scion#9015, #4484 / #9749). Outcome fields are optional and additive.
 type messageDeliveryConfirmation struct {
 	MessageID string `json:"messageId"`
 	AgentID   string `json:"agentId,omitempty"`
 	ProjectID string `json:"projectId,omitempty"`
+	Outcome   string `json:"outcome,omitempty"`
+	Stage     string `json:"stage,omitempty"`
+	Verified  *bool  `json:"verified,omitempty"`
+	Verify    string `json:"verify,omitempty"`
+	Attempts  int    `json:"attempts,omitempty"`
 }
 
 // messageDeliveryFailuresRequest is the body of a message-failures report.
@@ -189,8 +232,7 @@ func (s *Server) handleBrokerMessageFailures(w http.ResponseWriter, r *http.Requ
 	}
 
 	var req messageDeliveryFailuresRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxBrokerSignedJSONBodySize, brokerSignedBodyTooLargeMsg, &req) {
 		return
 	}
 	if len(req.Failures) > maxMessageFailuresPerReport {
@@ -219,8 +261,9 @@ func (s *Server) handleBrokerMessageFailures(w http.ResponseWriter, r *http.Requ
 	}
 
 	resp := messageDeliveryFailuresResponse{}
+	notReadyRecorded := make(map[string]*store.ReadinessStreak)
 	for _, f := range req.Failures {
-		switch s.applyBrokerMessageFailureOutcome(ctx, brokerID, f) {
+		switch s.applyBrokerMessageFailureOutcomeWithStreak(ctx, brokerID, f, notReadyRecorded) {
 		case brokerFailureMarked:
 			resp.Marked++
 		case brokerFailureHeld:
@@ -286,6 +329,10 @@ func (s *Server) agentUsesConduitDelivery(ctx context.Context, agent *store.Agen
 
 // applyBrokerMessageFailureOutcome validates and applies one reported failure.
 func (s *Server) applyBrokerMessageFailureOutcome(ctx context.Context, brokerID string, f messageDeliveryFailure) brokerFailureOutcome {
+	return s.applyBrokerMessageFailureOutcomeWithStreak(ctx, brokerID, f, nil)
+}
+
+func (s *Server) applyBrokerMessageFailureOutcomeWithStreak(ctx context.Context, brokerID string, f messageDeliveryFailure, notReadyRecorded map[string]*store.ReadinessStreak) brokerFailureOutcome {
 	if f.MessageID == "" {
 		return brokerFailureIgnored
 	}
@@ -310,6 +357,138 @@ func (s *Server) applyBrokerMessageFailureOutcome(ctx context.Context, brokerID 
 		slog.Warn("message-failures: broker reported failure for message it does not own",
 			"broker_id", brokerID, "message_id", f.MessageID)
 		return brokerFailureIgnored
+	}
+
+	// Hold-until-resume / ready CAS (ptone/scion#9593): when a broker reports
+	// code=awaiting_session with reason=container_not_running for a provably
+	// pre-paste async buffer flush failure, transition the pending/dispatched
+	// row into durable hold instead of failing it:
+	//   - If the agent is auto-suspending or suspended (any reason), hold with
+	//     hold_kind=suspended (aligned with ptone/scion#8363) and trigger a
+	//     background auto-wake when policy allows (AutoWakes + idle_suspend).
+	//   - If the agent has already restarted (provisioning/starting/running
+	//     and not auto-suspending), hold with hold_kind=ready (rebinding
+	//     hold_launch_id to the new RunID) and immediately nudge redrive.
+	//   - Otherwise (deleted, stopped/error/halted, held, or cap reached),
+	//     fall through to FailUndeliveredMessage.
+	isContainerNotRunning := f.Code == messageFailureCodeAwaitingSession &&
+		strings.EqualFold(strings.TrimSpace(f.Reason), messageFailureReasonContainerNotRunning)
+	if isContainerNotRunning &&
+		(msg.DispatchState == store.MessageDispatchDispatched || msg.DispatchState == store.MessageDispatchPending) {
+		autoSuspending := s.isHubAutoSuspending(agent)
+		targetPhase := state.Phase(agent.Phase)
+		var holdKind string
+		var holdTTL time.Duration
+		var outcomeJSON string
+		switch {
+		case autoSuspending || targetPhase == state.PhaseSuspended:
+			holdKind = store.MessageHoldKindSuspended
+			holdTTL = s.messageSuspendedHoldTTL()
+		case heldMessageTargetPhaseEligible(agent.Phase):
+			holdKind = store.MessageHoldKindReady
+			holdTTL = s.messageReadyHoldTTL()
+			outcomeJSON = `{"outcome":"not_ready","stage":"ready"}`
+		}
+		if holdKind != "" {
+			finCtx, finCancel := finalizationContext(ctx)
+			held, hErr := s.store.HoldMessageAwaitingSession(finCtx, store.HoldMessageParams{
+				MessageID:       msg.ID,
+				AgentID:         agent.ID,
+				HoldTTL:         holdTTL,
+				MaxHeld:         s.heldMessagesCap(),
+				HoldKind:        holdKind,
+				DeliveryOutcome: outcomeJSON,
+				RebindLaunchID:  true,
+			})
+			finCancel()
+			if hErr != nil {
+				slog.Error("message-failures: hold container_not_running CAS failed",
+					"broker_id", brokerID, "message_id", msg.ID, "agent_id", agent.ID, "hold_kind", holdKind, "error", hErr)
+			} else if held {
+				if s.messageLog != nil {
+					s.messageLog.Info("message held after async container_not_running flush failure",
+						"message_id", msg.ID,
+						"agent_id", agent.ID,
+						"project_id", agent.ProjectID,
+						"broker_id", brokerID,
+						"hold_kind", holdKind,
+					)
+				}
+				if holdKind == store.MessageHoldKindSuspended {
+					if s.shouldQueueAutoWake(agent) {
+						s.queueAutoWake(agent, autoWakeItem{
+							key: "held-redrive:" + agent.ID,
+							deliver: func(wctx context.Context, woken *store.Agent, stillInit bool) {
+								if !stillInit {
+									s.maybeScheduleHeldMessageRedriveIfReady(wctx, woken.ID)
+								}
+								s.maybeScheduleHeldMessageRedriveIfConnected(woken.ID)
+							},
+						})
+					}
+				} else {
+					s.maybeScheduleHeldMessageRedriveIfReady(ctx, agent.ID)
+					s.maybeScheduleHeldMessageRedriveIfConnected(agent.ID)
+				}
+				return brokerFailureHeld
+			}
+		}
+	}
+
+	// Hold-until-ready CAS (ptone/scion#10319, W3; design §3.2/§3.3): when a
+	// broker reports code=awaiting_session with reason=not_ready (e.g.
+	// in-container not_ready_timeout), hold the pending/dispatched row with
+	// hold_kind=ready and the structured not_ready outcome on both exec and
+	// Conduit runtimes.
+	isNotReady := f.Code == messageFailureCodeAwaitingSession &&
+		strings.EqualFold(strings.TrimSpace(f.Reason), messageFailureReasonNotReady)
+	var readyReason, readyDetail string
+	if isNotReady {
+		readyReason, readyDetail = sanitizeReadyDiag(f.ReadyDiag)
+	}
+	if isNotReady && msg.DispatchState == store.MessageDispatchDelivering {
+		// Another delivery attempt is already actively bound in /deliver; a
+		// stale async not_ready report from an earlier attempt must never fail
+		// or re-hold it (ptone/scion#11062).
+		return brokerFailureIgnored
+	}
+	if isNotReady &&
+		(msg.DispatchState == store.MessageDispatchDispatched || msg.DispatchState == store.MessageDispatchPending) {
+		outcomeBytes, _ := json.Marshal(store.DeliveryOutcome{
+			Outcome:     agentcontrol.OutcomeNotReady,
+			Stage:       agentcontrol.StageReady,
+			ReadyReason: readyReason,
+		})
+		finCtx, finCancel := finalizationContext(ctx)
+		held, hErr := s.store.HoldMessageAwaitingSession(finCtx, store.HoldMessageParams{
+			MessageID:       msg.ID,
+			AgentID:         agent.ID,
+			HoldTTL:         s.messageReadyHoldTTL(),
+			MaxHeld:         s.heldMessagesCap(),
+			HoldKind:        store.MessageHoldKindReady,
+			DeliveryOutcome: string(outcomeBytes),
+		})
+		finCancel()
+		if hErr != nil {
+			slog.Error("message-failures: hold awaiting ready CAS failed",
+				"broker_id", brokerID, "message_id", msg.ID, "agent_id", agent.ID, "error", hErr)
+		} else if held {
+			if s.messageLog != nil {
+				s.messageLog.Info("message held awaiting agent readiness",
+					"message_id", msg.ID,
+					"agent_id", agent.ID,
+					"project_id", agent.ProjectID,
+					"broker_id", brokerID,
+					"ready_reason", readyReason,
+					"ready_detail", readyDetail,
+				)
+			}
+			// Wait for a readiness/activity change or backoff rather than
+			// immediately re-driving into an unready terminal (ptone/scion#11062).
+			s.recordNotReadyBackoff(agent.ID)
+			s.recordBrokerNotReadyStreakOnce(ctx, agent, readyReason, readyDetail, notReadyRecorded)
+			return brokerFailureHeld
+		}
 	}
 
 	// Hold-until-session CAS (ptone/scion#7881): only when the broker sent
@@ -363,7 +542,11 @@ func (s *Server) applyBrokerMessageFailureOutcome(ctx context.Context, brokerID 
 	}
 
 	reason := sanitizeFailureReason(f.Reason)
-	if reason == "" {
+	if isNotReady {
+		reason = "agent harness did not become ready"
+	} else if isContainerNotRunning {
+		reason = "agent container is not running"
+	} else if reason == "" {
 		reason = "broker delivery failed after buffering"
 	}
 	// One conditional write decides (review R4): a /deliver finish racing
@@ -382,17 +565,54 @@ func (s *Server) applyBrokerMessageFailureOutcome(ctx context.Context, brokerID 
 		return brokerFailureIgnored
 	}
 	if s.messageLog != nil {
-		s.messageLog.Warn("message delivery failed after broker acceptance; marked failed",
+		logAttrs := []any{
 			"message_id", msg.ID,
 			"agent_id", agent.ID,
 			"project_id", agent.ProjectID,
 			"broker_id", brokerID,
 			"reason", reason,
-		)
+		}
+		if isNotReady && (readyReason != "" || readyDetail != "") {
+			logAttrs = append(logAttrs, "ready_reason", readyReason, "ready_detail", readyDetail)
+		}
+		s.messageLog.Warn("message delivery failed after broker acceptance; marked failed", logAttrs...)
 	}
 
-	s.notifyStoredMessageSenderFailed(ctx, agent, msg, reason)
+	noticeReason := reason
+	if isNotReady {
+		streak := s.recordBrokerNotReadyStreakOnce(ctx, agent, readyReason, readyDetail, notReadyRecorded)
+		outcome := msg.DeliveryOutcome
+		if readyReason != "" {
+			outcome = &store.DeliveryOutcome{
+				Outcome:     agentcontrol.OutcomeNotReady,
+				Stage:       agentcontrol.StageReady,
+				ReadyReason: readyReason,
+			}
+		}
+		recipientSlug := agent.Slug
+		if recipientSlug == "" {
+			recipientSlug = strings.TrimPrefix(msg.Recipient, "agent:")
+		}
+		noticeReason = formatNotReadyReason(reason, outcome, streak, recipientSlug)
+	}
+	s.notifyStoredMessageSenderFailed(ctx, agent, msg, noticeReason)
 	return brokerFailureMarked
+}
+
+func (s *Server) recordBrokerNotReadyStreakOnce(ctx context.Context, agent *store.Agent, reason, detail string, recorded map[string]*store.ReadinessStreak) *store.ReadinessStreak {
+	if agent == nil {
+		return nil
+	}
+	if recorded != nil {
+		if st, seen := recorded[agent.ID]; seen {
+			return st
+		}
+	}
+	st := s.recordReadinessStreakNotReady(ctx, agent.ID, agent.RunID, reason, detail)
+	if recorded != nil {
+		recorded[agent.ID] = st
+	}
+	return st
 }
 
 // applyBrokerMessageDeliveryOutcome validates broker ownership and atomically
@@ -433,26 +653,79 @@ func (s *Server) applyBrokerMessageDeliveryOutcome(ctx context.Context, brokerID
 
 	finCtx, finCancel := finalizationContext(ctx)
 	defer finCancel()
-	won, err := s.store.MarkMessageDelivered(finCtx, msg.ID)
-	if err != nil {
-		slog.Error("message-failures: failed to mark message delivered",
-			"broker_id", brokerID, "message_id", msg.ID, "error", err)
-		return false
-	}
-	if !won {
-		return false
-	}
-	if s.messageLog != nil {
-		s.messageLog.Info("message delivery confirmed by broker; marked delivered",
-			"message_id", msg.ID,
-			"agent_id", agent.ID,
-			"project_id", agent.ProjectID,
-			"broker_id", brokerID,
-		)
-	}
 
-	s.notifyStoredMessageSenderDelivered(finCtx, msg)
-	return true
+	outcomeJSON := marshalBrokerDeliveryOutcome(d)
+	switch d.Outcome {
+	case "unconfirmed":
+		won, err := s.store.MarkMessageUnconfirmed(finCtx, msg.ID, outcomeJSON)
+		if err != nil {
+			slog.Error("message-failures: failed to mark message unconfirmed",
+				"broker_id", brokerID, "message_id", msg.ID, "error", err)
+			return false
+		}
+		if !won {
+			return false
+		}
+		if s.messageLog != nil {
+			s.messageLog.Warn("message delivery unconfirmed by broker; marked partial",
+				"message_id", msg.ID,
+				"agent_id", agent.ID,
+				"project_id", agent.ProjectID,
+				"broker_id", brokerID,
+				"attempts", d.Attempts,
+			)
+		}
+		s.resetReadinessStreak(finCtx, agent.ID)
+		s.notifyStoredMessageSenderPartial(finCtx, msg)
+		return true
+	case "", "delivered":
+		won, err := s.store.MarkMessageDelivered(finCtx, msg.ID, outcomeJSON)
+		if err != nil {
+			slog.Error("message-failures: failed to mark message delivered",
+				"broker_id", brokerID, "message_id", msg.ID, "error", err)
+			return false
+		}
+		if !won {
+			return false
+		}
+		if s.messageLog != nil {
+			s.messageLog.Info("message delivery confirmed by broker; marked delivered",
+				"message_id", msg.ID,
+				"agent_id", agent.ID,
+				"project_id", agent.ProjectID,
+				"broker_id", brokerID,
+			)
+		}
+
+		s.resetReadinessStreak(finCtx, agent.ID)
+		s.notifyStoredMessageSenderDelivered(finCtx, msg)
+		return true
+	default:
+		slog.Warn("message-failures: ignoring unknown broker delivery outcome",
+			"broker_id", brokerID, "message_id", msg.ID, "outcome", d.Outcome)
+		return false
+	}
+}
+
+func marshalBrokerDeliveryOutcome(d messageDeliveryConfirmation) string {
+	if d.Outcome == "" && d.Stage == "" && d.Verified == nil && d.Verify == "" && d.Attempts == 0 {
+		return ""
+	}
+	out := store.DeliveryOutcome{
+		Outcome:  d.Outcome,
+		Stage:    d.Stage,
+		Verified: d.Verified,
+		Verify:   d.Verify,
+		Attempts: d.Attempts,
+	}
+	if out.Outcome == "" {
+		out.Outcome = "delivered"
+	}
+	b, err := json.Marshal(out)
+	if err != nil || len(b) > 256 {
+		return ""
+	}
+	return string(b)
 }
 
 // notifyStoredMessageSenderDelivered pushes a live SSE update to connected
@@ -468,11 +741,26 @@ func (s *Server) notifyStoredMessageSenderDelivered(ctx context.Context, msg *st
 	}
 }
 
+// notifyStoredMessageSenderPartial pushes a live SSE update to connected
+// human browser clients after dispatch_state=partial has committed, so web
+// senders see the unconfirmed/partial state without refreshing.
+func (s *Server) notifyStoredMessageSenderPartial(ctx context.Context, msg *store.Message) {
+	if msg == nil {
+		return
+	}
+	if strings.HasPrefix(msg.Sender, "user:") && s.events != nil {
+		cp := *msg
+		cp.DispatchState = store.MessageDispatchPartial
+		cp.DeliveryStatus = store.DeliveryStatusUnconfirmed
+		s.events.PublishUserMessage(ctx, &cp, nil, nil, s.decisionResponseEventOption(ctx, &cp))
+	}
+}
+
 // notifyStoredMessageSenderFailed notifies an agent sender (via DELIVERY_FAILED
 // notice) or connected human browser clients (via PublishUserMessage) after the
 // stored message row's dispatch_state=failed write has already committed.
 func (s *Server) notifyStoredMessageSenderFailed(ctx context.Context, agent *store.Agent, msg *store.Message, reason string) {
-	if msg == nil {
+	if msg == nil || msg.Type == messages.TypeReactionNotice {
 		return
 	}
 	// Tell an agent sender its message was not delivered, mirroring the
@@ -517,7 +805,7 @@ func (s *Server) notifyStoredMessageSenderFailed(ctx context.Context, agent *sto
 // delivery may have occurred, so unconfirmed wording tells the sender to check
 // before resending.
 func (s *Server) notifyStoredMessageSenderUnconfirmed(ctx context.Context, agent *store.Agent, msg *store.Message) {
-	if msg == nil {
+	if msg == nil || msg.Type == messages.TypeReactionNotice {
 		return
 	}
 	if proxy := s.GetMessageBrokerProxy(); proxy != nil && strings.HasPrefix(msg.Sender, "agent:") && msg.SenderID != "" {
@@ -586,6 +874,31 @@ func sanitizeFailureReason(reason string) string {
 		b.WriteRune(r)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+var readyDiagReasonRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`)
+
+// sanitizeReadyDiag validates and sanitizes an untrusted container-supplied
+// ReadyDiag (design §4.3, ptone/scion#11376):
+//   - detail is passed through sanitizeFailureReason and capped at
+//     tmuxdeliver.MaxReadyDetailBytes (240 bytes) on a UTF-8 rune boundary.
+//   - reason must match ^[a-z][a-z0-9_]{0,47}$; if it does not, it falls back
+//     to tmuxdeliver.ReadyReasonPaneUnmatched when detail is non-empty, or is
+//     dropped otherwise.
+func sanitizeReadyDiag(d *tmuxdeliver.ReadyDiag) (reason, detail string) {
+	if d == nil {
+		return "", ""
+	}
+	if d.Detail != "" {
+		detail = truncateUTF8Bytes(sanitizeFailureReason(d.Detail), tmuxdeliver.MaxReadyDetailBytes)
+		detail = strings.TrimSpace(detail)
+	}
+	if readyDiagReasonRE.MatchString(d.Reason) {
+		reason = d.Reason
+	} else if detail != "" {
+		reason = tmuxdeliver.ReadyReasonPaneUnmatched
+	}
+	return reason, detail
 }
 
 // attachmentOutcomeKey is the counter key of a reported outcome: one of a

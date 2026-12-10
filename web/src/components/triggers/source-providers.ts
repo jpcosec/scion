@@ -18,6 +18,13 @@
  * Provider bootstrap module for Project Triggers source extensions.
  *
  * Source providers register themselves here with one side-effect import per
- * provider (e.g., `import './github/register.js';`). Kept empty in Stage 2 P6.
+ * provider (e.g., `import './github/register.js';`). Each provider calls
+ * `registerSourceKind`, `registerSourceEntryPoints`, `registerSourceCard`,
+ * `registerEventColumns`, etc. from `./source-extensions.js` behind its own
+ * experiment check, so future sources (such as Jira) plug into the Triggers
+ * page Endpoints, Rules, Events, and History tabs without modifying
+ * `project-triggers.ts`.
  */
-export {};
+import './chat/register.js';
+import './github/register.js';
+import './jira/register.js';

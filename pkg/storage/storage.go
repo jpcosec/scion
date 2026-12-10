@@ -115,6 +115,14 @@ type GenerationDeleter interface {
 	DeleteIfGeneration(ctx context.Context, objectPath string, generation int64) error
 }
 
+// Composer is implemented by providers that can concatenate existing objects
+// within the bucket into a destination object (ptone/scion#8654 §3.6).
+type Composer interface {
+	// Compose concatenates srcs, in order, into dst within the bucket,
+	// overwriting any existing object at dst.
+	Compose(ctx context.Context, dst string, srcs []string, opts UploadOptions) (*Object, error)
+}
+
 // ContentLengthRange bounds the allowed byte length of a signed PUT upload.
 // When Min == Max, the object store enforces an exact body size.
 type ContentLengthRange struct {
@@ -136,6 +144,11 @@ type SignedURLOptions struct {
 	// via a signed header (x-goog-content-length-range on GCS) and returns
 	// that header in SignedURL.Headers.
 	ContentLengthRange *ContentLengthRange
+	// IfGenerationMatch, when non-nil on a PUT URL, binds the
+	// x-goog-if-generation-match precondition header (e.g. 0 for create-only
+	// no-overwrite semantics) via a signed header on GCS and returns that
+	// header in SignedURL.Headers.
+	IfGenerationMatch *int64
 	// ResponseContentType, when set on a GET URL, overrides the
 	// Content-Type the object store answers with. Providers that cannot
 	// override response headers ignore it.
@@ -238,6 +251,11 @@ type UploadOptions struct {
 	// turns off its client's retrying and sends the object in a single
 	// non-resumable request) and returns its error.
 	Idempotent bool
+	// IfGenerationMatch, when non-nil, enforces a write precondition. A value
+	// of 0 requires that the object does not already exist (create-only /
+	// no-overwrite); if the precondition fails, Upload returns
+	// ErrPreconditionFailed without modifying the existing object.
+	IfGenerationMatch *int64
 }
 
 // New creates a new storage client based on the configuration.

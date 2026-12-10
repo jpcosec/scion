@@ -22,9 +22,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -188,7 +190,7 @@ func TestBuildCreateTriggerRequest(t *testing.T) {
 		triggerWebhookRef = ""
 		_, err = buildCreateTriggerRequest()
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "either --webhook or --github is required")
+		assert.Contains(t, err.Error(), "one of --webhook, --github, or --chat is required")
 
 		resetFlags()
 		triggerAgent = ""
@@ -209,7 +211,7 @@ func TestBuildCreateTriggerRequest(t *testing.T) {
 		triggerWebhookRef = "deploys"
 		_, err := buildCreateTriggerRequest()
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "--github and --webhook are mutually exclusive")
+		assert.Contains(t, err.Error(), "--webhook, --github, and --chat are mutually exclusive")
 
 		resetFlags()
 		triggerGitHubSource = true
@@ -905,7 +907,19 @@ func TestTriggerWebhookCreateHelp_SenderContractAndLimits(t *testing.T) {
 	assert.Contains(t, helpText, "anyone with read access to this project's triggers can read bodies sent here")
 	assert.Contains(t, helpText, "at most 64 KiB by default")
 	assert.Contains(t, helpText, "up to 1 MiB via --max-body")
-	assert.Contains(t, helpText, `openssl dgst -sha256 -hmac "$SECRET"`)
+	assert.Contains(t, helpText, `openssl dgst -sha256 -hmac "$SECRET" | awk '{print $NF}'`)
+	assert.Equal(t, 3, strings.Count(helpText, `openssl dgst -sha256 -hmac "$SECRET" | awk '{print $NF}'`),
+		"all three signature-mode examples (scion_v1, github_v1, stripe_v1) must use the portable LibreSSL/OpenSSL awk '{print $NF}' form")
+	assert.NotContains(t, helpText, `-r | awk '{print $1}'`,
+		"help examples must not use openssl -r | awk '{print $1}', which fails on macOS LibreSSL")
+	assert.Contains(t, helpText, `-H "X-Scion-Event: ${EVENT}"`,
+		"scion_v1 curl example must send X-Scion-Event so setting EVENT to a non-empty value matches the signed canonical string")
+	assert.Contains(t, helpText, `-H "X-Scion-Subject: ${SUBJECT}"`,
+		"scion_v1 curl example must send X-Scion-Subject matching what is signed")
+	assert.Contains(t, helpText, `EVENT=""`)
+	assert.Contains(t, helpText, `SUBJECT=""`)
+	assert.Contains(t, helpText, `# X-Scion-Event: <name> sets event.type=webhook.<name> (default webhook.received rules then stop matching; use --type webhook.<name>)`)
+	assert.Contains(t, helpText, `# X-Scion-Subject is stored as event.subject=webhook:<endpoint-id>/<subject>`)
 	assert.Contains(t, helpText, `printf 'v1\n%s\n%s\n%s\n%s\n%s' "$TS" "$DELIVERY" "$EVENT" "$SUBJECT" "$BODY" | openssl`)
 	assert.NotContains(t, helpText, `SIGNED="$(`, "help example must pipe directly into openssl so command substitution never strips trailing newlines from BODY")
 
@@ -975,6 +989,228 @@ func TestTriggerWebhookCreateHelp_CurlExampleFiresDefaultTrigger(t *testing.T) {
 
 	flatHelp := strings.Join(strings.Fields(helpText), " ")
 	assert.Contains(t, flatHelp, "X-Scion-Event: <name> sets event.type to webhook.<name>; match it with scion trigger create --type webhook.<name>")
+}
+
+func TestTriggerWebhookCreateHelp_ShellSnippetsAcceptedByVerifiers(t *testing.T) {
+	fixtureBytes, err := os.ReadFile(filepath.Join("..", "pkg", "hub", "trigger", "testdata", "webhook-sender-snippets.json"))
+	require.NoError(t, err, "failed to read shared webhook sender snippets golden fixture")
+
+	var fixture struct {
+		URL      string              `json:"url"`
+		Secret   string              `json:"secret"`
+		Snippets map[string][]string `json:"snippets"`
+	}
+	require.NoError(t, json.Unmarshal(fixtureBytes, &fixture))
+
+	modes := []string{"scion_v1", "github_v1", "stripe_v1"}
+	require.Len(t, fixture.Snippets, len(modes))
+
+	helpText := triggerWebhookCreateCmd.Long
+	sigLineRe := regexp.MustCompile(`^(SIG="\$\([^\n]*openssl[^\n]*\)")$`)
+	fixtureSigLines := make(map[string]string, len(modes))
+
+	// R1: assert triggerWebhookCreateCmd.Long contains every golden fixture's lines
+	// verbatim (with the 7-space help indent), so CLI help and web builders cannot drift.
+	for _, mode := range modes {
+		lines, ok := fixture.Snippets[mode]
+		require.True(t, ok, "missing mode %q in golden fixture", mode)
+		indented := make([]string, len(lines))
+		for i, line := range lines {
+			indented[i] = "       " + line
+			if m := sigLineRe.FindStringSubmatch(line); len(m) == 2 {
+				fixtureSigLines[mode] = m[1]
+			}
+		}
+		assert.Contains(t, helpText, strings.Join(indented, "\n"),
+			"triggerWebhookCreateCmd.Long %s example must match pkg/hub/trigger/testdata/webhook-sender-snippets.json exactly", mode)
+		require.NotEmpty(t, fixtureSigLines[mode], "expected SIG= openssl line in golden fixture for %s", mode)
+	}
+
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Skip("openssl not available")
+	}
+	if _, err := exec.LookPath("awk"); err != nil {
+		t.Skip("awk not available")
+	}
+
+	now := time.Date(2026, 11, 28, 5, 0, 0, 0, time.UTC)
+	ts := strconv.FormatInt(now.Unix(), 10)
+	secret := "dGVzdC1zZWNyZXQtYmFzZTY0dXJsLWFzY2lpLWtleQ"
+	delivery := "9E9EC071-E9D4-47F0-9629-A3D2AD96424C" // uppercase UUID (macOS uuidgen)
+	subject := "service/api"
+
+	runSigLine := func(sigLine string, env []string) string {
+		t.Helper()
+		cmd := exec.Command("bash", "-c", sigLine+"\nprintf '%s' \"$SIG\"")
+		cmd.Env = append(os.Environ(), env...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "shell pipeline failed: %s", string(out))
+		return string(out)
+	}
+
+	// 1. scion_v1: empty and non-empty EVENT and SUBJECT, plus explicit empty headers == absent
+	for _, tc := range []struct {
+		name               string
+		event              string
+		subject            string
+		body               string
+		setEmptyHeadersRaw bool
+	}{
+		{name: "empty_event_and_subject_omitted", event: "", subject: "", body: `{"status":"ok","commit":"abc1234"}`},
+		{name: "empty_event_and_subject_explicit_empty", event: "", subject: "", body: `{"status":"ok","commit":"abc1234"}`, setEmptyHeadersRaw: true},
+		{name: "custom_event_empty_subject", event: "testevent", subject: "", body: `{"status":"ok","commit":"abc1234"}`},
+		{name: "empty_event_custom_subject", event: "", subject: subject, body: `{"status":"ok","commit":"abc1234"}`},
+		{name: "custom_event_and_subject_trailing_newline_body", event: "deploy.finished", subject: subject, body: "{\"status\":\"ok\"}\n"},
+	} {
+		t.Run("scion_v1/"+tc.name, func(t *testing.T) {
+			sig := runSigLine(fixtureSigLines["scion_v1"], []string{
+				"SECRET=" + secret,
+				"TS=" + ts,
+				"DELIVERY=" + delivery,
+				"EVENT=" + tc.event,
+				"SUBJECT=" + tc.subject,
+				"BODY=" + tc.body,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/hooks/550e8400-e29b-41d4-a716-446655440000", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(trigger.HeaderSignature, fmt.Sprintf("t=%s,v1=%s", ts, sig))
+			req.Header.Set(trigger.HeaderDelivery, delivery)
+			if tc.event != "" || tc.setEmptyHeadersRaw {
+				// curl omits -H "X-Scion-Event: ${EVENT}" when EVENT is empty; also test explicit empty header equivalence.
+				req.Header.Set(trigger.HeaderEvent, tc.event)
+			}
+			if tc.subject != "" || tc.setEmptyHeadersRaw {
+				req.Header.Set(trigger.HeaderSubject, tc.subject)
+			}
+
+			v := &trigger.ScionV1Verifier{Now: now, ReplayWindow: trigger.ReplayWindow}
+			require.NoError(t, v.Precheck(req))
+			vh, err := v.Verify(req, []byte(tc.body), []string{secret})
+			require.NoError(t, err)
+			assert.Equal(t, tc.event, vh.Event)
+			assert.Equal(t, delivery, vh.Delivery)
+			assert.Equal(t, tc.subject, vh.Subject)
+		})
+	}
+
+	// 2. github_v1
+	t.Run("github_v1", func(t *testing.T) {
+		body := `{"action":"opened","repository":{"full_name":"org/repo"}}`
+		sig := runSigLine(fixtureSigLines["github_v1"], []string{
+			"SECRET=" + secret,
+			"BODY=" + body,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/hooks/550e8400-e29b-41d4-a716-446655440000", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(trigger.HeaderGitHubSignature256, "sha256="+sig)
+		req.Header.Set(trigger.HeaderGitHubEvent, "issues")
+		req.Header.Set(trigger.HeaderGitHubDelivery, delivery)
+
+		v := &trigger.GitHubV1Verifier{}
+		require.NoError(t, v.Precheck(req))
+		vh, err := v.Verify(req, []byte(body), []string{secret})
+		require.NoError(t, err)
+		assert.Equal(t, "issues", vh.Event)
+		assert.Equal(t, delivery, vh.Delivery)
+	})
+
+	// 3. stripe_v1
+	t.Run("stripe_v1", func(t *testing.T) {
+		body := `{"id":"evt_123","type":"invoice.payment_succeeded","data":{"object":{"id":"in_456"}}}`
+		sig := runSigLine(fixtureSigLines["stripe_v1"], []string{
+			"SECRET=" + secret,
+			"TS=" + ts,
+			"BODY=" + body,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/hooks/550e8400-e29b-41d4-a716-446655440000", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(trigger.HeaderStripeSignature, fmt.Sprintf("t=%s,v1=%s", ts, sig))
+
+		v := &trigger.StripeV1Verifier{Now: now, ReplayWindow: trigger.ReplayWindow}
+		require.NoError(t, v.Precheck(req))
+		_, err := v.Verify(req, []byte(body), []string{secret})
+		require.NoError(t, err)
+	})
+
+	// O2: execute each full snippet block through real curl against an httptest.Server
+	// and verify the captured request + raw body with the real Hub verifiers.
+	if _, err := exec.LookPath("curl"); err != nil {
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		override map[string]string
+		wantEvt  string
+		wantSubj string
+	}{
+		{name: "full_curl/scion_v1_default", mode: "scion_v1", wantEvt: "", wantSubj: ""},
+		{
+			name:     "full_curl/scion_v1_custom_event_and_subject",
+			mode:     "scion_v1",
+			override: map[string]string{"EVENT": "testevent", "SUBJECT": "service/api"},
+			wantEvt:  "testevent",
+			wantSubj: "service/api",
+		},
+		{name: "full_curl/github_v1", mode: "github_v1", wantEvt: "issues"},
+		{name: "full_curl/stripe_v1", mode: "stripe_v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				capturedReq  *http.Request
+				capturedBody []byte
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, readErr := io.ReadAll(r.Body)
+				if readErr != nil {
+					http.Error(w, readErr.Error(), http.StatusInternalServerError)
+					return
+				}
+				capturedReq = r.Clone(context.Background())
+				capturedBody = b
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer srv.Close()
+
+			script := strings.Join(fixture.Snippets[tc.mode], "\n")
+			script = strings.Replace(script, `HOOK_URL="`+fixture.URL+`"`, `HOOK_URL="`+srv.URL+`/api/v1/hooks/550e8400-e29b-41d4-a716-446655440000"`, 1)
+			script = strings.Replace(script, `SECRET="`+fixture.Secret+`"`, `SECRET="`+secret+`"`, 1)
+			for k, v := range tc.override {
+				script = strings.Replace(script, k+`=""`, k+`="`+v+`"`, 1)
+			}
+
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", script)
+			out, runErr := cmd.CombinedOutput()
+			require.NoError(t, runErr, "full curl snippet failed: %s", string(out))
+			require.NotNil(t, capturedReq, "expected httptest.Server to receive a request")
+
+			switch tc.mode {
+			case "scion_v1":
+				v := &trigger.ScionV1Verifier{Now: time.Now().UTC(), ReplayWindow: trigger.ReplayWindow}
+				require.NoError(t, v.Precheck(capturedReq))
+				vh, vErr := v.Verify(capturedReq, capturedBody, []string{secret})
+				require.NoError(t, vErr)
+				assert.Equal(t, tc.wantEvt, vh.Event)
+				assert.Equal(t, tc.wantSubj, vh.Subject)
+				assert.NotEmpty(t, vh.Delivery)
+			case "github_v1":
+				v := &trigger.GitHubV1Verifier{}
+				require.NoError(t, v.Precheck(capturedReq))
+				vh, vErr := v.Verify(capturedReq, capturedBody, []string{secret})
+				require.NoError(t, vErr)
+				assert.Equal(t, tc.wantEvt, vh.Event)
+				assert.NotEmpty(t, vh.Delivery)
+			case "stripe_v1":
+				v := &trigger.StripeV1Verifier{Now: time.Now().UTC(), ReplayWindow: trigger.ReplayWindow}
+				require.NoError(t, v.Precheck(capturedReq))
+				_, vErr := v.Verify(capturedReq, capturedBody, []string{secret})
+				require.NoError(t, vErr)
+			}
+		})
+	}
 }
 
 func TestTriggerHistoryCLI_NameAndUUIDResolutionFlagsAndFormats(t *testing.T) {
@@ -1125,17 +1361,35 @@ func TestTriggerCreateHelp_RegexAndCELAuthorGuidance(t *testing.T) {
 func TestTriggerCreateHelp_ExampleCompilesAndEvaluatesOnWebhookEvent(t *testing.T) {
 	help := triggerCreateCmd.Long
 
-	whereMatches := regexp.MustCompile(`--where '([^']+)'`).FindAllStringSubmatch(help, -1)
-	require.GreaterOrEqual(t, len(whereMatches), 2, "expected repeatable --where '<cel>' example in triggerCreateCmd.Long")
+	// Every --where example in triggerCreateCmd.Long must compile under env v3.
+	allWhereMatches := regexp.MustCompile(`--where '([^']+)'`).FindAllStringSubmatch(help, -1)
+	require.GreaterOrEqual(t, len(allWhereMatches), 2, "expected repeatable --where '<cel>' example in triggerCreateCmd.Long")
 
-	subjectMatch := regexp.MustCompile(`--subject '([^']+)'`).FindStringSubmatch(help)
-	require.Len(t, subjectMatch, 2, "expected --subject '<cel>' example in triggerCreateCmd.Long")
+	// Scope webhook-event evaluation to the webhook example block (ignoring chat-source examples).
+	webhookBlock := help
+	if idx := strings.Index(help, "--name prod-service-deploy"); idx >= 0 {
+		rest := help[idx:]
+		if end := strings.Index(rest, "\n\n"); end >= 0 {
+			webhookBlock = rest[:end]
+		} else {
+			webhookBlock = rest
+		}
+	}
+	whereMatches := regexp.MustCompile(`--where '([^']+)'`).FindAllStringSubmatch(webhookBlock, -1)
+	require.GreaterOrEqual(t, len(whereMatches), 2, "expected repeatable --where '<cel>' example in webhook block")
+
+	subjectMatch := regexp.MustCompile(`--subject '([^']+)'`).FindStringSubmatch(webhookBlock)
+	require.Len(t, subjectMatch, 2, "expected --subject '<cel>' example in webhook block")
 	subjectExpr := subjectMatch[1]
 
 	rules, err := triggerrule.NewDefault()
 	require.NoError(t, err)
 
 	ctx := context.Background()
+	for i, m := range allWhereMatches {
+		parsed := parseTriggerWhereArg(m[1])
+		require.NoError(t, rules.CompileMatch(ctx, triggerrule.Rule{Dialect: parsed.Dialect, Expr: parsed.Expr}), "help example --where %d", i)
+	}
 	whereRules := make([]triggerrule.Rule, len(whereMatches))
 	for i, m := range whereMatches {
 		parsed := parseTriggerWhereArg(m[1])
@@ -1869,13 +2123,13 @@ func TestTriggerWebhookCLI_GetAndOneCallCreate(t *testing.T) {
 	t.Cleanup(func() { clitime.SetZone(prevZone) })
 
 	origFormat := outputFormat
-	origJSON := triggerOutputJSON
+	origJSON := outputJSONFlag
 	origWhName, origWhDesc := triggerWebhookName, triggerWebhookDescription
 	origWhAgent, origWhToSelf, origWhMsg := triggerWebhookAgent, triggerWebhookToSelf, triggerWebhookMessage
 	origWhInt, origWhWake := triggerWebhookInterrupt, triggerWebhookWake
 	t.Cleanup(func() {
 		outputFormat = origFormat
-		triggerOutputJSON = origJSON
+		outputJSONFlag = origJSON
 		triggerWebhookName, triggerWebhookDescription = origWhName, origWhDesc
 		triggerWebhookAgent, triggerWebhookToSelf, triggerWebhookMessage = origWhAgent, origWhToSelf, origWhMsg
 		triggerWebhookInterrupt, triggerWebhookWake = origWhInt, origWhWake
@@ -1967,7 +2221,7 @@ func TestTriggerWebhookCLI_GetAndOneCallCreate(t *testing.T) {
 
 	resetCreateFlags := func() {
 		outputFormat = ""
-		triggerOutputJSON = false
+		outputJSONFlag = false
 		triggerWebhookName = "github-ci"
 		triggerWebhookDescription = "Signed CI ingress"
 		triggerWebhookAgent = ""
@@ -2051,7 +2305,7 @@ func TestTriggerWebhookCLI_GetAndOneCallCreate(t *testing.T) {
 	t.Run("one-call create with --agent UUID and --json", func(t *testing.T) {
 		resetCreateFlags()
 		seenCreateReqs = nil
-		triggerOutputJSON = true
+		outputJSONFlag = true
 		triggerWebhookAgent = agentUUID
 		triggerWebhookMessage = "Deploy hook arrived"
 
@@ -2089,7 +2343,7 @@ func TestTriggerWebhookCLI_GetAndOneCallCreate(t *testing.T) {
 		assert.Contains(t, getOut, "Received:       7 (rejected: 1)")
 		assert.NotContains(t, getOut, "secret-shown-once-xyz")
 
-		triggerOutputJSON = true
+		outputJSONFlag = true
 		getJSON := captureStdout(t, func() {
 			require.NoError(t, runTriggerWebhookGet(triggerWebhookGetCmd, []string{epID[:8]}))
 		})
@@ -2099,7 +2353,7 @@ func TestTriggerWebhookCLI_GetAndOneCallCreate(t *testing.T) {
 		assert.Equal(t, "github-ci", gotEP.Name)
 		assert.Equal(t, 2, gotEP.SecretVersion)
 
-		triggerOutputJSON = false
+		outputJSONFlag = false
 		err := runTriggerWebhookGet(triggerWebhookGetCmd, []string{"hidden-other"})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "owned by this agent")
@@ -2141,14 +2395,14 @@ func TestTriggerCLI_JSONFlagEverywhere(t *testing.T) {
 	t.Cleanup(clitime.SetNow(func() time.Time { return fixedNow }))
 
 	origFormat := outputFormat
-	origJSON := triggerOutputJSON
+	origJSON := outputJSONFlag
 	origName, origWebhook, origAgent, origMsg := triggerName, triggerWebhookRef, triggerAgent, triggerMessage
 	origWhere, origWhereFile, origSubj := triggerWhereRules, triggerWhereFile, triggerSubjectExpr
 	origWhName := triggerWebhookName
 	origEvPayload := triggerEventPayloadOnly
 	t.Cleanup(func() {
 		outputFormat = origFormat
-		triggerOutputJSON = origJSON
+		outputJSONFlag = origJSON
 		triggerName, triggerWebhookRef, triggerAgent, triggerMessage = origName, origWebhook, origAgent, origMsg
 		triggerWhereRules, triggerWhereFile, triggerSubjectExpr = origWhere, origWhereFile, origSubj
 		triggerWebhookName = origWhName
@@ -2232,9 +2486,9 @@ func TestTriggerCLI_JSONFlagEverywhere(t *testing.T) {
 	}, hubsync.CredentialKindOAuth)
 
 	// Every leaf subcommand under `scion trigger` must expose `--json` via inherited/local flags
-	// and emit valid JSON when `triggerOutputJSON = true` (even when `outputFormat == ""`).
+	// and emit valid JSON when `outputJSONFlag = true` (even when `outputFormat == ""`).
 	outputFormat = ""
-	triggerOutputJSON = true
+	outputJSONFlag = true
 	triggerName = "t1"
 	triggerWebhookRef = epID
 	triggerAgent = "lead"
@@ -2300,14 +2554,14 @@ func TestTriggerEventAndHistoryCLI_SanitizesTerminalControlAndBidiCharacters(t *
 	t.Cleanup(func() { textOutputIsTerminal = origIsTTY })
 
 	origFormat := outputFormat
-	origJSON := triggerOutputJSON
+	origJSON := outputJSONFlag
 	origEvPayload := triggerEventPayloadOnly
 	origEvSource, origEvWebhook, origEvStatus, origEvSince := triggerEventListSource, triggerEventListWebhook, triggerEventListStatus, triggerEventListSince
 	origEvLimit, origEvCursor := triggerEventListLimit, triggerEventListCursor
 	origHistLimit, origHistCursor := triggerHistoryLimit, triggerHistoryCursor
 	t.Cleanup(func() {
 		outputFormat = origFormat
-		triggerOutputJSON = origJSON
+		outputJSONFlag = origJSON
 		triggerEventPayloadOnly = origEvPayload
 		triggerEventListSource, triggerEventListWebhook, triggerEventListStatus, triggerEventListSince = origEvSource, origEvWebhook, origEvStatus, origEvSince
 		triggerEventListLimit, triggerEventListCursor = origEvLimit, origEvCursor
@@ -2418,7 +2672,7 @@ func TestTriggerEventAndHistoryCLI_SanitizesTerminalControlAndBidiCharacters(t *
 
 	// 1. `scion trigger event get <id>` (human mode) escapes ANSI, CR/LF, DEL, C1, and Cf bidi overrides in subject, attributes, lists, headers, error, and payload.
 	outputFormat = ""
-	triggerOutputJSON = false
+	outputJSONFlag = false
 	triggerEventPayloadOnly = false
 	evGetOut := captureStdout(t, func() {
 		require.NoError(t, runTriggerEventGet(triggerEventGetCmd, []string{evID}))
@@ -2469,7 +2723,7 @@ func TestTriggerEventAndHistoryCLI_SanitizesTerminalControlAndBidiCharacters(t *
 	assert.Contains(t, histOut, `\u{202e}`)
 
 	// 5. `--json` output on event get, event list, and trigger history ALSO escapes DEL, C1, Cf, and U+2028/U+2029 as \uXXXX, normalises invalid UTF-8, and round-trips original strings via json.Unmarshal.
-	triggerOutputJSON = true
+	outputJSONFlag = true
 
 	jsonGetOut := captureStdout(t, func() {
 		require.NoError(t, runTriggerEventGet(triggerEventGetCmd, []string{evID}))
@@ -2535,10 +2789,10 @@ func TestTriggerGetCLI_SanitizesTerminalControlAndBidiCharacters(t *testing.T) {
 	t.Cleanup(func() { textOutputIsTerminal = origIsTTY })
 
 	origFormat := outputFormat
-	origJSON := triggerOutputJSON
+	origJSON := outputJSONFlag
 	t.Cleanup(func() {
 		outputFormat = origFormat
-		triggerOutputJSON = origJSON
+		outputJSONFlag = origJSON
 	})
 
 	const trID = "33333333-4444-4333-8444-555555555555"
@@ -2578,7 +2832,7 @@ func TestTriggerGetCLI_SanitizesTerminalControlAndBidiCharacters(t *testing.T) {
 	}, hubsync.CredentialKindOAuth)
 
 	outputFormat = ""
-	triggerOutputJSON = false
+	outputJSONFlag = false
 	out := captureStdout(t, func() {
 		require.NoError(t, runTriggerGet(triggerGetCmd, []string{trID}))
 	})
@@ -2609,15 +2863,15 @@ func TestTriggerGetCLI_SanitizesTerminalControlAndBidiCharacters(t *testing.T) {
 
 func TestTriggerEventCLI_ResolvePrefixScanBoundAndFullUUIDSkipsList(t *testing.T) {
 	origFormat := outputFormat
-	origJSON := triggerOutputJSON
+	origJSON := outputJSONFlag
 	origEvPayload := triggerEventPayloadOnly
 	t.Cleanup(func() {
 		outputFormat = origFormat
-		triggerOutputJSON = origJSON
+		outputJSONFlag = origJSON
 		triggerEventPayloadOnly = origEvPayload
 	})
 	outputFormat = ""
-	triggerOutputJSON = false
+	outputJSONFlag = false
 	triggerEventPayloadOnly = false
 
 	const fullUUID = "aaaaaaaa-4444-4333-8444-555555555555"
@@ -3236,4 +3490,127 @@ func TestTriggerEventCLI_OverflowPayloadStreamAndOutFile(t *testing.T) {
 	require.Error(t, runTriggerEventGet(triggerEventGetCmd, []string{evID}))
 	_, statErr := os.Stat(partialFile)
 	assert.True(t, os.IsNotExist(statErr), "partial file must not exist after mid-stream error")
+}
+
+func TestTriggerCLI_PauseResumeDeleteRevisionFlag(t *testing.T) {
+	const trID = "dddddddd-1111-2222-3333-444444444444"
+
+	origFormat := outputFormat
+	origPauseRev := triggerPauseRevision
+	origResumeRev := triggerResumeRevision
+	origDeleteRev := triggerDeleteRevision
+	t.Cleanup(func() {
+		outputFormat = origFormat
+		triggerPauseRevision = origPauseRev
+		triggerResumeRevision = origResumeRev
+		triggerDeleteRevision = origDeleteRev
+	})
+	outputFormat = ""
+
+	// Verify --revision flag is registered on all three commands.
+	for _, cmd := range []*cobra.Command{triggerPauseCmd, triggerResumeCmd, triggerDeleteCmd} {
+		f := cmd.Flags().Lookup("revision")
+		require.NotNil(t, f, "%s must define --revision flag", cmd.Name())
+		assert.Equal(t, "0", f.DefValue)
+	}
+
+	var (
+		reqCount   int
+		gotHasHdr  bool
+		gotIfMatch string
+		gotMethod  string
+		gotPath    string
+	)
+	withMockTriggerHub(t, func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		vals, ok := r.Header["If-Match"]
+		gotHasHdr = ok
+		if ok && len(vals) > 0 {
+			gotIfMatch = vals[0]
+		} else {
+			gotIfMatch = ""
+		}
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(hubclient.Trigger{ID: trID, Name: "rev-test", Revision: 6, Status: "paused"})
+	}, hubsync.CredentialKindOAuth)
+
+	assertNegativeRevisionUsageErr := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		var ue *usageError
+		require.ErrorAs(t, err, &ue, "expected usageError, got %T: %v", err, err)
+		assert.Equal(t, "--revision must be non-negative", err.Error())
+	}
+
+	// Pause: --revision 5 -> If-Match: "5"; --revision 0 -> no header; --revision -1 -> usage error.
+	triggerPauseRevision = 5
+	_ = captureStdout(t, func() {
+		require.NoError(t, runTriggerPause(triggerPauseCmd, []string{trID}))
+	})
+	assert.Equal(t, http.MethodPost, gotMethod)
+	assert.Equal(t, "/api/v1/projects/proj-1/triggers/"+trID+"/pause", gotPath)
+	assert.True(t, gotHasHdr)
+	assert.Equal(t, `"5"`, gotIfMatch)
+
+	triggerPauseRevision = 0
+	_ = captureStdout(t, func() {
+		require.NoError(t, runTriggerPause(triggerPauseCmd, []string{trID}))
+	})
+	assert.False(t, gotHasHdr)
+
+	reqCount = 0
+	triggerPauseRevision = -1
+	assertNegativeRevisionUsageErr(t, runTriggerPause(triggerPauseCmd, []string{trID}))
+	assert.Equal(t, 0, reqCount, "pause --revision -1 must not send an HTTP request")
+	triggerPauseRevision = 0
+
+	// Resume: --revision 5 -> If-Match: "5"; --revision 0 -> no header; --revision -1 -> usage error.
+	triggerResumeRevision = 5
+	_ = captureStdout(t, func() {
+		require.NoError(t, runTriggerResume(triggerResumeCmd, []string{trID}))
+	})
+	assert.Equal(t, http.MethodPost, gotMethod)
+	assert.Equal(t, "/api/v1/projects/proj-1/triggers/"+trID+"/resume", gotPath)
+	assert.True(t, gotHasHdr)
+	assert.Equal(t, `"5"`, gotIfMatch)
+
+	triggerResumeRevision = 0
+	_ = captureStdout(t, func() {
+		require.NoError(t, runTriggerResume(triggerResumeCmd, []string{trID}))
+	})
+	assert.False(t, gotHasHdr)
+
+	reqCount = 0
+	triggerResumeRevision = -1
+	assertNegativeRevisionUsageErr(t, runTriggerResume(triggerResumeCmd, []string{trID}))
+	assert.Equal(t, 0, reqCount, "resume --revision -1 must not send an HTTP request")
+	triggerResumeRevision = 0
+
+	// Delete: --revision 5 -> If-Match: "5"; --revision 0 -> no header; --revision -1 -> usage error.
+	triggerDeleteRevision = 5
+	_ = captureStdout(t, func() {
+		require.NoError(t, runTriggerDelete(triggerDeleteCmd, []string{trID}))
+	})
+	assert.Equal(t, http.MethodDelete, gotMethod)
+	assert.Equal(t, "/api/v1/projects/proj-1/triggers/"+trID, gotPath)
+	assert.True(t, gotHasHdr)
+	assert.Equal(t, `"5"`, gotIfMatch)
+
+	triggerDeleteRevision = 0
+	_ = captureStdout(t, func() {
+		require.NoError(t, runTriggerDelete(triggerDeleteCmd, []string{trID}))
+	})
+	assert.False(t, gotHasHdr)
+
+	reqCount = 0
+	triggerDeleteRevision = -1
+	assertNegativeRevisionUsageErr(t, runTriggerDelete(triggerDeleteCmd, []string{trID}))
+	assert.Equal(t, 0, reqCount, "delete --revision -1 must not send an HTTP request")
+	triggerDeleteRevision = 0
 }

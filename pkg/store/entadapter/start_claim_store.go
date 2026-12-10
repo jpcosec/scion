@@ -84,8 +84,14 @@ func (s *AgentStore) withLockedAgent(ctx context.Context, agentID string, fn loc
 	if err != nil || !commit {
 		return err
 	}
-	if err := ltx.tx.Commit(); err != nil {
-		return fmt.Errorf("start claim: commit: %w", err)
+	var commitErr error
+	if s.commitStartClaimTx != nil {
+		commitErr = s.commitStartClaimTx(ltx.tx.Commit)
+	} else {
+		commitErr = ltx.tx.Commit()
+	}
+	if commitErr != nil {
+		return fmt.Errorf("start claim: commit: %w", commitErr)
 	}
 	committed = true
 	return nil
@@ -245,6 +251,7 @@ func (s *AgentStore) ClaimAgentStart(ctx context.Context, agentID, owner string,
 			SetRunIntentAt(intentAt).
 			SetRunIntentMarkedAt(intentAt).
 			ClearIdleSuspendClaimUntil().
+			ClearAutoSuspendClaimReason().
 			Save(ctx); err != nil {
 			return false, mapError(err)
 		}
@@ -313,7 +320,7 @@ func (s *AgentStore) RenewAgentStart(ctx context.Context, agentID, claimID, owne
 	if ttl <= 0 {
 		return false, fmt.Errorf("%w: lease must be positive", store.ErrInvalidInput)
 	}
-	held := false
+	wantRenew := false
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
 		if !holdsLiveClaim(row, claimID, owner, now) {
 			return false, nil
@@ -321,10 +328,13 @@ func (s *AgentStore) RenewAgentStart(ctx context.Context, agentID, claimID, owne
 		if _, err := claimUpdate(c, row).SetStartClaimLeaseUntil(now.Add(ttl)).Save(ctx); err != nil {
 			return false, mapError(err)
 		}
-		held = true
+		wantRenew = true
 		return true, nil
 	})
-	return held, notFoundAsLost(err)
+	if err != nil {
+		return false, notFoundAsLost(err)
+	}
+	return wantRenew, nil
 }
 
 // MarkStartUnconfirmed implements store.AgentStore.MarkStartUnconfirmed.
@@ -332,7 +342,7 @@ func (s *AgentStore) MarkStartUnconfirmed(ctx context.Context, agentID, claimID,
 	if hold <= 0 {
 		return false, fmt.Errorf("%w: hold must be positive", store.ErrInvalidInput)
 	}
-	held := false
+	wantDemote := false
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
 		if !holdsLiveClaim(row, claimID, owner, now) {
 			return false, nil
@@ -340,15 +350,18 @@ func (s *AgentStore) MarkStartUnconfirmed(ctx context.Context, agentID, claimID,
 		if _, err := demoteStartClaim(claimUpdate(c, row), now, hold).Save(ctx); err != nil {
 			return false, mapError(err)
 		}
-		held = true
+		wantDemote = true
 		return true, nil
 	})
-	return held, notFoundAsLost(err)
+	if err != nil {
+		return false, notFoundAsLost(err)
+	}
+	return wantDemote, nil
 }
 
 // ReleaseAgentStart implements store.AgentStore.ReleaseAgentStart.
 func (s *AgentStore) ReleaseAgentStart(ctx context.Context, agentID, claimID, owner string) (bool, error) {
-	held := false
+	wantRelease := false
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
 		if !holdsLiveClaim(row, claimID, owner, now) {
 			return false, nil
@@ -356,15 +369,18 @@ func (s *AgentStore) ReleaseAgentStart(ctx context.Context, agentID, claimID, ow
 		if _, err := clearStartClaim(claimUpdate(c, row)).Save(ctx); err != nil {
 			return false, mapError(err)
 		}
-		held = true
+		wantRelease = true
 		return true, nil
 	})
-	return held, notFoundAsLost(err)
+	if err != nil {
+		return false, notFoundAsLost(err)
+	}
+	return wantRelease, nil
 }
 
 // ReleaseSupersededStart implements store.AgentStore.ReleaseSupersededStart.
 func (s *AgentStore) ReleaseSupersededStart(ctx context.Context, agentID, claimID string, stopIntentAt time.Time) (bool, error) {
-	released := false
+	wantRelease := false
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
 		if !holdsClaim(row, claimID) || !entAgentToStore(row).RunIntentMatches(store.RunIntentStopped, stopIntentAt) {
 			return false, nil
@@ -377,15 +393,18 @@ func (s *AgentStore) ReleaseSupersededStart(ctx context.Context, agentID, claimI
 		if _, err := clearStartClaim(claimUpdate(c, row)).Save(ctx); err != nil {
 			return false, mapError(err)
 		}
-		released = true
+		wantRelease = true
 		return true, nil
 	})
-	return released, notFoundAsLost(err)
+	if err != nil {
+		return false, notFoundAsLost(err)
+	}
+	return wantRelease, nil
 }
 
 // DemoteExpiredStartClaim implements store.AgentStore.DemoteExpiredStartClaim.
 func (s *AgentStore) DemoteExpiredStartClaim(ctx context.Context, agentID, claimID string, holds store.StartClaimHolds) (bool, error) {
-	demoted := false
+	wantDemote := false
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
 		if !holdsClaim(row, claimID) || launchActive(row) ||
 			row.StartClaimState != string(store.StartClaimLive) ||
@@ -396,10 +415,13 @@ func (s *AgentStore) DemoteExpiredStartClaim(ctx context.Context, agentID, claim
 		if _, err := demoteStartClaim(claimUpdate(c, row), now, hold).Save(ctx); err != nil {
 			return false, mapError(err)
 		}
-		demoted = true
+		wantDemote = true
 		return true, nil
 	})
-	return demoted, notFoundAsLost(err)
+	if err != nil {
+		return false, notFoundAsLost(err)
+	}
+	return wantDemote, nil
 }
 
 // DemoteOwnerStartClaims implements store.AgentStore.DemoteOwnerStartClaims.
@@ -420,6 +442,7 @@ func (s *AgentStore) DemoteOwnerStartClaims(ctx context.Context, ownerPrefix, ex
 	}
 	n := 0
 	for _, id := range ids {
+		wantDemote := false
 		err := s.withLockedAgent(ctx, id.String(), func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
 			if row.StartClaimID == nil || launchActive(row) ||
 				row.StartClaimState != string(store.StartClaimLive) ||
@@ -431,11 +454,14 @@ func (s *AgentStore) DemoteOwnerStartClaims(ctx context.Context, ownerPrefix, ex
 			if _, err := demoteStartClaim(claimUpdate(c, row), now, hold).Save(ctx); err != nil {
 				return false, mapError(err)
 			}
-			n++
+			wantDemote = true
 			return true, nil
 		})
 		if notFoundAsLost(err) != nil {
 			return n, err
+		}
+		if err == nil && wantDemote {
+			n++
 		}
 	}
 	return n, nil
@@ -448,6 +474,9 @@ func (s *AgentStore) ConvertUnconfirmedToStop(ctx context.Context, agentID, clai
 	}
 	var claim store.StartClaim
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
+		if row.DeletedAt != nil || store.DeletionHoldsRow(row.DeletionState, row.DeletionLeaseAt, time.Now()) {
+			return false, store.ErrDeleteInProgress
+		}
 		if !holdsClaim(row, claimID) || launchActive(row) ||
 			row.StartClaimState != string(store.StartClaimUnconfirmed) ||
 			(row.IdleSuspendClaimUntil != nil && now.Before(*row.IdleSuspendClaimUntil)) {
@@ -487,7 +516,7 @@ func (s *AgentStore) ConvertUnconfirmedToStop(ctx context.Context, agentID, clai
 
 // ReleaseUnconfirmedStart implements store.AgentStore.ReleaseUnconfirmedStart.
 func (s *AgentStore) ReleaseUnconfirmedStart(ctx context.Context, agentID, claimID string) (bool, error) {
-	released := false
+	wantRelease := false
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
 		if !holdsClaim(row, claimID) || launchActive(row) ||
 			row.StartClaimState != string(store.StartClaimUnconfirmed) {
@@ -496,15 +525,18 @@ func (s *AgentStore) ReleaseUnconfirmedStart(ctx context.Context, agentID, claim
 		if _, err := clearStartClaim(claimUpdate(c, row)).Save(ctx); err != nil {
 			return false, mapError(err)
 		}
-		released = true
+		wantRelease = true
 		return true, nil
 	})
-	return released, notFoundAsLost(err)
+	if err != nil {
+		return false, notFoundAsLost(err)
+	}
+	return wantRelease, nil
 }
 
 // SettleEndedLaunchClaim implements store.AgentStore.SettleEndedLaunchClaim.
 func (s *AgentStore) SettleEndedLaunchClaim(ctx context.Context, agentID, claimID string) (bool, error) {
-	changed := false
+	wantChange := false
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
 		if !holdsClaim(row, claimID) || launchActive(row) || row.LaunchState == "" {
 			return false, nil
@@ -516,10 +548,13 @@ func (s *AgentStore) SettleEndedLaunchClaim(ctx context.Context, agentID, claimI
 		if _, err := u.Save(ctx); err != nil {
 			return false, mapError(err)
 		}
-		changed = true
+		wantChange = true
 		return true, nil
 	})
-	return changed, notFoundAsLost(err)
+	if err != nil {
+		return false, notFoundAsLost(err)
+	}
+	return wantChange, nil
 }
 
 // launchClaimKind is the start claim kind a launch of launchKind is linked
@@ -605,20 +640,23 @@ func (s *AgentStore) ClaimAgentReincarnation(ctx context.Context, agentID string
 	}
 	// One conditional update, so the claim is atomic on its own and also
 	// inside a caller's transaction (it opens none of its own).
+	now := time.Now()
 	newVersion := expectedVersion + 1
 	claim := func(ac *ent.AgentClient) (int, error) {
 		n, err := ac.Update().
 			Where(
 				agent.IDEQ(uid),
 				agent.StateVersionEQ(expectedVersion),
+				runIDWritable(now),
 				agent.StartClaimIDIsNil(),
 				agent.ReincarnationStateIn(store.ReincarnationStateNone, store.ReincarnationStateFailed),
 			).
 			SetReincarnationState(store.ReincarnationStatePending).
 			SetReincarnationUpdatedAt(at).
 			ClearIdleSuspendClaimUntil().
+			ClearAutoSuspendClaimReason().
 			SetStateVersion(newVersion).
-			SetUpdated(time.Now()).
+			SetUpdated(now).
 			Save(ctx)
 		return n, mapError(err)
 	}
@@ -642,6 +680,8 @@ func (s *AgentStore) ClaimAgentReincarnation(ctx context.Context, agentID string
 		return 0, mapError(err)
 	}
 	switch {
+	case row.DeletedAt != nil || store.DeletionHoldsRow(row.DeletionState, row.DeletionLeaseAt, now):
+		return 0, store.ErrDeleteInProgress
 	case row.StateVersion != expectedVersion:
 		return 0, store.ErrVersionConflict
 	case heldClaimError(row) != nil:

@@ -461,6 +461,54 @@ func TestRecordLimiterRefusingFirstRecordAnswers204(t *testing.T) {
 	}
 }
 
+func TestAllowRecordForPassesRequestAndCountsRefused(t *testing.T) {
+	var buf bytes.Buffer
+	perClient := map[string]int{"192.0.2.1:1": 2, "192.0.2.2:1": 2}
+	h := &Handler{
+		Log:         recordingLog(&buf),
+		AllowRecord: func() bool { t.Fatal("AllowRecord should not be called when AllowRecordFor is set"); return false },
+		AllowRecordFor: func(r *http.Request) bool {
+			if perClient[r.RemoteAddr] <= 0 {
+				return false
+			}
+			perClient[r.RemoteAddr]--
+			return true
+		},
+	}
+
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/csp-reports", strings.NewReader(manyReports(3)))
+	req1.Header.Set("Content-Type", "application/reports+json")
+	req1.RemoteAddr = "192.0.2.1:1"
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusNoContent {
+		t.Fatalf("client 1 status = %d, want 204", rec1.Code)
+	}
+
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/csp-reports", strings.NewReader(manyReports(2)))
+	req2.Header.Set("Content-Type", "application/reports+json")
+	req2.RemoteAddr = "192.0.2.2:1"
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusNoContent {
+		t.Fatalf("client 2 status = %d, want 204", rec2.Code)
+	}
+
+	if c := h.Counts(); c.RefusedReports != 1 {
+		t.Fatalf("Counts().RefusedReports = %d, want 1", c.RefusedReports)
+	}
+	got := records(t, &buf)
+	logged := 0
+	for _, r := range got {
+		if r["msg"] == LogMessage {
+			logged++
+		}
+	}
+	if logged != 4 {
+		t.Fatalf("logged %d reports across both clients, want 4", logged)
+	}
+}
+
 func TestOnlyPostIsAccepted(t *testing.T) {
 	h := &Handler{Log: recordingLog(&bytes.Buffer{})}
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/csp-reports", nil)
@@ -666,6 +714,10 @@ func TestSinkName(t *testing.T) {
 	for _, c := range []struct{ directive, sample, want string }{
 		{"require-trusted-types-for", "Element innerHTML|<p>x</p>", "Element innerHTML"},
 		{"require-trusted-types-for", "HTMLScriptElement src|/a.js", "HTMLScriptElement src"},
+		{"require-trusted-types-for", "Location href|void(0)", "Location href"},
+		{"require-trusted-types-for", "Worker constructor|/worker.js", "Worker constructor"},
+		{"require-trusted-types-for", "SharedWorker constructor|/shared.js", "SharedWorker constructor"},
+		{"require-trusted-types-for", "ServiceWorkerContainer register|/sw.js", "ServiceWorkerContainer register"},
 		{"require-trusted-types-for", "Function|return 1", "Function"},
 		{"require-trusted-types-for", "eval|1+1", "eval"},
 		// Not on the closed list: dropped even when shaped like a sink name.

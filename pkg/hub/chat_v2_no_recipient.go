@@ -16,30 +16,125 @@ package hub
 
 import (
 	"context"
+	"strconv"
 	"strings"
 )
 
-// mentionMatchesMember reports whether an @mention name refers to a
-// project human member: their display name, its hyphenated slug (the form
-// the web autocomplete inserts, e.g. "John Smith" -> "john-smith"), their
-// email, or the email's local part, case-insensitively.
+// humanDisplaySlug returns the canonical mention slug for a human display name:
+// trimmed, lower-cased, with every Unicode whitespace run collapsed to a single
+// hyphen. Mirrors TS toMentionSlug (web/src/components/shared/chat/prose-mentions.ts).
+func humanDisplaySlug(name string) string {
+	return strings.ToLower(strings.Join(strings.Fields(name), "-"))
+}
+
+// humanMentionHandles returns the lower-cased @mention handles (without the
+// leading @) that may refer to human member m: their raw lower-cased display
+// name, its canonical hyphenated slug (humanDisplaySlug, e.g. "John Smith" ->
+// "john-smith"), their full email, and their email local part (username-style,
+// e.g. "alice" for "alice@example.com").
 //
-// It is a pure function. Human mention resolution (mentionedHumanIDs)
-// mirrors these rules in its own copy; the two should be unified later.
-func mentionMatchesMember(name string, m chatMemberEntry) bool {
-	n := strings.ToLower(name)
+// This helper is for "is a human" checks (no-recipient detection via
+// mentionMatchesMember and agent mention fan-out human suppression via
+// humanMentionNameSet / dropHumanMentionResults). It must NOT be used for
+// identity resolution — use buildHumanHandleIndex instead so colliding handles
+// are disambiguated rather than silently mis-resolved.
+func humanMentionHandles(m chatMemberEntry) []string {
+	if m.Kind != "" && m.Kind != "user" {
+		return nil
+	}
+	var handles []string
 	if m.DisplayName != "" {
 		display := strings.ToLower(m.DisplayName)
-		if n == display || n == strings.ReplaceAll(display, " ", "-") {
-			return true
+		handles = append(handles, display)
+		if slug := humanDisplaySlug(m.DisplayName); slug != "" && slug != display {
+			handles = append(handles, slug)
 		}
 	}
 	if m.Email != "" {
 		email := strings.ToLower(m.Email)
-		if n == email {
-			return true
+		handles = append(handles, email)
+		if at := strings.IndexByte(email, '@'); at > 0 {
+			handles = append(handles, email[:at])
 		}
-		if at := strings.IndexByte(email, '@'); at > 0 && n == email[:at] {
+	}
+	return handles
+}
+
+// handleTarget records the identity-resolution outcome for a lower-cased
+// mention handle in a member set: either a unique human userID or ambiguous.
+type handleTarget struct {
+	userID       string
+	principalKey string
+	ambiguous    bool
+}
+
+// buildHumanHandleIndex maps each lower-cased mention handle produced by human
+// members in members to either a unique human target or ambiguous=true.
+//
+// A handle is ambiguous when two or more distinct principals (humans in members
+// plus agentSlugs in scope and any Kind=="agent" entries in members) produce it.
+// When a human handle equals an agent slug, the agent keeps the handle and the
+// human handle is marked ambiguous for human resolution.
+func buildHumanHandleIndex(members []chatMemberEntry, agentSlugs []string) map[string]handleTarget {
+	index := make(map[string]handleTarget, len(members)*4+len(agentSlugs))
+	markAgentSlug := func(raw string) {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			return
+		}
+		index[s] = handleTarget{ambiguous: true}
+		if slug := humanDisplaySlug(raw); slug != "" && slug != s {
+			index[slug] = handleTarget{ambiguous: true}
+		}
+	}
+	for _, slug := range agentSlugs {
+		markAgentSlug(slug)
+	}
+	for _, m := range members {
+		if m.Kind == "agent" {
+			markAgentSlug(m.Slug)
+		}
+	}
+	for i, m := range members {
+		if m.Kind != "" && m.Kind != "user" {
+			continue
+		}
+		var pKey string
+		switch {
+		case m.ID != "":
+			pKey = "id:" + m.ID
+		case m.Email != "":
+			pKey = "email:" + strings.ToLower(strings.TrimSpace(m.Email))
+		default:
+			pKey = "idx:" + strconv.Itoa(i)
+		}
+		seenForMember := make(map[string]struct{}, 4)
+		for _, h := range humanMentionHandles(m) {
+			if _, dup := seenForMember[h]; dup {
+				continue
+			}
+			seenForMember[h] = struct{}{}
+			prev, exists := index[h]
+			if !exists {
+				index[h] = handleTarget{userID: m.ID, principalKey: pKey}
+			} else if prev.ambiguous || prev.principalKey != pKey {
+				index[h] = handleTarget{ambiguous: true}
+			}
+		}
+	}
+	return index
+}
+
+// mentionMatchesMember reports whether an @mention name refers to a project
+// human member using humanMentionHandles, case-insensitively. For "is a human"
+// checks only; do not use for identity resolution (use buildHumanHandleIndex).
+func mentionMatchesMember(name string, m chatMemberEntry) bool {
+	if name == "" {
+		return false
+	}
+	n := strings.ToLower(name)
+	for _, h := range humanMentionHandles(m) {
+		if n == h {
 			return true
 		}
 	}

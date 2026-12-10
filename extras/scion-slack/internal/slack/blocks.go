@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -11,8 +12,11 @@ import (
 )
 
 const (
-	maxSlackMessageLength = 4000
-	truncationSuffix      = "\n_[truncated]_"
+	maxSlackMessageLength    = 4000
+	truncationSuffix         = "\n_[truncated]_"
+	maxSlackChoiceButtons    = 25
+	maxSlackButtonTextRunes  = 75
+	maxSlackButtonValueRunes = 2000
 )
 
 // FormatMessage converts a StructuredMessage to Slack-compatible mrkdwn text.
@@ -51,7 +55,7 @@ func FormatMessage(msg *messages.StructuredMessage, agentSlug string) string {
 		b.WriteString("*[Broadcast]* ")
 	}
 
-	b.WriteString(msg.Msg)
+	b.WriteString(messages.MarkdownToSlackMrkdwn(msg.Msg))
 
 	if msg.Type == messages.TypeInputNeeded {
 		b.WriteString("\n\nPlease reply to respond.")
@@ -86,7 +90,7 @@ func FormatWebhookMessage(msg *messages.StructuredMessage) string {
 		fmt.Fprintf(&b, "[%s] ", msg.Status)
 	}
 
-	b.WriteString(msg.Msg)
+	b.WriteString(messages.MarkdownToSlackMrkdwn(msg.Msg))
 
 	return truncateMessage(b.String())
 }
@@ -122,7 +126,7 @@ func FormatStateChange(msg *messages.StructuredMessage, agentSlug string) string
 
 	if msg.Msg != "" {
 		b.WriteString("\n")
-		b.WriteString(msg.Msg)
+		b.WriteString(messages.MarkdownToSlackMrkdwn(msg.Msg))
 	}
 
 	return truncateMessage(b.String())
@@ -143,7 +147,7 @@ func RenderInputNeededBlocks(msg *messages.StructuredMessage, agentSlug, request
 	))
 
 	if msg.Msg != "" {
-		body := msg.Msg
+		body := messages.MarkdownToSlackMrkdwn(msg.Msg)
 		if len(body) > 3000 {
 			body = truncateAtRuneBoundary(body, 2990) + truncationSuffix
 		}
@@ -154,6 +158,18 @@ func RenderInputNeededBlocks(msg *messages.StructuredMessage, agentSlug, request
 	}
 
 	blocks = append(blocks, slackapi.NewDividerBlock())
+
+	if choices := inputNeededChoices(msg); len(choices) > 0 {
+		choiceButtons := make([]slackapi.BlockElement, 0, len(choices))
+		for idx, choice := range choices {
+			choiceButtons = append(choiceButtons, slackapi.NewButtonBlockElement(
+				fmt.Sprintf("ask:opt:%s:%d", requestID, idx),
+				truncateRunes(choice, maxSlackButtonValueRunes),
+				slackapi.NewTextBlockObject("plain_text", truncateButtonText(choice, maxSlackButtonTextRunes), false, false),
+			))
+		}
+		blocks = append(blocks, slackapi.NewActionBlock("", choiceButtons...))
+	}
 
 	var buttons []slackapi.BlockElement
 	buttons = append(buttons,
@@ -171,6 +187,52 @@ func RenderInputNeededBlocks(msg *messages.StructuredMessage, agentSlug, request
 	blocks = append(blocks, slackapi.NewActionBlock("", buttons...))
 
 	return blocks
+}
+
+// inputNeededChoices parses msg.Metadata["choices"] (a JSON array of strings)
+// and returns the choices if they can be rendered as Slack buttons, or nil
+// when choices are absent, invalid, empty, blank, or exceed Slack's limit.
+func inputNeededChoices(msg *messages.StructuredMessage) []string {
+	if msg == nil || msg.Metadata["choices"] == "" {
+		return nil
+	}
+	var choices []string
+	if err := json.Unmarshal([]byte(msg.Metadata["choices"]), &choices); err != nil {
+		return nil
+	}
+	if len(choices) == 0 || len(choices) > maxSlackChoiceButtons {
+		return nil
+	}
+	for _, c := range choices {
+		if strings.TrimSpace(c) == "" {
+			return nil
+		}
+	}
+	return choices
+}
+
+func truncateButtonText(text string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(text) <= maxRunes {
+		return text
+	}
+	r := []rune(text)
+	if maxRunes == 1 {
+		return "…"
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+func truncateRunes(text string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(text) <= maxRunes {
+		return text
+	}
+	return string([]rune(text)[:maxRunes])
 }
 
 // FormatSystemMessage formats a TypeSystem message as mrkdwn text.
@@ -197,7 +259,7 @@ func FormatSystemMessage(msg *messages.StructuredMessage) string {
 
 	if msg.Msg != "" {
 		b.WriteString("\n")
-		b.WriteString(msg.Msg)
+		b.WriteString(messages.MarkdownToSlackMrkdwn(msg.Msg))
 	}
 
 	return truncateMessage(b.String())

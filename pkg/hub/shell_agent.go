@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
@@ -49,22 +50,14 @@ func patchBodyHasOwnerField(body []byte) bool {
 	return false
 }
 
-// isShellAgent reports whether agent uses the reserved built-in "shell"
-// harness config (config.ShellHarnessConfigName).
-//
-// Fails closed: returns true when EITHER the indexed harness_config column
-// (Agent.HarnessConfig, populated by entAgentToStore) OR
-// AppliedConfig.HarnessConfig says "shell". If applied_config fails to parse
-// (leaving AppliedConfig nil) or the two disagree, protections stay enforced
-// rather than dropping open.
-func isShellAgent(agent *store.Agent) bool {
-	if agent == nil {
-		return false
+// scopesSubsetOf reports whether every scope in scopes is contained in allowed.
+func scopesSubsetOf(scopes, allowed []AgentTokenScope) bool {
+	for _, s := range scopes {
+		if !slices.Contains(allowed, s) {
+			return false
+		}
 	}
-	if agent.HarnessConfig == config.ShellHarnessConfigName {
-		return true
-	}
-	return agent.AppliedConfig != nil && agent.AppliedConfig.HarnessConfig == config.ShellHarnessConfigName
+	return true
 }
 
 // willBeShellAgent reports whether agent is guaranteed to resolve to the

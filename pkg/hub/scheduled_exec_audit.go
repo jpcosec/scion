@@ -22,6 +22,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/firepayload"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 )
@@ -35,15 +36,15 @@ import (
 // Actions of an exec schedule audit record (audit_action
 // "schedule.exec.<action>").
 const (
-	ScheduledExecAuditCreate  = "create"
-	ScheduledExecAuditUpdate  = "update"
-	ScheduledExecAuditResume  = "resume"
-	ScheduledExecAuditPause   = "pause"
-	ScheduledExecAuditDelete  = "delete"
-	ScheduledExecAuditRefused = "refused"
-	ScheduledExecAuditSkipped = "skipped"
-	ScheduledExecAuditAdmit   = "admit"
-	ScheduledExecAuditOutcome = "outcome"
+	ScheduledExecAuditCreate  = firepayload.ScheduledExecAuditCreate
+	ScheduledExecAuditUpdate  = firepayload.ScheduledExecAuditUpdate
+	ScheduledExecAuditResume  = firepayload.ScheduledExecAuditResume
+	ScheduledExecAuditPause   = firepayload.ScheduledExecAuditPause
+	ScheduledExecAuditDelete  = firepayload.ScheduledExecAuditDelete
+	ScheduledExecAuditRefused = firepayload.ScheduledExecAuditRefused
+	ScheduledExecAuditSkipped = firepayload.ScheduledExecAuditSkipped
+	ScheduledExecAuditAdmit   = firepayload.ScheduledExecAuditAdmit
+	ScheduledExecAuditOutcome = firepayload.ScheduledExecAuditOutcome
 )
 
 // ScheduledExecEvent is one exec schedule audit record.
@@ -219,7 +220,7 @@ func newScheduledExecAuthoringAudit(ctx context.Context, action, projectID, even
 	cred := GetCredentialContextFromContext(ctx)
 	e.ActorCredentialKind, e.ActorCredentialID = string(cred.Kind), cred.ID
 	e.CaptureMode = p.CaptureOutput
-	return e.withCommand(p.Command, p.timeout())
+	return e.withCommand(p.Command, p.EffectiveTimeout())
 }
 
 // newScheduleExecAuthoringAudit returns the record of a recurring schedule
@@ -243,7 +244,7 @@ func newScheduleExecAuthoringAudit(ctx context.Context, action string, sc store.
 	if p != nil {
 		e.TargetAgentID = p.AgentID
 		e.CaptureMode = p.CaptureOutput
-		e.withCommand(p.Command, p.timeout())
+		e.withCommand(p.Command, p.EffectiveTimeout())
 	} else {
 		e.TargetAgentID = execPayloadTarget(sc.Payload)
 	}
@@ -301,7 +302,7 @@ func newExecFireAudit(ctx context.Context, action string, req hubfire.FireReques
 	if p != nil {
 		e.TargetAgentID = p.AgentID
 		e.CaptureMode = p.CaptureOutput
-		e.withCommand(p.Command, p.timeout())
+		e.withCommand(p.Command, p.EffectiveTimeout())
 		if isTrigger && len(p.ContextAttributes) > 0 {
 			e.ContextAttributeKeys = append([]string(nil), p.ContextAttributes...)
 		}
@@ -345,7 +346,12 @@ func newScheduledExecRunAudit(run store.ScheduledExecRun) *ScheduledExecEvent {
 		Timestamp:               time.Now().UTC(),
 	}
 	if run.IsTriggerOwned() && strings.HasPrefix(run.OverlapKey, "trigger:") {
-		e.TriggerID = strings.TrimPrefix(run.OverlapKey, "trigger:")
+		rest := strings.TrimPrefix(run.OverlapKey, "trigger:")
+		if id, _, ok := strings.Cut(rest, ":"); ok {
+			e.TriggerID = id
+		} else {
+			e.TriggerID = rest
+		}
 	}
 	return e
 }

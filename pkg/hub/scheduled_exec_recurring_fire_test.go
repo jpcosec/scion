@@ -31,84 +31,19 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/firepayload"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func withScheduleSessionRevision(sc store.Schedule, userID string) store.Schedule {
-	evt := withSessionRevision(store.ScheduledEvent{ProjectID: sc.ProjectID}, userID)
-	sc.InitiatorAttribution = evt.InitiatorAttribution
-	sc.AuthorityCeiling = evt.AuthorityCeiling
-	return sc
-}
-
-func (f *execRouteFixture) createExecSchedule(t *testing.T, name string, nextRunAt time.Time, timeout int, argv ...string) store.Schedule {
-	t.Helper()
-	p := scheduledExecPayload{
-		AgentID:        f.launched.ID,
-		AgentName:      f.launched.Slug,
-		Command:        argv,
-		TimeoutSeconds: timeout,
-	}
-	raw, err := p.encode()
-	require.NoError(t, err)
-	nr := nextRunAt.UTC()
-	sc := withScheduleSessionRevision(store.Schedule{
-		ID:        api.NewUUID(),
-		ProjectID: f.launched.ProjectID,
-		Name:      name,
-		CronExpr:  "* * * * *",
-		EventType: scheduledEventTypeExec,
-		Payload:   raw,
-		Status:    store.ScheduleStatusActive,
-		NextRunAt: &nr,
-		CreatedBy: f.launched.OwnerID,
-	}, f.launched.OwnerID)
-	require.NoError(t, f.store.CreateSchedule(context.Background(), &sc))
-	return sc
-}
-
-func waitScheduleRunCount(t *testing.T, st store.Store, schedID string, wantRuns int) store.Schedule {
-	t.Helper()
-	var got *store.Schedule
-	require.Eventually(t, func() bool {
-		var err error
-		got, err = st.GetSchedule(context.Background(), schedID)
-		return err == nil && got.RunCount >= wantRuns
-	}, 10*time.Second, 20*time.Millisecond, "schedule %s did not reach runCount=%d", schedID, wantRuns)
-	return *got
-}
-
-func latestScheduleEvent(t *testing.T, st store.Store, projectID, schedID string) store.ScheduledEvent {
-	t.Helper()
-	res, err := st.ListScheduledEvents(context.Background(), store.ScheduledEventFilter{
-		ProjectID:  projectID,
-		ScheduleID: schedID,
-	}, store.ListOptions{Limit: 10})
-	require.NoError(t, err)
-	require.NotEmpty(t, res.Items)
-	return res.Items[0]
-}
-
-// nextRealScheduleTick returns the current UTC wall-clock time, waiting briefly
-// if needed so it is strictly after after (e.g. a schedule's LastRunAt) without
-// ever jumping ahead of real wall-clock time.Now().
-func nextRealScheduleTick(after *time.Time) time.Time {
-	t := time.Now().UTC()
-	for after != nil && !t.After(*after) {
-		time.Sleep(time.Millisecond)
-		t = time.Now().UTC()
-	}
-	return t
-}
-
 // TestScheduledExecRecurring_OutcomesAndAccounting verifies recurring exec
 // fires through executeSchedule: exit 0, non-zero exit, >10m missed window,
 // and experiment-off skip, plus run_count / error_count / last_run_status
 // accounting (D6, AC3-AC5).
 func TestScheduledExecRecurring_OutcomesAndAccounting(t *testing.T) {
+	logs := captureDefaultLog(t)
 	f := newExecRouteFixture(t)
 	f.startAgent(t)
 	ctx := context.Background()
@@ -134,7 +69,7 @@ func TestScheduledExecRecurring_OutcomesAndAccounting(t *testing.T) {
 
 	// 2. Non-zero exit -> event failed, run nonzero, RunCount=2, ErrorCount=1.
 	p2 := scheduledExecPayload{AgentID: f.launched.ID, Command: []string{"sh", "-c", "exit 7"}, TimeoutSeconds: 10}
-	raw2, err := p2.encode()
+	raw2, err := p2.Encode()
 	require.NoError(t, err)
 	gotSc.Payload = raw2
 	t2 := nextRealScheduleTick(gotSc.LastRunAt)
@@ -179,7 +114,7 @@ func TestScheduledExecRecurring_OutcomesAndAccounting(t *testing.T) {
 	// 5. Re-enable experiment; command timeout (1s) -> failed ("timed out after 1s"), ErrorCount=2.
 	setHubExperiments(t, f.srv, map[string]bool{conduitExperiment: true, experiments.ExecSchedules: true})
 	p5 := scheduledExecPayload{AgentID: f.launched.ID, Command: []string{"sh", "-c", "trap 'exit 143' TERM; sleep 10 & wait"}, TimeoutSeconds: 1}
-	raw5, err := p5.encode()
+	raw5, err := p5.Encode()
 	require.NoError(t, err)
 	gotSc.Payload = raw5
 	t5 := nextRealScheduleTick(gotSc.LastRunAt)
@@ -194,7 +129,7 @@ func TestScheduledExecRecurring_OutcomesAndAccounting(t *testing.T) {
 
 	// 6. Fire-time authz refusal (revision ceiling lacks agent.attach) -> failed ("exec refused"),
 	// ErrorCount=3, 0 new exec-start RPCs, and schedule.exec.refused audit emitted.
-	logs := captureDefaultLog(t)
+	logsBefore := len(logs.String())
 	gotSc.AuthorityCeiling = store.EffectCeiling{
 		Kind:              store.EffectCeilingBounded,
 		Version:           1,
@@ -213,7 +148,7 @@ func TestScheduledExecRecurring_OutcomesAndAccounting(t *testing.T) {
 	assert.Equal(t, store.ScheduleRunError, gotSc.LastRunStatus)
 	assert.Equal(t, execReasonRefused, gotSc.LastRunError)
 	assert.Equal(t, startsBefore, f.capture.count(execRoutePath(agentcontrol.RouteExecStart)))
-	assert.Contains(t, logs.String(), "audit_action=schedule.exec.refused")
+	assert.Contains(t, logs.String()[logsBefore:], "audit_action=schedule.exec.refused")
 }
 
 // TestScheduledExecRecurring_DBOverlapAndSciontoolOverlap (AC8):
@@ -224,7 +159,7 @@ func TestScheduledExecRecurring_OutcomesAndAccounting(t *testing.T) {
 //     overlap, which the Hub records as skipped without bumping error_count.
 func TestScheduledExecRecurring_DBOverlapAndSciontoolOverlap(t *testing.T) {
 	f := newExecRouteFixture(t)
-	setExecTiming(t, &scheduledExecLeaseGrace, 200*time.Millisecond)
+	setExecTiming(t, &firepayload.ScheduledExecLeaseGrace, 200*time.Millisecond)
 	f.startAgent(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -232,7 +167,7 @@ func TestScheduledExecRecurring_DBOverlapAndSciontoolOverlap(t *testing.T) {
 	// Start a 3s sleep with a 1s timeout? No: give it 1s timeout? Wait:
 	// lease = timeout + grace. Use timeout=1s, grace=-800ms so lease expires
 	// in 200ms while sleep 2 is still alive for ~1s!
-	setExecTiming(t, &scheduledExecLeaseGrace, 5*time.Minute)
+	setExecTiming(t, &firepayload.ScheduledExecLeaseGrace, 5*time.Minute)
 	sc := f.createExecSchedule(t, "rec-overlap", now, 5, "sleep", "2")
 	f.srv.executeSchedule(ctx, sc, now)
 
@@ -359,7 +294,7 @@ func TestScheduledExecRecurring_TargetDeletedPauseAndStrictIDMatch(t *testing.T)
 	next := time.Now().UTC().Add(time.Minute)
 	for i := 0; i < scheduleCreatorPausePageSize+5; i++ {
 		p := scheduledExecPayload{AgentID: f.sibling.ID, AgentName: f.sibling.Slug, Command: []string{"true"}}
-		raw, err := p.encode()
+		raw, err := p.Encode()
 		require.NoError(t, err)
 		sc := withScheduleSessionRevision(store.Schedule{
 			ID:        api.NewUUID(),
@@ -377,7 +312,7 @@ func TestScheduledExecRecurring_TargetDeletedPauseAndStrictIDMatch(t *testing.T)
 	}
 
 	// Self-targeted schedule authored by f.sibling itself: must get target_deleted!
-	selfPayload, err := (&scheduledExecPayload{AgentID: f.sibling.ID, AgentName: f.sibling.Slug, Command: []string{"true"}}).encode()
+	selfPayload, err := (&scheduledExecPayload{AgentID: f.sibling.ID, AgentName: f.sibling.Slug, Command: []string{"true"}}).Encode()
 	require.NoError(t, err)
 	selfSched := store.Schedule{
 		ID:        api.NewUUID(),
@@ -403,7 +338,7 @@ func TestScheduledExecRecurring_TargetDeletedPauseAndStrictIDMatch(t *testing.T)
 	// Same-slug decoy: agentId is f.child.ID, but agentName is f.sibling.Slug!
 	// Neither pauseSchedulesTargetingAgent nor cancelScheduledEventsForAgent
 	// may touch it!
-	decoyPayload, err := (&scheduledExecPayload{AgentID: f.child.ID, AgentName: f.sibling.Slug, Command: []string{"true"}}).encode()
+	decoyPayload, err := (&scheduledExecPayload{AgentID: f.child.ID, AgentName: f.sibling.Slug, Command: []string{"true"}}).Encode()
 	require.NoError(t, err)
 	decoySched := withScheduleSessionRevision(store.Schedule{
 		ID:        api.NewUUID(),
@@ -499,6 +434,7 @@ func TestScheduledExecRecurring_ShutdownAndSweeperInterleavingMatrix(t *testing.
 	})
 
 	t.Run("unadmitted crash recovery records schedule failed once", func(t *testing.T) {
+		logs := captureDefaultLog(t)
 		f := newExecRouteFixture(t)
 		ctx := context.Background()
 		now := time.Now().UTC()
@@ -521,7 +457,7 @@ func TestScheduledExecRecurring_ShutdownAndSweeperInterleavingMatrix(t *testing.
 		}, f.launched.OwnerID)
 		require.NoError(t, f.store.CreateScheduledEvent(ctx, &crashedEvt))
 
-		logs := captureDefaultLog(t)
+		logsBefore := len(logs.String())
 		f.srv.sweepScheduledExecRuns(ctx)
 		// Second sweep must be a no-op (idempotent once-write).
 		f.srv.sweepScheduledExecRuns(ctx)
@@ -538,8 +474,9 @@ func TestScheduledExecRecurring_ShutdownAndSweeperInterleavingMatrix(t *testing.
 		assert.Equal(t, store.ScheduleRunError, gotSc.LastRunStatus)
 		assert.Equal(t, execReasonNotDispatched, gotSc.LastRunError)
 		assert.Equal(t, 0, f.capture.count(execRoutePath(agentcontrol.RouteExecStart)))
-		assert.Contains(t, logs.String(), "audit_action=schedule.exec.outcome")
-		assert.Contains(t, logs.String(), "schedule_id="+sc.ID)
+		out := logs.String()[logsBefore:]
+		assert.Contains(t, out, "audit_action=schedule.exec.outcome")
+		assert.Contains(t, out, "schedule_id="+sc.ID)
 	})
 
 	t.Run("post-admission shutdown preserves admitted run for sweeper recovery", func(t *testing.T) {
@@ -695,6 +632,7 @@ func (s *recoverBeforeRunInsertStore) CreateScheduledExecRun(ctx context.Context
 // schedule run_count is incremented only once.
 func TestScheduledExec_UnadmittedRecoveryBeforeRunInsertClosesAdmission(t *testing.T) {
 	t.Run("recurring", func(t *testing.T) {
+		logs := captureDefaultLog(t)
 		var wrapped *recoverBeforeRunInsertStore
 		var fault *storeFaultSwitch
 		f := newExecRouteFixtureWith(t, func(srv *Server) {
@@ -706,7 +644,7 @@ func TestScheduledExec_UnadmittedRecoveryBeforeRunInsertClosesAdmission(t *testi
 		setExecTiming(t, &scheduledExecAdmitWindow, -time.Minute)
 		fault.Arm()
 		f.startAgent(t)
-		logs := captureDefaultLog(t)
+		logsBefore := len(logs.String())
 
 		argv, marker := f.markerCommand(t)
 		now := time.Now().UTC()
@@ -735,11 +673,13 @@ func TestScheduledExec_UnadmittedRecoveryBeforeRunInsertClosesAdmission(t *testi
 		assert.Equal(t, 1, gotSc.ErrorCount)
 		assert.Equal(t, store.ScheduleRunError, gotSc.LastRunStatus)
 		assert.Equal(t, execReasonNotDispatched, gotSc.LastRunError)
-		assert.NotContains(t, logs.String(), "audit_action=schedule.exec.admit")
-		assert.Equal(t, 1, strings.Count(logs.String(), "audit_action=schedule.exec.outcome"))
+		out := logs.String()[logsBefore:]
+		assert.NotContains(t, out, "audit_action=schedule.exec.admit")
+		assert.Equal(t, 1, strings.Count(out, "audit_action=schedule.exec.outcome"))
 	})
 
 	t.Run("one-shot", func(t *testing.T) {
+		logs := captureDefaultLog(t)
 		var wrapped *recoverBeforeRunInsertStore
 		var fault *storeFaultSwitch
 		f := newExecRouteFixtureWith(t, func(srv *Server) {
@@ -751,7 +691,7 @@ func TestScheduledExec_UnadmittedRecoveryBeforeRunInsertClosesAdmission(t *testi
 		setExecTiming(t, &scheduledExecAdmitWindow, -time.Minute)
 		fault.Arm()
 		f.startAgent(t)
-		logs := captureDefaultLog(t)
+		logsBefore := len(logs.String())
 
 		argv, marker := f.markerCommand(t)
 		evt := f.event(t, 10, argv...)
@@ -768,7 +708,8 @@ func TestScheduledExec_UnadmittedRecoveryBeforeRunInsertClosesAdmission(t *testi
 		gotEvt := f.getEvent(t, evt.ID)
 		assert.Equal(t, store.ScheduledEventFailed, gotEvt.Status)
 		assert.Equal(t, execReasonNotDispatched, gotEvt.Error, "one-shot event must preserve recovery failure reason")
-		assert.NotContains(t, logs.String(), "audit_action=schedule.exec.admit")
-		assert.Equal(t, 1, strings.Count(logs.String(), "audit_action=schedule.exec.outcome"))
+		out := logs.String()[logsBefore:]
+		assert.NotContains(t, out, "audit_action=schedule.exec.admit")
+		assert.Equal(t, 1, strings.Count(out, "audit_action=schedule.exec.outcome"))
 	})
 }

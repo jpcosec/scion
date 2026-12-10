@@ -61,7 +61,7 @@ func withMockTriggerPresetHub(t *testing.T, handler http.HandlerFunc, credKind h
 func resetTriggerPresetFlags(t *testing.T) {
 	t.Helper()
 	origFormat := outputFormat
-	origJSON := triggerOutputJSON
+	origJSON := outputJSONFlag
 	origListSource := triggerPresetListSource
 	origName := triggerPresetApplyName
 	origDesc := triggerPresetApplyDescription
@@ -80,7 +80,7 @@ func resetTriggerPresetFlags(t *testing.T) {
 	origStrict := triggerPresetApplyStrict
 	t.Cleanup(func() {
 		outputFormat = origFormat
-		triggerOutputJSON = origJSON
+		outputJSONFlag = origJSON
 		triggerPresetListSource = origListSource
 		triggerPresetApplyName = origName
 		triggerPresetApplyDescription = origDesc
@@ -99,7 +99,7 @@ func resetTriggerPresetFlags(t *testing.T) {
 		triggerPresetApplyStrict = origStrict
 	})
 	outputFormat = ""
-	triggerOutputJSON = false
+	outputJSONFlag = false
 	triggerPresetListSource = ""
 	triggerPresetApplyName = ""
 	triggerPresetApplyDescription = ""
@@ -158,7 +158,7 @@ func TestTriggerPresetCLI_ListShowAndSanitization(t *testing.T) {
 	assert.NotContains(t, listOut, "\x1b[31m", "ANSI escape sequences must be sanitized")
 
 	// 2. list --json
-	triggerOutputJSON = true
+	outputJSONFlag = true
 	listJSON := captureStdout(t, func() {
 		require.NoError(t, runTriggerPresetList(triggerPresetListCmd, nil))
 	})
@@ -169,7 +169,7 @@ func TestTriggerPresetCLI_ListShowAndSanitization(t *testing.T) {
 	require.Len(t, decodedList, 1)
 
 	// 3. show text
-	triggerOutputJSON = false
+	outputJSONFlag = false
 	showOut := captureStdout(t, func() {
 		require.NoError(t, runTriggerPresetShow(triggerPresetShowCmd, []string{"github.command"}))
 	})
@@ -614,4 +614,170 @@ func TestTriggerPresetCLI_ApplyWideningWarningAndStrict(t *testing.T) {
 			assert.Equal(t, tc.wantCreate, createCalled)
 		})
 	}
+}
+
+func TestTriggerPreset_JiraListShowAndApply(t *testing.T) {
+	resetTriggerPresetFlags(t)
+
+	jiraPresets := []hubclient.TriggerPreset{
+		{
+			ID:          "jira.asa_mentioned",
+			Source:      "jira",
+			Version:     1,
+			Title:       "ASA @mentioned in a comment",
+			Description: "Fires when a Jira comment @mentions the assigned ASA.",
+			ActionKinds: []string{"dispatch_agent", "message"},
+			Fields: []hubclient.TriggerPresetField{
+				{Name: "account_id", Type: "string", Required: true, Help: "Atlassian service account ID"},
+				{Name: "project_key", Type: "string", Required: false, Help: "Optional Jira project key"},
+				{Name: "action_kind", Type: "enum", Enum: []string{"dispatch_agent", "message"}, Default: "dispatch_agent"},
+				{Name: "subject_mode", Type: "enum", Enum: []string{"new", "skip", "reuse"}, Default: "new"},
+			},
+		},
+	}
+
+	var gotCompileReq hubclient.CompileTriggerPresetRequest
+	var gotCreateReq hubclient.CreateTriggerRequest
+
+	withMockTriggerPresetHub(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/trigger-presets":
+			_ = json.NewEncoder(w).Encode(jiraPresets)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/trigger-presets/compile":
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&gotCompileReq))
+			_ = json.NewEncoder(w).Encode(hubclient.CompiledTriggerPreset{
+				Match: hubclient.CompiledTriggerMatch{
+					Types: []string{"jira.comment.created"},
+					Rules: []hubclient.CompiledTriggerRule{{
+						Dialect: "cel",
+						Expr:    `has(event.lists.mentions) && '712020:asa-1' in event.lists.mentions`,
+					}},
+				},
+				Subject: hubclient.CompiledTriggerSubject{Mode: "new"},
+				Form: hubclient.CompiledTriggerForm{
+					Preset:  "jira.asa_mentioned",
+					Version: 1,
+					Fields: map[string]any{
+						"account_id":   "712020:asa-1",
+						"action_kind":  "dispatch_agent",
+						"subject_mode": "new",
+					},
+				},
+				SuggestedAction: &hubclient.SuggestedTriggerAction{
+					Type:          "dispatch_agent",
+					AgentName:     "jira-${event.attributes.issue_id}",
+					Template:      "default",
+					Task:          "Respond to Jira mention",
+					UntrustedVars: []string{"event.attributes.summary"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/proj-1/triggers":
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&gotCreateReq))
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(hubclient.Trigger{
+				ID:     "tr-jira-1",
+				Name:   gotCreateReq.Name,
+				Source: gotCreateReq.Source,
+				Match:  *gotCreateReq.Match,
+				Status: "active",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}, hubsync.CredentialKindOAuth)
+
+	// 1. list --source jira
+	triggerPresetListSource = "jira"
+	var runErr error
+	stdout := captureStdout(t, func() {
+		runErr = runTriggerPresetList(triggerPresetListCmd, nil)
+	})
+	require.NoError(t, runErr)
+	assert.Contains(t, stdout, "jira.asa_mentioned")
+
+	// 2. show jira.asa_mentioned
+	stdout = captureStdout(t, func() {
+		runErr = runTriggerPresetShow(triggerPresetShowCmd, []string{"jira.asa_mentioned"})
+	})
+	require.NoError(t, runErr)
+	assert.Contains(t, stdout, "Preset: jira.asa_mentioned")
+	assert.Contains(t, stdout, "dispatch_agent, message")
+
+	// 3. apply jira.asa_mentioned --dry-run --json must not leak githubToken
+	triggerPresetApplyDryRun = true
+	outputJSONFlag = true
+	stdout = captureStdout(t, func() {
+		runErr = runTriggerPresetApply(triggerPresetApplyCmd, []string{"jira.asa_mentioned"})
+	})
+	require.NoError(t, runErr)
+	assert.NotContains(t, stdout, "githubToken")
+
+	// 4. apply jira.asa_mentioned (message action) passes project_id in CompileTriggerPresetRequest
+	triggerPresetApplyDryRun = false
+	outputJSONFlag = false
+	triggerPresetApplyName = "jira-mention-msg"
+	triggerPresetApplyAction = "message"
+	triggerPresetApplyAgent = "lead"
+	triggerPresetApplyMessage = "Jira mention received"
+	stdout = captureStdout(t, func() {
+		runErr = runTriggerPresetApply(triggerPresetApplyCmd, []string{"jira.asa_mentioned"})
+	})
+	require.NoError(t, runErr)
+	assert.Equal(t, "proj-1", gotCompileReq.ProjectID, "apply must pass project_id to compile for ASA resolution")
+	assert.Equal(t, "jira", gotCreateReq.Source.Kind)
+	assert.Equal(t, "message", gotCreateReq.Action.Type)
+	assert.Contains(t, stdout, "Trigger created: tr-jira-1")
+
+	// 5. apply jira.asa_mentioned (dispatch_agent action) succeeds without githubToken
+	triggerPresetApplyName = "jira-mention-dispatch"
+	triggerPresetApplyAction = ""
+	triggerPresetApplyDispatch = true
+	triggerPresetApplyAgent = ""
+	triggerPresetApplyMessage = ""
+	triggerPresetApplyDispatchFlags = dispatchAgentFlagValues{
+		template: "default",
+		task:     "Handle Jira mention",
+	}
+	stdout = captureStdout(t, func() {
+		runErr = runTriggerPresetApply(triggerPresetApplyCmd, []string{"jira.asa_mentioned"})
+	})
+	require.NoError(t, runErr)
+	assert.Equal(t, "proj-1", gotCompileReq.ProjectID)
+	assert.Equal(t, "jira", gotCreateReq.Source.Kind)
+	assert.Equal(t, "dispatch_agent", gotCreateReq.Action.Type)
+	assert.Empty(t, gotCreateReq.Action.GithubToken)
+	assert.Contains(t, stdout, "Trigger created: tr-jira-1")
+}
+
+func TestTriggerPresetApplyDryRun_SendsLinkedProjectID(t *testing.T) {
+	resetTriggerPresetFlags(t)
+	var seen hubclient.CompileTriggerPresetRequest
+	withMockTriggerPresetHub(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/trigger-presets":
+			_ = json.NewEncoder(w).Encode([]hubclient.TriggerPreset{})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/trigger-presets/compile":
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&seen))
+			_ = json.NewEncoder(w).Encode(hubclient.CompiledTriggerPreset{})
+		default:
+			http.NotFound(w, r)
+		}
+	}, hubsync.CredentialKindOAuth)
+
+	// Linked project: the resolved project ID is sent on --dry-run.
+	base := triggerPresetHubContextFn
+	triggerPresetHubContextFn = func() (*HubContext, context.Context, context.CancelFunc, error) {
+		hubCtx, ctx, cancel, err := base()
+		if err == nil {
+			hubCtx.ProjectID = "proj-1"
+		}
+		return hubCtx, ctx, cancel, err
+	}
+	triggerPresetApplyDryRun = true
+	captureStdout(t, func() {
+		require.NoError(t, runTriggerPresetApply(triggerPresetApplyCmd, []string{"jira.asa_mentioned"}))
+	})
+	assert.Equal(t, "proj-1", seen.ProjectID)
 }

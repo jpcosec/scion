@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -60,9 +61,9 @@ func TestProjectWorkspaceList_EmptyWorkspace(t *testing.T) {
 	var resp ProjectWorkspaceListResponse
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 
-	// Only .scion/settings.yaml from project init should be present
+	// Only .scion (marker file or .scion/ entries) from project init should be present
 	for _, f := range resp.Files {
-		assert.True(t, strings.HasPrefix(f.Path, ".scion/"), "unexpected non-.scion file: %s", f.Path)
+		assert.True(t, f.Path == ".scion" || strings.HasPrefix(f.Path, ".scion/"), "unexpected non-.scion file: %s", f.Path)
 	}
 }
 
@@ -93,6 +94,9 @@ func TestProjectWorkspaceList_IncludesScionDir(t *testing.T) {
 	srv, _ := testServer(t)
 	project, workspacePath := createTestHubManagedProject(t, srv, "WS List Scion")
 
+	// Create a .scion/ directory to verify files inside a .scion/ directory
+	// are included in workspace listings.
+	require.NoError(t, os.MkdirAll(filepath.Join(workspacePath, ".scion"), 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(workspacePath, "visible.txt"), []byte("yes"), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(workspacePath, ".scion", "extra.txt"), []byte("also visible"), 0644))
 
@@ -751,6 +755,7 @@ func TestProjectWorkspace_MethodNotAllowed(t *testing.T) {
 // ============================================================================
 
 func TestValidateWorkspaceFilePath(t *testing.T) {
+	isWindows := runtime.GOOS == "windows"
 	tests := []struct {
 		name    string
 		path    string
@@ -761,14 +766,34 @@ func TestValidateWorkspaceFilePath(t *testing.T) {
 		{name: "valid nested", path: "src/main.go", wantErr: false},
 		{name: "valid deeply nested", path: "a/b/c/d.txt", wantErr: false},
 		{name: "valid dotfile", path: ".gitignore", wantErr: false},
-
-		{name: "empty", path: "", wantErr: true, errMsg: "empty"},
-		{name: "absolute unix", path: "/etc/passwd", wantErr: true, errMsg: "absolute"},
-		{name: "traversal parent", path: "../escape.txt", wantErr: true, errMsg: "traversal"},
-		{name: "traversal mid", path: "foo/../../escape.txt", wantErr: true, errMsg: "traversal"},
+		{name: "valid double-dot filename", path: "..hidden", wantErr: false},
+		{name: "valid internal parent within root", path: "a/b/../c", wantErr: false},
 		{name: "scion root", path: ".scion", wantErr: false},
 		{name: "scion file", path: ".scion/settings.yaml", wantErr: false},
 		{name: "scion nested", path: ".scion/agents/test.yaml", wantErr: false},
+
+		{name: "empty", path: "", wantErr: true, errMsg: "empty"},
+		{name: "absolute unix", path: "/etc/passwd", wantErr: true, errMsg: "not local"},
+		{name: "traversal bare dotdot", path: "..", wantErr: true, errMsg: "not local"},
+		{name: "traversal parent", path: "../escape.txt", wantErr: true, errMsg: "not local"},
+		{name: "traversal mid", path: "foo/../../escape.txt", wantErr: true, errMsg: "not local"},
+
+		// Windows-specific volume, drive-relative, and reserved device names
+		// are rejected by filepath.IsLocal on Windows and are ordinary local
+		// filenames on Unix.
+		{name: "windows drive-relative", path: "C:foo", wantErr: isWindows, errMsg: "not local"},
+		{name: "windows drive-relative traversal", path: `C:..\foo`, wantErr: isWindows, errMsg: "not local"},
+		{name: "windows drive-absolute backslash", path: `C:\foo`, wantErr: isWindows, errMsg: "not local"},
+		{name: "windows drive-absolute slash", path: "C:/foo", wantErr: isWindows, errMsg: "not local"},
+		{name: "windows rooted backslash", path: `\foo`, wantErr: isWindows, errMsg: "not local"},
+		{name: "windows reserved CON", path: "CON", wantErr: isWindows, errMsg: "not local"},
+		{name: "windows reserved NUL", path: "NUL", wantErr: isWindows, errMsg: "not local"},
+		{name: "windows reserved PRN", path: "PRN", wantErr: isWindows, errMsg: "not local"},
+		{name: "windows reserved AUX", path: "AUX", wantErr: isWindows, errMsg: "not local"},
+		{name: "windows reserved COM1", path: "COM1", wantErr: isWindows, errMsg: "not local"},
+		{name: "windows reserved LPT1", path: "LPT1", wantErr: isWindows, errMsg: "not local"},
+		{name: "windows reserved nested with ext", path: "dir/NUL.txt", wantErr: isWindows, errMsg: "not local"},
+		{name: "windows reserved nested", path: "sub/CON", wantErr: isWindows, errMsg: "not local"},
 	}
 
 	for _, tt := range tests {
@@ -1606,6 +1631,195 @@ func TestSharedDirFilesNFS_EnsureLeafFailure_PostPutRefused_NothingWritten(t *te
 	})
 }
 
+// TestSharedDirFiles_RejectedPath_CreatesNothingOnDisk verifies that invalid
+// file paths (traversal, .git, .scion) and unrouted method/path combinations
+// are rejected BEFORE EnsureLeaf runs, so no project/shared-dir/leaf directory
+// or file is created on disk as a side effect.
+func TestSharedDirFiles_RejectedPath_CreatesNothingOnDisk(t *testing.T) {
+	t.Run("NFS_PUT_traversal_direct", func(t *testing.T) {
+		hostBase := setNFSSharedDirStorageGlobalSettings(t)
+		srv, _ := testServer(t)
+		useNFSSharedDirStorage(srv, hostBase)
+		project := createTestGitProject(t, srv, "Reject PUT Traversal", "github.com/test/reject-put-traversal")
+		addSharedDirToProject(t, srv, project.ID, "artifacts")
+		// Reload project so SharedDirs is populated for the direct handler call.
+		project, err := srv.store.GetProject(context.Background(), project.ID)
+		require.NoError(t, err)
+
+		bodyBytes, err := json.Marshal(ProjectWorkspaceWriteRequest{Content: "bad"})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(bodyBytes))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.handleSharedDirFiles(rec, req, project, "artifacts", "../escape.txt")
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+		_, statErr := os.Stat(filepath.Join(hostBase, "projects", project.ID))
+		assert.True(t, os.IsNotExist(statErr), "rejected PUT traversal must not create any directory on disk")
+	})
+
+	t.Run("NFS_PUT_dotgit", func(t *testing.T) {
+		hostBase := setNFSSharedDirStorageGlobalSettings(t)
+		srv, _ := testServer(t)
+		useNFSSharedDirStorage(srv, hostBase)
+		project := createTestGitProject(t, srv, "Reject PUT DotGit", "github.com/test/reject-put-dotgit")
+		addSharedDirToProject(t, srv, project.ID, "artifacts")
+
+		rec := doRequest(t, srv, http.MethodPut,
+			fmt.Sprintf("/api/v1/projects/%s/shared-dirs/artifacts/files/.git/config", project.ID),
+			ProjectWorkspaceWriteRequest{Content: "bad"})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+		_, statErr := os.Stat(filepath.Join(hostBase, "projects", project.ID))
+		assert.True(t, os.IsNotExist(statErr), "rejected PUT .git path must not create any directory on disk")
+	})
+
+	t.Run("NFS_PUT_dotscion", func(t *testing.T) {
+		hostBase := setNFSSharedDirStorageGlobalSettings(t)
+		srv, _ := testServer(t)
+		useNFSSharedDirStorage(srv, hostBase)
+		project := createTestGitProject(t, srv, "Reject PUT DotScion", "github.com/test/reject-put-dotscion")
+		addSharedDirToProject(t, srv, project.ID, "artifacts")
+
+		rec := doRequest(t, srv, http.MethodPut,
+			fmt.Sprintf("/api/v1/projects/%s/shared-dirs/artifacts/files/.scion/settings.yaml", project.ID),
+			ProjectWorkspaceWriteRequest{Content: "bad"})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+		_, statErr := os.Stat(filepath.Join(hostBase, "projects", project.ID))
+		assert.True(t, os.IsNotExist(statErr), "rejected PUT .scion path must not create any directory on disk")
+	})
+
+	t.Run("NFS_POST_upload_traversal", func(t *testing.T) {
+		hostBase := setNFSSharedDirStorageGlobalSettings(t)
+		srv, _ := testServer(t)
+		useNFSSharedDirStorage(srv, hostBase)
+		project := createTestGitProject(t, srv, "Reject POST Traversal", "github.com/test/reject-post-traversal")
+		addSharedDirToProject(t, srv, project.ID, "artifacts")
+
+		rec := doMultipartRequest(t, srv, http.MethodPost,
+			fmt.Sprintf("/api/v1/projects/%s/shared-dirs/artifacts/files", project.ID),
+			map[string][]byte{"../escape.txt": []byte("bad")})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+		_, statErr := os.Stat(filepath.Join(hostBase, "projects", project.ID))
+		assert.True(t, os.IsNotExist(statErr), "rejected POST traversal upload must not create any directory on disk")
+	})
+
+	t.Run("NFS_POST_upload_dotgit", func(t *testing.T) {
+		hostBase := setNFSSharedDirStorageGlobalSettings(t)
+		srv, _ := testServer(t)
+		useNFSSharedDirStorage(srv, hostBase)
+		project := createTestGitProject(t, srv, "Reject POST DotGit", "github.com/test/reject-post-dotgit")
+		addSharedDirToProject(t, srv, project.ID, "artifacts")
+
+		rec := doMultipartRequest(t, srv, http.MethodPost,
+			fmt.Sprintf("/api/v1/projects/%s/shared-dirs/artifacts/files", project.ID),
+			map[string][]byte{".git/config": []byte("bad")})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+		_, statErr := os.Stat(filepath.Join(hostBase, "projects", project.ID))
+		assert.True(t, os.IsNotExist(statErr), "rejected POST .git upload must not create any directory on disk")
+	})
+
+	t.Run("NFS_unrouted_methods_405", func(t *testing.T) {
+		hostBase := setNFSSharedDirStorageGlobalSettings(t)
+		srv, _ := testServer(t)
+		useNFSSharedDirStorage(srv, hostBase)
+		project := createTestGitProject(t, srv, "Reject 405", "github.com/test/reject-405")
+		addSharedDirToProject(t, srv, project.ID, "artifacts")
+
+		rec := doRequest(t, srv, http.MethodPost,
+			fmt.Sprintf("/api/v1/projects/%s/shared-dirs/artifacts/files/note.txt", project.ID), nil)
+		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+
+		rec = doRequest(t, srv, http.MethodPut,
+			fmt.Sprintf("/api/v1/projects/%s/shared-dirs/artifacts/files", project.ID), nil)
+		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+
+		_, statErr := os.Stat(filepath.Join(hostBase, "projects", project.ID))
+		assert.True(t, os.IsNotExist(statErr), "405 MethodNotAllowed must not create any directory on disk")
+	})
+
+	t.Run("local_PUT_and_POST_rejected_create_nothing", func(t *testing.T) {
+		srv, _ := testServer(t)
+		project, _ := createTestHubManagedProject(t, srv, "Local Reject No Side Effect")
+		addSharedDirToProject(t, srv, project.ID, "artifacts")
+		project, err := srv.store.GetProject(context.Background(), project.ID)
+		require.NoError(t, err)
+
+		res, err := srv.resolveSharedDirPath(context.Background(), project, "artifacts")
+		require.NoError(t, err)
+		// Ensure leaf does not exist yet.
+		_, statErr := os.Stat(res.Path)
+		require.True(t, os.IsNotExist(statErr), "precondition: local shared dir leaf should not exist yet")
+
+		rec := doRequest(t, srv, http.MethodPut,
+			fmt.Sprintf("/api/v1/projects/%s/shared-dirs/artifacts/files/.git/config", project.ID),
+			ProjectWorkspaceWriteRequest{Content: "bad"})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+		rec = doMultipartRequest(t, srv, http.MethodPost,
+			fmt.Sprintf("/api/v1/projects/%s/shared-dirs/artifacts/files", project.ID),
+			map[string][]byte{"../escape.txt": []byte("bad")})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+		_, statErr = os.Stat(res.Path)
+		assert.True(t, os.IsNotExist(statErr), "rejected local PUT/POST must not create the shared dir leaf on disk")
+	})
+}
+
+// TestProjectWorkspace_RejectedPath_CreatesNothingOnDisk verifies that invalid
+// workspace file paths (POST upload traversal/.git, PUT traversal/.git/.scion,
+// and unrouted 405 methods) are rejected before resolved.Open(true) materializes
+// a missing workspace directory on disk.
+func TestProjectWorkspace_RejectedPath_CreatesNothingOnDisk(t *testing.T) {
+	srv, _ := testServer(t)
+	project, workspacePath := createTestHubManagedProject(t, srv, "Workspace Reject No Side Effect")
+	require.NoError(t, os.RemoveAll(workspacePath))
+	_, statErr := os.Stat(workspacePath)
+	require.True(t, os.IsNotExist(statErr), "precondition: workspace directory should not exist")
+
+	// Rejected POST multipart traversal upload
+	rec := doMultipartRequest(t, srv, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/workspace/files", project.ID),
+		map[string][]byte{"../escape.txt": []byte("bad")})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Rejected POST multipart .git upload
+	rec = doMultipartRequest(t, srv, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/workspace/files", project.ID),
+		map[string][]byte{".git/config": []byte("bad")})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Rejected PUT .git path
+	rec = doRequest(t, srv, http.MethodPut,
+		fmt.Sprintf("/api/v1/projects/%s/workspace/files/.git/config", project.ID),
+		ProjectWorkspaceWriteRequest{Content: "bad"})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Rejected PUT traversal (direct handler call)
+	bodyBytes, err := json.Marshal(ProjectWorkspaceWriteRequest{Content: "bad"})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.handleProjectWorkspace(rec, req, project, "../escape.txt")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Unrouted methods (405)
+	rec = doRequest(t, srv, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%s/workspace/files/note.txt", project.ID), nil)
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+
+	rec = doRequest(t, srv, http.MethodPut,
+		fmt.Sprintf("/api/v1/projects/%s/workspace/files", project.ID), nil)
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+
+	_, statErr = os.Stat(workspacePath)
+	assert.True(t, os.IsNotExist(statErr), "rejected workspace requests must not create the workspace directory on disk")
+}
+
 // TestResolveSharedDirPath_NFS_TraversalInputs_Refused: a direct, non-HTTP
 // call into resolveSharedDirPath on an nfs Layout with a traversal-shaped
 // dirName or project ID must be refused as a storage resolution error,
@@ -1802,19 +2016,17 @@ func TestSharedDirFiles_GitProjectWithEmbeddedBroker(t *testing.T) {
 	}
 	require.NoError(t, s.AddProjectProvider(ctx, provider))
 
-	// Initialize a hub workspace whose .scion marker records the project's own
+	// Initialize a hub workspace whose .scion/project-id records the project's own
 	// identity. This simulates a shared-workspace project that was cloned by
 	// the hub.
 	workspacePath, err := localProjectPath(project.Slug)
 	require.NoError(t, err)
 	scionDir := filepath.Join(workspacePath, config.DotScion)
-	require.NoError(t, os.MkdirAll(workspacePath, 0o755))
-	require.NoError(t, config.WriteWorkspaceMarker(workspacePath, project.ID, project.Slug, project.Slug))
+	require.NoError(t, os.MkdirAll(scionDir, 0o755))
+	require.NoError(t, config.WriteProjectID(scionDir, project.ID))
 
 	t.Cleanup(func() {
-		// Clean up the external project-config directory via marker resolution
-		if resolved, rErr := config.ResolveProjectMarker(scionDir); rErr == nil {
-			// resolved is ~/.scion/project-configs/<slug>__<uuid>/.scion/
+		if resolved, rErr := config.GetGitProjectExternalConfigDir(scionDir); rErr == nil && resolved != "" {
 			_ = os.RemoveAll(filepath.Dir(resolved))
 		}
 		_ = os.RemoveAll(workspacePath)
@@ -1866,16 +2078,16 @@ func TestSharedDirFiles_GitProjectMultipleProviders(t *testing.T) {
 		ProjectID: project.ID, BrokerID: remoteBroker.ID, BrokerName: remoteBroker.Name,
 	}))
 
-	// Initialize a hub workspace whose .scion marker records the project's own
+	// Initialize a hub workspace whose .scion/project-id records the project's own
 	// identity.
 	workspacePath, err := localProjectPath(project.Slug)
 	require.NoError(t, err)
 	scionDir := filepath.Join(workspacePath, config.DotScion)
-	require.NoError(t, os.MkdirAll(workspacePath, 0o755))
-	require.NoError(t, config.WriteWorkspaceMarker(workspacePath, project.ID, project.Slug, project.Slug))
+	require.NoError(t, os.MkdirAll(scionDir, 0o755))
+	require.NoError(t, config.WriteProjectID(scionDir, project.ID))
 
 	t.Cleanup(func() {
-		if resolved, rErr := config.ResolveProjectMarker(scionDir); rErr == nil {
+		if resolved, rErr := config.GetGitProjectExternalConfigDir(scionDir); rErr == nil && resolved != "" {
 			_ = os.RemoveAll(filepath.Dir(resolved))
 		}
 		_ = os.RemoveAll(workspacePath)

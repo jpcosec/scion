@@ -40,30 +40,29 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 )
 
-// opencodeStepFinishPayload returns the first step-finish record of the
-// real OpenCode bridge capture (hook-payloads-1.18.33.jsonl): the one
-// model-end a text-only OpenCode turn emits.
-func opencodeStepFinishPayload(t *testing.T) map[string]interface{} {
+// opencodeStepEndedPayload returns the first session.step.ended record of the
+// real OpenCode 2.0 bridge capture (hook-payloads-2.5.0.jsonl).
+func opencodeStepEndedPayload(t *testing.T) map[string]interface{} {
 	t.Helper()
-	f, err := os.Open(filepath.Join("..", "sciontool", "hooks", "dialects", "testdata", "opencode", "hook-payloads-1.18.33.jsonl"))
+	f, err := os.Open(filepath.Join("..", "sciontool", "hooks", "dialects", "testdata", "opencode", "hook-payloads-2.5.0.jsonl"))
 	require.NoError(t, err)
 	defer func() { _ = f.Close() }()
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		var rec map[string]interface{}
 		require.NoError(t, json.Unmarshal(scanner.Bytes(), &rec))
-		if rec["hook_event_name"] == "message.part.updated.step-finish" {
+		if rec["hook_event_name"] == "session.step.ended" {
 			return rec
 		}
 	}
 	require.NoError(t, scanner.Err())
-	t.Fatal("no step-finish record in the OpenCode fixture")
+	t.Fatal("no session.step.ended record in the OpenCode fixture")
 	return nil
 }
 
 // TestHarnessError_OpencodeEndToEnd is the in-process end-to-end check for
-// ptone/scion#7936. An OpenCode turn that a model API rejected with 400 ends
-// with the bridge's gated session.idle carrying "APIError (status 400)"
+// ptone/scion#7936. An OpenCode 2.0 turn that a model API rejected with 400
+// ends with session.execution.failed carrying "provider.invalid-request (status 400)"
 // (scion-bridge.js sessionErrorText). That payload goes through the real
 // opencode dialect.yaml, the sciontool StatusHandler and HubHandler, the
 // Hub's status endpoint and store. Then:
@@ -73,7 +72,7 @@ func opencodeStepFinishPayload(t *testing.T) map[string]interface{} {
 //     the reason;
 //   - the stall sweep, run as if well past the stall threshold, stalls an
 //     idle control agent but not the harness_error agent;
-//   - a follow-up text-only turn (its step-finish, the real fixture record)
+//   - a follow-up step (session.step.ended, the real fixture record)
 //     clears harness_error on the Hub.
 //
 // Not exercised here: a real opencode process and scion-bridge.js (the
@@ -159,11 +158,11 @@ func TestHarnessError_OpencodeEndToEnd(t *testing.T) {
 
 	// 1. The 400 turn ends.
 	hook(map[string]interface{}{
-		"hook_event_name": "session.idle",
+		"hook_event_name": "session.execution.failed",
 		"session_id":      "ses_mock400",
-		"error":           "APIError (status 400)",
+		"error":           "provider.invalid-request (status 400)",
 	})
-	const reason = "model API: APIError (status 400)"
+	const reason = "model API: provider.invalid-request (status 400)"
 	got := getWatched()
 	assert.Equal(t, string(state.PhaseRunning), got.Phase)
 	assert.Equal(t, string(state.ActivityHarnessError), got.Activity)
@@ -192,8 +191,124 @@ func TestHarnessError_OpencodeEndToEnd(t *testing.T) {
 	assert.Empty(t, got.StalledFromActivity)
 
 	// 4. A follow-up text-only turn clears it.
-	hook(opencodeStepFinishPayload(t))
+	hook(opencodeStepEndedPayload(t))
 	got = getWatched()
 	assert.Equal(t, string(state.ActivityWorking), got.Activity)
 	assert.NotEqual(t, reason, got.Message)
+}
+
+// TestQuotaExhausted_EndToEndAndDedup exercises the full hook -> Hub status ->
+// QUOTA_EXHAUSTED notification -> retry dedup -> stall-exclusion path.
+func TestQuotaExhausted_EndToEndAndDedup(t *testing.T) {
+	ctx := context.Background()
+	testutil.ScrubHubEnv(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Cleanup(sciontoolhub.SetTokenHome(home))
+
+	srv, s := testServer(t)
+	pub := NewChannelEventPublisher()
+	t.Cleanup(pub.Close)
+	srv.SetEventPublisher(pub)
+
+	project := &store.Project{ID: api.NewUUID(), Name: "Quota Project", Slug: "quota-proj"}
+	require.NoError(t, s.CreateProject(ctx, project))
+	broker := &store.RuntimeBroker{ID: api.NewUUID(), Name: "qe-broker", Slug: "qe-broker", Status: store.BrokerStatusOnline}
+	require.NoError(t, s.CreateRuntimeBroker(ctx, broker))
+
+	newAgent := func(slug string, activity state.Activity) *store.Agent {
+		a := &store.Agent{
+			ID: api.NewUUID(), Slug: slug, Name: slug, ProjectID: project.ID,
+			Phase: string(state.PhaseRunning), Activity: string(activity),
+			Message: "Harness started", LastActivityEvent: time.Now().Add(-time.Hour), LastSeen: time.Now(),
+			RuntimeBrokerID: broker.ID,
+		}
+		require.NoError(t, s.CreateAgent(ctx, a))
+		return a
+	}
+	watched := newAgent("ag-agent", state.ActivityThinking)
+	subscriber := newAgent("lead-agent", state.ActivityWorking)
+
+	sub := newNotifySubscription(project.ID, store.SubscriberTypeAgent, subscriber.Slug, "test")
+	sub.AgentID = watched.ID
+	sub.CreatedAt = time.Now().Add(-time.Minute)
+	require.NoError(t, s.CreateNotificationSubscription(ctx, sub))
+
+	recorder := &recordingDispatcher{}
+	nd := NewNotificationDispatcher(s, pub, func() AgentDispatcher { return recorder }, slog.Default())
+	nd.Start()
+	t.Cleanup(nd.Stop)
+
+	hubHTTP := httptest.NewServer(srv.Handler())
+	t.Cleanup(hubHTTP.Close)
+	t.Setenv("SCION_HUB_ENDPOINT", hubHTTP.URL)
+	agentToken, err := srv.GenerateAgentToken(watched.ID, project.ID, nil, AgentRoleFull, nil)
+	require.NoError(t, err)
+	t.Setenv("SCION_AUTH_TOKEN", agentToken)
+	t.Setenv("SCION_AGENT_ID", watched.ID)
+	require.NoError(t, os.WriteFile(filepath.Join(home, "agent-info.json"),
+		[]byte(`{"phase":"running","activity":"thinking","detail":{"message":"Harness started"}}`), 0o644))
+
+	statusHandler := handlers.NewStatusHandler()
+	hubHandler := handlers.NewHubHandler()
+	require.NotNil(t, hubHandler)
+
+	dialect, err := dialects.LoadMappingDialect(testutil.HarnessDialectPath(t, "antigravity"))
+	require.NoError(t, err)
+	hook := func(payload map[string]interface{}) {
+		t.Helper()
+		event, err := dialect.Parse(payload)
+		require.NoError(t, err)
+		require.NoError(t, statusHandler.Handle(event))
+		require.NoError(t, hubHandler.Handle(event))
+	}
+
+	client, err := hubclient.New(hubHTTP.URL, hubclient.WithDevToken(testDevToken))
+	require.NoError(t, err)
+
+	// 1. 429 RESOURCE_EXHAUSTED ends the turn -> quota_exhausted with retry-after.
+	hook(map[string]interface{}{
+		"hook_event_name": "Stop",
+		"conversationId":  "conv-qe",
+		"error":           "RESOURCE_EXHAUSTED (code 429): TPM quota exhausted; retry in 5 minutes",
+	})
+	const wantReason = "model API: RESOURCE_EXHAUSTED (code 429): TPM quota exhausted; retry in 5 minutes (retry after 5m)"
+	got, err := client.Agents().Get(ctx, watched.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.ActivityQuotaExhausted), got.Activity)
+	assert.Equal(t, wantReason, got.Message)
+
+	// 2. Creator/lead receives QUOTA_EXHAUSTED notification with reincarnate hint.
+	require.Eventually(t, func() bool { return len(recorder.getCalls()) == 1 }, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t,
+		"ag-agent hit model quota/rate limit (QUOTA_EXHAUSTED; harness alive; retry later or run `scion reincarnate ag-agent --harness <other>`): "+wantReason,
+		recorder.getCalls()[0].Message,
+	)
+
+	// 3. Same-period re-report (no activity change) stays deduplicated.
+	hook(map[string]interface{}{
+		"hook_event_name": "Stop",
+		"conversationId":  "conv-qe",
+		"error":           "RESOURCE_EXHAUSTED (code 429): TPM quota exhausted; retry in 5 minutes",
+	})
+	time.Sleep(150 * time.Millisecond)
+	assert.Len(t, recorder.getCalls(), 1, "same-period quota_exhausted re-report must stay deduplicated")
+
+	// 4. A retry starts (PreInvocation -> thinking) and hits 429 again:
+	//    re-entering quota_exhausted after resuming work notifies a second time.
+	hook(map[string]interface{}{
+		"hook_event_name": "PreInvocation",
+		"conversationId":  "conv-qe",
+	})
+	hook(map[string]interface{}{
+		"hook_event_name": "Stop",
+		"conversationId":  "conv-qe",
+		"error":           "RESOURCE_EXHAUSTED (code 429): TPM quota exhausted; retry in 5 minutes",
+	})
+	require.Eventually(t, func() bool { return len(recorder.getCalls()) == 2 }, 5*time.Second, 20*time.Millisecond)
+	notifs, err := s.GetNotifications(ctx, store.SubscriberTypeAgent, subscriber.Slug, false)
+	require.NoError(t, err)
+	require.Len(t, notifs, 2)
+	assert.Equal(t, NotificationStatusQuotaExhausted, notifs[0].Status)
+	assert.Equal(t, NotificationStatusQuotaExhausted, notifs[1].Status)
 }

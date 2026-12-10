@@ -129,7 +129,7 @@ const cases: Array<[string, PageCase]> = [
         skill: { id: 's-1', name: LONG_NAME, status: 'active', scope: 'global', ...CAPS },
       },
       method: 'renderHeader',
-      icon: 'sl-icon.[lightning-charge]',
+      icon: 'sl-icon.[book]',
       crumbs: [
         ['Skills', '/skills'],
         [LONG_NAME, undefined],
@@ -193,6 +193,7 @@ const cases: Array<[string, PageCase]> = [
       state: {
         loading: false,
         project: { id: 'p-1', name: LONG_NAME, slug: 'p', projectType: 'linked', ...CAPS },
+        agentScopeCapabilities: { actions: ['create'] },
       },
       method: 'render',
       icon: 'sl-icon.[folder-fill]',
@@ -292,7 +293,7 @@ const cases: Array<[string, PageCase]> = [
       method: 'renderHeader',
       icon: 'sl-icon.[cloud-arrow-down]',
       crumbs: [
-        ['Skill Registries', '/admin/skill-registries'],
+        ['Skill Registries', '/admin/integrations/skill-registries'],
         [LONG_NAME, undefined],
       ],
       badges: [],
@@ -684,9 +685,9 @@ describe.each<[string, string, string, string, string, CrumbTuple[]]>([
     'skill registry',
     './admin-skill-registry-detail.js',
     'scion-page-admin-skill-registry-detail',
-    '/admin/skill-registries',
+    '/admin/integrations/skill-registries',
     'Skill Registries',
-    [['Skill Registries', '/admin/skill-registries']],
+    [['Skill Registries', '/admin/integrations/skill-registries']],
   ],
   [
     'role',

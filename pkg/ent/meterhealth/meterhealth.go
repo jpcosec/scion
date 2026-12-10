@@ -28,6 +28,10 @@ const (
 	FieldMaxSeqSeen = "max_seq_seen"
 	// FieldMissingRanges holds the string denoting the missing_ranges field in the database.
 	FieldMissingRanges = "missing_ranges"
+	// FieldRejectedCount holds the string denoting the rejected_count field in the database.
+	FieldRejectedCount = "rejected_count"
+	// FieldRejectedRanges holds the string denoting the rejected_ranges field in the database.
+	FieldRejectedRanges = "rejected_ranges"
 	// FieldLastSourceActivityAt holds the string denoting the last_source_activity_at field in the database.
 	FieldLastSourceActivityAt = "last_source_activity_at"
 	// FieldSupportedSignals holds the string denoting the supported_signals field in the database.
@@ -36,6 +40,10 @@ const (
 	FieldAnomalousCount = "anomalous_count"
 	// FieldSchemaDriftDetected holds the string denoting the schema_drift_detected field in the database.
 	FieldSchemaDriftDetected = "schema_drift_detected"
+	// FieldRelocatedUndelivered holds the string denoting the relocated_undelivered field in the database.
+	FieldRelocatedUndelivered = "relocated_undelivered"
+	// FieldRelocatedHubCount holds the string denoting the relocated_hub_count field in the database.
+	FieldRelocatedHubCount = "relocated_hub_count"
 	// FieldFinalState holds the string denoting the final_state field in the database.
 	FieldFinalState = "final_state"
 	// FieldUpdatedAt holds the string denoting the updated_at field in the database.
@@ -54,10 +62,14 @@ var Columns = []string{
 	FieldLastContiguousSeq,
 	FieldMaxSeqSeen,
 	FieldMissingRanges,
+	FieldRejectedCount,
+	FieldRejectedRanges,
 	FieldLastSourceActivityAt,
 	FieldSupportedSignals,
 	FieldAnomalousCount,
 	FieldSchemaDriftDetected,
+	FieldRelocatedUndelivered,
+	FieldRelocatedHubCount,
 	FieldFinalState,
 	FieldUpdatedAt,
 }
@@ -83,10 +95,16 @@ var (
 	DefaultLastContiguousSeq int64
 	// DefaultMaxSeqSeen holds the default value on creation for the "max_seq_seen" field.
 	DefaultMaxSeqSeen int64
+	// DefaultRejectedCount holds the default value on creation for the "rejected_count" field.
+	DefaultRejectedCount int64
 	// DefaultAnomalousCount holds the default value on creation for the "anomalous_count" field.
 	DefaultAnomalousCount int64
 	// DefaultSchemaDriftDetected holds the default value on creation for the "schema_drift_detected" field.
 	DefaultSchemaDriftDetected bool
+	// DefaultRelocatedUndelivered holds the default value on creation for the "relocated_undelivered" field.
+	DefaultRelocatedUndelivered int64
+	// DefaultRelocatedHubCount holds the default value on creation for the "relocated_hub_count" field.
+	DefaultRelocatedHubCount int64
 	// DefaultFinalState holds the default value on creation for the "final_state" field.
 	DefaultFinalState string
 	// DefaultUpdatedAt holds the default value on creation for the "updated_at" field.
@@ -135,6 +153,11 @@ func ByMaxSeqSeen(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldMaxSeqSeen, opts...).ToFunc()
 }
 
+// ByRejectedCount orders the results by the rejected_count field.
+func ByRejectedCount(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRejectedCount, opts...).ToFunc()
+}
+
 // ByLastSourceActivityAt orders the results by the last_source_activity_at field.
 func ByLastSourceActivityAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldLastSourceActivityAt, opts...).ToFunc()
@@ -148,6 +171,16 @@ func ByAnomalousCount(opts ...sql.OrderTermOption) OrderOption {
 // BySchemaDriftDetected orders the results by the schema_drift_detected field.
 func BySchemaDriftDetected(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSchemaDriftDetected, opts...).ToFunc()
+}
+
+// ByRelocatedUndelivered orders the results by the relocated_undelivered field.
+func ByRelocatedUndelivered(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRelocatedUndelivered, opts...).ToFunc()
+}
+
+// ByRelocatedHubCount orders the results by the relocated_hub_count field.
+func ByRelocatedHubCount(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRelocatedHubCount, opts...).ToFunc()
 }
 
 // ByFinalState orders the results by the final_state field.

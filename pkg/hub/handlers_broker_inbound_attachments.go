@@ -26,7 +26,6 @@ import (
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
-	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -196,7 +195,7 @@ type brokerAttachmentCheckResponse struct {
 // req. It returns the sender (nil when it could not be resolved) and the
 // refusal (403 or 500), nil when the sender is authorized.
 func (s *Server) authorizeBrokerAttachmentRequest(ctx context.Context, req *brokerAttachmentRequest) (*AuthenticatedUser, *apiError) {
-	sender, refusal := s.resolveBrokerInboundSender(ctx, req.Sender)
+	sender, _, refusal := s.resolveBrokerInboundSender(ctx, req.Sender)
 	if refusal != nil {
 		return nil, refusal
 	}
@@ -231,8 +230,7 @@ func (s *Server) handleBrokerAttachmentsCheck(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var req brokerAttachmentRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxBrokerSignedJSONBodySize, brokerSignedBodyTooLargeMsg, &req) {
 		return
 	}
 	if req.tooManyTargets() {
@@ -257,12 +255,7 @@ func (s *Server) handleBrokerAttachmentsCheck(w http.ResponseWriter, r *http.Req
 		// delivery_max_bytes is the largest single file the hub takes: the
 		// smaller of the total for one message and the per-file artifact
 		// limit. The upload enforces the total across all its files.
-		// (No builtin min here: the package's tests declare their own
-		// min(int, int).)
-		limit := s.brokerAttachmentDeliveryMaxBytes()
-		if perFile := s.attachmentMaxBytes(ctx, true); perFile < limit {
-			limit = perFile
-		}
+		limit := min(s.brokerAttachmentDeliveryMaxBytes(), s.attachmentMaxBytes(ctx, true))
 		answer.DeliveryMaxBytes = &limit
 	}
 	decision := "authorized"
@@ -292,7 +285,7 @@ func (s *Server) handleBrokerAttachmentsCheck(w http.ResponseWriter, r *http.Req
 //     (authorizeBrokerAttachmentSender);
 //  4. uploads must be stored as artifacts on this hub, else 409;
 //  5. each file is checked (checkBrokerAttachmentFile) and
-//  6. stored as an unsent upload of the sender user (storeBrokerAttachment).
+//  6. stored as an unsent upload of the sender user (storeAttachmentArtifact).
 //
 // The broker HMAC middleware buffers and hashes the whole body (bounded at
 // apiclient.MaxSignedRequestBodyBytes) before this handler runs. The
@@ -443,7 +436,7 @@ func (s *Server) handleBrokerAttachmentsUpload(w http.ResponseWriter, r *http.Re
 	results := make([]attachmentUploadResult, 0, len(pending))
 	internalError := false
 	for _, f := range pending {
-		result, err := s.storeBrokerAttachment(ownerCtx, f)
+		result, err := s.storeAttachmentArtifact(ownerCtx, f.name, f.mimeType, bytes.NewReader(f.data), 0)
 		if err != nil {
 			var rejection attachmentRejection
 			if !errors.As(err, &rejection) {
@@ -688,29 +681,6 @@ func readBrokerAttachmentFile(batch *brokerAttachmentBatch, name string, body io
 	}
 	batch.total += int64(len(data))
 	return brokerAttachmentPending{name: safeName, mimeType: mimeType, data: data}, nil
-}
-
-// storeBrokerAttachment stores one checked file through the artifact
-// service as an unsent upload of the caller of ctx, which must be the
-// sender user (brokerSenderContext): the same store call a user's own
-// upload makes.
-func (s *Server) storeBrokerAttachment(ctx context.Context, f brokerAttachmentPending) (attachmentUploadResult, error) {
-	info, err := s.attachmentService().CreateAttachment(ctx, f.name, f.mimeType, bytes.NewReader(f.data))
-	switch {
-	case errors.Is(err, artifacts.ErrAttachmentTooLarge):
-		return attachmentUploadResult{}, rejectAttachment("file exceeds the maximum size")
-	case errors.Is(err, artifacts.ErrAttachmentName):
-		return attachmentUploadResult{}, rejectAttachment("invalid filename")
-	case err != nil:
-		return attachmentUploadResult{}, fmt.Errorf("save attachment: %w", err)
-	}
-	return attachmentUploadResult{
-		ID:       info.ID,
-		Name:     info.Name,
-		MimeType: info.MediaType,
-		Size:     info.Size,
-		URL:      "/api/v1/chat/attachments/" + info.ID,
-	}, nil
 }
 
 // budgetReader reads r and fails with errBrokerAttachmentOverBudget once

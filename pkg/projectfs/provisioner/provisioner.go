@@ -38,8 +38,10 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/provision"
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
 	"github.com/GoogleCloudPlatform/scion/pkg/shareddirs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/util"
 )
 
 // Provisioner creates the Scion-owned directories of a Layout.
@@ -58,7 +60,24 @@ var ErrStorage = errors.New("provisioner: project storage step failed")
 // EnsureLeaf creates the directory r if it is missing and reports whether
 // it already existed (projectfs.Resolved.EnsureLeaf: the leaf contract on a
 // shared backend, the directory created as before on the local backend).
+//
+// It requires p.Layout to be configured (non-empty Backend, and an absolute
+// HostBase matching r.HostBase on shared backends) and to match r's backend,
+// so a zero-value or mismatched Provisioner fails loudly rather than silently
+// using an empty Layout.
 func (p Provisioner) EnsureLeaf(r projectfs.Resolved) (existed bool, err error) {
+	if p.Layout.Backend == "" {
+		return false, errors.New("provisioner: EnsureLeaf requires a configured Layout")
+	}
+	if p.Layout.Backend.Shared() && (p.Layout.HostBase == "" || !filepath.IsAbs(p.Layout.HostBase)) {
+		return false, fmt.Errorf("provisioner: EnsureLeaf requires an absolute HostBase on shared backend %q", p.Layout.Backend)
+	}
+	if r.Backend != "" && p.Layout.Backend != r.Backend {
+		return false, fmt.Errorf("provisioner: Layout backend %q does not match resolved backend %q", p.Layout.Backend, r.Backend)
+	}
+	if p.Layout.Backend.Shared() && r.HostBase != "" && filepath.Clean(p.Layout.HostBase) != filepath.Clean(r.HostBase) {
+		return false, fmt.Errorf("provisioner: Layout HostBase %q does not match resolved HostBase %q", p.Layout.HostBase, r.HostBase)
+	}
 	return r.EnsureLeaf()
 }
 
@@ -81,7 +100,7 @@ func (p Provisioner) OpenStateDir(projectID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	uid, gid := provision.DefaultOwnerID(p.Layout.UID), provision.DefaultOwnerID(p.Layout.GID)
+	uid, gid := projectfs.DefaultOwnerID(p.Layout.UID), projectfs.DefaultOwnerID(p.Layout.GID)
 	fd, _, err := projectfs.EnsureSharedLeafExpecting(base, r.RelPath, shareddirs.Owner{UID: uid, GID: gid})
 	if err != nil {
 		return "", fmt.Errorf("create the provisioning state directory: %w", err)
@@ -109,6 +128,11 @@ type SharedWorkspace struct {
 	// token reaches only the clone command, and only for that remote.
 	CloneToken       string
 	CloneTokenRemote string
+	// CloneSSHIdentity and CloneSSHRemote are provision.ProvisionInput's: the
+	// SSH identity reaches only an SSH clone bound to CloneSSHRemote (D11).
+	CloneSSHIdentity *util.SSHIdentity
+	CloneSSHRemote   string
+	CloneProvider    scm.Provider
 }
 
 // ProvisionSharedWorkspace provisions a project's shared-plain workspace on
@@ -169,9 +193,12 @@ func (p Provisioner) ProvisionSharedWorkspace(in SharedWorkspace) (createdRoot b
 		GitClone:         in.GitClone,
 		CloneToken:       in.CloneToken,
 		CloneTokenRemote: in.CloneTokenRemote,
+		CloneSSHIdentity: in.CloneSSHIdentity,
+		CloneSSHRemote:   in.CloneSSHRemote,
+		CloneProvider:    in.CloneProvider,
 		HostGitHardened:  true,
-		NFSUID:           provision.DefaultOwnerID(l.UID),
-		NFSGID:           provision.DefaultOwnerID(l.GID),
+		NFSUID:           projectfs.DefaultOwnerID(l.UID),
+		NFSGID:           projectfs.DefaultOwnerID(l.GID),
 		SentinelDir:      stateDir,
 	})
 	return createdRoot, err

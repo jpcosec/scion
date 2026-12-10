@@ -55,6 +55,12 @@ import {
 } from './test-infra-status.js';
 import { noteShownEntry } from './navigation.js';
 
+function createSlIcon(name: string): HTMLElement {
+  const icon = document.createElement('sl-icon');
+  icon.setAttribute('name', name);
+  return icon;
+}
+
 interface RailEntry {
   session: TerminalSession;
   state: TerminalSessionState;
@@ -221,6 +227,44 @@ const SLOT_PLACEMENTS: Record<TerminalLayout, ReadonlyArray<[string, string]>> =
 };
 
 /** Document-lived presentation. Pane nodes never move through disposable shells. */
+export type TerminalRailSort = 'added' | 'alpha' | 'activity';
+
+/** localStorage key for persisted terminal rail sort preference. */
+export const TERMINAL_RAIL_SORT_STORAGE_KEY = 'scion-terminal-rail-sort';
+
+function loadRailSort(): TerminalRailSort {
+  try {
+    const saved = localStorage.getItem(TERMINAL_RAIL_SORT_STORAGE_KEY);
+    if (saved === 'alpha' || saved === 'activity') return saved;
+  } catch {
+    /* storage unavailable */
+  }
+  return 'added';
+}
+
+function saveRailSort(mode: TerminalRailSort): void {
+  try {
+    if (mode === 'added') {
+      localStorage.removeItem(TERMINAL_RAIL_SORT_STORAGE_KEY);
+    } else {
+      localStorage.setItem(TERMINAL_RAIL_SORT_STORAGE_KEY, mode);
+    }
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function isOutputOnlyStateChange(prev: TerminalSessionState, next: TerminalSessionState): boolean {
+  if (prev.lastOutputAt === next.lastOutputAt) return false;
+  for (const key of Object.keys(next) as Array<keyof TerminalSessionState>) {
+    if (key !== 'lastOutputAt' && prev[key] !== next[key]) return false;
+  }
+  for (const key of Object.keys(prev) as Array<keyof TerminalSessionState>) {
+    if (key !== 'lastOutputAt' && prev[key] !== next[key]) return false;
+  }
+  return true;
+}
+
 export class TerminalWorkspaceRoot {
   readonly element = document.createElement('div');
   private readonly header: ScionHeader = document.createElement('scion-header');
@@ -354,8 +398,8 @@ export class TerminalWorkspaceRoot {
   private readonly handleTouchQueryChange = (): void => this.syncJumpButtonHints();
   /** Monotonic counter for stable chronological rail ordering. */
   private entryCounter = 0;
-  /** Current rail sort mode. */
-  private railSort: 'added' | 'alpha' | 'activity' = 'added';
+  /** Current rail sort mode, restored from localStorage. */
+  private railSort: TerminalRailSort = loadRailSort();
 
   /**
    * Guard flag to prevent infinite loops when URL sync triggers a layout
@@ -671,6 +715,7 @@ export class TerminalWorkspaceRoot {
       const value = detail?.item?.getAttribute('value');
       if (value === 'added' || value === 'alpha' || value === 'activity') {
         this.railSort = value;
+        saveRailSort(value);
         // Update checked state on all menu items
         for (const mi of menu.querySelectorAll('sl-menu-item')) {
           if (mi.getAttribute('value') === value) {
@@ -1272,7 +1317,9 @@ export class TerminalWorkspaceRoot {
         addedAt: this.entryCounter++,
       };
       entry.unsubscribeState = session.subscribe((next) => {
+        const prev = entry.state;
         entry.state = next;
+        if (this.railSort !== 'activity' && isOutputOnlyStateChange(prev, next)) return;
         this.queueRefresh();
       });
       entry.unsubscribeMetadata = this.registry!.metadata.subscribe(state.agentId, (next) => {
@@ -1378,14 +1425,9 @@ export class TerminalWorkspaceRoot {
           break;
         }
         case 'activity': {
-          const tsA = a.metadata.agent?.lastActivityEvent ?? a.metadata.agent?.lastSeen ?? '';
-          const tsB = b.metadata.agent?.lastActivityEvent ?? b.metadata.agent?.lastSeen ?? '';
-          // Numeric comparison handles mixed-precision ISO timestamps correctly
-          // (e.g. "…T01:00:00Z" vs "…T01:00:00.500Z" where localeCompare fails
-          // because '.' < 'Z' lexicographically). Missing/invalid → 0 (oldest).
-          const dateA = tsA ? Date.parse(tsA) : 0;
-          const dateB = tsB ? Date.parse(tsB) : 0;
-          cmp = (isNaN(dateB) ? 0 : dateB) - (isNaN(dateA) ? 0 : dateA);
+          const tsA = this.entryActivityTimestamp(a);
+          const tsB = this.entryActivityTimestamp(b);
+          cmp = tsB - tsA;
           break;
         }
       }
@@ -1400,6 +1442,25 @@ export class TerminalWorkspaceRoot {
       }
       return cmp;
     });
+  }
+
+  /**
+   * Compute the most recent activity timestamp (epoch ms) for a rail entry,
+   * taking the maximum of live PTY output (`state.lastOutputAt`), hub
+   * `lastActivityEvent`, and `lastSeen`. Missing or invalid values yield 0
+   * (oldest). Numeric parsing handles mixed-precision ISO timestamps correctly
+   * (e.g. "…T01:00:00Z" vs "…T01:00:00.500Z" where localeCompare fails because
+   * '.' < 'Z' lexicographically).
+   */
+  private entryActivityTimestamp(entry: RailEntry): number {
+    let best = entry.state.lastOutputAt ?? 0;
+    const eventMs = entry.metadata.agent?.lastActivityEvent
+      ? Date.parse(entry.metadata.agent.lastActivityEvent)
+      : 0;
+    if (!Number.isNaN(eventMs) && eventMs > best) best = eventMs;
+    const seenMs = entry.metadata.agent?.lastSeen ? Date.parse(entry.metadata.agent.lastSeen) : 0;
+    if (!Number.isNaN(seenMs) && seenMs > best) best = seenMs;
+    return best;
   }
 
   private refresh(): void {
@@ -1813,14 +1874,14 @@ export class TerminalWorkspaceRoot {
 
     this.bulkReconnect.type = 'button';
     this.bulkReconnect.className = 'terminal-bulk-action terminal-bulk-reconnect';
-    this.bulkReconnect.innerHTML = '<sl-icon name="arrow-repeat"></sl-icon>';
+    this.bulkReconnect.replaceChildren(createSlIcon('arrow-repeat'));
     this.bulkReconnect.addEventListener('click', () => {
       if (!isBulkActionDisabled(this.bulkReconnect)) this.reconnectAll();
     });
 
     this.bulkRemove.type = 'button';
     this.bulkRemove.className = 'terminal-bulk-action terminal-bulk-remove';
-    this.bulkRemove.innerHTML = '<sl-icon name="trash"></sl-icon>';
+    this.bulkRemove.replaceChildren(createSlIcon('trash'));
     this.bulkRemove.addEventListener('click', () => {
       if (!isBulkActionDisabled(this.bulkRemove)) void this.removeAllInactive();
     });
@@ -2060,7 +2121,7 @@ export class TerminalWorkspaceRoot {
     reconnect.setAttribute('aria-label', `Reconnect ${agentName}`);
     reconnect.dataset.railFocusId = `${entry.state.key}:reconnect`;
     reconnect.title = 'Reconnect';
-    reconnect.innerHTML = '<sl-icon name="arrow-clockwise"></sl-icon>';
+    reconnect.replaceChildren(createSlIcon('arrow-clockwise'));
     reconnect.disabled = !canReconnectEntry(entry);
     reconnect.addEventListener('click', (event) => {
       event.stopPropagation();
@@ -2072,7 +2133,7 @@ export class TerminalWorkspaceRoot {
     close.setAttribute('aria-label', `Close ${agentName}`);
     close.dataset.railFocusId = `${entry.state.key}:close`;
     close.title = 'Close';
-    close.innerHTML = '<sl-icon name="x-circle"></sl-icon>';
+    close.replaceChildren(createSlIcon('x-circle'));
     close.addEventListener('click', (event) => {
       event.stopPropagation();
       this.removeEntry(entry);
@@ -2101,7 +2162,7 @@ export class TerminalWorkspaceRoot {
     placeBtn.setAttribute('aria-label', `Place ${agentName} in pane`);
     placeBtn.dataset.railFocusId = `${entry.state.key}:place`;
     placeBtn.title = 'Place in pane…';
-    placeBtn.innerHTML = '<sl-icon name="grid"></sl-icon>';
+    placeBtn.replaceChildren(createSlIcon('grid'));
     placeBtn.addEventListener('click', (event) => {
       event.stopPropagation();
       this.openPlaceMenu(entry.state.key, agentName, placeBtn);

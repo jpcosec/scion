@@ -261,6 +261,14 @@ func TestTriggerService(t *testing.T) {
 			ServerTime: now,
 		})
 	})
+	mux.HandleFunc("/api/v1/projects/proj-1/triggers/dialects", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodGet, r.Method)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]TriggerDialectCapability{
+			{Dialect: "cel", Admitted: true},
+			{Dialect: "system_one", Admitted: false, Reason: "not_granted"},
+		})
+	})
 	mux.HandleFunc("/api/v1/projects/proj-1/triggers/tr-456/render", func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, http.MethodPost, r.Method)
 		assert.Equal(t, "evt-1", r.URL.Query().Get("eventId"))
@@ -319,11 +327,11 @@ func TestTriggerService(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, updated.AuthorizationRevision)
 
-	paused, err := svc.Pause(ctx, "tr-456")
+	paused, err := svc.Pause(ctx, "tr-456", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "paused", paused.Status)
 
-	resumed, err := svc.Resume(ctx, "tr-456")
+	resumed, err := svc.Resume(ctx, "tr-456", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "active", resumed.Status)
 	assert.Equal(t, 3, resumed.AuthorizationRevision)
@@ -348,7 +356,189 @@ func TestTriggerService(t *testing.T) {
 	assert.Equal(t, "pr-42", rendered.Slots.Name.Rendered)
 	assert.Empty(t, rendered.Errors)
 
-	require.NoError(t, svc.Delete(ctx, "tr-456"))
+	dialects, err := svc.Dialects(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []TriggerDialectCapability{
+		{Dialect: "cel", Admitted: true},
+		{Dialect: "system_one", Admitted: false, Reason: "not_granted"},
+	}, dialects)
+
+	require.NoError(t, svc.Delete(ctx, "tr-456", nil))
+}
+
+func TestTriggerService_ExpectedRevisionAndIfMatch(t *testing.T) {
+	var (
+		reqCount   int
+		gotMethod  string
+		gotPath    string
+		gotHasHdr  bool
+		gotIfMatch string
+		gotBody    []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		var rErr error
+		gotBody, rErr = io.ReadAll(r.Body)
+		require.NoError(t, rErr)
+		vals, ok := r.Header["If-Match"]
+		gotHasHdr = ok
+		if ok && len(vals) > 0 {
+			gotIfMatch = vals[0]
+		} else {
+			gotIfMatch = ""
+		}
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Trigger{ID: "tr-9", Revision: 8, Status: "paused"})
+	}))
+	defer srv.Close()
+
+	c, err := New(srv.URL)
+	require.NoError(t, err)
+	svc := c.Triggers("proj-1")
+	ctx := context.Background()
+
+	int64Ptr := func(v int64) *int64 { return &v }
+	desc := "updated"
+
+	type revCase struct {
+		name              string
+		updateReq         *UpdateTriggerRequest
+		mutOpts           *TriggerMutationOptions
+		wantErr           bool
+		wantHdr           bool
+		wantHdrVal        string
+		wantUpdateBodyRev *int64
+	}
+
+	cases := []revCase{
+		{
+			name:      "nil",
+			updateReq: &UpdateTriggerRequest{Description: &desc},
+			mutOpts:   nil,
+			wantHdr:   false,
+		},
+		{
+			name:              "zero",
+			updateReq:         &UpdateTriggerRequest{Description: &desc, ExpectedRevision: int64Ptr(0)},
+			mutOpts:           &TriggerMutationOptions{ExpectedRevision: 0},
+			wantHdr:           false,
+			wantUpdateBodyRev: int64Ptr(0),
+		},
+		{
+			name:              "positive",
+			updateReq:         &UpdateTriggerRequest{Description: &desc, ExpectedRevision: int64Ptr(7)},
+			mutOpts:           &TriggerMutationOptions{ExpectedRevision: 7},
+			wantHdr:           true,
+			wantHdrVal:        `"7"`,
+			wantUpdateBodyRev: int64Ptr(7),
+		},
+		{
+			name:       "explicit IfMatch",
+			updateReq:  &UpdateTriggerRequest{Description: &desc, IfMatch: `"11"`},
+			mutOpts:    &TriggerMutationOptions{IfMatch: `"11"`},
+			wantHdr:    true,
+			wantHdrVal: `"11"`,
+		},
+		{
+			name:      "negative",
+			updateReq: &UpdateTriggerRequest{Description: &desc, ExpectedRevision: int64Ptr(-1)},
+			mutOpts:   &TriggerMutationOptions{ExpectedRevision: -1},
+			wantErr:   true,
+		},
+		{
+			name:      "negative with IfMatch",
+			updateReq: &UpdateTriggerRequest{Description: &desc, ExpectedRevision: int64Ptr(-2), IfMatch: `"11"`},
+			mutOpts:   &TriggerMutationOptions{ExpectedRevision: -2, IfMatch: `"11"`},
+			wantErr:   true,
+		},
+	}
+
+	verbs := []struct {
+		name       string
+		wantMethod string
+		wantPath   string
+		call       func(tc revCase) error
+	}{
+		{
+			name:       "update",
+			wantMethod: http.MethodPatch,
+			wantPath:   "/api/v1/projects/proj-1/triggers/tr-9",
+			call: func(tc revCase) error {
+				_, err := svc.Update(ctx, "tr-9", tc.updateReq)
+				return err
+			},
+		},
+		{
+			name:       "pause",
+			wantMethod: http.MethodPost,
+			wantPath:   "/api/v1/projects/proj-1/triggers/tr-9/pause",
+			call: func(tc revCase) error {
+				_, err := svc.Pause(ctx, "tr-9", tc.mutOpts)
+				return err
+			},
+		},
+		{
+			name:       "resume",
+			wantMethod: http.MethodPost,
+			wantPath:   "/api/v1/projects/proj-1/triggers/tr-9/resume",
+			call: func(tc revCase) error {
+				_, err := svc.Resume(ctx, "tr-9", tc.mutOpts)
+				return err
+			},
+		},
+		{
+			name:       "delete",
+			wantMethod: http.MethodDelete,
+			wantPath:   "/api/v1/projects/proj-1/triggers/tr-9",
+			call: func(tc revCase) error {
+				return svc.Delete(ctx, "tr-9", tc.mutOpts)
+			},
+		},
+	}
+
+	for _, verb := range verbs {
+		for _, tc := range cases {
+			t.Run(verb.name+"/"+tc.name, func(t *testing.T) {
+				reqCount = 0
+				gotMethod = ""
+				gotPath = ""
+				gotHasHdr = false
+				gotIfMatch = ""
+				gotBody = nil
+
+				err := verb.call(tc)
+				if tc.wantErr {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "non-negative")
+					assert.Equal(t, 0, reqCount, "negative ExpectedRevision must not send an HTTP request")
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, 1, reqCount)
+				assert.Equal(t, verb.wantMethod, gotMethod)
+				assert.Equal(t, verb.wantPath, gotPath)
+				assert.Equal(t, tc.wantHdr, gotHasHdr)
+				assert.Equal(t, tc.wantHdrVal, gotIfMatch)
+				if verb.name == "update" {
+					var bodyMap map[string]any
+					require.NoError(t, json.Unmarshal(gotBody, &bodyMap))
+					rawRev, hasRev := bodyMap["expectedRevision"]
+					if tc.wantUpdateBodyRev == nil {
+						assert.False(t, hasRev, "expectedRevision should be omitted from PATCH body: %s", string(gotBody))
+					} else {
+						require.True(t, hasRev, "expectedRevision should be present in PATCH body: %s", string(gotBody))
+						assert.Equal(t, float64(*tc.wantUpdateBodyRev), rawRev)
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestTriggerEventService(t *testing.T) {
@@ -535,4 +725,59 @@ func TestWebhookEndpointService_UpdateAndRotateSecret(t *testing.T) {
 	assert.Equal(t, 2, rotated.SecretVersion)
 	assert.Equal(t, "rotated-v2-secret", rotated.Secret)
 	assert.True(t, rotated.GraceWindowExpires.After(now))
+}
+
+func TestTriggerService_Simulate(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/projects/proj-1/triggers/simulate", func(w http.ResponseWriter, r *http.Request) {
+		var req SimulateTriggersRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		assert.Equal(t, "ev-123", req.EventID)
+		assert.Equal(t, []string{"tr-1"}, req.TriggerIDs)
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(SimulateTriggersResponse{
+			Event: SimulateEventSummary{
+				ID:         "ev-123",
+				Type:       "deploy.started",
+				Subject:    "svc/api",
+				Source:     TriggerSourceSpec{Kind: "webhook", ID: "ep-1"},
+				Synthetic:  false,
+				ReceivedAt: &now,
+			},
+			Candidates: []CandidateTrace{
+				{
+					Trigger:        CandidateTriggerRef{ID: "tr-1", Name: "deploy", Revision: 2, Status: "active"},
+					Types:          CandidateTypesResult{Match: true},
+					Elements:       []CandidateRuleElement{{Index: 1, Dialect: "cel", Class: "matched", DurationMs: 1}},
+					MatchedThrough: "1/1",
+					DecidedDialect: "cel",
+					Outcome:        "matched",
+					Subject:        &CandidateSubjectTrace{Value: "svc/api", Mode: "skip", Preview: "free"},
+					Actions:        []CandidateActionTrace{{Index: 0, Type: "dispatch_agent", Validate: "ok", Authority: "ok", Note: "would create agent from template default"}},
+					Limits:         &CandidateLimitsTrace{Rate: "ok", Concurrency: "ok"},
+				},
+			},
+			Notes:        []string{"rules changed since this event; trace reflects current rules"},
+			BudgetUsedMs: 2,
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, err := New(srv.URL)
+	require.NoError(t, err)
+	resp, err := c.Triggers("proj-1").Simulate(context.Background(), &SimulateTriggersRequest{
+		EventID:    "ev-123",
+		TriggerIDs: []string{"tr-1"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ev-123", resp.Event.ID)
+	assert.Equal(t, int64(2), resp.BudgetUsedMs)
+	require.Len(t, resp.Candidates, 1)
+	assert.Equal(t, "matched", resp.Candidates[0].Outcome)
+	assert.Equal(t, "1/1", resp.Candidates[0].MatchedThrough)
+	assert.Equal(t, []string{"rules changed since this event; trace reflects current rules"}, resp.Notes)
 }

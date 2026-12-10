@@ -30,9 +30,22 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
 import {
   formatRedactedExecSummary,
+  splitAgentRef,
+  stripOfflineStartFields,
   type ProjectAgentOption,
   type TriggerActionSpec,
 } from './types.js';
+import {
+  buildCustomActionDefault,
+  ensureExtensionLoaded,
+  getActionEditor,
+  getRegisteredActionEditors,
+  getSourceKind,
+  isActionEditorFailed,
+  markActionEditorFailed,
+  mergeCustomActionUpdate,
+  type ActionEditorRegistration,
+} from './source-extensions.js';
 
 const MAX_P9_ACTIONS = 8;
 
@@ -60,8 +73,77 @@ export function createDefaultDispatchAction(): TriggerActionSpec {
     ephemeral: false,
     nameConflict: 'suffix',
     reuseMessage: '',
-    untrustedVars: [],
   };
+}
+
+/**
+ * Shared read-only display of hub-derived untrusted event variable paths for
+ * both message and dispatch_agent actions (ptone/scion#9776, untrusted_optin v1).
+ */
+@customElement('scion-trigger-untrusted-vars')
+export class ScionTriggerUntrustedVars extends LitElement {
+  @property({ type: Array })
+  vars: string[] = [];
+
+  @property({ type: Number })
+  actionIndex = 0;
+
+  static override styles = css`
+    :host {
+      display: block;
+    }
+
+    .untrusted-readonly {
+      padding: 0.5rem 0.625rem;
+      background: var(--scion-surface);
+      border: 1px solid var(--scion-border);
+      border-radius: var(--scion-radius-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 0.375rem;
+    }
+
+    .untrusted-readonly-label {
+      font-size: 0.75rem;
+      color: var(--scion-text-muted);
+    }
+
+    .untrusted-readonly-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.375rem;
+    }
+
+    .untrusted-readonly-hint {
+      font-size: 0.75rem;
+      color: var(--scion-text-muted);
+    }
+
+    .untrusted-var-chip {
+      font-family: var(--scion-font-mono);
+      font-size: 0.75rem;
+      padding: 0.125rem 0.375rem;
+      background: var(--scion-bg-subtle);
+      border: 1px solid var(--scion-border);
+      border-radius: var(--scion-radius-sm);
+      color: var(--scion-text);
+    }
+  `;
+
+  override render() {
+    if (!this.vars || this.vars.length === 0) {
+      return nothing;
+    }
+    return html`
+      <div class="untrusted-readonly" data-untrusted-vars-display=${this.actionIndex}>
+        <div class="untrusted-readonly-label">Event values inserted as data, not instructions:</div>
+        <div class="untrusted-readonly-list">
+          ${this.vars.map((v) => html`<code class="untrusted-var-chip">${v}</code>`)}
+        </div>
+        <div class="untrusted-readonly-hint">Recomputed on save.</div>
+      </div>
+    `;
+  }
 }
 
 @customElement('scion-trigger-action-editor')
@@ -75,16 +157,22 @@ export class ScionTriggerActionEditor extends LitElement {
   @property({ type: String })
   subjectMode = 'new';
 
+  /** Source kind of the owning rule, used to filter source-scoped custom action editors. */
+  @property({ type: String })
+  sourceKind = '';
+
   @property({ type: Boolean })
   readonly = false;
 
   /**
-   * P9 HOOK (ptone/scion#9065): when true, enables adding/removing/reordering
-   * up to 8 ordered actions per trigger. Defaults to false while the Hub
-   * accepts a single `action`.
+   * Multi-action support (P9, ptone/scion#9065 / ptone/scion#9785): enables
+   * adding/removing/reordering up to 8 ordered actions per trigger.
    */
   @property({ type: Boolean })
-  multiActionEnabled = false;
+  multiActionEnabled = true;
+
+  private loadedActionEditors = new WeakSet<object>();
+  private failedRenderNotified = new WeakSet<ActionEditorRegistration>();
 
   static override styles = css`
     :host {
@@ -124,6 +212,23 @@ export class ScionTriggerActionEditor extends LitElement {
       display: flex;
       align-items: center;
       gap: 0.5rem;
+    }
+
+    .effective-role-row {
+      display: flex;
+      align-items: center;
+      gap: 0.375rem;
+      font-size: 0.8125rem;
+      color: var(--scion-text-muted);
+    }
+
+    .effective-role-label {
+      font-weight: 500;
+      color: var(--scion-text);
+    }
+
+    .effective-role-value {
+      font-family: var(--scion-font-mono);
     }
 
     .order-badge {
@@ -222,8 +327,15 @@ export class ScionTriggerActionEditor extends LitElement {
 
   private switchActionType(index: number, nextType: string): void {
     if (this.readonly) return;
-    const replacement =
-      nextType === 'dispatch_agent' ? createDefaultDispatchAction() : createDefaultMessageAction();
+    let replacement: TriggerActionSpec;
+    if (nextType === 'dispatch_agent') {
+      replacement = createDefaultDispatchAction();
+    } else if (nextType === 'message') {
+      replacement = createDefaultMessageAction();
+    } else {
+      const custom = nextType !== 'exec' ? getActionEditor(nextType) : undefined;
+      replacement = buildCustomActionDefault(nextType, custom);
+    }
     const next = this.actions.map((a, i) => (i === index ? replacement : a));
     this.emitActions(next);
   }
@@ -284,8 +396,8 @@ export class ScionTriggerActionEditor extends LitElement {
                 .value=${action.agentId || action.agentName || ''}
                 data-action-agent=${index}
                 @sl-input=${(e: Event) => {
-                  const val = (e.target as HTMLInputElement).value.trim();
-                  this.updateAction(index, { agentId: val, agentName: '' });
+                  const val = (e.target as HTMLInputElement).value;
+                  this.updateAction(index, splitAgentRef(val));
                 }}
               ></sl-input>
             `}
@@ -299,11 +411,16 @@ export class ScionTriggerActionEditor extends LitElement {
           @sl-change=${(e: Event) => {
             const val = (e.target as HTMLSelectElement).value;
             if (val === 'queue') {
-              this.updateAction(index, {
-                offline: val,
-                queueTtlSeconds: action.queueTtlSeconds || 86400,
+              const next = this.actions.map((a, i) => {
+                if (i !== index) return a;
+                return stripOfflineStartFields({
+                  ...a,
+                  offline: val,
+                  queueTtlSeconds: a.queueTtlSeconds || 86400,
+                });
               });
-            } else {
+              this.emitActions(next);
+            } else if (val === 'start') {
               const next = this.actions.map((a, i) => {
                 if (i !== index) return a;
                 const copy = { ...a, offline: val };
@@ -311,11 +428,20 @@ export class ScionTriggerActionEditor extends LitElement {
                 return copy;
               });
               this.emitActions(next);
+            } else {
+              const next = this.actions.map((a, i) => {
+                if (i !== index) return a;
+                const copy = { ...a, offline: val };
+                delete copy.queueTtlSeconds;
+                return stripOfflineStartFields(copy);
+              });
+              this.emitActions(next);
             }
           }}
         >
           <sl-option value="skip">Skip if offline</sl-option>
           <sl-option value="queue">Queue while offline</sl-option>
+          <sl-option value="start">Start from template if stopped/absent</sl-option>
         </sl-select>
       </div>
 
@@ -340,6 +466,98 @@ export class ScionTriggerActionEditor extends LitElement {
             ></sl-input>
           `
         : nothing}
+      ${action.offline === 'start'
+        ? html`
+            <sl-input
+              label="Fallback template"
+              size="small"
+              required
+              placeholder="e.g. default"
+              help-text="Required when offline is start. Used to start a new agent if the target is stopped or absent (suspended targets keep wake behavior)."
+              ?readonly=${this.readonly}
+              .value=${action.template || ''}
+              data-action-offline-template=${index}
+              @sl-input=${(e: Event) => {
+                this.updateAction(index, {
+                  template: (e.target as HTMLInputElement).value,
+                });
+              }}
+            ></sl-input>
+          `
+        : nothing}
+      ${getSourceKind(this.sourceKind)?.supportsMessageHistory || action.history
+        ? html`
+            <div class="field-row">
+              <sl-input
+                label="History messages"
+                type="number"
+                size="small"
+                min="1"
+                max="50"
+                placeholder="e.g. 10"
+                help-text="Up to 50 preceding messages (target agent must be a conversation participant)"
+                ?readonly=${this.readonly}
+                .value=${action.history?.messages ? String(action.history.messages) : ''}
+                data-action-history-messages=${index}
+                @sl-input=${(e: Event) => {
+                  const raw = (e.target as HTMLInputElement).value.trim();
+                  const n = raw === '' ? undefined : parseInt(raw, 10);
+                  const since = action.history?.since || undefined;
+                  if ((n === undefined || !Number.isFinite(n) || n <= 0) && !since) {
+                    const next = this.actions.map((a, i) => {
+                      if (i !== index) return a;
+                      const copy = { ...a };
+                      delete copy.history;
+                      return copy;
+                    });
+                    this.emitActions(next);
+                  } else {
+                    const nextHistory: { messages?: number; since?: string } = {};
+                    if (n !== undefined && Number.isFinite(n) && n > 0) {
+                      nextHistory.messages = n;
+                    }
+                    if (since) {
+                      nextHistory.since = since;
+                    }
+                    this.updateAction(index, { history: nextHistory });
+                  }
+                }}
+              ></sl-input>
+
+              <sl-input
+                label="History since"
+                size="small"
+                placeholder="e.g. 30m, 2h"
+                help-text="Duration lookback up to 24h"
+                ?readonly=${this.readonly}
+                .value=${action.history?.since || ''}
+                data-action-history-since=${index}
+                @sl-input=${(e: Event) => {
+                  const since = (e.target as HTMLInputElement).value.trim();
+                  const messages = action.history?.messages || undefined;
+                  if (!since && !messages) {
+                    const next = this.actions.map((a, i) => {
+                      if (i !== index) return a;
+                      const copy = { ...a };
+                      delete copy.history;
+                      return copy;
+                    });
+                    this.emitActions(next);
+                  } else {
+                    const nextHistory: { messages?: number; since?: string } = {};
+                    if (messages) {
+                      nextHistory.messages = messages;
+                    }
+                    if (since) {
+                      nextHistory.since = since;
+                    }
+                    this.updateAction(index, { history: nextHistory });
+                  }
+                }}
+              ></sl-input>
+            </div>
+          `
+        : nothing}
 
       <sl-textarea
         label="Message text"
@@ -347,7 +565,7 @@ export class ScionTriggerActionEditor extends LitElement {
         rows="3"
         resize="auto"
         placeholder="Webhook received: \${event.type}"
-        help-text="Supports \${event.*} placeholders (use \${path?} for optional values)."
+        help-text="Supports \${event.*} placeholders (use \${path?} for optional values). Untrusted placeholders are derived by the hub on save and inserted as data, not instructions."
         ?readonly=${this.readonly}
         .value=${action.message || ''}
         data-action-message=${index}
@@ -355,6 +573,11 @@ export class ScionTriggerActionEditor extends LitElement {
           this.updateAction(index, { message: (e.target as HTMLTextAreaElement).value });
         }}
       ></sl-textarea>
+
+      <scion-trigger-untrusted-vars
+        .vars=${action.untrustedVars ?? []}
+        .actionIndex=${index}
+      ></scion-trigger-untrusted-vars>
 
       <div class="toggles-row">
         <sl-checkbox
@@ -459,7 +682,7 @@ export class ScionTriggerActionEditor extends LitElement {
         rows="3"
         resize="auto"
         placeholder="Investigate event \${event.id}"
-        help-text="Untrusted placeholders are framed as data; list opted-in paths below if required."
+        help-text="Untrusted placeholders are derived by the hub on save and inserted as data, not instructions."
         ?readonly=${this.readonly}
         .value=${action.task || ''}
         data-action-task=${index}
@@ -516,23 +739,43 @@ export class ScionTriggerActionEditor extends LitElement {
             ></sl-textarea>
           `
         : nothing}
+      ${action.effectiveAgentRole || action.agentRole
+        ? html`
+            <div class="effective-role-row" data-action-effective-role=${index}>
+              <span class="effective-role-label">Effective role:</span>
+              <span class="effective-role-value"
+                >${action.effectiveAgentRole || action.agentRole}${action.agentRole &&
+                (!action.effectiveAgentRole || action.effectiveAgentRole === action.agentRole) &&
+                action.agentRoleSource
+                  ? ` (${action.agentRoleSource})`
+                  : ''}</span
+              >
+              ${!action.agentRole && action.effectiveAgentRole
+                ? html`
+                    <span class="stored-role-label" data-action-stored-role=${index}>
+                      · Stored role: default (resolved at fire)
+                    </span>
+                  `
+                : action.effectiveAgentRole &&
+                    action.agentRole &&
+                    action.effectiveAgentRole !== action.agentRole
+                  ? html`
+                      <span class="stored-role-label" data-action-stored-role=${index}>
+                        · Stored role:
+                        ${action.agentRole}${action.agentRoleSource
+                          ? ` (${action.agentRoleSource})`
+                          : ''}
+                      </span>
+                    `
+                  : nothing}
+            </div>
+          `
+        : nothing}
 
-      <sl-input
-        label="Opted-in untrusted paths (comma-separated)"
-        size="small"
-        placeholder="event.attributes.title, event.payload.message"
-        ?readonly=${this.readonly}
-        .value=${(action.untrustedVars ?? []).join(', ')}
-        data-action-untrusted=${index}
-        @sl-input=${(e: Event) => {
-          const raw = (e.target as HTMLInputElement).value;
-          const parts = raw
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean);
-          this.updateAction(index, { untrustedVars: parts });
-        }}
-      ></sl-input>
+      <scion-trigger-untrusted-vars
+        .vars=${action.untrustedVars ?? []}
+        .actionIndex=${index}
+      ></scion-trigger-untrusted-vars>
 
       <div class="labels-editor">
         <div class="labels-header">
@@ -611,6 +854,49 @@ export class ScionTriggerActionEditor extends LitElement {
     `;
   }
 
+  private renderCustomActionEditor(
+    action: TriggerActionSpec,
+    index: number,
+    customEditor: ActionEditorRegistration
+  ) {
+    if (customEditor.load && !this.loadedActionEditors.has(customEditor)) {
+      this.loadedActionEditors.add(customEditor);
+      void ensureExtensionLoaded(customEditor)
+        .then(() => this.requestUpdate())
+        .catch((err) => {
+          console.error(`[triggers] action editor load failed for ${action.type}:`, err);
+          this.loadedActionEditors.delete(customEditor);
+        });
+    }
+    try {
+      const rendered = customEditor.render({
+        action,
+        readonly: this.readonly,
+        onChange: (updated) => {
+          if (this.readonly) return;
+          if (isActionEditorFailed(customEditor)) return;
+          if (this.actions[index] !== action) return;
+          const merged = mergeCustomActionUpdate(action, updated, customEditor.ownedKeys);
+          const next = this.actions.map((a, i) => (i === index ? merged : a));
+          this.emitActions(next);
+        },
+      });
+      return html`
+        <div data-action-custom-editor=${index} data-action-custom-type=${action.type}>
+          ${rendered}
+        </div>
+      `;
+    } catch (err) {
+      console.error(`[triggers] action editor render failed for ${action.type}:`, err);
+      markActionEditorFailed(customEditor);
+      if (!this.failedRenderNotified.has(customEditor)) {
+        this.failedRenderNotified.add(customEditor);
+        queueMicrotask(() => this.requestUpdate());
+      }
+      return this.renderReadOnlyOtherAction(action, index);
+    }
+  }
+
   private renderReadOnlyOtherAction(action: TriggerActionSpec, index: number) {
     return html`
       <div
@@ -631,6 +917,10 @@ export class ScionTriggerActionEditor extends LitElement {
 
   override render() {
     const rows = this.actions.length > 0 ? this.actions : [createDefaultMessageAction()];
+    const registeredEditors = getRegisteredActionEditors(this.sourceKind || undefined).filter(
+      ({ actionType }) =>
+        actionType !== 'message' && actionType !== 'dispatch_agent' && actionType !== 'exec'
+    );
     return html`
       <div class="actions-header">
         <span class="actions-label">${this.multiActionEnabled ? 'Actions' : 'Action'}</span>
@@ -650,7 +940,16 @@ export class ScionTriggerActionEditor extends LitElement {
       </div>
       <div class="action-list">
         ${rows.map((action, index) => {
-          const isEditableType = action.type === 'message' || action.type === 'dispatch_agent';
+          const customEditor =
+            action.type !== 'message' && action.type !== 'dispatch_agent' && action.type !== 'exec'
+              ? getActionEditor(action.type)
+              : undefined;
+          const isEditableType =
+            action.type === 'message' || action.type === 'dispatch_agent' || Boolean(customEditor);
+          const rowRegisteredEditors =
+            customEditor && !registeredEditors.some((e) => e.actionType === action.type)
+              ? [...registeredEditors, { actionType: action.type, entry: customEditor }]
+              : registeredEditors;
           return html`
             <div class="action-card" data-action-row=${index}>
               <div class="action-card-top">
@@ -676,6 +975,13 @@ export class ScionTriggerActionEditor extends LitElement {
                         <sl-radio-button value="dispatch_agent" ?disabled=${this.readonly}
                           >Dispatch agent</sl-radio-button
                         >
+                        ${rowRegisteredEditors.map(
+                          ({ actionType, entry }) => html`
+                            <sl-radio-button value=${actionType} ?disabled=${this.readonly}
+                              >${entry.label}</sl-radio-button
+                            >
+                          `
+                        )}
                       </sl-radio-group>
                     `}
                 ${!this.readonly && this.multiActionEnabled && rows.length > 1
@@ -684,18 +990,21 @@ export class ScionTriggerActionEditor extends LitElement {
                         <sl-icon-button
                           name="arrow-up"
                           label="Move action up"
+                          data-move-action-up=${index}
                           ?disabled=${index === 0}
                           @click=${() => this.moveAction(index, -1)}
                         ></sl-icon-button>
                         <sl-icon-button
                           name="arrow-down"
                           label="Move action down"
+                          data-move-action-down=${index}
                           ?disabled=${index === rows.length - 1}
                           @click=${() => this.moveAction(index, 1)}
                         ></sl-icon-button>
                         <sl-icon-button
                           name="trash"
                           label="Remove action"
+                          data-remove-action=${index}
                           @click=${() => this.removeAction(index)}
                         ></sl-icon-button>
                       </div>
@@ -709,7 +1018,9 @@ export class ScionTriggerActionEditor extends LitElement {
                   ? this.renderExecReadOnly(action, index)
                   : action.type === 'message'
                     ? this.renderMessageFields(action, index)
-                    : this.renderReadOnlyOtherAction(action, index)}
+                    : customEditor
+                      ? this.renderCustomActionEditor(action, index, customEditor)
+                      : this.renderReadOnlyOtherAction(action, index)}
             </div>
           `;
         })}

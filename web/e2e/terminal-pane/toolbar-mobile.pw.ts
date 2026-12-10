@@ -13,21 +13,34 @@
 // limitations under the License.
 
 // Narrow-viewport terminal toolbar overflow regression tests (ptone/scion#9406).
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type {} from './fixture.js';
 import { installEventSourceStub } from '../event-source-stub.js';
 
 const agentId = '11111111-1111-4111-8111-111111111111';
 
+interface NarrowPaneControls {
+  disconnect(): Promise<void>;
+  startReconnect(): Promise<void>;
+  completeReconnect(): Promise<void>;
+}
+
 async function setupNarrowPane(
   page: Page,
-  options: { keyBar: boolean; compactHeader?: boolean; phoneChrome?: boolean; activity?: string }
-): Promise<void> {
+  options: {
+    keyBar: boolean;
+    compactHeader?: boolean;
+    phoneChrome?: boolean;
+    activity?: string;
+    capabilities?: string[];
+  }
+): Promise<NarrowPaneControls> {
   const {
     keyBar,
     compactHeader = true,
     phoneChrome = false,
     activity = 'waiting_for_input',
+    capabilities = ['read', 'attach', 'port_access'],
   } = options;
   await page.addInitScript((enabled: boolean) => {
     window.__SCION_FEATURES__ = {
@@ -52,6 +65,7 @@ async function setupNarrowPane(
             { port: 3000, label: 'Preview' },
             { port: 8080, label: 'API' },
           ],
+          _capabilities: { actions: capabilities },
         },
       });
     }
@@ -60,8 +74,15 @@ async function setupNarrowPane(
     }
     return route.fulfill({ json: {} });
   });
+  let activeSocket: WebSocketRoute | null = null;
+  let socketSeq = 0;
+  let deferHandshake = false;
   await page.routeWebSocket('**/pty?*', (socket) => {
-    socket.send(JSON.stringify({ type: 'data', data: Buffer.from('$ ').toString('base64') }));
+    activeSocket = socket;
+    socketSeq++;
+    if (!deferHandshake) {
+      socket.send(JSON.stringify({ type: 'data', data: Buffer.from('$ ').toString('base64') }));
+    }
   });
 
   await page.goto('/e2e/terminal-pane/fixture.html');
@@ -70,16 +91,51 @@ async function setupNarrowPane(
     .toBe('connected');
 
   await page.evaluate(
-    ({ compact, phone }: { compact: boolean; phone: boolean }) => {
+    async ({ compact, phone }: { compact: boolean; phone: boolean }) => {
       const pane = window.paneFixture.pane;
       pane.compactHeader = compact;
       pane.phoneChrome = phone;
       pane.userId = 'fixture-user';
       pane.requestUpdate();
+      await pane.updateComplete;
     },
     { compact: compactHeader, phone: phoneChrome }
   );
   await page.waitForTimeout(50);
+
+  return {
+    async disconnect(): Promise<void> {
+      // Close with 1000 ('detached') so TerminalSession transitions cleanly to
+      // 'disconnected' without arming an automatic reconnect.
+      await activeSocket?.close({ code: 1000 });
+      await expect
+        .poll(() => page.evaluate(() => window.paneFixture.session.state.connection))
+        .toBe('disconnected');
+      await page.evaluate(() => window.paneFixture.pane.updateComplete);
+    },
+    async startReconnect(): Promise<void> {
+      const prevSeq = socketSeq;
+      deferHandshake = true;
+      await page.evaluate(() => {
+        void window.paneFixture.session.connect();
+      });
+      await expect
+        .poll(() => page.evaluate(() => window.paneFixture.session.state.connection))
+        .toBe('connecting');
+      await expect.poll(() => socketSeq).toBeGreaterThan(prevSeq);
+      await page.evaluate(() => window.paneFixture.pane.updateComplete);
+    },
+    async completeReconnect(): Promise<void> {
+      deferHandshake = false;
+      activeSocket?.send(
+        JSON.stringify({ type: 'data', data: Buffer.from('$ ').toString('base64') })
+      );
+      await expect
+        .poll(() => page.evaluate(() => window.paneFixture.session.state.connection))
+        .toBe('connected');
+      await page.evaluate(() => window.paneFixture.pane.updateComplete);
+    },
+  };
 }
 
 async function assertNoToolbarOverflow(page: Page, viewportWidth: number): Promise<void> {
@@ -158,7 +214,7 @@ for (const width of [390, 375, 320]) {
 test('phoneChrome does not overflow in connected, disconnected, or reconnecting states at 320px/375px/390px', async ({
   page,
 }) => {
-  await setupNarrowPane(page, { keyBar: true, phoneChrome: true });
+  const controls = await setupNarrowPane(page, { keyBar: true, phoneChrome: true });
 
   for (const width of [390, 375, 320]) {
     await page.setViewportSize({ width, height: 844 });
@@ -168,37 +224,14 @@ test('phoneChrome does not overflow in connected, disconnected, or reconnecting 
     await expect(page.locator('.toolbar-overflow-btn')).toBeVisible();
     await expect(page.locator('.menu-btn')).toBeVisible();
 
-    // Disconnected state
-    await page.evaluate(() => {
-      const pane = window.paneFixture.pane as unknown as {
-        connected: boolean;
-        idle: boolean;
-        attempting: boolean;
-        requestUpdate: () => void;
-      };
-      pane.connected = false;
-      pane.idle = false;
-      pane.attempting = false;
-      pane.requestUpdate();
-    });
-    await page.waitForTimeout(30);
+    // Disconnected state (driven through TerminalSession so ResizeObserver
+    // sendResize() callbacks cannot race and overwrite pane state)
+    await controls.disconnect();
     await assertNoToolbarOverflow(page, width);
     await expect(page.locator('.toolbar-overflow-btn')).toBeVisible();
 
     // Reconnecting... state
-    await page.evaluate(() => {
-      const pane = window.paneFixture.pane as unknown as {
-        connected: boolean;
-        idle: boolean;
-        attempting: boolean;
-        requestUpdate: () => void;
-      };
-      pane.connected = false;
-      pane.idle = false;
-      pane.attempting = true;
-      pane.requestUpdate();
-    });
-    await page.waitForTimeout(30);
+    await controls.startReconnect();
     await assertNoToolbarOverflow(page, width);
     await expect(page.locator('.toolbar-overflow-btn')).toBeVisible();
 
@@ -208,18 +241,10 @@ test('phoneChrome does not overflow in connected, disconnected, or reconnecting 
       'Reconnecting...'
     );
     await page.keyboard.press('Escape');
+    await expect(page.locator('.toolbar-overflow sl-menu')).toBeHidden();
 
     // Restore connected state for next width
-    await page.evaluate(() => {
-      const pane = window.paneFixture.pane as unknown as {
-        connected: boolean;
-        attempting: boolean;
-        requestUpdate: () => void;
-      };
-      pane.connected = true;
-      pane.attempting = false;
-      pane.requestUpdate();
-    });
+    await controls.completeReconnect();
   }
 });
 
@@ -303,4 +328,23 @@ test('desktop viewport keeps inline controls visible and hides overflow menu', a
   await expect(page.locator('.capture-auth-btn')).toBeVisible();
   await expect(page.locator('a.port-btn').first()).toBeVisible();
   await assertNoToolbarOverflow(page, 1100);
+});
+
+test.describe('viewport 390px without port_access', () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+
+  test('overflow menu omits exposed-port items when port_access capability is absent', async ({
+    page,
+  }) => {
+    await setupNarrowPane(page, { keyBar: false, capabilities: ['read', 'attach'] });
+    const moreBtn = page.getByRole('button', { name: 'More actions' });
+    await expect(moreBtn).toBeVisible();
+    await moreBtn.click();
+
+    const menu = page.locator('.toolbar-overflow sl-menu');
+    await expect(menu).toBeVisible();
+    await expect(menu.locator('sl-menu-item[value="graph"]')).toBeVisible();
+    await expect(menu.locator('sl-menu-item[value="port:3000"]')).toHaveCount(0);
+    await expect(menu.locator('sl-menu-item[value="port:8080"]')).toHaveCount(0);
+  });
 });

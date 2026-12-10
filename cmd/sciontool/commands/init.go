@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,6 +55,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/suppgroups"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/telemetry"
 	"github.com/GoogleCloudPlatform/scion/pkg/stagedsecrets"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	"github.com/GoogleCloudPlatform/scion/pkg/transportauth"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/fsutil"
@@ -298,6 +300,16 @@ func resolveAgentHome(targetUID int, rootless bool) string {
 	return agentHome
 }
 
+// newInitStatusHandler constructs a StatusHandler pointing at agentHome's
+// agent-info.json with target ownership for root-phase writes.
+func newInitStatusHandler(agentHome string, uid, gid int) *handlers.StatusHandler {
+	statusHandler := handlers.NewStatusHandler()
+	statusHandler.StatusPath = filepath.Join(agentHome, "agent-info.json")
+	statusHandler.OwnerUID = uid
+	statusHandler.OwnerGID = gid
+	return statusHandler
+}
+
 // reportInitFailure reports a RunInit failure the same way the git-clone
 // failure path does: local agent-info state to PhaseError with a
 // message, plus a best-effort direct Hub report. For runtimes whose broker
@@ -320,17 +332,17 @@ func resolveAgentHome(targetUID int, rootless bool) string {
 // independent of setupHostUser's real-environment-dependent agentHome
 // resolution.
 func reportInitFailure(agentHome string, cause error) {
-	reportInitFailureWithExitCode(agentHome, cause, nil)
+	reportInitFailureWithExitCodeAndOwner(agentHome, 0, 0, cause, nil)
 }
 
-// reportInitFailureWithExitCode is reportInitFailure that also sends the
-// harness exit code to the Hub when exitCode is non-nil, as the crash
-// report after the wait loop does (finalStatusUpdate). The immediate-exit
-// path uses it, so a harness that dies inside childStartupCheckWindow is
-// reported with its code like one that dies later.
-func reportInitFailureWithExitCode(agentHome string, cause error, exitCode *int) {
-	statusHandler := handlers.NewStatusHandler()
-	statusHandler.StatusPath = filepath.Join(agentHome, "agent-info.json")
+// reportInitFailureWithExitCodeAndOwner is reportInitFailure that also
+// transfers ownership of agent-info.json (and its lock file) to uid:gid when
+// running as root and sends the harness exit code to the Hub when exitCode is
+// non-nil, as the crash report after the wait loop does (finalStatusUpdate).
+// The immediate-exit path uses it, so a harness that dies inside
+// childStartupCheckWindow is reported with its code like one that dies later.
+func reportInitFailureWithExitCodeAndOwner(agentHome string, uid, gid int, cause error, exitCode *int) {
+	statusHandler := newInitStatusHandler(agentHome, uid, gid)
 	errMsg := cause.Error()
 	_ = statusHandler.UpdatePhaseAndMessage(state.PhaseError, "", errMsg)
 	if hubClient := hub.NewClient(); hubClient != nil && hubClient.IsConfigured() {
@@ -481,6 +493,13 @@ func RunInit(args []string, opts InitRunOptions) int {
 	log.Info("Child command: %v", childArgs)
 	log.Info("Grace period: %s", gracePeriod)
 
+	var startCmdErr error
+	childArgs, startCmdErr = resolveStartCmdFileArgs(childArgs, os.Getenv)
+	if startCmdErr != nil {
+		log.Error("Failed to read start command file: %v", startCmdErr)
+		return 1
+	}
+
 	// The operating mode is logged once the hub client is built (see
 	// logHubOperatingMode), so a hub endpoint without a usable client is
 	// reported as such rather than as hub-connected.
@@ -500,9 +519,17 @@ func RunInit(args []string, opts InitRunOptions) int {
 
 	// Set up scion user UID/GID to match host user
 	targetUID, targetGID, rootless := runSetupHostUser(opts.RequirePrivilegeDrop)
-	log.Info("setupHostUser result: targetUID=%d, targetGID=%d, rootless=%v (now euid=%d, egid=%d)", targetUID, targetGID, rootless, os.Geteuid(), os.Getegid())
-	if msg := hostUIDMismatchWarning(os.Getenv("SCION_HOST_UID"), os.Getenv("SCION_HOST_GID"), targetUID, targetGID, rootless, os.Geteuid(), os.Getegid()); msg != "" {
-		log.Warn("%s", msg)
+	euid, egid := runInitGeteuid(), runInitGetegid()
+	log.Info("setupHostUser result: targetUID=%d, targetGID=%d, rootless=%v (now euid=%d, egid=%d)", targetUID, targetGID, rootless, euid, egid)
+
+	// Bind targetUID/targetGID into RunInit's failure-reporting helpers so every
+	// early-exit status write in RunInit chowns agent-info.json (and its lock
+	// file) to the workload user instead of leaving root-owned files in $HOME.
+	reportInitFailure := func(home string, cause error) {
+		reportInitFailureWithExitCodeAndOwner(home, targetUID, targetGID, cause, nil)
+	}
+	reportInitFailureWithExitCode := func(home string, cause error, exitCode *int) {
+		reportInitFailureWithExitCodeAndOwner(home, targetUID, targetGID, cause, exitCode)
 	}
 
 	// Fail closed rather than start the harness as root (see
@@ -520,6 +547,19 @@ func RunInit(args []string, opts InitRunOptions) int {
 		return exitCodePrivilegeDropRequired
 	}
 
+	// Under a rootful runtime with host UID/GID provided, a failed realignment
+	// must stop init with a clear error naming the expected and actual UID/GID
+	// instead of continuing with a mismatched identity (ptone/scion#4403).
+	hostUID, hostGID := os.Getenv("SCION_HOST_UID"), os.Getenv("SCION_HOST_GID")
+	if err := rootfulHostUIDRealignmentError(hostUID, hostGID, targetUID, targetGID, rootless, euid, egid); err != nil {
+		log.Error("%v", err)
+		reportInitFailure(resolveAgentHome(targetUID, rootless), err)
+		return 1
+	}
+	if msg := hostUIDMismatchWarning(hostUID, hostGID, targetUID, targetGID, rootless, euid, egid); msg != "" {
+		log.Warn("%s", msg)
+	}
+
 	// Chown the log file so the scion user can write to it even if it was created by root
 	if targetUID != 0 {
 		if err := log.Chown(targetUID, targetGID); err != nil {
@@ -532,6 +572,13 @@ func RunInit(args []string, opts InitRunOptions) int {
 	// in the scion user's home directory. This must happen before the
 	// StatusHandler is created so it writes to the correct path.
 	agentHome := resolveAgentHome(targetUID, rootless)
+
+	// Evaluate the shell execution-container isolation predicate once from
+	// PID 1's broker-set environment and pass it explicitly to every step below.
+	shellIsolation := isShellExecContainer(os.Getenv)
+	if shellIsolation {
+		log.Info("Shell execution container detected: enabling workload isolation")
+	}
 
 	// Refuse, before any credential below is written or staged, a start
 	// whose required metadata protection cannot be set up in this
@@ -550,7 +597,18 @@ func RunInit(args []string, opts InitRunOptions) int {
 	// the refresh loop keeps current; the env value is only valid for about
 	// an hour. When staged secrets are also present, the single re-exec
 	// below restarts init with the cleaned environment for both.
-	transportCleared := stageTransportToken(targetUID, targetGID)
+	var transportCleared bool
+	if shellIsolation {
+		transportCleared = stageTransportTokenWithPolicy(0, 0, true)
+		if !transportCleared && os.Getenv(transportauth.EnvTransportToken) != "" {
+			err := fmt.Errorf("failed to stage bootstrap transport token under shell isolation; refusing to leave credential in environment")
+			log.Error("%v", err)
+			reportInitFailure(agentHome, err)
+			return 1
+		}
+	} else {
+		transportCleared = stageTransportToken(targetUID, targetGID)
+	}
 
 	// Stage secrets from the SCION_STAGED_SECRETS env var. The broker
 	// serializes file secrets into this single base64 blob
@@ -594,7 +652,13 @@ func RunInit(args []string, opts InitRunOptions) int {
 			// keeps normal staging below so a FileSecret can never overwrite
 			// the hub credential file.
 			if staged.HubToken != "" {
-				if _, tokErr := stageHubToken(staged.HubToken, targetUID, targetGID); tokErr != nil {
+				var tokErr error
+				if shellIsolation {
+					tokErr = stageHubTokenForShell(staged.HubToken)
+				} else {
+					_, tokErr = stageHubToken(staged.HubToken, targetUID, targetGID)
+				}
+				if tokErr != nil {
 					log.Warn("Could not stage hub credential before reporting secret-staging failure: %v", tokErr)
 				}
 				staged.HubToken = ""
@@ -605,11 +669,19 @@ func RunInit(args []string, opts InitRunOptions) int {
 		}
 		// A runtime whose instance cannot see the broker-written token file
 		// (Cloud Run) stages the hub-issued credential instead. It is
-		// written to the canonical token file, and a marker (not the
-		// credential) survives the re-exec below so this init removes the
-		// file again at exit. The errors name the step and path only.
+		// written to the canonical token file (handoff path under shell
+		// isolation, unlinking any pre-existing handoff first and owned by
+		// 0:0, before the environ-purge re-exec; after re-exec
+		// setupShellIsolatedTokenStore takes and unlinks it), and a marker
+		// (not the credential) survives the re-exec below so this init
+		// removes the file again at exit. The errors name the step and path only.
 		if staged.HubToken != "" {
-			kept, err := stageHubToken(staged.HubToken, targetUID, targetGID)
+			var kept bool
+			if shellIsolation {
+				err = stageHubTokenForShell(staged.HubToken)
+			} else {
+				kept, err = stageHubToken(staged.HubToken, targetUID, targetGID)
+			}
 			staged.HubToken = ""
 			if err != nil {
 				log.Error("Failed to write the staged hub credential: %v", err)
@@ -739,6 +811,20 @@ func RunInit(args []string, opts InitRunOptions) int {
 		return 1
 	}
 
+	// In shell execution containers, isolate the runtime agent token before
+	// any hub.NewClient() call (including telemetry/trajectory) and before any
+	// workload process starts: configure /run/sciontool/auth/scion-token
+	// (root-init) or memory-only (rootless / unwritable /run), take and unlink
+	// the handoff file, and remove any stale .tmp file. Fails closed if the
+	// handoff cannot be unlinked.
+	if shellIsolation {
+		if err := setupShellIsolatedTokenStore(targetUID, rootless); err != nil {
+			log.Error("Failed to isolate runtime token: %v", err)
+			reportInitFailure(agentHome, err)
+			return 1
+		}
+	}
+
 	// The token file this init staged from the runtime's payload is removed
 	// as init returns, after the final hub reports (deferred calls run after
 	// every return path below), but only when the agent's final outcome is
@@ -812,6 +898,23 @@ func RunInit(args []string, opts InitRunOptions) int {
 	// no-op.
 	runWireSessionUsage(telemetryPipeline, agentHome)
 
+	// Start Track 2 raw trajectory shipper (self-gating against the Hub: backs
+	// off cleanly on 404 when tokenomics.trajectory_capture is off).
+	var harnessVersionFn func() string
+	if telemetryPipeline != nil {
+		harnessVersionFn = func() string {
+			return telemetryPipeline.UsageDiagnostics().HarnessVersion
+		}
+	}
+	trajectoryCtx, trajectoryCancel := context.WithCancel(context.Background())
+	trajectoryRunner := startTrajectoryRunner(trajectoryCtx, agentHome, targetUID, targetGID, hub.NewClient, harnessVersionFn)
+	defer func() {
+		if trajectoryRunner != nil {
+			trajectoryRunner.PreStop(context.Background())
+		}
+		trajectoryCancel()
+	}()
+
 	// Initialize lifecycle hooks manager. newLifecycleManager also reports
 	// the value this run wants hub.EnforceTokenFileOwnerChecks called with —
 	// both come from the identical requirePrivilegeDrop input, bundled into
@@ -828,8 +931,7 @@ func RunInit(args []string, opts InitRunOptions) int {
 
 	// Register status and logging handlers for lifecycle events
 	// These handlers update agent-info.json and agent.log on container lifecycle events
-	statusHandler := handlers.NewStatusHandler()
-	statusHandler.StatusPath = filepath.Join(agentHome, "agent-info.json")
+	statusHandler := newInitStatusHandler(agentHome, targetUID, targetGID)
 	loggingHandler := handlers.NewLoggingHandler()
 
 	for _, eventName := range []string{hooks.EventPreStart, hooks.EventPostStart, hooks.EventPreStop, hooks.EventSessionEnd} {
@@ -1042,6 +1144,15 @@ func RunInit(args []string, opts InitRunOptions) int {
 		}
 	}
 
+	// Configure scoped git safe.directory entries in the agent's global
+	// ~/.gitconfig so git works in project-storage trees and worktrees owned
+	// by another UID (ptone/scion#6656). Runs before runGitCloneWorkspace so
+	// clone-time git commands also trust the workspace when it is owned by
+	// another UID.
+	if err := runConfigureGitSafeDirectories(agentHome, targetUID, targetGID, opts.RequirePrivilegeDrop, initEnvPolicy); err != nil {
+		log.Error("Failed to configure git safe.directory: %v", err)
+	}
+
 	// Clone git workspace BEFORE pre-start hooks so that provisioners
 	// (e.g. antigravity) see the populated workspace rather than an empty
 	// one.  The clone depends only on environment variables and agent
@@ -1049,6 +1160,30 @@ func RunInit(args []string, opts InitRunOptions) int {
 	// first also prevents provisioner-created files (e.g. .agents/) from
 	// causing isWorkspaceEmpty to return false and skipping the clone.
 	// See: https://github.com/ptone/scion/issues/739
+	// Copy project SSH git key files from a read-only host-tmpfs bind mount
+	// (Docker/Podman) into the container's in-memory tmpfs (/run/scion/mem)
+	// before any git clone or global gitconfig reconciliation. Readers use only
+	// the /run/scion/mem copy.
+	if srcDir := os.Getenv(stagedsecrets.GitSSHSourceDirEnv); srcDir != "" {
+		if err := stageGitSSHFromSourceMount(harnessSecretsRoot, srcDir, os.Getenv(stagedsecrets.GitSSHDirEnv)); err != nil {
+			log.Error("Failed to stage project SSH git key into in-memory tmpfs: %v", err)
+			reportInitFailure(agentHome, fmt.Errorf("failed to stage project SSH git key: %w", err))
+			return 1
+		}
+		_ = os.Unsetenv(stagedsecrets.GitSSHSourceDirEnv)
+	}
+
+	// Reconcile global $HOME/.gitconfig core.sshCommand before runGitCloneWorkspace
+	// when no staged key is present so a stale entry from an earlier keyed start
+	// cannot affect an unkeyed restart's clone. When a staged key is present,
+	// global configuration runs after runGitCloneWorkspace below so an unbound
+	// initial clone on a fresh home does not inherit it.
+	if _, _, _, hasStagedSSH := stagedGitSSHPaths(os.Getenv(stagedsecrets.GitSSHDirEnv)); !hasStagedSSH {
+		if err := configureGitSSHWithPolicy(agentHome, targetUID, targetGID, opts.RequirePrivilegeDrop, initEnvPolicy); err != nil {
+			log.Error("Refusing git SSH reconciliation: %v", err)
+		}
+	}
+
 	cloneStepStart := time.Now()
 	cloneErr := runGitCloneWorkspace(targetUID, targetGID, agentHome, opts.RequirePrivilegeDrop, initEnvPolicy)
 	slog.Info("sciontool init: clone step complete", "elapsed_ms", time.Since(cloneStepStart).Milliseconds(), "ok", cloneErr == nil)
@@ -1116,8 +1251,9 @@ func RunInit(args []string, opts InitRunOptions) int {
 	// created as root. Provisioning runs before privilege drop, so scripts
 	// may write files owned by root:root into the bind-mounted workspace
 	// or the agent home directory. The non-root broker cannot delete
-	// root-owned files later, so we chown them now.
-	runPostPreStartOwnershipFixup(targetUID, targetGID, agentHome, opts.RequirePrivilegeDrop)
+	// root-owned files later, so we chown them now — skipping the walk
+	// when no pre-start hook ran as root on this start.
+	runPostPreStartOwnershipFixup(targetUID, targetGID, agentHome, opts.RequirePrivilegeDrop, lifecycleManager.PreStartRanAsRoot())
 
 	// Resolve the harness working directory now — after runGitCloneWorkspace
 	// and the post-pre-start-hook ownership fixup above have both run, and
@@ -1179,10 +1315,30 @@ func RunInit(args []string, opts InitRunOptions) int {
 		}
 	}
 
-	// Write critical environment variables to a shell-sourceable file so that
-	// processes launched by harnesses (which may re-exec with a filtered env)
-	// can recover the full SCION environment. The file is sourced by .bashrc/.zshrc.
-	writeEnvFile(agentHome, targetUID, targetGID)
+	// Reconcile global $HOME/.gitconfig core.sshCommand on every start: write it
+	// when staged project SSH git key files exist, or unset a stale Scion-managed
+	// entry when no key is staged (preserving user-configured values).
+	if err := configureGitSSHWithPolicy(agentHome, targetUID, targetGID, opts.RequirePrivilegeDrop, initEnvPolicy); err != nil {
+		log.Error("Refusing git SSH configuration: %v", err)
+	}
+
+	if shellIsolation {
+		// In shell execution containers, remove any stale ~/.scion/scion-env
+		// (so .zshrc never re-injects stripped SCION_* control vars) and seed
+		// ~/.scion/context.yaml if absent so `scion hub auth login` / `scion login`
+		// discovers the Hub with zero flags. Both run before sup.Run.
+		if err := removeEnvFileNoFollow(agentHome); err != nil {
+			log.Error("Failed to remove stale scion-env file (interactive zsh sessions may re-source SCION_* control variables from ~/.scion/scion-env): %v", err)
+		}
+		if err := seedShellCLIContext(agentHome, targetUID, targetGID, os.Getenv); err != nil {
+			log.Error("Failed to seed CLI context: %v", err)
+		}
+	} else {
+		// Write critical environment variables to a shell-sourceable file so that
+		// processes launched by harnesses (which may re-exec with a filtered env)
+		// can recover the full SCION environment. The file is sourced by .bashrc/.zshrc.
+		writeEnvFile(agentHome, targetUID, targetGID)
+	}
 
 	// For execution containers (SCION_HARNESS=shell), write a one-screen MOTD
 	// and login-shell profile snippet so first attach displays usage, S9
@@ -1229,6 +1385,7 @@ func RunInit(args []string, opts InitRunOptions) int {
 			if len(specs) > 0 {
 				log.Info("Starting %d sidecar service(s)...", len(specs))
 				svcManager = services.New(gracePeriod)
+				svcManager.SetWorkloadIsolation(shellIsolation)
 				svcCtx := context.Background()
 				servicesStart := time.Now()
 				svcErr := runServicesStart(svcCtx, svcManager, specs, targetUID, targetGID, "scion", opts.RequirePrivilegeDrop)
@@ -1301,9 +1458,16 @@ func RunInit(args []string, opts InitRunOptions) int {
 	stopHeldReportSender := runStartHeldReportSender(agentHome, harnessEnvOverlay, hub.NewClient)
 	defer stopHeldReportSender()
 
+	// Detect effective container CPU/memory limits from Linux cgroups, set
+	// unset GOMAXPROCS/GOMEMLIMIT so child processes (harness, builds, tests,
+	// SSH sessions) size themselves to the cgroup rather than the host, and
+	// format the startup banner line.
+	resourceBanner := detectAndApplyResourceLimits()
+
 	// Create supervisor with configuration
 	config := harnessSupervisorConfig(opts, gracePeriod, targetUID, targetGID, rootless, harnessEnvOverlay, nativeTelemetryPolicy, secretOverrides)
 	config.AuthEnv = resolvedAuthEnv
+	config.WorkloadIsolation = shellIsolation
 	sup := supervisor.New(config)
 
 	// Create a cancellable context for graceful shutdown
@@ -1332,6 +1496,16 @@ func RunInit(args []string, opts InitRunOptions) int {
 		log.Info("Termination-signal forwarding disabled for this init run; the child will not be stopped on SIGTERM/SIGINT by this code path")
 	}
 
+	// Validate SCION_MAX_DURATION strictly before launching the child process so
+	// invalid, negative, or whitespace-padded values fail closed rather than
+	// silently running without a duration limit.
+	maxDurStr := os.Getenv("SCION_MAX_DURATION")
+	maxDur, hasMaxDur, err := maxDurationLimit(maxDurStr)
+	if err != nil {
+		log.Error("Invalid SCION_MAX_DURATION %q: %v", maxDurStr, err)
+		return 1
+	}
+
 	// Run the child process under supervision
 	// We use a goroutine to allow post-start hooks to run after process starts
 	exitChan := make(chan struct {
@@ -1350,8 +1524,17 @@ func RunInit(args []string, opts InitRunOptions) int {
 		log.Warn("Harness readiness: writing init-run file: %v", err)
 		readyNonce = ""
 	}
+	statusHandler.InitRunID = readyNonce
 	readyMode := state.ReadyModeForStrategy(readySpec.Strategy)
 	removeStaleHarnessExitFiles()
+
+	// Best-effort tmux first-line startup banners: resource limits and
+	// trajectory capture notice. Check injectable shape before contacting the
+	// Hub and before taking harnessLaunchedAt so Hub latency is not counted as
+	// harness launch time.
+	childArgs = injectTmuxResourceBanner(childArgs, resourceBanner)
+	childArgs = maybeInjectTmuxTrajectoryNotice(ctx, hubClient, childArgs, trajectoryNoticeFetchTimeout)
+
 	harnessLaunchedAt := time.Now()
 
 	// The conduit SSH server and its host key are prepared, and the first
@@ -1369,8 +1552,29 @@ func RunInit(args []string, opts InitRunOptions) int {
 	// differently keeps a step-line summation from silently double-counting
 	// it.
 	slog.Info("sciontool init: launching harness", "since_init_ms", time.Since(initStart).Milliseconds())
+	supChildArgs := childArgs
+	var lateHandoffPending string
+	if shellIsolation {
+		if beforeVerifyHandoffAbsentForTest != nil {
+			beforeVerifyHandoffAbsentForTest()
+		}
+		var reconcileErr error
+		lateHandoffPending, reconcileErr = reconcileShellHandoffBeforeSupervisorRun(hubClient)
+		if reconcileErr != nil {
+			log.Error("Refusing to start workload: %v", reconcileErr)
+			reportInitFailure(agentHome, reconcileErr)
+			return 1
+		}
+		supChildArgs = resolveShellStartCmdArgs(childArgs, os.Getenv)
+		if hasUnresolvedScionEnvRef(supChildArgs) {
+			log.Error("Unresolved $SCION_ or ${SCION_ reference remains in child argv under shell workload isolation; SCION_* variables are stripped so tmux or the workload may not start")
+		}
+	}
+	if beforeSupervisorRunForTest != nil {
+		beforeSupervisorRunForTest(config)
+	}
 	go func() {
-		code, err := sup.Run(ctx, childArgs)
+		code, err := sup.Run(ctx, supChildArgs)
 		exitChan <- struct {
 			code int
 			err  error
@@ -1495,17 +1699,18 @@ func RunInit(args []string, opts InitRunOptions) int {
 		// over, so a swallowed API error is not yet a harness error.
 		liveWork := newLiveWorkRecorder()
 		watchdogCfg := newHarnessWatchdogConfig(harnessWatchdogDeps{
-			LaunchedAt:       harnessLaunchedAt,
-			AgentHome:        agentHome,
-			StatusHandler:    statusHandler,
-			HubClient:        hubClient,
-			Pipeline:         telemetryPipeline,
-			TargetUID:        targetUID,
-			TargetGID:        targetGID,
-			CapturePane:      captureHarnessPane,
-			TurnEventsPath:   turnEventsFilePath,
-			PendingErrorPath: pendingHarnessErrorFilePath,
-			LiveWork:         liveWork.Live,
+			LaunchedAt:          harnessLaunchedAt,
+			AgentHome:           agentHome,
+			StatusHandler:       statusHandler,
+			HubClient:           hubClient,
+			Pipeline:            telemetryPipeline,
+			TargetUID:           targetUID,
+			TargetGID:           targetGID,
+			CapturePane:         captureHarnessPane,
+			CapturePaneSnapshot: captureHarnessPaneSnapshot,
+			TurnEventsPath:      turnEventsFilePath,
+			PendingErrorPath:    pendingHarnessErrorFilePath,
+			LiveWork:            liveWork.Live,
 		})
 		var readyWatchCtx context.Context
 		readyWatchCtx, readyWatchCancel = context.WithCancel(context.Background())
@@ -1518,9 +1723,33 @@ func RunInit(args []string, opts InitRunOptions) int {
 
 		if hubClient != nil && hubClient.IsConfigured() {
 			var execLiveWork atomic.Pointer[func() *liveness.LiveWork]
+			ptyUser := conduitPTYUser(targetUID, targetGID, rootless, opts.RequirePrivilegeDrop)
 			// Start heartbeat loop in background
 			var heartbeatCtx context.Context
 			heartbeatCtx, heartbeatCancel = context.WithCancel(context.Background())
+			sampleLiveWork := livenessProvider(liveness.NewSampler(liveness.Config{
+				AgentUID:         livenessAgentUID(targetUID),
+				HarnessRootDepth: livenessHarnessRootDepth(os.Getenv),
+				CheckAttached:    livenessAttachedChecker(os.Getenv, livenessAgentUID(targetUID), livenessAgentGID(targetGID)),
+				CheckExec: func() *liveness.LiveWork {
+					if fn := execLiveWork.Load(); fn != nil && *fn != nil {
+						return (*fn)()
+					}
+					return nil
+				},
+			}), statusHandler.CurrentActivitySince)
+			if bgWake := newBGWakeWatcherForInit(bgWakeInitDeps{
+				Getenv:         os.Getenv,
+				LookPath:       exec.LookPath,
+				ChildArgs:      childArgs,
+				PTYUser:        ptyUser,
+				AgentHome:      agentHome,
+				StatusHandler:  statusHandler,
+				TurnEventsPath: turnEventsFilePath,
+			}); bgWake != nil {
+				sampleLiveWork = bgWake.wrap(heartbeatCtx, sampleLiveWork, statusHandler.CurrentActivitySince)
+				log.Info("Enabled background-exit wake watcher for blocked agent")
+			}
 			heartbeatDone = hubClient.StartHeartbeat(heartbeatCtx, &hub.HeartbeatConfig{
 				Interval: hub.DefaultHeartbeatInterval,
 				Timeout:  hub.DefaultHeartbeatTimeout,
@@ -1534,17 +1763,7 @@ func RunInit(args []string, opts InitRunOptions) int {
 				// an agent with active/uncollected Conduit exec work, an
 				// attached terminal, a tool call in flight, or CPU work from
 				// being auto-suspended.
-				LiveWork: liveWork.record(livenessProvider(liveness.NewSampler(liveness.Config{
-					AgentUID:         livenessAgentUID(targetUID),
-					HarnessRootDepth: livenessHarnessRootDepth(os.Getenv),
-					CheckAttached:    livenessAttachedChecker(os.Getenv, livenessAgentUID(targetUID), livenessAgentGID(targetGID)),
-					CheckExec: func() *liveness.LiveWork {
-						if fn := execLiveWork.Load(); fn != nil && *fn != nil {
-							return (*fn)()
-						}
-						return nil
-					},
-				}), statusHandler.CurrentActivitySince)),
+				LiveWork: liveWork.record(sampleLiveWork),
 			})
 			log.Info("Started Hub heartbeat loop (interval: %s)", hub.DefaultHeartbeatInterval)
 
@@ -1555,38 +1774,40 @@ func RunInit(args []string, opts InitRunOptions) int {
 			if opts.DisablePortForwarding {
 				log.Info("port forwarding disabled: skipping port-forward tunnel manager and auto-expose")
 			} else {
-				ptyUser := conduitPTYUser(targetUID, targetGID, rootless, opts.RequirePrivilegeDrop)
 				execOpts := conduitExecOptions(os.Getenv, ptyUser, harnessShellEnv(config))
 				if execOpts != nil {
 					execOpts.OnLiveWork = func(fn func() *liveness.LiveWork) { execLiveWork.Store(&fn) }
 				}
 				go newPortForwarding(hubClient, opts.DisableConduit, ptyUser, conduitSSH,
-					conduitDeliverOptions(os.Getenv, exec.LookPath, childArgs, ptyUser),
+					conduitDeliverOptions(os.Getenv, exec.LookPath, childArgs, ptyUser, agentHome),
 					execOpts,
 					os.Getenv).run(ctx)
 
-				// Auto-expose: detect and register listening ports
-				if autoExposeCfg := autoexpose.ConfigFromEnv(); autoExposeCfg.Enabled && hubClient != nil {
-					reconciler := autoexpose.NewReconciler(hubClient, autoExposeCfg)
-					reconciler.SetMessageClient(&hubMessageAdapter{client: hubClient})
-					go reconciler.Run(ctx)
-					log.Info("Started auto-expose port scanner (interval: %s, mode: %s)", autoExposeCfg.Interval, autoExposeCfg.FilterMode)
+				// Auto-expose: detect and register listening ports (skipped in shell
+				// execution containers: the Hub refuses port exposure and capped
+				// shell tokens lack RegisterPort scope).
+				if !shellIsolation {
+					if autoExposeCfg := autoexpose.ConfigFromEnv(); autoExposeCfg.Enabled && hubClient != nil {
+						reconciler := autoexpose.NewReconciler(hubClient, autoExposeCfg)
+						reconciler.SetMessageClient(&hubMessageAdapter{client: hubClient})
+						go reconciler.Run(ctx)
+						log.Info("Started auto-expose port scanner (interval: %s, mode: %s)", autoExposeCfg.Interval, autoExposeCfg.FilterMode)
+					}
 				}
 			}
 
-			// Read the agent token from the canonical token file (written by
-			// the host-side agent manager before the container started).
-			// Init runs as root — chown the file so the scion user can read
-			// it. ChownTokenFile resolves the file via a symlink-safe fd
-			// chain and fchowns the open fd, rather than a path-based chown
-			// that a symlink swapped in after this point (this runs after
-			// sup.Run has started, so the workload is already alive) could
-			// redirect to an arbitrary file.
+			// Read the agent token from the active token store. In non-isolated
+			// mode (canonical ~/.scion/scion-token), init runs as root and
+			// chowns the file to the scion user via a symlink-safe fd chain.
+			// In shell isolated mode the token lives in /run/sciontool/auth/scion-token
+			// (0600 root:root) or memory only, so ChownTokenFile is skipped and
+			// refresh persists with ChownUID=0, ChownGID=0.
 			token := hub.ReadTokenFile()
-			if token != "" && targetUID > 0 {
-				if err := hub.ChownTokenFile(targetUID, targetGID); err != nil {
-					log.Error("Failed to chown token file to UID=%d: %v", targetUID, err)
-				}
+			chownTokenFileForStartup(shellIsolation, token, targetUID, targetGID)
+
+			tokenChownUID, tokenChownGID := targetUID, targetGID
+			if shellIsolation {
+				tokenChownUID, tokenChownGID = 0, 0
 			}
 
 			// Start token refresh loop if token has an expiry
@@ -1617,8 +1838,8 @@ func RunInit(args []string, opts InitRunOptions) int {
 				tokenRefreshCtx, tokenRefreshCancel = context.WithCancel(context.Background())
 				tokenRefreshDone = hubClient.StartTokenRefresh(tokenRefreshCtx, &hub.TokenRefreshConfig{
 					RefreshAt: refreshAt,
-					ChownUID:  targetUID,
-					ChownGID:  targetGID,
+					ChownUID:  tokenChownUID,
+					ChownGID:  tokenChownGID,
 					OnRefreshed: func(newExpiry time.Time) {
 						log.Info("Token refreshed successfully, new expiry: %s", newExpiry.Format(time.RFC3339))
 					},
@@ -1633,8 +1854,11 @@ func RunInit(args []string, opts InitRunOptions) int {
 			}
 
 			// Serve the delegation socket, through which processes in the
-			// agent make hub requests with a delegation grant.
-			delegationHelper = startDelegationHelper(hubClient, targetUID, targetGID)
+			// agent make hub requests with a delegation grant. Skipped in shell
+			// execution containers so the workload has no hub-identity surface.
+			if !shellIsolation {
+				delegationHelper = startDelegationHelper(hubClient, targetUID, targetGID)
+			}
 		} else {
 			log.Debug("Hub client not configured - skipping status report")
 		}
@@ -1705,7 +1929,9 @@ func RunInit(args []string, opts InitRunOptions) int {
 							ChownGID:  targetGID,
 							OnRefreshed: func(newToken string, newExpiry time.Time) {
 								log.Info("GitHub token refreshed, new expiry: %s", newExpiry.Format(time.RFC3339))
-								writeEnvFile(agentHome, targetUID, targetGID)
+								if !shellIsolation {
+									writeEnvFile(agentHome, targetUID, targetGID)
+								}
 							},
 							OnError: func(err error) {
 								log.Error("GitHub token refresh failed: %v", err)
@@ -1734,8 +1960,7 @@ func RunInit(args []string, opts InitRunOptions) int {
 
 	// Set up duration timer if max_duration is configured
 	var durationTimer <-chan time.Time
-	maxDurStr := os.Getenv("SCION_MAX_DURATION")
-	if maxDur, ok := maxDurationLimit(maxDurStr); ok {
+	if hasMaxDur {
 		t := time.NewTimer(maxDur)
 		defer t.Stop()
 		durationTimer = t.C
@@ -1777,6 +2002,8 @@ func RunInit(args []string, opts InitRunOptions) int {
 		statusHandler:      statusHandler,
 		targetUID:          targetUID,
 		targetGID:          targetGID,
+		isolated:           shellIsolation,
+		pendingCandidate:   lateHandoffPending,
 		now:                time.Now,
 	}
 
@@ -1788,6 +2015,16 @@ func RunInit(args []string, opts InitRunOptions) int {
 	defer credWatchCancel()
 	if hubClient != nil && hubClient.IsConfigured() {
 		authReset.watcher = startCredentialFileWatch(credWatchCtx, hubClient, hub.TokenWatchConfig{Notify: credFileChan})
+		if shellIsolation && authReset.watcher != nil {
+			// A reset-auth handoff written between the pre-sup.Run reconcile
+			// and watcher startup must be reported on the first interval rather
+			// than recorded as already seen and left on disk.
+			authReset.watcher.RecheckAgent()
+			authReset.watcher.RecheckTransport()
+		}
+		if lateHandoffPending != "" && authReset.watcher != nil {
+			authReset.watcher.RetryPendingAfter(hub.TokenFingerprint(lateHandoffPending), 0)
+		}
 	}
 
 	// Wait for child to exit, duration limit, SIGUSR1, SIGUSR2, credential
@@ -1807,7 +2044,7 @@ waitLoop:
 			break waitLoop
 		case <-durationTimer:
 			limitsExceeded = true
-			handleLimitsExceeded(sup, "duration", fmt.Sprintf("max_duration of %s exceeded", maxDurStr))
+			handleLimitsExceeded(sup, statusHandler, "duration", fmt.Sprintf("max_duration of %s exceeded", maxDurStr))
 			result = <-exitChan
 			break waitLoop
 		case <-usr1Chan:
@@ -1919,7 +2156,19 @@ waitLoop:
 	// (2s lock wait plus shutdownSessionReportTimeout) and deliberately
 	// runs ahead of the stopping and final status reports.
 	stopHeldReportSender()
+	runFlushSQLiteUsageBeforeBackstop(telemetryPipeline)
 	runReportOpenSessionAtShutdown(agentHome, outcome, hub.NewClient)
+
+	// Run the bounded Final=true trajectory flush after the supervised wait
+	// loop and open-session report (before stopping/final status reports) so
+	// SIGTERM delivery is not delayed and the flush stays inside the stop
+	// budget. On the stop path, a harness running under tmux may still be
+	// winding down and any SessionEnd arriving after PreStop closes the wake
+	// listener is caught by the next resume_catchup. The deferred PreStop
+	// remains as an idempotent fallback for early-exit paths.
+	if trajectoryRunner != nil {
+		trajectoryRunner.PreStop(context.Background())
+	}
 
 	// Clean up the GitHub token file on exit
 	if hub.IsGitHubAppEnabled() {
@@ -2070,33 +2319,34 @@ func loadHarnessEnvOverlay(ctx context.Context, harnessReq hooks.HarnessManifest
 // starts before the pre-start provisioner runs, so Start cannot see a
 // SCION_USAGE_SOURCE that only the generated env overlay declares. Only the
 // single SCION_USAGE_SOURCE value is passed, never the rest of the overlay,
-// and Pipeline.ActivateUsageSource accepts only "native" and keeps runtime
-// environment precedence. A disabled native telemetry policy never activates
-// native usage. When the overlay selects native usage but it is not
-// activated, the reason is logged so operators can tell why usage is absent.
+// and Pipeline.ActivateUsageSource accepts only "native" and "sqlite_native"
+// while keeping runtime environment precedence. A disabled native telemetry
+// policy never activates "native" usage. When the overlay selects a
+// pipeline-side usage source but it is not activated, the reason is logged so
+// operators can tell why usage is absent.
 func activateOverlayUsageSource(ctx context.Context, pipeline *telemetry.Pipeline, overlay map[string]string, nativeTelemetryPolicy string) {
 	source, ok := overlay["SCION_USAGE_SOURCE"]
-	if !ok || source != telemetry.UsageSourceNative {
+	if !ok || (source != telemetry.UsageSourceNative && source != telemetrycontract.UsageSourceSQLiteNative) {
 		return
 	}
-	if nativeTelemetryPolicy == "disabled" {
+	if source == telemetry.UsageSourceNative && nativeTelemetryPolicy == "disabled" {
 		log.Info("Native usage derivation not activated: native telemetry policy is disabled")
 		return
 	}
 	if pipeline == nil {
-		log.Info("Native usage derivation not activated: telemetry is not running")
+		log.Info("Usage source %q not activated: telemetry is not running", source)
 		return
 	}
 	outcome, err := pipeline.ActivateUsageSource(ctx, source)
 	if err != nil {
-		log.Error("Failed to activate usage source from harness env overlay: %v", err)
+		log.Error("Failed to activate usage source %q from harness env overlay: %v", source, err)
 		return
 	}
 	if outcome == telemetry.UsageActivated {
-		log.Info("Activated native usage derivation from harness env overlay")
+		log.Info("Activated %s usage collection from harness env overlay", source)
 		return
 	}
-	log.Info("Native usage derivation not activated: %s", outcome)
+	log.Info("Usage source %q not activated: %s", source, outcome)
 }
 
 func registerLifecycleTelemetryHandler(manager *hooks.LifecycleManager, providers *telemetry.Providers, redactor *telemetry.Redactor) *handlers.TelemetryHandler {
@@ -2305,18 +2555,63 @@ func removeStaleHarnessExitFiles() {
 // failed, or the session ended before the harness started).
 var errHarnessNotStarted = errors.New("the harness did not start: no harness exit code was recorded")
 
+// maxStartCmdFileSize bounds the size of the agent-private start command file
+// read by sciontool init.
+const maxStartCmdFileSize = 4 * 1024 * 1024
+
+// resolveStartCmdFileArgs expands the start-command file handoff shape
+// `["sh", <path>]` (where <path> matches SCION_START_CMD) by reading the
+// agent-private start command file without following symlinks and returning
+// `["sh", "-c", <content>]`. That keeps the command text out of SCION_START_CMD
+// while letting downstream init checks (isClaude, childRunsScionTmux,
+// childRecordsHarnessExitCode, resource/trajectory banners) inspect the
+// resolved tmux command directly.
+func resolveStartCmdFileArgs(childArgs []string, getenv func(string) string) ([]string, error) {
+	if getenv == nil || len(childArgs) != 2 || childArgs[0] != "sh" {
+		return childArgs, nil
+	}
+	startCmdPath := getenv(state.StartCmdEnvVar)
+	if startCmdPath == "" || childArgs[1] != startCmdPath {
+		return childArgs, nil
+	}
+	data, err := dirfd.ReadFileNoFollow(startCmdPath, maxStartCmdFileSize)
+	if err != nil {
+		return nil, fmt.Errorf("read %s (%s): %w", state.StartCmdEnvVar, startCmdPath, err)
+	}
+	cmd := strings.TrimRight(string(data), "\r\n")
+	if cmd == "" {
+		return nil, fmt.Errorf("%s file %s is empty", state.StartCmdEnvVar, startCmdPath)
+	}
+	return []string{"sh", "-c", cmd}, nil
+}
+
 // childRecordsHarnessExitCode reports whether the supervised child is the
 // tmux agent-window wrapper that writes harnessExitCodePath, so a missing
 // file means the harness never ran. The runtimes pass the wrapper in the
-// child's arguments, or in SCION_START_CMD when a FUSE mount step runs
-// first; any other child (a plain command) never writes the file.
+// child's arguments, or via the SCION_START_CMD file when a FUSE mount step
+// runs first; any other child (a plain command) never writes the file.
 func childRecordsHarnessExitCode(childArgs []string, getenv func(string) string) bool {
 	for _, a := range childArgs {
 		if strings.Contains(a, harnessExitCodePath) {
 			return true
 		}
 	}
-	return strings.Contains(getenv("SCION_START_CMD"), harnessExitCodePath)
+	if getenv == nil {
+		return false
+	}
+	startCmd := getenv(state.StartCmdEnvVar)
+	if startCmd == "" {
+		return false
+	}
+	if strings.Contains(startCmd, harnessExitCodePath) {
+		return true
+	}
+	if filepath.IsAbs(startCmd) {
+		if data, err := dirfd.ReadFileNoFollow(startCmd, maxStartCmdFileSize); err == nil {
+			return strings.Contains(string(data), harnessExitCodePath)
+		}
+	}
+	return false
 }
 
 // classifyImmediateExit classifies a child that exited within
@@ -2468,9 +2763,11 @@ func classifyExit(supervisedCode int, supervisorErr error, harnessCode *int, lim
 // handleLimitsExceeded is called when a limit is exceeded (duration timer or SIGUSR1).
 // It updates the agent status, logs the event, reports to the Hub, and sends SIGTERM
 // to the child process to initiate graceful shutdown.
-func handleLimitsExceeded(sup *supervisor.Supervisor, limitType, message string) {
+func handleLimitsExceeded(sup *supervisor.Supervisor, statusHandler *handlers.StatusHandler, limitType, message string) {
 	// 1. Update agent-info.json to LIMITS_EXCEEDED (sticky)
-	statusHandler := handlers.NewStatusHandler()
+	if statusHandler == nil {
+		statusHandler = handlers.NewStatusHandler()
+	}
 	if err := statusHandler.UpdateActivity(state.ActivityLimitsExceeded, ""); err != nil {
 		log.Error("Failed to set limits_exceeded status: %v", err)
 	}
@@ -2545,6 +2842,11 @@ type authResetter struct {
 	statusHandler      *handlers.StatusHandler
 	targetUID          int
 	targetGID          int
+	// isolated enables shell runtime token isolation: candidates are taken
+	// (read + unconditionally unlinked) from the handoff path, adopted tokens
+	// are persisted to the runtime store with uid=gid=0, and refused
+	// candidates leave the runtime store untouched.
+	isolated bool
 	// watcher is told about refused credentials; nil when not watching.
 	watcher *hub.TokenFileWatcher
 	now     func() time.Time
@@ -2557,6 +2859,20 @@ type authResetter struct {
 	uncheckedFP       hub.Fingerprint
 	uncheckedAttempts int
 	uncheckedLogged   bool
+
+	// pendingCandidate holds the last taken-but-unadopted handoff token in
+	// PID 1 memory when isolated is true (never written back to the handoff
+	// path). If the watcher took and unlinked a candidate that could not yet
+	// be confirmed by the hub (503/network error or 401 before the transport
+	// token landed), a subsequent SIGUSR2 or due retry falls back to it.
+	pendingCandidate string
+}
+
+func (r *authResetter) tokenChownOwner() (int, int) {
+	if r.isolated {
+		return 0, 0
+	}
+	return r.targetUID, r.targetGID
 }
 
 const (
@@ -2588,7 +2904,9 @@ func recheckDelay(attempts int) time.Duration {
 // its issue time is known when a newer credential arrives. That check is
 // not retried and changes nothing if it does not succeed.
 func startCredentialFileWatch(ctx context.Context, hubClient *hub.Client, cfg hub.TokenWatchConfig) *hub.TokenFileWatcher {
-	hubClient.NoteTransportTokenFile()
+	if !hub.IsIsolatedTokenStore() {
+		hubClient.NoteTransportTokenFile()
+	}
 	w := hub.NewTokenFileWatcher(cfg)
 	w.Run(ctx)
 	current := hubClient.GetToken()
@@ -2636,13 +2954,46 @@ func (r *authResetter) reset(source authResetSource) {
 		return
 	}
 
-	newToken := hub.ReadTokenFile()
+	var newToken string
+	if r.isolated {
+		taken, takeErr := hub.TakeHandoffToken()
+		if r.watcher != nil {
+			// The handoff file has been unlinked; clear last-seen state so any
+			// subsequent broker write to the handoff path is reported again.
+			r.watcher.RecheckAgent()
+		}
+		if takeErr != nil {
+			if errors.Is(takeErr, os.ErrNotExist) {
+				if r.pendingCandidate != "" {
+					newToken = r.pendingCandidate
+				} else if source == authResetFileChange {
+					r.adoptTransportIfChanged(source)
+					return
+				}
+			} else {
+				log.Error("AUTH_RESET: Failed to take handoff credential (%s): %v", source, takeErr)
+				r.uncheckedFP, r.uncheckedAttempts, r.uncheckedLogged = hub.Fingerprint{}, 0, false
+				r.pendingCandidate = ""
+				if source == authResetFileChange {
+					r.adoptTransportIfChanged(source)
+				}
+				return
+			}
+		} else {
+			newToken = taken
+			// A newer handoff file supersedes any older pending candidate.
+			r.pendingCandidate = ""
+		}
+	} else {
+		newToken = hub.ReadTokenFile()
+	}
 	fp := hub.TokenFingerprint(newToken)
 	info, err := hub.ValidateCandidateToken(newToken, hubClient.AgentID(), r.now())
 	if source == authResetFileChange {
 		if newToken != "" && fp == hubClient.CredentialInfo().Fingerprint {
 			// The agent credential is the one in use; only the transport
 			// token file may have changed.
+			r.pendingCandidate = ""
 			r.adoptTransportIfChanged(source)
 			return
 		}
@@ -2654,6 +3005,9 @@ func (r *authResetter) reset(source authResetSource) {
 		if err == nil {
 			err = r.checkWithHub(newToken, false)
 			if errors.Is(err, hub.ErrCandidateUnchecked) {
+				if r.isolated {
+					r.pendingCandidate = newToken
+				}
 				r.recheckLater(fp, info)
 				r.adoptTransportIfChanged(source)
 				return
@@ -2664,7 +3018,18 @@ func (r *authResetter) reset(source authResetSource) {
 		// err is a fixed hub.ErrCandidate* value; it never quotes the file.
 		log.Error("AUTH_RESET: Not adopting the credential file (%s): %v", source, err)
 		r.uncheckedFP, r.uncheckedAttempts, r.uncheckedLogged = hub.Fingerprint{}, 0, false
-		if r.watcher != nil {
+		if r.isolated {
+			// Keep a locally valid candidate that the hub refused (e.g. 401
+			// before the transport token landed) or rejected as older so a
+			// subsequent SIGUSR2 can adopt it under signal rules without
+			// writing anything back to the handoff path.
+			if source == authResetFileChange && (errors.Is(err, hub.ErrCandidateRefused) || errors.Is(err, hub.ErrCandidateOlder)) {
+				r.pendingCandidate = newToken
+			} else {
+				r.pendingCandidate = ""
+			}
+		}
+		if r.watcher != nil && !r.isolated {
 			r.watcher.Refused(fp)
 		}
 		if source == authResetFileChange {
@@ -2673,6 +3038,7 @@ func (r *authResetter) reset(source authResetSource) {
 		return
 	}
 	r.uncheckedFP, r.uncheckedAttempts, r.uncheckedLogged = hub.Fingerprint{}, 0, false
+	r.pendingCandidate = ""
 	log.TaggedInfo("AUTH_RESET", "Adopting credential %s (%s)", info.LogID(), source)
 
 	// Cancel the existing token refresh loop if running.
@@ -2687,10 +3053,20 @@ func (r *authResetter) reset(source authResetSource) {
 	// that is waiting after the hub refused the previous credential.
 	hubClient.SetToken(newToken)
 
+	chownUID, chownGID := r.tokenChownOwner()
+	if r.isolated {
+		// Persist only an adopted credential to the runtime store (file mode
+		// 0600 root:root, or memory-only). Refused candidates never reach here.
+		if err := hub.WriteTokenFile(newToken, chownUID, chownGID); err != nil {
+			log.Error("AUTH_RESET: Failed to persist adopted credential to runtime store: %v", err)
+		}
+	}
+
 	// Reset-auth may also have written a fresh transport token. Adopt it so
-	// this process uses it immediately and the file is owned by the scion
-	// user for every other hub client in the container.
-	if adopted, err := hubClient.AdoptTransportTokenFile(r.targetUID, r.targetGID); err != nil {
+	// this process uses it immediately; in isolated mode it is taken from the
+	// handoff path and stored at /run/sciontool/auth/transport-token (0600
+	// root:root) or in memory only (chownUID=chownGID=0).
+	if adopted, err := hubClient.AdoptTransportTokenFile(chownUID, chownGID); err != nil {
 		log.Error("AUTH_RESET: Failed to adopt transport token file: %v", err)
 	} else if adopted {
 		log.TaggedInfo("AUTH_RESET", "Transport token reloaded")
@@ -2714,8 +3090,8 @@ func (r *authResetter) reset(source authResetSource) {
 	statusHandler := r.statusHandler
 	*r.tokenRefreshDone = hubClient.StartTokenRefresh(tokenRefreshCtx, &hub.TokenRefreshConfig{
 		RefreshAt: refreshAt,
-		ChownUID:  r.targetUID,
-		ChownGID:  r.targetGID,
+		ChownUID:  chownUID,
+		ChownGID:  chownGID,
 		OnRefreshed: func(newExpiry time.Time) {
 			log.Info("Token refreshed successfully, new expiry: %s", newExpiry.Format(time.RFC3339))
 		},
@@ -2783,7 +3159,11 @@ func (r *authResetter) recheckLater(fp hub.Fingerprint, info hub.TokenInfo) {
 		r.uncheckedLogged = true
 	}
 	if r.watcher != nil {
-		r.watcher.RetryAfter(fp, delay)
+		if r.isolated {
+			r.watcher.RetryPendingAfter(fp, delay)
+		} else {
+			r.watcher.RetryAfter(fp, delay)
+		}
 	}
 }
 
@@ -2791,10 +3171,28 @@ func (r *authResetter) recheckLater(fp hub.Fingerprint, info hub.TokenInfo) {
 // process wrote a new value there (reset-auth writes it after the agent
 // credential, so it can land after the agent credential was adopted).
 func (r *authResetter) adoptTransportIfChanged(source authResetSource) {
-	if !r.hubClient.TransportTokenFileChanged() {
+	if !r.isolated && !r.hubClient.TransportTokenFileChanged() {
 		return
 	}
-	if adopted, err := r.hubClient.AdoptTransportTokenFile(r.targetUID, r.targetGID); err != nil {
+	if r.isolated && !r.hubClient.HasHubProvidedTransport() {
+		// No hub-provided transport configured: take and discard any transport
+		// handoff so RecheckTransport does not re-report it every interval.
+		if _, err := hub.TakeHandoffTransportToken(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Warn("AUTH_RESET: Ignored and removed transport handoff (%s): %v", source, err)
+		}
+		if r.watcher != nil {
+			r.watcher.RecheckTransport()
+		}
+		return
+	}
+	chownUID, chownGID := r.tokenChownOwner()
+	adopted, err := r.hubClient.AdoptTransportTokenFile(chownUID, chownGID)
+	if r.isolated && r.watcher != nil {
+		// The transport handoff file has been unlinked; clear last-seen state
+		// so any subsequent broker write is reported again.
+		r.watcher.RecheckTransport()
+	}
+	if err != nil {
 		log.Error("AUTH_RESET: Failed to adopt transport token file (%s): %v", source, err)
 	} else if adopted {
 		log.TaggedInfo("AUTH_RESET", "Transport token reloaded (%s)", source)
@@ -2802,7 +3200,11 @@ func (r *authResetter) adoptTransportIfChanged(source authResetSource) {
 		// for want of this transport token; let the watcher report it
 		// again.
 		if r.watcher != nil {
-			r.watcher.RecheckAgent()
+			if r.isolated && r.pendingCandidate != "" {
+				r.watcher.RetryPendingAfter(hub.TokenFingerprint(r.pendingCandidate), 0)
+			} else {
+				r.watcher.RecheckAgent()
+			}
 		}
 	}
 }
@@ -2860,6 +3262,15 @@ var reExecWithCleanEnv = func() error {
 // written the env var is left in place so hub access keeps working until
 // it expires.
 func stageTransportToken(uid, gid int) bool {
+	return stageTransportTokenWithPolicy(uid, gid, false)
+}
+
+// stageTransportTokenWithPolicy is stageTransportToken with an optional
+// overwrite mode used under shellIsolation: when overwrite is true, any
+// pre-existing handoff transport token file is unlinked (no-follow) first and
+// the expires-later comparison is skipped so a workload-planted far-future
+// file on a persistent home can never override the fresh bootstrap token.
+func stageTransportTokenWithPolicy(uid, gid int, overwrite bool) bool {
 	tok := os.Getenv(transportauth.EnvTransportToken)
 	if tok == "" {
 		// No hub-provided transport token this start. If none was staged
@@ -2875,7 +3286,19 @@ func stageTransportToken(uid, gid int) bool {
 		}
 		return false
 	}
-	path, err := hub.SeedTransportTokenFile(tok, uid, gid)
+	var (
+		path string
+		err  error
+	)
+	if overwrite {
+		if _, rerr := hub.RemoveTransportTokenFile(); rerr != nil {
+			log.Error("Failed to remove pre-existing handoff transport token file: %v", rerr)
+		}
+		path = hub.TransportTokenFilePath()
+		err = hub.WriteTransportTokenFile(tok, uid, gid)
+	} else {
+		path, err = hub.SeedTransportTokenFile(tok, uid, gid)
+	}
 	if err != nil {
 		log.Error("Failed to write transport token file; leaving bootstrap value in the environment: %v", err)
 		return false
@@ -3037,22 +3460,37 @@ var runChownTreeRootOwned = chownTreeRootOwned
 
 // postPreStartOwnershipFixup chowns root-owned files that pre-start hooks
 // (which run before the privilege drop) left in the workspace or agent home.
-func postPreStartOwnershipFixup(targetUID, targetGID int, agentHome string, requirePrivilegeDrop bool) {
+// When preStartRanAsRoot is false, the walk is skipped and logged.
+func postPreStartOwnershipFixup(targetUID, targetGID int, agentHome string, requirePrivilegeDrop, preStartRanAsRoot bool) {
 	if targetUID == 0 || postPreStartGeteuid() != 0 {
+		return
+	}
+	if !preStartRanAsRoot {
+		slog.Info("sciontool init: ownership fixup skipped", "reason", "no_root_pre_start_hook")
 		return
 	}
 	workspacePath := os.Getenv("SCION_WORKSPACE_PATH")
 	if workspacePath == "" {
 		workspacePath = "/workspace"
 	}
+	start := time.Now()
+	var totalWalked, totalChanged int
 	for _, dir := range []string{workspacePath, agentHome} {
 		if dir == "" {
 			continue
 		}
-		if _, _, err := runChownTreeRootOwned(dir, targetUID, targetGID, requirePrivilegeDrop); err != nil {
+		walked, changed, err := runChownTreeRootOwned(dir, targetUID, targetGID, requirePrivilegeDrop)
+		totalWalked += walked
+		totalChanged += changed
+		if err != nil {
 			log.Error("Failed to chown %s after pre-start hooks: %v", dir, err)
 		}
 	}
+	slog.Info("sciontool init: ownership fixup complete",
+		"elapsed_ms", time.Since(start).Milliseconds(),
+		"walked", totalWalked,
+		"changed", totalChanged,
+	)
 }
 
 // runServicesStart is (*services.Manager).Start's call site as a package
@@ -3126,6 +3564,15 @@ var runFetchSecretOverrides = fetchSecretOverrides
 var setupHostUserGetuid = os.Getuid
 var setupHostUserHasCapSetUID = hasCapSetUID
 var setupHostUserIsUIDMapped = isUIDMapped
+
+// runInitGeteuid and runInitGetegid are os.Geteuid's and os.Getegid's call
+// sites inside RunInit right after setupHostUser, as package vars: paired
+// with setupHostUserGetuid above so a non-root unit test can exercise
+// RunInit's rootful host-UID realignment check as if PID 1 started as root.
+// Production code always leaves these at their defaults; only a test
+// replaces them.
+var runInitGeteuid = os.Geteuid
+var runInitGetegid = os.Getegid
 
 // runAdjustScionUser is adjustScionUser's call site inside setupHostUser, as
 // a package var: this seam is paired with the three vars above so a test
@@ -3254,6 +3701,32 @@ func setupHostUser(requirePrivilegeDrop bool) (int, int, bool) {
 	return runAdjustScionUser(uid, gid, hostUID, hostGID, requirePrivilegeDrop)
 }
 
+// rootfulHostUIDRealignmentError returns an error when init is running as
+// root under a rootful runtime (euid == 0 and !rootless), the runtime
+// provided SCION_HOST_UID and SCION_HOST_GID, and setupHostUser's resolved
+// identity (targetUID/targetGID, or euid/egid when targetUID == 0 and no
+// privilege drop happens) does not match them (ptone/scion#4403).
+//
+// Sandboxed, rootless, and user-namespace setups (rootless == true),
+// non-root containers (euid != 0), and setups where SCION_HOST_UID or
+// SCION_HOST_GID is unset return nil so they are unaffected. When hostUID
+// and hostGID are both "0" and init remains uid 0/gid 0, the expected and
+// actual IDs match so this also returns nil.
+func rootfulHostUIDRealignmentError(hostUID, hostGID string, targetUID, targetGID int, rootless bool, euid, egid int) error {
+	if euid != 0 || rootless || hostUID == "" || hostGID == "" {
+		return nil
+	}
+	uid, gid, how := targetUID, targetGID, ""
+	if targetUID == 0 {
+		uid, gid, how = euid, egid, ", no privilege drop"
+	}
+	if hostUID == strconv.Itoa(uid) && hostGID == strconv.Itoa(gid) {
+		return nil
+	}
+	return fmt.Errorf("host uid/gid realignment failed under rootful runtime: expected uid %s (gid %s), actual uid %d (gid %d%s)",
+		hostUID, hostGID, uid, gid, how)
+}
+
 // hostUIDMismatchWarning returns a warning when the uid and gid the harness
 // will run as (setupHostUser's targetUID and targetGID, or init's own euid
 // and egid when targetUID is 0 and so no privilege drop happens) differ
@@ -3291,15 +3764,15 @@ func hostUIDMismatchWarning(hostUID, hostGID string, targetUID, targetGID int, r
 // or pass the capability/env preconditions above it in setupHostUser (same
 // reasoning as requirePrivilegeDropOrFail).
 //
-// requirePrivilegeDrop gates three checks in this function: a missing
-// "scion" user, a directSetUID rewrite that matches nothing, and a
-// post-adjust verify that cannot confirm the target UID/GID. When true,
-// each of these returns (0, 0, false), which requirePrivilegeDropOrFail
-// turns into a fail-closed refusal to start the harness, reported through
-// RunInit's own failure path. When false (every runtime except
-// substrate-serve), this function's return value is byte-identical to the
-// path that logs and continues past all three: every other caller depends
-// on that lenient fallback and must see it unchanged.
+// setupHostUser only reaches adjustScionUser under a rootful runtime with
+// SCION_HOST_UID/GID provided (not non-root, not CAP_SETUID-absent
+// sandboxes, not keep-id, not unmapped rootless namespaces). A missing
+// "scion" user, a directSetUID rewrite that matches nothing, or a
+// post-adjust verify that cannot confirm the target UID/GID all return
+// (0, 0, false), so RunInit fails closed via requirePrivilegeDropOrFail
+// (substrate) or rootfulHostUIDRealignmentError (rootful runtimes,
+// ptone/scion#4403). requirePrivilegeDrop is still forwarded to
+// runDirectSetUID to gate its homeDir non-directory/symlink refusal.
 func adjustScionUser(uid, gid int, hostUID, hostGID string, requirePrivilegeDrop bool) (int, int, bool) {
 	// Skip if UID/GID already match (1001 is the default)
 	currentInfo, lookupErr := scionUserLookup("scion")
@@ -3313,9 +3786,7 @@ func adjustScionUser(uid, gid int, hostUID, hostGID string, requirePrivilegeDrop
 		}
 	} else {
 		log.Error("scion user not found in system: %v", lookupErr)
-		if requirePrivilegeDrop {
-			return 0, 0, false
-		}
+		return 0, 0, false
 	}
 
 	log.Info("Adjusting scion user to UID=%d, GID=%d", uid, gid)
@@ -3324,15 +3795,12 @@ func adjustScionUser(uid, gid int, hostUID, hostGID string, requirePrivilegeDrop
 		log.Info("Using direct /etc/passwd edit (avoiding slow usermod on this runtime)")
 		if err := runDirectSetUID("scion", hostUID, hostGID, requirePrivilegeDrop); err != nil {
 			log.Error("Direct passwd/group edit failed: %v", err)
-			if requirePrivilegeDrop || !errors.Is(err, errPasswdEntryNotRewritten) {
-				return 0, 0, false
-			}
-			// requirePrivilegeDrop is false and the only problem was the
-			// "nothing to rewrite" detection: fall through to the verify
-			// step below, which (also gated on requirePrivilegeDrop) just
-			// logs.
+			return 0, 0, false
 		}
 	} else {
+		if testing.Testing() && os.Geteuid() == 0 {
+			panic("adjustScionUser: refusing to run real groupmod/usermod as root under go test")
+		}
 		// groupmod and usermod run as root, so both are resolved through
 		// rootexec's fixed search path (never the inherited $PATH) and run
 		// with its fixed environment. A resolve failure is handled exactly
@@ -3365,9 +3833,7 @@ func adjustScionUser(uid, gid int, hostUID, hostGID string, requirePrivilegeDrop
 			log.Info("usermod failed (exit: %v), falling back to direct passwd edit", err)
 			if err := runDirectSetUID("scion", hostUID, hostGID, requirePrivilegeDrop); err != nil {
 				log.Error("Direct passwd/group fallback also failed: %v", err)
-				if requirePrivilegeDrop || !errors.Is(err, errPasswdEntryNotRewritten) {
-					return 0, 0, false
-				}
+				return 0, 0, false
 			}
 		}
 	}
@@ -3379,7 +3845,7 @@ func adjustScionUser(uid, gid int, hostUID, hostGID string, requirePrivilegeDrop
 	} else {
 		log.Error("Failed to verify scion user after adjustment: %v", verifyErr)
 	}
-	if requirePrivilegeDrop && !verifiedUserMatches(updatedInfo, verifyErr, uid, gid) {
+	if !verifiedUserMatches(updatedInfo, verifyErr, uid, gid) {
 		log.Error("Post-adjust verify failed: scion user does not show UID=%d GID=%d", uid, gid)
 		return 0, 0, false
 	}
@@ -3431,6 +3897,9 @@ var errPasswdEntryNotRewritten = errors.New("no matching entry found to rewrite"
 // correct. The home directory should only contain skeleton files from useradd,
 // so this is fast even on fuse-overlayfs.
 func directSetUID(username, newUID, newGID string, requirePrivilegeDrop bool) error {
+	if testing.Testing() {
+		panic("directSetUID: refusing to edit real /etc/group, /etc/passwd, or /home under go test; call directSetUIDAt with temp paths or stub runDirectSetUID")
+	}
 	return directSetUIDAt(username, newUID, newGID, "/etc/group", "/etc/passwd", fmt.Sprintf("/home/%s", username), requirePrivilegeDrop)
 }
 
@@ -3660,7 +4129,53 @@ func gitCloneWorkspace(uid, gid int, agentHome string, requirePrivilegeDrop bool
 	return gitCloneWorkspaceWithPolicy(uid, gid, agentHome, requirePrivilegeDrop, initenv.Policy{})
 }
 
+// gitCloneDegradedNote holds a user-facing note set when
+// gitCloneWorkspaceWithPolicy degrades gracefully in a shell execution
+// container (e.g., private repository clone failed for lack of credentials).
+// Reset on each call to gitCloneWorkspaceWithPolicy and read by
+// writeExecContainerMOTD so the note is shown in the container MOTD.
+var gitCloneDegradedNote atomic.Pointer[string]
+
+func setGitCloneDegradedNote(note string) {
+	if note == "" {
+		gitCloneDegradedNote.Store(nil)
+		return
+	}
+	gitCloneDegradedNote.Store(&note)
+}
+
+func getGitCloneDegradedNote() string {
+	if p := gitCloneDegradedNote.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+const shellCloneDegradedMOTDNote = "NOTE: Repo clone skipped (auth required; origin is set).\n  Run: gh auth login   then   git fetch / git pull"
+
+// isShellCloneCredentialFailure reports whether git fetch stderr in a shell
+// execution container indicates the repository could not be cloned due to
+// missing or rejected credentials (including 404/Repository not found and
+// permission denied when no credentials were supplied, since private repos
+// often hide existence from unauthenticated requests).
+func isShellCloneCredentialFailure(sanitizedStderr string, hasCredentials bool) bool {
+	if isAuthError(sanitizedStderr) {
+		return true
+	}
+	if !hasCredentials {
+		if util.ClassifyGitError(sanitizedStderr).Kind == util.GitErrNotFound {
+			return true
+		}
+		if strings.Contains(strings.ToLower(sanitizedStderr), "permission denied") {
+			return true
+		}
+	}
+	return false
+}
+
 func gitCloneWorkspaceWithPolicy(uid, gid int, agentHome string, requirePrivilegeDrop bool, policy initenv.Policy) (retErr error) {
+	setGitCloneDegradedNote("")
+
 	cloneURL := os.Getenv("SCION_GIT_CLONE_URL")
 	if cloneURL == "" {
 		return nil
@@ -3677,7 +4192,11 @@ func gitCloneWorkspaceWithPolicy(uid, gid int, agentHome string, requirePrivileg
 	// Check if workspace already has content (stop/start scenario).
 	// Ignore marker-only directories (e.g. .scion/) that may have been
 	// written during provisioning — they don't indicate a real clone.
-	if !isWorkspaceEmpty(workspacePath) {
+	empty, err := isWorkspaceEmpty(workspacePath)
+	if err != nil {
+		return fmt.Errorf("failed to inspect workspace %s before git clone: %w", workspacePath, err)
+	}
+	if !empty {
 		log.Info("Workspace already populated, skipping git clone")
 		// The agent's .gitconfig outlives the clone: bring its credential
 		// helper to the current binding on every start, so a helper an
@@ -3748,14 +4267,26 @@ func gitCloneWorkspaceWithPolicy(uid, gid int, agentHome string, requirePrivileg
 	// GITHUB_TOKEN from the environment, so it is never in a git argv or .git/config.
 	cloneURLNoCredential := normalizeCloneURL(cloneURL)
 
+	// Check whether a staged project SSH key is bound to this clone URL.
+	// If bound, use it exclusively (D11: never offer an HTTPS token on an SSH
+	// URL); if unbound or absent, clone anonymously as before.
+	var cloneSSHCommand string
+	if idPath, khPath, sshRemote, ok := stagedGitSSHPaths(os.Getenv(stagedsecrets.GitSSHDirEnv)); ok {
+		if sshRemote != "" && provision.CloneSSHKeyBound(sshRemote, cloneURLNoCredential) {
+			cloneSSHCommand = buildInContainerGitSSHCommand(idPath, khPath)
+		} else {
+			log.Info("Staged project SSH git key is not bound to clone URL; cloning without SSH key")
+		}
+	}
+
 	// The git token is offered to this clone only when its URL names the
 	// project's recorded remote (api.EnvGitTokenRemote, which the broker relays
 	// from the hub's project record): https, the same host and owner/repo
 	// (provision.CloneTokenAllowed). A clone URL from a label naming any other
 	// host or repository, or no recorded remote at all, gets no credential
 	// helper, on the fetch or in the agent's .gitconfig.
-	offerToken := provision.CloneTokenAllowed(os.Getenv(api.EnvGitTokenRemote), cloneURLNoCredential)
-	if !offerToken {
+	offerToken := cloneSSHCommand == "" && provision.CloneTokenAllowed(os.Getenv(api.EnvGitTokenRemote), cloneURLNoCredential)
+	if !offerToken && cloneSSHCommand == "" {
 		log.Warn("the clone URL does not name the project's recorded git remote; cloning without a git credential")
 	}
 
@@ -3825,14 +4356,17 @@ func gitCloneWorkspaceWithPolicy(uid, gid int, agentHome string, requirePrivileg
 		// GITHUB_TOKEN by the helper, never passed on the fetch argv. Installed
 		// only when offerToken.
 		var fetchArgs []string
-		if offerToken {
+		if cloneSSHCommand != "" {
+			fetchArgs = append(fetchArgs, "-c", "core.sshCommand="+cloneSSHCommand)
+		} else if offerToken {
 			fetchArgs = append(fetchArgs, "-c", scopedCredentialConfigArg(cloneURL))
 		}
 		fetchArgs = append(fetchArgs, "-C", workspacePath, "fetch")
 		if depth > 0 {
 			fetchArgs = append(fetchArgs, "--depth", depthStr)
 		}
-		fetchArgs = append(fetchArgs, "origin", branchToFetch)
+		// "--" terminates fetch options so a branch name cannot be parsed as a flag.
+		fetchArgs = append(fetchArgs, "--", "origin", branchToFetch)
 		fetchCmd, rerr := newInitGitCommand(fetchArgs...)
 		if rerr != nil {
 			return fmt.Sprintf("failed to resolve a trusted git binary: %v", rerr), false
@@ -3846,6 +4380,18 @@ func gitCloneWorkspaceWithPolicy(uid, gid int, agentHome string, requirePrivileg
 		return "", true
 	}
 
+	shellExec := isShellExecContainer(os.Getenv)
+	hasCloneCredentials := cloneSSHCommand != "" || (offerToken && token != "")
+	degradeShellClone := func(errOutput string) error {
+		log.Warn("Git clone skipped in shell execution container (%s): %s. Initialized empty git repo at %s with remote 'origin' set to %s. Run 'gh auth login' inside the container, then 'git fetch' / 'git pull'.",
+			normalizedURL, strings.TrimSpace(errOutput), workspacePath, cloneURLNoCredential)
+		setGitCloneDegradedNote(shellCloneDegradedMOTDNote)
+		if err := reconcileCloneCredentialHelper(filepath.Join(agentHome, ".gitconfig"), setupGitCmd, offerToken); err != nil {
+			log.Warn("Failed to reconcile git credential helper after degraded clone: %v", err)
+		}
+		return nil
+	}
+
 	// Fetch strategy: if an agent branch is specified, try fetching that
 	// branch first (it may already exist on origin). If that fails, fall
 	// back to fetching the default branch (usually main).
@@ -3857,6 +4403,9 @@ func gitCloneWorkspaceWithPolicy(uid, gid int, agentHome string, requirePrivileg
 			clonedBranch = agentBranch
 			log.Info("Successfully fetched agent branch %s from origin", agentBranch)
 		} else {
+			if shellExec && isShellCloneCredentialFailure(errOutput, hasCloneCredentials) {
+				return degradeShellClone(errOutput)
+			}
 			if isAuthError(errOutput) {
 				return formatCloneErrorForURL(errOutput, cloneURLNoCredential, token)
 			}
@@ -3869,22 +4418,30 @@ func gitCloneWorkspaceWithPolicy(uid, gid int, agentHome string, requirePrivileg
 		errOutput, ok := fetchBranch(branch)
 		if ok {
 			clonedBranch = branch
+		} else if shellExec && isShellCloneCredentialFailure(errOutput, hasCloneCredentials) {
+			return degradeShellClone(errOutput)
 		} else if isAuthError(errOutput) {
 			return formatCloneErrorForURL(errOutput, cloneURLNoCredential, token)
 		} else {
 			// The configured branch doesn't exist. Try to detect the
 			// remote's default branch via ls-remote and fetch that instead.
 			log.Info("Branch %s not found, detecting default branch from remote", branch)
-			detected := detectDefaultBranch(workspacePath, setupAuthGitCmd)
+			detected := detectDefaultBranchWithSSH(workspacePath, cloneSSHCommand, setupAuthGitCmd)
 			if detected != "" && detected != branch {
 				log.Info("Detected default branch: %s", detected)
 				errOutput2, ok2 := fetchBranch(detected)
 				if ok2 {
 					clonedBranch = detected
 				} else {
+					if shellExec && isShellCloneCredentialFailure(errOutput2, hasCloneCredentials) {
+						return degradeShellClone(errOutput2)
+					}
 					return formatCloneErrorForURL(errOutput2, cloneURLNoCredential, token)
 				}
 			} else {
+				if shellExec && isShellCloneCredentialFailure(errOutput, hasCloneCredentials) {
+					return degradeShellClone(errOutput)
+				}
 				return formatCloneErrorForURL(errOutput, cloneURLNoCredential, token)
 			}
 		}
@@ -3968,7 +4525,12 @@ func gitCloneWorkspaceWithPolicy(uid, gid int, agentHome string, requirePrivileg
 
 		// 2. Try fetching the branch from origin (shallow clone may not have it)
 		if !checked {
-			fetchCmd, err := newInitGitCommand("-C", workspacePath, "fetch", "origin", branchName)
+			var branchFetchArgs []string
+			if cloneSSHCommand != "" {
+				branchFetchArgs = append(branchFetchArgs, "-c", "core.sshCommand="+cloneSSHCommand)
+			}
+			branchFetchArgs = append(branchFetchArgs, "-C", workspacePath, "fetch", "origin", branchName)
+			fetchCmd, err := newInitGitCommand(branchFetchArgs...)
 			if err == nil {
 				setupAuthGitCmd(fetchCmd)
 				if err := procreap.RunManaged(fetchCmd); err == nil {
@@ -4238,7 +4800,7 @@ func configureSharedWorkspaceGitWithPolicy(agentHome string, uid, gid int, requi
 	// TestConfigureSharedWorkspaceGit_FollowsSupervisorDropDecision.
 	var configureCmd func(cmd *exec.Cmd)
 	switch {
-	case uid > 0 && gid > 0:
+	case suppgroups.ShouldDropPrivileges(uid, gid):
 		configureCmd = func(cmd *exec.Cmd) { configureGitCommandWithPolicy(cmd, uid, gid, agentHome, policy) }
 	case requirePrivilegeDrop:
 		return errSharedWorkspaceGitPrivilegeDropRequired
@@ -4301,6 +4863,7 @@ func configureSharedWorkspaceGitWithPolicy(agentHome string, uid, gid int, requi
 	}
 	if scope, ok := provision.TokenRemoteCredentialScope(os.Getenv(api.EnvGitTokenRemote)); ok {
 		runGitConfig("--replace-all", "credential."+scope+".helper", credentialHelper)
+		runGitConfig("--replace-all", "credential."+scope+".useHttpPath", "true")
 	} else {
 		log.Warn("No recorded git remote for the shared workspace; no git credential helper configured")
 	}
@@ -4351,7 +4914,7 @@ func configureGitCommandWithPolicy(cmd *exec.Cmd, uid, gid int, agentHome string
 		home = agentHome
 	}
 	cmd.Env = policy.StartupChildEnv(home, extra...)
-	if uid <= 0 {
+	if !suppgroups.ShouldDropPrivileges(uid, gid) {
 		return
 	}
 
@@ -4408,7 +4971,9 @@ func newInitGitCommand(args ...string) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
-	return exec.Command(gitPath, args...), nil
+	cmd := exec.Command(gitPath, args...)
+	cmd.Env = rootexec.Env()
+	return cmd, nil
 }
 
 func newInitGitCommandContext(ctx context.Context, args ...string) (*exec.Cmd, error) {
@@ -4416,14 +4981,25 @@ func newInitGitCommandContext(ctx context.Context, args ...string) (*exec.Cmd, e
 	if err != nil {
 		return nil, err
 	}
-	return exec.CommandContext(ctx, gitPath, args...), nil
+	cmd := exec.CommandContext(ctx, gitPath, args...)
+	cmd.Env = rootexec.Env()
+	return cmd, nil
 }
 
 // detectDefaultBranch uses `git ls-remote --symref origin HEAD` to discover
 // the remote's default branch. Returns the branch name (e.g. "master") or ""
 // if detection fails.
 func detectDefaultBranch(workspacePath string, setupGitCmd func(*exec.Cmd)) string {
-	cmd, err := newInitGitCommand("-C", workspacePath, "ls-remote", "--symref", "origin", "HEAD")
+	return detectDefaultBranchWithSSH(workspacePath, "", setupGitCmd)
+}
+
+func detectDefaultBranchWithSSH(workspacePath, sshCommand string, setupGitCmd func(*exec.Cmd)) string {
+	var args []string
+	if sshCommand != "" {
+		args = append(args, "-c", "core.sshCommand="+sshCommand)
+	}
+	args = append(args, "-C", workspacePath, "ls-remote", "--symref", "origin", "HEAD")
+	cmd, err := newInitGitCommand(args...)
 	if err != nil {
 		return ""
 	}
@@ -4609,6 +5185,50 @@ var scionDirOwnerUID = func(fd int) (uint32, error) {
 	return st.Uid, nil
 }
 
+// validPOSIXEnvName matches valid POSIX shell variable identifiers.
+var validPOSIXEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// posixShellSingleQuote wraps s in POSIX single quotes, escaping any embedded
+// single quote as '\”. Inside single quotes, POSIX sh/bash/zsh perform no
+// parameter expansion, command substitution, or backslash interpretation.
+func posixShellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// formatEnvFileLines filters environ entries to scionEnvVarPrefixes, excludes
+// SCION_START_CMD, rejects invalid POSIX variable names and NUL bytes, and
+// formats each export using POSIX single-quoting.
+func formatEnvFileLines(environ []string) []string {
+	lines := []string{"# Auto-generated by sciontool init — do not edit"}
+	for _, e := range environ {
+		name, val, ok := strings.Cut(e, "=")
+		if !ok {
+			continue
+		}
+		matched := false
+		for _, prefix := range scionEnvVarPrefixes {
+			if strings.HasPrefix(name, prefix) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if name == state.StartCmdEnvVar {
+			continue
+		}
+		if !validPOSIXEnvName.MatchString(name) {
+			continue
+		}
+		if strings.IndexByte(name, 0) >= 0 || strings.IndexByte(val, 0) >= 0 {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("export %s=%s", name, posixShellSingleQuote(val)))
+	}
+	return lines
+}
+
 // writeEnvFile writes critical SCION_* environment variables to a shell-sourceable
 // file at ~/.scion/scion-env. Some harnesses (e.g. Gemini CLI) re-exec with a
 // filtered environment, losing env vars that were passed via docker run -e. This
@@ -4631,20 +5251,7 @@ func writeEnvFile(agentHome string, uid, gid int) {
 	}
 	defer func() { _ = scionDirFile.Close() }()
 
-	var lines []string
-	lines = append(lines, "# Auto-generated by sciontool init — do not edit")
-	for _, e := range os.Environ() {
-		for _, prefix := range scionEnvVarPrefixes {
-			if strings.HasPrefix(e, prefix) {
-				// Split into key=value and quote the value for shell safety
-				parts := strings.SplitN(e, "=", 2)
-				if len(parts) == 2 {
-					lines = append(lines, fmt.Sprintf("export %s=%q", parts[0], parts[1]))
-				}
-				break
-			}
-		}
-	}
+	lines := formatEnvFileLines(os.Environ())
 
 	envPath := filepath.Join(scionDir, "scion-env")
 	content := []byte(strings.Join(lines, "\n") + "\n")
@@ -4698,14 +5305,21 @@ func writeEnvFile(agentHome string, uid, gid int) {
 // cloneUserIDs returns the identity gitCloneWorkspace runs git as: uid/gid,
 // or the scion user when uid is 0 (broker running as root or no host UID
 // configured), so that cloned files are owned by the container user rather
-// than root.
+// than root. In a single-UID rootless user namespace where the scion UID is
+// not mapped, keep uid=0/gid=0 (which maps directly to the host user) so
+// chown and setuid do not fail with EINVAL.
 func cloneUserIDs(uid, gid int) (int, int) {
 	if uid != 0 {
 		return uid, gid
 	}
 	if scionUser, err := scionUserLookup("scion"); err == nil {
-		uid, _ = strconv.Atoi(scionUser.Uid)
-		gid, _ = strconv.Atoi(scionUser.Gid)
+		scionUID, _ := strconv.Atoi(scionUser.Uid)
+		scionGID, _ := strconv.Atoi(scionUser.Gid)
+		if !setupHostUserIsUIDMapped(scionUID) {
+			log.Info("scion user UID=%d is not mapped in the container user namespace (rootless single-UID); keeping UID=0 for git clone", scionUID)
+			return 0, 0
+		}
+		uid, gid = scionUID, scionGID
 		log.Info("Falling back to scion user UID=%d GID=%d for git clone", uid, gid)
 	}
 	return uid, gid
@@ -4744,6 +5358,7 @@ func reconcileCloneCredentialHelper(gitconfigPath string, setupGitCmd func(*exec
 			return err
 		}
 		cmd := exec.Command(unsetGit, append([]string{"config", "--file", gitconfigPath, "--unset-all"}, args...)...)
+		cmd.Env = rootexec.Env()
 		setupGitCmd(cmd)
 		if err := procreap.RunManaged(cmd); err != nil {
 			var exitErr *exec.ExitError
@@ -4759,6 +5374,7 @@ func reconcileCloneCredentialHelper(gitconfigPath string, setupGitCmd func(*exec
 
 	ours := []string{"!sciontool credential-helper", provision.GitTokenCredentialHelper}
 	listCmd := exec.Command(gitPath, "config", "--file", gitconfigPath, "--null", "--get-regexp", `^credential\..+\.helper$`)
+	listCmd.Env = rootexec.Env()
 	setupGitCmd(listCmd)
 	out, err := procreap.OutputManaged(listCmd)
 	if err != nil {
@@ -4777,6 +5393,11 @@ func reconcileCloneCredentialHelper(gitconfigPath string, setupGitCmd func(*exec
 		if err := unset("--fixed-value", key, value); err != nil {
 			return fmt.Errorf("failed to remove a scoped git credential helper: %w", err)
 		}
+		if usePathPrefix, trimmed := strings.CutSuffix(key, ".helper"); trimmed {
+			if err := unset(usePathPrefix + ".useHttpPath"); err != nil {
+				return fmt.Errorf("failed to remove a scoped git credential useHttpPath: %w", err)
+			}
+		}
 	}
 
 	scope, scoped := provision.TokenRemoteCredentialScope(os.Getenv(api.EnvGitTokenRemote))
@@ -4788,21 +5409,33 @@ func reconcileCloneCredentialHelper(gitconfigPath string, setupGitCmd func(*exec
 		credentialHelper = "!sciontool credential-helper"
 	}
 	credCmd := exec.Command(gitPath, "config", "--file", gitconfigPath, "--replace-all", "credential."+scope+".helper", credentialHelper)
+	credCmd.Env = rootexec.Env()
 	setupGitCmd(credCmd)
 	if err := procreap.RunManaged(credCmd); err != nil {
 		return fmt.Errorf("failed to configure git credential helper: %w", err)
 	}
+	usePathCmd := exec.Command(gitPath, "config", "--file", gitconfigPath, "--replace-all", "credential."+scope+".useHttpPath", "true")
+	usePathCmd.Env = rootexec.Env()
+	setupGitCmd(usePathCmd)
+	if err := procreap.RunManaged(usePathCmd); err != nil {
+		return fmt.Errorf("failed to configure git credential useHttpPath: %w", err)
+	}
 	return nil
 }
 
-// isWorkspaceEmpty returns true if the directory doesn't exist or contains
-// only provisioning marker entries (e.g. .scion/, .scion-volumes/). A workspace
-// with only marker directories is considered empty for git-clone purposes so
-// that sciontool proceeds with cloning rather than skipping it.
-func isWorkspaceEmpty(path string) bool {
+// isWorkspaceEmpty reports whether path does not exist or contains only
+// provisioning marker entries (e.g. .scion/, .scion-volumes/, .agents/). A
+// workspace with only marker directories is considered empty for git-clone
+// purposes so that sciontool proceeds with cloning rather than skipping it.
+// Any read error other than fs.ErrNotExist is returned so the caller fails
+// closed rather than guessing whether the workspace is empty.
+func isWorkspaceEmpty(path string) (bool, error) {
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		return true
+		if errors.Is(err, fs.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
 	}
 	// Filter out known marker entries that don't indicate a real workspace
 	// (provisioning markers and shared-dir mount points; see
@@ -4812,9 +5445,9 @@ func isWorkspaceEmpty(path string) bool {
 			continue
 		}
 		log.Debug("Workspace not empty: found %q in %s", e.Name(), path)
-		return false
+		return false, nil
 	}
-	return true
+	return true, nil
 }
 
 // preExistingWorkspaceEntries returns the set of top-level entry names
@@ -5168,10 +5801,15 @@ func parseCapBit(statusContent string, bit uint) bool {
 	return false
 }
 
-// maxDurationLimit parses SCION_MAX_DURATION (an agent's max_duration) and
-// reports whether it sets a limit. Empty, unparsable, zero and negative
-// values set none: "0" is how an agent is given no duration limit.
-func maxDurationLimit(s string) (time.Duration, bool) {
-	d := api.ParseDuration(s)
-	return d, d > 0
+// maxDurationLimit strictly parses SCION_MAX_DURATION (an agent's max_duration)
+// via api.ParseDuration and reports whether it sets a positive limit. Empty
+// ("") and explicit zero ("0", "0s") return (0, false, nil); positive durations
+// return (d, true, nil); negative, whitespace-padded, whitespace-only, and
+// malformed values return a non-nil error.
+func maxDurationLimit(s string) (time.Duration, bool, error) {
+	d, err := api.ParseDuration(s)
+	if err != nil {
+		return 0, false, err
+	}
+	return d, d > 0, nil
 }

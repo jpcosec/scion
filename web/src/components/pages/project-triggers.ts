@@ -31,6 +31,12 @@ import type { PageData } from '../../shared/types.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
 import { paginateAll } from '../../client/paginate-all.js';
 import { current, projectTrail, projectsRoot, type Named } from '../../client/crumbs.js';
+import { navigateTo, pushUrl, replaceSearch, replaceUrl } from '../../client/navigation.js';
+import { setSingleKeyInQuery } from '../../shared/filter-query/index.js';
+import {
+  TRIGGER_EVENTS_FILTER_SCHEMA,
+  TRIGGER_FIRES_FILTER_SCHEMA,
+} from '../triggers/trigger-filter.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
 import { projectDisplayName, projectLabelNow } from '../../client/project-label.js';
 import { FEATURE_FLAGS_CHANGED_EVENT, triggersEnabled } from '../../utils/feature-flags.js';
@@ -39,7 +45,11 @@ import './not-found.js';
 import '../triggers/source-providers.js';
 import {
   ensureExtensionLoaded,
+  getCreateRedirectUrl,
   getRegisteredSourceCards,
+  getRegisteredSourceEntryPoints,
+  renderSourceCard,
+  renderSourceEntryPoints,
   type ProjectAgentOption,
   type TriggerDefinition,
   type WebhookEndpoint,
@@ -77,14 +87,23 @@ export class ScionPageProjectTriggers extends LitElement {
   @state() private activeTab: TriggersTab = 'endpoints';
   @state() private pendingCreateSource = '';
   @state() private pendingCreatePreset = '';
+  @state() private eventsQuery = '';
+  @state() private historyQuery = '';
 
   @state() private agents: ProjectAgentOption[] = [];
   @state() private endpoints: WebhookEndpoint[] = [];
   @state() private triggers: TriggerDefinition[] = [];
+  @state() private canCreateTriggers = false;
 
   private boundOnFeatureFlagsChanged = (): void => {
     const next = triggersEnabled();
-    if (next === this.enabled) return;
+    if (next === this.enabled) {
+      if (next) {
+        this.loadRegisteredExtensions();
+        this.requestUpdate();
+      }
+      return;
+    }
     this.enabled = next;
     if (next) {
       this.bootWhenEnabled();
@@ -128,8 +147,27 @@ export class ScionPageProjectTriggers extends LitElement {
       margin-bottom: 1.25rem;
     }
 
+    .sources-header:not(:has(> [data-source-card] > :not([hidden]))) {
+      display: none;
+    }
+
     .tab-panel-body {
       padding-top: 1rem;
+    }
+
+    .source-entry-points-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Spacing lives on visible children rather than the container so empty or
+       hidden providers stay 0px tall even if :has() is unsupported. */
+    .source-entry-points-list > [data-source-entry-points] > :not([hidden]) {
+      margin-top: 1.5rem;
+    }
+
+    .source-entry-points-list:not(:has(> [data-source-entry-points] > :not([hidden]))) {
+      display: none;
     }
 
     .loading-state {
@@ -194,9 +232,9 @@ export class ScionPageProjectTriggers extends LitElement {
     window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
   }
 
-  private bootWhenEnabled(): void {
-    this.extractRouteParams();
-    for (const { entry } of getRegisteredSourceCards()) {
+  private loadRegisteredExtensions(): void {
+    const entries = [...getRegisteredSourceCards(), ...getRegisteredSourceEntryPoints()];
+    for (const { entry } of entries) {
       if (entry.load) {
         void ensureExtensionLoaded(entry)
           .then(() => this.requestUpdate())
@@ -205,10 +243,21 @@ export class ScionPageProjectTriggers extends LitElement {
           });
       }
     }
+  }
+
+  private bootWhenEnabled(): void {
+    if (this.extractRouteParams()) {
+      return;
+    }
+    this.loadRegisteredExtensions();
     void this.loadProjectAndAgents();
   }
 
-  private extractRouteParams(): void {
+  /**
+   * Parses route and query parameters. Returns `true` when a `createRedirect`
+   * deep link redirected away from this page (caller should skip page loads).
+   */
+  private extractRouteParams(): boolean {
     if (!this.projectId) {
       const path = this.pageData?.path || window.location.pathname;
       const match = path.match(/\/projects\/([^/]+)\/triggers/);
@@ -227,10 +276,50 @@ export class ScionPageProjectTriggers extends LitElement {
       this.activeTab = tabParam;
     }
     if (params.get('new') === '1') {
+      const source = params.get('source') || 'webhook';
+      const preset = params.get('preset') || '';
+      const redirectUrl = this.projectId
+        ? getCreateRedirectUrl(source, this.projectId, preset || undefined)
+        : null;
+      if (redirectUrl) {
+        // Rewrite the current history entry to drop `new`/`source`/`preset` so
+        // browser Back lands on the Rules tab instead of re-triggering the redirect.
+        replaceUrl(`/projects/${encodeURIComponent(this.projectId)}/triggers?tab=rules`);
+        navigateTo(redirectUrl);
+        return true;
+      }
       this.activeTab = 'rules';
-      this.pendingCreateSource = params.get('source') || 'webhook';
-      this.pendingCreatePreset = params.get('preset') || '';
+      this.pendingCreateSource = source;
+      this.pendingCreatePreset = preset;
+    } else if (this.activeTab === 'events') {
+      const urlQ = params.get('q') ?? '';
+      const src = params.get('source')?.trim() || params.get('sourceKind')?.trim() || '';
+      this.eventsQuery = src
+        ? setSingleKeyInQuery(urlQ, 'source', src, TRIGGER_EVENTS_FILTER_SCHEMA)
+        : urlQ;
+    } else if (this.activeTab === 'history') {
+      const urlQ = params.get('q') ?? '';
+      const eventId = params.get('eventId')?.trim() || '';
+      this.historyQuery = eventId
+        ? setSingleKeyInQuery(urlQ, 'event', eventId, TRIGGER_FIRES_FILTER_SCHEMA)
+        : urlQ;
     }
+    return false;
+  }
+
+  private syncTabAndQueryToUrl(tab: TriggersTab): void {
+    const params = new URLSearchParams(window.location.search);
+    params.set('tab', tab);
+    params.delete('q');
+    params.delete('source');
+    params.delete('sourceKind');
+    params.delete('eventId');
+    if (tab === 'events' && this.eventsQuery.trim()) {
+      params.set('q', this.eventsQuery.trim());
+    } else if (tab === 'history' && this.historyQuery.trim()) {
+      params.set('q', this.historyQuery.trim());
+    }
+    replaceSearch(params);
   }
 
   private async loadProjectAndAgents(): Promise<void> {
@@ -242,6 +331,7 @@ export class ScionPageProjectTriggers extends LitElement {
 
     this.loading = true;
     this.error = null;
+    this.canCreateTriggers = false;
     try {
       const projRes = await apiFetch(`/api/v1/projects/${encodeURIComponent(this.projectId)}`);
       if (!projRes.ok) {
@@ -291,6 +381,13 @@ export class ScionPageProjectTriggers extends LitElement {
   }
 
   private handleNavigateToCreate(opts: { sourceKind: string; presetId?: string }): void {
+    if (!this.canCreateTriggers) return;
+    const redirectUrl = getCreateRedirectUrl(opts.sourceKind, this.projectId, opts.presetId);
+    if (redirectUrl) {
+      replaceUrl(`/projects/${encodeURIComponent(this.projectId)}/triggers?tab=rules`);
+      navigateTo(redirectUrl);
+      return;
+    }
     this.activeTab = 'rules';
     this.pendingCreateSource = opts.sourceKind;
     this.pendingCreatePreset = opts.presetId ?? '';
@@ -314,6 +411,26 @@ export class ScionPageProjectTriggers extends LitElement {
       'scion-trigger-event-list'
     ) as ScionTriggerEventList | null;
     void eventList?.openEventDetail(eventId);
+  }
+
+  private handleViewEventFires(eventId: string): void {
+    const trimmed = eventId.trim();
+    this.activeTab = 'history';
+    this.historyQuery = trimmed
+      ? setSingleKeyInQuery('', 'event', trimmed, TRIGGER_FIRES_FILTER_SCHEMA)
+      : '';
+    if (this.projectId) {
+      const params = new URLSearchParams();
+      params.set('tab', 'history');
+      if (this.historyQuery) {
+        params.set('q', this.historyQuery);
+      }
+      pushUrl(`/projects/${encodeURIComponent(this.projectId)}/triggers?${params.toString()}`);
+    }
+    const tabGroup = this.shadowRoot?.querySelector('sl-tab-group') as
+      | (HTMLElement & { show?: (panel: string) => void })
+      | null;
+    tabGroup?.show?.('history');
   }
 
   private handleTriggersRefresh(): void {
@@ -371,6 +488,28 @@ export class ScionPageProjectTriggers extends LitElement {
     }
 
     const sourceCards = getRegisteredSourceCards();
+    const renderedCards = sourceCards
+      .map(({ sourceKind, entry }) => ({
+        sourceKind,
+        content: renderSourceCard(sourceKind, entry, {
+          projectId: this.projectId,
+          triggers: this.triggers,
+          canCreateTrigger: this.canCreateTriggers,
+          onNavigateToCreate: (opts) => this.handleNavigateToCreate(opts),
+        }),
+      }))
+      .filter(({ content }) => content !== nothing);
+
+    const sourceEntryPoints = getRegisteredSourceEntryPoints();
+    const renderedEntryPoints = sourceEntryPoints
+      .map(({ sourceKind, entry }) => ({
+        sourceKind,
+        content: renderSourceEntryPoints(sourceKind, entry, {
+          projectId: this.projectId,
+          triggers: this.triggers,
+        }),
+      }))
+      .filter(({ content }) => content !== nothing);
 
     return html`
       <scion-breadcrumb
@@ -386,17 +525,12 @@ export class ScionPageProjectTriggers extends LitElement {
         for ${this.project?.name || this.projectId}.
       </p>
 
-      ${sourceCards.length > 0
+      ${renderedCards.length > 0
         ? html`
             <div class="sources-header" data-sources-header>
-              ${sourceCards.map(
-                ({ sourceKind, entry }) => html`
-                  <div data-source-card=${sourceKind}>
-                    ${entry.render({
-                      projectId: this.projectId,
-                      onNavigateToCreate: (opts) => this.handleNavigateToCreate(opts),
-                    })}
-                  </div>
+              ${renderedCards.map(
+                ({ sourceKind, content }) => html`
+                  <div data-source-card=${sourceKind}>${content}</div>
                 `
               )}
             </div>
@@ -409,6 +543,7 @@ export class ScionPageProjectTriggers extends LitElement {
           const name = e.detail?.name as TriggersTab | undefined;
           if (name && VALID_TABS.has(name)) {
             this.activeTab = name;
+            this.syncTabAndQueryToUrl(name);
           }
         }}
       >
@@ -432,6 +567,17 @@ export class ScionPageProjectTriggers extends LitElement {
               }}
               @triggers-refresh-requested=${() => this.handleTriggersRefresh()}
             ></scion-webhook-endpoint-list>
+            ${renderedEntryPoints.length > 0
+              ? html`
+                  <div class="source-entry-points-list" data-source-entry-points-list>
+                    ${renderedEntryPoints.map(
+                      ({ sourceKind, content }) => html`
+                        <div data-source-entry-points=${sourceKind}>${content}</div>
+                      `
+                    )}
+                  </div>
+                `
+              : nothing}
           </div>
         </sl-tab-panel>
 
@@ -443,8 +589,13 @@ export class ScionPageProjectTriggers extends LitElement {
               .agents=${this.agents}
               .pendingCreateSource=${this.pendingCreateSource}
               .pendingCreatePreset=${this.pendingCreatePreset}
-              @triggers-loaded=${(e: CustomEvent<{ triggers: TriggerDefinition[] }>) => {
+              @triggers-loaded=${(
+                e: CustomEvent<{ triggers: TriggerDefinition[]; canCreate?: boolean }>
+              ) => {
                 this.triggers = e.detail.triggers;
+                if (typeof e.detail.canCreate === 'boolean') {
+                  this.canCreateTriggers = e.detail.canCreate;
+                }
               }}
             ></scion-trigger-list>
           </div>
@@ -455,6 +606,17 @@ export class ScionPageProjectTriggers extends LitElement {
             <scion-trigger-event-list
               .projectId=${this.projectId}
               .endpoints=${this.endpoints}
+              .initialQuery=${this.eventsQuery}
+              @filter-query-change=${(e: CustomEvent<{ value: string }>) => {
+                this.eventsQuery = e.detail.value;
+                if (this.activeTab === 'events') {
+                  this.syncTabAndQueryToUrl('events');
+                }
+              }}
+              @view-event-fires=${(e: CustomEvent<{ eventId: string }>) => {
+                e.preventDefault();
+                this.handleViewEventFires(e.detail.eventId);
+              }}
             ></scion-trigger-event-list>
           </div>
         </sl-tab-panel>
@@ -464,6 +626,14 @@ export class ScionPageProjectTriggers extends LitElement {
             <scion-trigger-fire-list
               .projectId=${this.projectId}
               .triggers=${this.triggers}
+              .active=${this.activeTab === 'history'}
+              .initialQuery=${this.historyQuery}
+              @filter-query-change=${(e: CustomEvent<{ value: string }>) => {
+                this.historyQuery = e.detail.value;
+                if (this.activeTab === 'history') {
+                  this.syncTabAndQueryToUrl('history');
+                }
+              }}
               @inspect-event=${(e: CustomEvent<{ eventId: string }>) => {
                 this.handleInspectEvent(e.detail.eventId);
               }}

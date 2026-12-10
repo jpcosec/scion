@@ -276,7 +276,7 @@ func TestProjectQuota_ObservedExitFreesSlot(t *testing.T) {
 		srv, s := testServer(t)
 		broker, project := newQuotaTestBrokerAndProject(t, s, "pq-oe-back")
 		a := newCreatorAgent(t, s, broker, project, "pq-oe-back", state.PhaseStopped, tid("user-a"))
-		srv.reconcileProjectQuotaOnPhaseChange(context.Background(), a, string(state.PhaseStopped), string(state.PhaseRunning))
+		srv.reconcileProjectQuotaAfterPhaseWrite(context.Background(), a, string(state.PhaseStopped), string(state.PhaseRunning))
 		assert.True(t, hasProjectRow(t, s, a.ID), "an observed start is recorded")
 	})
 }
@@ -312,13 +312,17 @@ func TestProjectQuota_StoppedReportOfOldRunKeepsSlot(t *testing.T) {
 	_, err := s.SetAgentRunID(ctx, a.ID, "run-new", nil)
 	require.NoError(t, err)
 
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Phase: string(state.PhaseStopped),
+	}))
+
 	stale := *a
 	stale.RunID = "run-old"
-	srv.reconcileProjectQuotaOnPhaseChange(ctx, &stale, string(state.PhaseRunning), string(state.PhaseStopped))
+	srv.reconcileProjectQuotaAfterPhaseWrite(ctx, &stale, string(state.PhaseRunning), string(state.PhaseStopped))
 	assert.True(t, hasProjectRow(t, s, a.ID), "a report read with another run releases nothing")
 
 	cur := getAgent(t, s, a.ID)
-	srv.reconcileProjectQuotaOnPhaseChange(ctx, cur, string(state.PhaseRunning), string(state.PhaseStopped))
+	srv.reconcileProjectQuotaAfterPhaseWrite(ctx, cur, string(state.PhaseRunning), string(state.PhaseStopped))
 	assert.False(t, hasProjectRow(t, s, a.ID), "control: the same report with the row's run releases it")
 }
 
@@ -395,8 +399,8 @@ func TestProjectQuota_RestartClaimRefusedRollsBack(t *testing.T) {
 	assert.Zero(t, disp.startCount.Load())
 	assert.Zero(t, disp.stopCount.Load())
 	assert.Equal(t, string(state.PhaseStopped), getAgent(t, s, a.ID).Phase, "the starting mark is restored")
-	assert.False(t, hasProjectRow(t, s, a.ID), "the project row the restart created is rolled back")
-	assert.False(t, hasReservation(t, s, store.LimitMaxAgentsPerBroker, a.ID), "the broker row the restart created is rolled back")
+	assert.True(t, hasProjectRow(t, s, a.ID), "F4: losing restart's conditional rollback must not release the project slot while another start claim holds the row")
+	assert.True(t, hasReservation(t, s, store.LimitMaxAgentsPerBroker, a.ID), "F4: losing restart's conditional rollback must not release the broker slot while another start claim holds the row")
 }
 
 // A running agent's restart at a full project is admitted: it already holds
@@ -960,4 +964,44 @@ func TestProjectQuota_ExecAgentNotFoundFreesSlot(t *testing.T) {
 	require.Equal(t, string(state.PhaseError), getAgent(t, s, a.ID).Phase, "marked missing")
 	assert.False(t, hasReservation(t, s, store.LimitMaxAgentsPerBroker, a.ID))
 	assert.False(t, hasProjectRow(t, s, a.ID), "the project slot is freed with the broker slot")
+}
+
+// Project quota backfill uses brokerBackfillHolds, matching broker backfill:
+// a stopped agent with stale ContainerStatus="stop_queued" whose stop is no
+// longer intended (RunIntent=="") is not backfilled, while one whose stop is
+// still intended (RunIntent=="stopped") is backfilled by both passes.
+func TestProjectQuota_ReconcileBackfillMatchesBrokerPolicy(t *testing.T) {
+	ctx := context.Background()
+	srv, s := testServer(t)
+
+	broker, project := newQuotaTestBrokerAndProject(t, s, "pq-backfill-policy")
+
+	staleStopQueued := newCreatorAgent(t, s, broker, project, "pq-stale-sq", state.PhaseStopped, tid("user-a"))
+	require.NoError(t, s.UpdateAgentStatus(ctx, staleStopQueued.ID, store.AgentStatusUpdate{
+		ContainerStatus: containerStatusStopQueued,
+	}))
+
+	intendedStopQueued := newCreatorAgent(t, s, broker, project, "pq-intended-sq", state.PhaseStopped, tid("user-a"))
+	require.NoError(t, s.UpdateAgentStatus(ctx, intendedStopQueued.ID, store.AgentStatusUpdate{
+		ContainerStatus: containerStatusStopQueued,
+	}))
+	_, err := s.SetRunIntent(ctx, intendedStopQueued.ID, store.RunIntentStopped)
+	require.NoError(t, err)
+
+	gotStale := getAgent(t, s, staleStopQueued.ID)
+	require.False(t, brokerBackfillHolds(gotStale))
+	gotIntended := getAgent(t, s, intendedStopQueued.ID)
+	require.True(t, brokerBackfillHolds(gotIntended))
+
+	srv.reconcileQuotaReservations(ctx)
+
+	assert.False(t, hasReservation(t, s, store.LimitMaxAgentsPerBroker, staleStopQueued.ID),
+		"broker reconcile must not backfill stale stop_queued without stopped RunIntent")
+	assert.False(t, hasProjectRow(t, s, staleStopQueued.ID),
+		"project reconcile must not backfill stale stop_queued without stopped RunIntent")
+
+	assert.True(t, hasReservation(t, s, store.LimitMaxAgentsPerBroker, intendedStopQueued.ID),
+		"broker reconcile backfills stop_queued when stop is still intended")
+	assert.True(t, hasProjectRow(t, s, intendedStopQueued.ID),
+		"project reconcile backfills stop_queued when stop is still intended")
 }

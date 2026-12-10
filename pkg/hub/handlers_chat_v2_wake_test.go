@@ -116,7 +116,7 @@ func decodeWakeResp(t *testing.T, rec *httptest.ResponseRecorder) map[string]any
 // countThreadMessages returns how many rows the topic thread holds.
 func (f *chatWakeFixture) countThreadMessages(t *testing.T) int {
 	t.Helper()
-	res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ThreadID: f.topic}, store.ListOptions{Limit: 100})
+	res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ConversationID: testConvIDForKey(t, f.s, f.proj.ID, f.topic)}, store.ListOptions{Limit: 100})
 	require.NoError(t, err)
 	return len(res.Items)
 }
@@ -167,8 +167,8 @@ func TestChatV2Wake_OfferWake_Stopped_FailedRow(t *testing.T) {
 	assert.Empty(t, f.disp.getStartCalls())
 }
 
-// offer_wake without the lifecycle permission keeps the non-wake error: a
-// failed row, no 409, no resume.
+// offer_wake without the lifecycle permission queues the message for resume
+// (ptone/scion#8363): awaiting_session hold, no 409, no resume.
 func TestChatV2Wake_OfferWake_NoPermission_FailedRow(t *testing.T) {
 	f := chatWakeSetup(t, string(state.PhaseSuspended))
 	member := f.memberWithoutLifecycle(t)
@@ -176,8 +176,7 @@ func TestChatV2Wake_OfferWake_NoPermission_FailedRow(t *testing.T) {
 		map[string]any{"content": "hello", "offer_wake": true})
 	require.Equal(t, http.StatusCreated, rec.Code, "body=%s", rec.Body.String())
 	resp := decodeWakeResp(t, rec)
-	assert.Equal(t, "failed", resp["dispatchState"])
-	assert.Equal(t, "agent_unreachable", resp["dispatchFailureCode"])
+	assert.Equal(t, store.MessageDispatchAwaitingSession, resp["dispatchState"])
 	assert.Empty(t, f.disp.getStartCalls())
 }
 
@@ -575,7 +574,7 @@ func TestChatV2Wake_PanicDuringDispatch_ReplayReportsInterrupted(t *testing.T) {
 	require.Equal(t, http.StatusOK, retry.Code, "body=%s", retry.Body.String())
 	resp := decodeWakeResp(t, retry)
 
-	res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ThreadID: f.topic}, store.ListOptions{Limit: 10})
+	res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ConversationID: testConvIDForKey(t, f.s, f.proj.ID, f.topic)}, store.ListOptions{Limit: 10})
 	require.NoError(t, err)
 	require.Len(t, res.Items, 1)
 	assert.Equal(t, res.Items[0].ID, resp["id"], "the replay names the stored message")
@@ -609,8 +608,8 @@ func TestChatV2Wake_PanicAfterPersist_KeepsGateState(t *testing.T) {
 	}{
 		{name: "deferred (reincarnating)", phase: string(state.PhaseRunning),
 			reincState: store.ReincarnationStatePending, wantState: store.MessageDispatchDeferred},
-		{name: "failed (unreachable)", phase: string(state.PhaseSuspended),
-			wantState: store.MessageDispatchFailed, wantReason: "Agent unreachable (suspended)"},
+		{name: "failed (unreachable)", phase: string(state.PhaseStopped),
+			wantState: store.MessageDispatchFailed, wantReason: "Agent unreachable (stopped)"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -630,8 +629,9 @@ func TestChatV2Wake_PanicAfterPersist_KeepsGateState(t *testing.T) {
 			replyTarget := tid("chat-wake-reply-target-" + tc.name)
 			require.NoError(t, f.s.CreateMessage(t.Context(), &store.Message{
 				ID: replyTarget, ProjectID: f.proj.ID, Sender: "user:dev", SenderID: DevUserID, Recipient: "thread:" + f.topic,
-				Msg: "earlier", Type: "instruction", Channel: "web", ThreadID: f.topic,
-				CreatedAt: time.Now().Add(-time.Minute).UTC(),
+				Msg: "earlier", Type: "instruction", Channel: "web",
+				ConversationID: topicConversationID(t, wcs, f.topic),
+				CreatedAt:      time.Now().Add(-time.Minute).UTC(),
 			}))
 
 			func() {
@@ -640,7 +640,7 @@ func TestChatV2Wake_PanicAfterPersist_KeepsGateState(t *testing.T) {
 					map[string]any{"content": "hello", "reply_to_id": replyTarget})
 			}()
 
-			res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ThreadID: f.topic}, store.ListOptions{Limit: 10})
+			res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ConversationID: testConvIDForKey(t, f.s, f.proj.ID, f.topic)}, store.ListOptions{Limit: 10})
 			require.NoError(t, err)
 			require.Len(t, res.Items, 2, "the row was stored before the panic")
 			m := res.Items[0]
@@ -726,7 +726,7 @@ func TestChatV2Wake_ClientCancelDuringWake_ReplayGetsOutcome(t *testing.T) {
 	require.Equal(t, http.StatusOK, retry.Code, "body=%s", retry.Body.String())
 	resp := decodeWakeResp(t, retry)
 	assert.Equal(t, "dispatched", resp["dispatchState"])
-	res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ThreadID: f.topic}, store.ListOptions{Limit: 10})
+	res, err := f.s.ListMessages(t.Context(), store.MessageFilter{ConversationID: testConvIDForKey(t, f.s, f.proj.ID, f.topic)}, store.ListOptions{Limit: 10})
 	require.NoError(t, err)
 	require.Len(t, res.Items, 1)
 	assert.Equal(t, res.Items[0].ID, resp["id"])
@@ -778,19 +778,21 @@ func TestChatV2Wake_StalledStoreAfterWake_EndsAtDeadline(t *testing.T) {
 }
 
 // A chat send with wake and interrupt to a suspended agent that is still
-// initializing when the wake wait ends is delivered as an ordinary
-// (buffered) message; an agent that reports working keeps the interrupt.
-func TestChatV2Interrupt_WakeInitializingIsBuffered(t *testing.T) {
+// initializing when the wake wait ends is held in Hub DB (hold_kind=ready)
+// rather than dispatched into broker memory; an agent that reports working
+// delivers immediately and keeps the interrupt.
+func TestChatV2Interrupt_WakeInitializingIsHeld(t *testing.T) {
 	orig := wakeReadyTimeout
 	wakeReadyTimeout = 1500 * time.Millisecond
 	t.Cleanup(func() { wakeReadyTimeout = orig })
 
 	for _, tc := range []struct {
 		activity      string
+		wantHeld      bool
 		wantInterrupt bool
 	}{
-		{"initializing", false},
-		{"working", true},
+		{"initializing", true, false},
+		{"working", false, true},
 	} {
 		t.Run(tc.activity, func(t *testing.T) {
 			f := chatWakeSetup(t, string(state.PhaseSuspended))
@@ -805,6 +807,11 @@ func TestChatV2Interrupt_WakeInitializingIsBuffered(t *testing.T) {
 			require.Equal(t, http.StatusCreated, rec.Code, "body=%s", rec.Body.String())
 
 			msgs := f.disp.getMessageCalls()
+			if tc.wantHeld {
+				assert.Empty(t, msgs, "still-initializing wake must hold instead of dispatching")
+				assert.Equal(t, store.MessageDispatchAwaitingSession, decodeWakeResp(t, rec)["dispatchState"])
+				return
+			}
 			require.Len(t, msgs, 1, "the message is delivered")
 			assert.Equal(t, tc.wantInterrupt, msgs[0].Interrupt)
 		})

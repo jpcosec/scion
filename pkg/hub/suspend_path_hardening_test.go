@@ -32,6 +32,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 	"github.com/stretchr/testify/assert"
@@ -92,13 +93,20 @@ type suspendPathHardeningStore struct {
 	putSuspendScreenCalled      atomic.Bool
 	panicOnDeleteSuspendScreen  atomic.Value // string agentID; "*" panics for any agent
 	deleteSuspendScreenCalled   atomic.Bool
+
+	injectedPanic atomic.Value // string; last injected panic text fired by this fake
+}
+
+func (w *suspendPathHardeningStore) firePanic(msg string) {
+	w.injectedPanic.Store(msg)
+	panic(msg)
 }
 
 func (w *suspendPathHardeningStore) GetLimitDefinitionByName(ctx context.Context, name string) (*store.LimitDefinition, error) {
 	if w.fault.Active() {
 		if target, ok := w.panicLimitName.Load().(string); ok && target == name {
 			w.quotaReleaseCalled.Store(true)
-			panic("injected quota limit lookup panic")
+			w.firePanic("injected quota limit lookup panic")
 		}
 		if w.blockOnQuotaRelease.Load() {
 			w.quotaReleaseCalled.Store(true)
@@ -118,7 +126,7 @@ func (w *suspendPathHardeningStore) RevokeAgentCredential(ctx context.Context, i
 	}
 	w.singleRevokeCalled.Store(true)
 	if w.panicOnSingleRevoke.Load() {
-		panic("injected single credential revoke panic")
+		w.firePanic("injected single credential revoke panic")
 	}
 	if w.blockOnSingleRevoke.Load() {
 		if _, ok := ctx.Deadline(); ok {
@@ -136,7 +144,7 @@ func (w *suspendPathHardeningStore) RevokeAgentCredentialsByAgent(ctx context.Co
 	}
 	w.bulkRevokeCalled.Store(true)
 	if w.panicOnBulkRevoke.Load() {
-		panic("injected bulk credential revoke panic")
+		w.firePanic("injected bulk credential revoke panic")
 	}
 	if w.blockOnBulkRevoke.Load() {
 		if _, ok := ctx.Deadline(); ok {
@@ -161,7 +169,7 @@ func (w *suspendPathHardeningStore) GetAgent(ctx context.Context, id string) (*s
 	}
 	w.getAgentCalled.Store(true)
 	if w.panicOnGetAgent.Load() {
-		panic("injected get agent panic")
+		w.firePanic("injected get agent panic")
 	}
 	if w.blockOnGetAgent.Load() {
 		if _, ok := ctx.Deadline(); ok {
@@ -179,7 +187,14 @@ func (w *suspendPathHardeningStore) ReleaseSupersededStart(ctx context.Context, 
 	}
 	w.releaseClaimCalled.Store(true)
 	if w.panicOnReleaseClaim.Load() {
-		panic("injected release superseded start panic")
+		w.firePanic("injected release superseded start panic")
+	}
+	// Disarm post-credential / post-status-update GetAgent panic once the
+	// superseded claim is being released (after syncAgentAfterStopRecord,
+	// getAgentBestEffort, or settleLifecycleWrite have already exercised the
+	// panic) so post-claim idle quota cleanup can read the agent row.
+	if w.armGetAgentPanicPostCred.Load() || w.armGetAgentPanicPostStatusUpdate.Load() {
+		w.panicOnGetAgent.Store(false)
 	}
 	return w.Store.ReleaseSupersededStart(ctx, agentID, claimID, stopIntentAt)
 }
@@ -190,7 +205,7 @@ func (w *suspendPathHardeningStore) GetUser(ctx context.Context, id string) (*st
 	}
 	w.getUserCalled.Store(true)
 	if w.panicOnGetUser.Load() {
-		panic("injected get user panic")
+		w.firePanic("injected get user panic")
 	}
 	if w.blockOnGetUser.Load() {
 		if _, ok := ctx.Deadline(); ok {
@@ -208,7 +223,7 @@ func (w *suspendPathHardeningStore) ClearIdleSuspendClaim(ctx context.Context, a
 	}
 	w.clearIdleClaimCalled.Store(true)
 	if target, ok := w.panicClearIdleFor.Load().(string); ok && target == agentID {
-		panic("injected clear idle suspend claim panic")
+		w.firePanic("injected clear idle suspend claim panic")
 	}
 	if target, ok := w.errClearIdleFor.Load().(string); ok && target == agentID {
 		return errors.New("injected clear idle suspend claim error")
@@ -221,7 +236,7 @@ func (w *suspendPathHardeningStore) UpdateAgentStatus(ctx context.Context, id st
 		return w.Store.UpdateAgentStatus(ctx, id, update)
 	}
 	if target, ok := w.panicOnUpdateStatusFor.Load().(string); ok && target == id {
-		panic("injected update agent status panic")
+		w.firePanic("injected update agent status panic")
 	}
 	if w.returnErrRunChanged.Load() {
 		if w.armGetAgentPanicOnRunChanged.Load() {
@@ -230,7 +245,7 @@ func (w *suspendPathHardeningStore) UpdateAgentStatus(ctx context.Context, id st
 		return store.ErrRunChanged
 	}
 	err := w.Store.UpdateAgentStatus(ctx, id, update)
-	if err == nil && w.armGetAgentPanicPostStatusUpdate.Load() {
+	if err == nil && w.armGetAgentPanicPostStatusUpdate.Load() && update.Phase == string(state.PhaseStopped) {
 		w.panicOnGetAgent.Store(true)
 	}
 	return err
@@ -242,7 +257,7 @@ func (w *suspendPathHardeningStore) PutAgentSuspendScreen(ctx context.Context, s
 	}
 	w.putSuspendScreenCalled.Store(true)
 	if w.panicOnPutSuspendScreen.Load() {
-		panic("injected put suspend screen panic")
+		w.firePanic("injected put suspend screen panic")
 	}
 	if w.blockOnPutSuspendScreen.Load() {
 		if _, ok := ctx.Deadline(); ok {
@@ -260,7 +275,7 @@ func (w *suspendPathHardeningStore) DeleteAgentSuspendScreen(ctx context.Context
 	}
 	w.deleteSuspendScreenCalled.Store(true)
 	if target, ok := w.panicOnDeleteSuspendScreen.Load().(string); ok && (target == "*" || target == agentID) {
-		panic("injected delete suspend screen panic")
+		w.firePanic("injected delete suspend screen panic")
 	}
 	return w.Store.DeleteAgentSuspendScreen(ctx, agentID)
 }
@@ -271,7 +286,7 @@ func (w *suspendPathHardeningStore) HasAgentDeliveryHold(ctx context.Context, ag
 	}
 	w.hasDeliveryHoldCalled.Store(true)
 	if w.panicOnHasDeliveryHold.Load() {
-		panic("injected has delivery hold panic")
+		w.firePanic("injected has delivery hold panic")
 	}
 	return w.Store.HasAgentDeliveryHold(ctx, agentID)
 }
@@ -337,8 +352,10 @@ func seedActiveQuotaReservation(t *testing.T, s store.Store, limitName, scopeTyp
 func TestQuotaRelease_Hardening(t *testing.T) {
 	t.Run("panic_recovers_and_continues_suspend", func(t *testing.T) {
 		logs := captureSuspendHardeningLogs(t)
-		srv, s, _, _ := engineTestServer(t)
-		wrapped := &suspendPathHardeningStore{Store: s, fault: &storeFaultSwitch{}}
+		srv, s, wrapped, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *suspendPathHardeningStore {
+			return &suspendPathHardeningStore{Store: inner, fault: f}
+		})
+		srv.SetDispatcher(&engineStubDispatcher{})
 		srv.quotaService = &QuotaService{store: wrapped, logger: slog.Default()}
 
 		ctx := context.Background()
@@ -351,7 +368,7 @@ func TestQuotaRelease_Hardening(t *testing.T) {
 		_ = seedActiveQuotaReservation(t, s, store.LimitMaxAgentsPerBroker, store.QuotaScopeBroker, agent.RuntimeBrokerID, agent.RuntimeBrokerID, agent.ID)
 
 		wrapped.panicLimitName.Store(store.LimitMaxAgentsPerBroker)
-		wrapped.fault.Arm()
+		fault.Arm()
 
 		rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/suspend", nil)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -365,7 +382,10 @@ func TestQuotaRelease_Hardening(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(0), activeProj, "project quota must still be released after broker quota panic")
 
-		assertHasWarnLog(t, logs.String(), "recovered panic releasing quota reservation", "", "injected quota limit lookup panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected quota limit lookup panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "recovered panic releasing quota reservation", "", `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected quota limit lookup panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("cancelled_context_still_releases", func(t *testing.T) {
@@ -439,7 +459,9 @@ func TestRevokeAgentCredentialsBestEffort_Hardening(t *testing.T) {
 
 		assert.True(t, wrapped.bulkRevokeCalled.Load())
 		logStr := logs.String()
-		assertHasWarnLog(t, logStr, "Recovered panic revoking agent credentials", agentID, "injected bulk credential revoke panic")
+		assert.Equal(t, "injected bulk credential revoke panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic revoking agent credentials", agentID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected bulk credential revoke panic", "recovered panic value must not appear in logs")
 		assert.NotContains(t, logStr, token, "token secret must not appear in logs")
 	})
 
@@ -509,7 +531,9 @@ func TestTokenRefreshRevoke_Hardening(t *testing.T) {
 		assert.True(t, wrapped.singleRevokeCalled.Load())
 
 		logStr := logs.String()
-		assertHasWarnLog(t, logStr, "Recovered panic revoking old credential after refresh", agentID, "injected single credential revoke panic")
+		assert.Equal(t, "injected single credential revoke panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic revoking old credential after refresh", agentID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected single credential revoke panic", "recovered panic value must not appear in logs")
 		assert.NotContains(t, logStr, token, "token secret must not appear in logs")
 	})
 
@@ -575,7 +599,10 @@ func TestStopRunStillCurrent_Hardening(t *testing.T) {
 
 		assert.True(t, wrapped.getAgentCalled.Load())
 		assert.True(t, stillCurrent, "panic in stopRunStillCurrent must fail open so stopped container credentials are still revoked")
-		assertHasWarnLog(t, logs.String(), "Recovered panic checking stop run currency", agent.ID, "injected get agent panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected get agent panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic checking stop run currency", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected get agent panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("cancelled_context_detects_newer_run", func(t *testing.T) {
@@ -656,7 +683,10 @@ func TestReleaseSupersededClaim_Hardening(t *testing.T) {
 		})
 
 		assert.True(t, wrapped.releaseClaimCalled.Load())
-		assertHasWarnLog(t, logs.String(), "Recovered panic releasing superseded start claim", agent.ID, "injected release superseded start panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected release superseded start panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic releasing superseded start claim", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected release superseded start panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("nil_context_still_releases", func(t *testing.T) {
@@ -675,6 +705,65 @@ func TestReleaseSupersededClaim_Hardening(t *testing.T) {
 		after := mustGetAgent(t, s, agent.ID)
 		assert.Empty(t, after.StartClaimID, "start claim must be released even when ctx is nil")
 	})
+
+	for _, tc := range []struct {
+		name           string
+		returnReleased bool
+	}{
+		{name: "error_with_false_skips_slot_release_and_does_not_retry", returnReleased: false},
+		{name: "error_with_true_still_skips_slot_release", returnReleased: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var releaseCalls atomic.Int32
+			var getAgentCalls atomic.Int32
+			injectedErr := errors.New("start claim: commit: injected")
+
+			srv, s, _, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *hubstorefakes.HookStore {
+				return &hubstorefakes.HookStore{
+					Store: inner,
+					Fault: f,
+					OnReleaseSupersededStart: func(_ context.Context, _, _ string, _ time.Time) (bool, error) {
+						releaseCalls.Add(1)
+						return tc.returnReleased, injectedErr
+					},
+					OnGetAgent: func(ctx context.Context, id string) (*store.Agent, error) {
+						getAgentCalls.Add(1)
+						return inner.GetAgent(ctx, id)
+					},
+				}
+			})
+			srv.quotaService = &QuotaService{store: s, logger: slog.Default()}
+
+			ctx := context.Background()
+			agent := setupBrokerAgentInPhase(t, s, "claim-err-"+tc.name[:10], state.PhaseRunning)
+			claim, err := s.ClaimAgentStart(ctx, agent.ID, "hub-claim-err", store.StartClaimUser, "", time.Minute)
+			require.NoError(t, err)
+			intentAt, err := srv.recordRunIntent(ctx, agent, store.RunIntentStopped)
+			require.NoError(t, err)
+			projDef := seedActiveQuotaReservation(t, s, store.LimitMaxAgentsPerProject, store.QuotaScopeProject, agent.ProjectID, agent.ProjectID, agent.ID)
+			brokerDef := seedActiveQuotaReservation(t, s, store.LimitMaxAgentsPerBroker, store.QuotaScopeBroker, agent.RuntimeBrokerID, agent.RuntimeBrokerID, agent.ID)
+
+			logs := captureSuspendHardeningLogs(t)
+			fault.Arm()
+
+			srv.releaseSupersededClaim(ctx, agent.ID, claim.ID, intentAt)
+
+			assert.Equal(t, int32(1), releaseCalls.Load(), "must not retry ReleaseSupersededStart in a loop")
+			assert.Equal(t, int32(0), getAgentCalls.Load(), "must not invoke idle slot release after ReleaseSupersededStart error")
+			assertHasWarnLog(t, logs.String(), "Releasing a start claim superseded by a stop failed; the reaper will settle it", agent.ID, "start claim: commit: injected")
+
+			after := mustGetAgent(t, s, agent.ID)
+			assert.Equal(t, claim.ID, after.StartClaimID, "claim must remain held in the store")
+
+			activeProj, err := s.CountActiveReservations(ctx, projDef.ID, agent.ProjectID, store.QuotaScopeProject, agent.ProjectID)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), activeProj, "project quota reservation must remain active")
+
+			activeBroker, err := s.CountActiveReservations(ctx, brokerDef.ID, agent.RuntimeBrokerID, store.QuotaScopeBroker, agent.RuntimeBrokerID)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), activeBroker, "broker quota reservation must remain active")
+		})
+	}
 }
 
 func TestSyncAgentAfterStopRecord_Hardening(t *testing.T) {
@@ -719,7 +808,10 @@ func TestSyncAgentAfterStopRecord_Hardening(t *testing.T) {
 		assert.Equal(t, int64(0), activeProj, "project quota must still be released after GetAgent panic")
 
 		assert.Contains(t, pub.publishedPhases(agent.ID), string(state.PhaseSuspended), "PublishAgentStatus must still run after GetAgent panic")
-		assertHasWarnLog(t, logs.String(), "Recovered panic refreshing agent after stop", agent.ID, "injected get agent panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected get agent panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic refreshing agent after stop", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected get agent panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("auto_suspend_get_agent_panic_still_releases_quotas_and_claim", func(t *testing.T) {
@@ -739,6 +831,7 @@ func TestSyncAgentAfterStopRecord_Hardening(t *testing.T) {
 		agent := setupBrokerAgentInPhase(t, s, "autosusp-sync-panic", state.PhaseRunning)
 		agent.Activity = string(state.ActivityStalled)
 		require.NoError(t, s.UpdateAgent(ctx, agent))
+		require.NoError(t, s.UpdateAgentStatus(ctx, agent.ID, store.AgentStatusUpdate{Activity: string(state.ActivityStalled)}))
 		_, err := s.ClaimAgentStart(ctx, agent.ID, "hub-autosusp-panic", store.StartClaimUser, "", time.Minute)
 		require.NoError(t, err)
 		agent = mustGetAgent(t, s, agent.ID)
@@ -769,7 +862,10 @@ func TestSyncAgentAfterStopRecord_Hardening(t *testing.T) {
 		assert.Equal(t, int64(0), activeProj, "project quota must still be released after GetAgent panic in autoSuspendAgent")
 
 		assert.Contains(t, pub.publishedPhases(agent.ID), string(state.PhaseSuspended), "PublishAgentStatus must still run after GetAgent panic in autoSuspendAgent")
-		assertHasWarnLog(t, logs.String(), "Recovered panic refreshing agent after stop", agent.ID, "injected get agent panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected get agent panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic refreshing agent after stop", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected get agent panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("cancelled_context_and_timeout_bounds_slow_refresh", func(t *testing.T) {
@@ -780,6 +876,7 @@ func TestSyncAgentAfterStopRecord_Hardening(t *testing.T) {
 		agent := setupBrokerAgentInPhase(t, s, "sync-cancel-timeout", state.PhaseSuspended)
 		agent.Activity = string(state.ActivityWaitingForInput)
 		require.NoError(t, s.UpdateAgent(ctx, agent))
+		require.NoError(t, s.UpdateAgentStatus(ctx, agent.ID, store.AgentStatusUpdate{Activity: string(state.ActivityWaitingForInput)}))
 
 		// Cancelled context must still refresh from the store.
 		localCopy := *agent
@@ -864,7 +961,10 @@ func TestNotifyThirdPartyLifecycleAction_Hardening(t *testing.T) {
 		assert.Equal(t, int64(0), activeProj)
 
 		assert.Contains(t, pub.publishedPhases(agent.ID), string(state.PhaseSuspended), "PublishAgentStatus must still run after sync notify panic")
-		assertHasWarnLog(t, logs.String(), "Recovered panic preparing third-party lifecycle notification", agent.ID, "injected get user panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected get user panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic preparing third-party lifecycle notification", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected get user panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("cancelled_context_still_persists_notification", func(t *testing.T) {
@@ -997,7 +1097,10 @@ func TestClearIdleSuspendClaim_Hardening(t *testing.T) {
 
 		assert.Contains(t, pub.publishedPhases(agent1.ID), string(state.PhaseSuspended), "PublishAgentStatus must still run for agent1 after ClearIdleSuspendClaim panic")
 		assert.Contains(t, pub.publishedPhases(agent2.ID), string(state.PhaseSuspended), "PublishAgentStatus must run for agent2")
-		assertHasWarnLog(t, logs.String(), "Recovered panic clearing idle-suspend claim", agent1.ID, "injected clear idle suspend claim panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected clear idle suspend claim panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic clearing idle-suspend claim", agent1.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected clear idle suspend claim panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("non_panic_store_error_logged_at_warn", func(t *testing.T) {
@@ -1057,7 +1160,10 @@ func TestExpireHeldMessagesForAgent_Hardening(t *testing.T) {
 		assert.Equal(t, int64(0), activeProj)
 
 		assert.Contains(t, pub.publishedPhases(agent.ID), string(state.PhaseSuspended))
-		assertHasWarnLog(t, logs.String(), "Recovered panic expiring held messages for agent", agent.ID, "injected has delivery hold panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected has delivery hold panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic expiring held messages for agent", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected has delivery hold panic", "recovered panic value must not appear in logs")
 	})
 }
 
@@ -1107,7 +1213,10 @@ func TestStopAllSettleLifecycleWrite_Hardening(t *testing.T) {
 		assert.Equal(t, int64(0), activeProj, "project quota must be released before/despite settleLifecycleWrite panic")
 
 		assert.Contains(t, pub.publishedPhases(agent.ID), string(state.PhaseStopped), "PublishAgentStatus must still run after settleLifecycleWrite panic")
-		assertHasWarnLog(t, logs.String(), "Recovered panic settling lifecycle write", agent.ID, "injected get agent panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected get agent panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic settling lifecycle write", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected get agent panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("goroutine_panic_recovers_without_crashing_hub", func(t *testing.T) {
@@ -1204,7 +1313,10 @@ func TestRecordStopStatusErrRunChanged_Hardening(t *testing.T) {
 		assert.False(t, recorded)
 		assert.NoError(t, err)
 		assert.True(t, wrapped.getAgentCalled.Load())
-		assertHasWarnLog(t, logs.String(), "Recovered panic refreshing agent after stop", agent.ID, "injected get agent panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected get agent panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic refreshing agent after stop", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected get agent panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("queued_stop_err_run_changed_panic_still_releases_claim", func(t *testing.T) {
@@ -1252,7 +1364,10 @@ func TestRecordStopStatusErrRunChanged_Hardening(t *testing.T) {
 
 		after := mustGetAgent(t, s, agent.ID)
 		assert.Empty(t, after.StartClaimID, "releaseSupersededClaim must still run after ErrRunChanged GetAgent panic in execDispatchStop")
-		assertHasWarnLog(t, logs.String(), "Recovered panic refreshing agent after stop", agent.ID, "injected get agent panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected get agent panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic refreshing agent after stop", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected get agent panic", "recovered panic value must not appear in logs")
 	})
 }
 
@@ -1350,7 +1465,10 @@ func TestPersistSuspendScreen_Hardening(t *testing.T) {
 		assert.Equal(t, int64(0), activeProj, "project quota must still be released after persistSuspendScreen panic")
 
 		assert.Contains(t, pub.publishedPhases(agent.ID), string(state.PhaseSuspended), "PublishAgentStatus must still run after persistSuspendScreen panic")
-		assertHasWarnLog(t, logs.String(), "Recovered panic persisting pre-suspend terminal screen", agent.ID, "injected delete suspend screen panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected delete suspend screen panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic persisting pre-suspend terminal screen", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected delete suspend screen panic", "recovered panic value must not appear in logs")
 	})
 
 	t.Run("put_panic_detaches_cancelled_ctx_and_bounds_timeout", func(t *testing.T) {
@@ -1374,8 +1492,11 @@ func TestPersistSuspendScreen_Hardening(t *testing.T) {
 			srv.persistSuspendScreen(context.Background(), agent.ID, cap)
 		})
 		assert.True(t, wrapped.putSuspendScreenCalled.Load())
-		assertHasWarnLog(t, logs.String(), "Recovered panic persisting pre-suspend terminal screen", agent.ID, "injected put suspend screen panic")
-		assert.NotContains(t, logs.String(), cap.Content, "screen content must never be logged")
+		logStr := logs.String()
+		assert.Equal(t, "injected put suspend screen panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic persisting pre-suspend terminal screen", agent.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected put suspend screen panic", "recovered panic value must not appear in logs")
+		assert.NotContains(t, logStr, cap.Content, "screen content must never be logged")
 
 		// Cancelled caller context still detaches and slow Put is bounded by suspendScreenWriteTimeout.
 		wrapped.panicOnPutSuspendScreen.Store(false)
@@ -1454,6 +1575,9 @@ func TestPersistSuspendScreen_Hardening(t *testing.T) {
 
 		assert.Contains(t, pub.publishedPhases(agent1.ID), string(state.PhaseSuspended))
 		assert.Contains(t, pub.publishedPhases(agent2.ID), string(state.PhaseSuspended))
-		assertHasWarnLog(t, logs.String(), "Recovered panic persisting pre-suspend terminal screen", agent1.ID, "injected delete suspend screen panic")
+		logStr := logs.String()
+		assert.Equal(t, "injected delete suspend screen panic", wrapped.injectedPanic.Load())
+		assertHasWarnLog(t, logStr, "Recovered panic persisting pre-suspend terminal screen", agent1.ID, `"panic_type":"string"`)
+		assert.NotContains(t, logStr, "injected delete suspend screen panic", "recovered panic value must not appear in logs")
 	})
 }

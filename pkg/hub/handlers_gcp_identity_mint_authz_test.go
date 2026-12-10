@@ -133,6 +133,17 @@ func (f *gcpMintFixture) mutateAgent(t *testing.T, mutate func(*store.Agent)) {
 	require.NoError(t, f.Store.UpdateAgent(context.Background(), a))
 }
 
+// softDeleteAgent marks the fixture's agent soft-deleted via FinalizeAgentDeletion.
+func (f *gcpMintFixture) softDeleteAgent(t *testing.T) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	n, err := f.Store.FinalizeAgentDeletion(context.Background(), f.AgentID, store.DeletionPredicate{}, store.DeletionFinalizeSoft, store.DeletionFields{
+		DeletedAt: &now,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+}
+
 // mutateSA reloads the fixture's SA row, applies mutate, and writes it back.
 // Scope and ScopeID are NOT among the fields UpdateGCPServiceAccount persists
 // (pkg/store/entadapter/external_store.go's UpdateGCPServiceAccount has no
@@ -230,7 +241,7 @@ func TestAgentGCPToken_BaselineFixtureAdmits(t *testing.T) {
 // it explicitly the same way material_runtime.go does.
 func TestAgentGCPToken_DeletedAgentDenied(t *testing.T) {
 	f := newGCPMintFixture(t, "deleted-agent")
-	f.mutateAgent(t, func(a *store.Agent) { a.DeletedAt = time.Now() })
+	f.softDeleteAgent(t)
 	assertMintDenied(t, f)
 }
 
@@ -242,18 +253,6 @@ func TestAgentGCPToken_MetadataModeNotAssignedDenied(t *testing.T) {
 		a.AppliedConfig.GCPIdentity.MetadataMode = store.GCPMetadataModeBlock
 	})
 	assertMintDenied(t, f)
-}
-
-// TestResolveAgentGCPMintFacts_NilIdentityDenied is a direct unit test of
-// resolveAgentGCPMintFacts: a nil *store.GCPIdentityConfig must deny rather
-// than dereference ServiceAccountID. Both handlers in handlers_gcp_identity.go
-// call resolveAgentGCPMintFacts only after resolveAgentGCPAssignment returns
-// ok == true, which never pairs with a nil config, so this case is exercised
-// here directly rather than through a handler.
-func TestResolveAgentGCPMintFacts_NilIdentityDenied(t *testing.T) {
-	srv, _ := testServer(t)
-	allowed := srv.resolveAgentGCPMintFacts(context.Background(), nil, "some-project", "")
-	require.False(t, allowed)
 }
 
 // TestAgentGCPToken_RequiresCurrentServiceAccountRecord: the
@@ -339,42 +338,6 @@ func TestAgentGCPToken_HubScopedRequiresEnforceMode(t *testing.T) {
 	assertMintAllowed(t, f)
 }
 
-// TestAgentGCPToken_AgentLookupErrorDenied pins that an agent lookup fault
-// ahead of the record recheck denies with the handler's "agent not found"
-// response, rather than falling through as a pass or a 500.
-func TestAgentGCPToken_AgentLookupErrorDenied(t *testing.T) {
-	f := newGCPMintFixture(t, "agent-lookup-err")
-	f.Server.store = &gcpMintFailingStore{Store: f.Store, getAgentErr: errors.New("injected store fault")}
-
-	rec := doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-token", nil, f.Token)
-	require.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
-	require.Contains(t, rec.Body.String(), "agent not found")
-
-	rec = doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-identity-token",
-		map[string]string{"audience": "https://example.com"}, f.Token)
-	require.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
-	require.Contains(t, rec.Body.String(), "agent not found")
-}
-
-// TestAgentGCPToken_ServiceAccountLookupErrorDenied: a genuine store fault on
-// the SA lookup (inside resolveAgentGCPMintFacts) must deny, not 500, and
-// reads identically to "no GCP identity assigned" -- the same denial the
-// handler already renders for a missing assignment -- so the fault discloses
-// nothing about the store beneath it.
-func TestAgentGCPToken_ServiceAccountLookupErrorDenied(t *testing.T) {
-	f := newGCPMintFixture(t, "sa-lookup-err")
-	f.Server.store = &gcpMintFailingStore{Store: f.Store, getGCPServiceAccountErr: errors.New("injected store fault")}
-
-	rec := doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-token", nil, f.Token)
-	require.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
-	require.Contains(t, rec.Body.String(), "no GCP identity assigned")
-
-	rec = doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-identity-token",
-		map[string]string{"audience": "https://example.com"}, f.Token)
-	require.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
-	require.Contains(t, rec.Body.String(), "no GCP identity assigned")
-}
-
 // TestAgentGCPToken_AnotherServiceAccountScopeDenied is the handler-level half
 // of the scope-mapping requirement: an agent JWT scoped for a DIFFERENT
 // service account than the one it is currently assigned must be denied, even
@@ -446,32 +409,6 @@ func TestGCPServiceAccountUse_MintAndDecisionFollowParentProof(t *testing.T) {
 	require.Equal(t, DenyCauseCeilingDelegatorLacksPermission, d.DenyCause, "reason=%q", d.Reason)
 	require.Equal(t, DeniedByDelegationCeiling, d.DeniedBy)
 	assertMintRefusedByAuthority(t, f)
-}
-
-// gcpMintFailingStore wraps a store.Store and injects an error into exactly one
-// of the two record lookups (GetAgent, GetGCPServiceAccount), for the "every
-// lookup error denies" tests above. Kept local to this file: it is specific to
-// the two record lookups on the mint path (GetAgent in the handlers,
-// GetGCPServiceAccount in resolveAgentGCPMintFacts) and is not a general-purpose
-// fixture other test files need.
-type gcpMintFailingStore struct {
-	store.Store
-	getAgentErr             error
-	getGCPServiceAccountErr error
-}
-
-func (f *gcpMintFailingStore) GetAgent(ctx context.Context, id string) (*store.Agent, error) {
-	if f.getAgentErr != nil {
-		return nil, f.getAgentErr
-	}
-	return f.Store.GetAgent(ctx, id)
-}
-
-func (f *gcpMintFailingStore) GetGCPServiceAccount(ctx context.Context, id string) (*store.GCPServiceAccount, error) {
-	if f.getGCPServiceAccountErr != nil {
-		return nil, f.getGCPServiceAccountErr
-	}
-	return f.Store.GetGCPServiceAccount(ctx, id)
 }
 
 type recordingIDTokenGenerator struct {

@@ -68,6 +68,17 @@ type SystemOneService interface {
 
 	// RemoveProjectInstance removes a hub instance name from the project's allowlist (idempotent).
 	RemoveProjectInstance(ctx context.Context, projectID, instanceName string) (*ProjectSystemOneInstancesResponse, error)
+
+	// Evaluate runs a standalone System One evaluation against a project
+	// (POST /api/v1/projects/{projectId}/system-one/evaluations).
+	// Always sends v: 1, uses no-retry transport, and refuses unknown response v.
+	Evaluate(ctx context.Context, projectID string, req *SystemOneEvaluateRequest) (*SystemOneEvaluateResponse, error)
+
+	// ListEvaluationInstances returns credential-free capability summaries for
+	// System One provider instances enabled for standalone evaluation in a
+	// project (GET /api/v1/projects/{projectId}/system-one/evaluation-instances).
+	// Refuses unknown response v.
+	ListEvaluationInstances(ctx context.Context, projectID string) (*SystemOneEvaluationInstancesResponse, error)
 }
 
 type systemOneService struct {
@@ -207,6 +218,14 @@ type SystemOneAdapterAuthMode struct {
 	ScopesRequired        bool   `json:"scopesRequired,omitempty"`
 }
 
+// SystemOneKnownModel describes one static, adapter-documented model advertised
+// on GET /api/v1/admin/system-one/adapters.
+type SystemOneKnownModel struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"displayName,omitempty"`
+	Source      string `json:"source"`
+}
+
 // SystemOneAdapterCapability is the non-secret capability metadata for a
 // registered System One provider adapter returned by
 // GET /api/v1/admin/system-one/adapters.
@@ -218,6 +237,7 @@ type SystemOneAdapterCapability struct {
 	DefaultEndpoint      string                     `json:"defaultEndpoint,omitempty"`
 	ModelRequired        bool                       `json:"modelRequired"`
 	SupportsModelListing bool                       `json:"supportsModelListing"`
+	KnownModels          []SystemOneKnownModel      `json:"knownModels,omitempty"`
 	AuthModes            []SystemOneAdapterAuthMode `json:"authModes"`
 	AllowedSecretNames   []string                   `json:"allowedSecretNames,omitempty"`
 	DefaultSecretName    string                     `json:"defaultSecretName,omitempty"`

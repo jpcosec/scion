@@ -79,6 +79,7 @@ const (
 	doctorPHReasonPermissionDenied  = "permission_denied"
 	doctorPHReasonNotSupported      = "not_supported"
 	doctorPHReasonHubUnavailable    = "hub_unavailable"
+	doctorPHReasonNotSelected       = "not_selected"
 	doctorPHReasonError             = "error"
 )
 
@@ -192,6 +193,9 @@ func renderDoctorHealthSummary(summary *hubclient.HealthSummary, verbose bool) [
 	info("agents", healthSummaryAgentsLine(s, verbose))
 	info("dispatch", healthSummaryDispatchLine(s))
 	info("integrations", healthSummaryIntegrationsLine(s, verbose))
+	if rs := s.ReadinessStreaks; rs != nil && (rs.Total > 0 || rs.ScanLimited) {
+		info("readiness-streaks", healthSummaryReadinessStreaksLine(rs, verbose))
+	}
 	if sa := s.ServiceAccountCheck; sa != nil {
 		msg := "The service account assignment check cannot run"
 		if sa.Cause != "" {
@@ -299,11 +303,12 @@ func singleLineStrings(v reflect.Value) {
 	}
 }
 
-// singleLine turns CR and LF into spaces and removes every other control
-// character (see stripControlChars).
+// singleLine turns line breaks (CR, LF, NEL U+0085, and Unicode line/paragraph
+// separators U+2028/U+2029) into spaces and removes every other control
+// character and Unicode format/bidi character (see stripControlChars).
 func singleLine(s string) string {
 	return stripControlChars(strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' {
+		if r == '\n' || r == '\r' || r == '\u0085' || r == '\u2028' || r == '\u2029' {
 			return ' '
 		}
 		return r
@@ -462,6 +467,48 @@ func healthSummaryDispatchLine(s *hubclient.HealthSummary) string {
 		d.StuckMessages, d.StuckBrokerDispatch, d.FailedBrokerDispatch1h)
 }
 
+func healthSummaryReadinessStreaksLine(rs *hubclient.HealthSummaryReadinessStreaks, verbose bool) string {
+	var line string
+	if rs.ScanLimited && rs.Total == 0 {
+		line = "0 visible agent(s) with repeated not_ready delivery failures"
+	} else {
+		line = fmt.Sprintf("%d agent(s) with repeated not_ready delivery failures", rs.Total)
+	}
+	if rs.Threshold > 0 {
+		line += fmt.Sprintf(" (>=%d consecutive)", rs.Threshold)
+	}
+	if rs.Truncated {
+		line += " (list truncated)"
+	}
+	if !verbose {
+		return line
+	}
+	for _, it := range rs.Items {
+		label := it.AgentName
+		if label == "" {
+			label = it.AgentID
+		}
+		if it.ProjectSlug != "" {
+			label = it.ProjectSlug + " / " + label
+		}
+		parts := []string{fmt.Sprintf("%s: %d consecutive not_ready", label, it.Consecutive)}
+		switch {
+		case it.LastReason != "" && it.LastReasonHint != "":
+			parts = append(parts, fmt.Sprintf("last reason %s [%s]", it.LastReasonHint, it.LastReason))
+		case it.LastReason != "":
+			parts = append(parts, fmt.Sprintf("last reason [%s]", it.LastReason))
+		}
+		if it.LastFailureAt != nil {
+			parts = append(parts, "last failure "+clitime.Format(*it.LastFailureAt, clitime.Full))
+		}
+		if it.Remedy != "" {
+			parts = append(parts, it.Remedy)
+		}
+		line += "\n    " + strings.Join(parts, "; ")
+	}
+	return line
+}
+
 func healthSummaryIntegrationsLine(s *hubclient.HealthSummary, verbose bool) string {
 	c := s.IntegrationCounts
 	line := fmt.Sprintf("%d total: %d healthy, %d degraded, %d unhealthy, %d unknown", c.Total, c.Healthy, c.Degraded, c.Unhealthy, c.Unknown)
@@ -480,6 +527,9 @@ func healthSummaryIntegrationsLine(s *hubclient.HealthSummary, verbose bool) str
 		}
 		if it.Version != "" {
 			row += ", version " + it.Version
+		}
+		if it.MinScionVersion != "" {
+			row += ", requires scion >=" + it.MinScionVersion
 		}
 		if it.Reason != "" {
 			row += ", " + it.Reason

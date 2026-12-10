@@ -24,6 +24,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentidentitykey"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentlifecyclecursor"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentlifecycleoutbox"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentreadinessstreak"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentrecovery"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentreincarnation"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentserviceaccountassignment"
@@ -31,6 +32,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentsuspendscreen"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/allowlistentry"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/apikey"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/appsnapshot"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/brokerdispatch"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/brokerjointoken"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/brokerreportedrun"
@@ -40,6 +42,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/chatlinkcode"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/chatretentioncursor"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/chatretentionrun"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/chattriggerbinding"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/commandrequest"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/commandrun"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/conduitprincipalepoch"
@@ -71,6 +74,9 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/integrationconfig"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/integrationupdate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/invitecode"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/jiraprojectbinding"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/jiraprojectlink"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/jiraserviceaccount"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/launchreaperstate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/lifecyclehook"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/lifecyclehookagentphase"
@@ -89,15 +95,22 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/notificationsubscription"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/pendingsecret"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/policybinding"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/pricingalias"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/pricingconfigrevision"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/pricingoverride"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/project"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectappbinding"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectcontributor"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectgitsshkey"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectprestarthook"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectsyncstate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectvisitorexclusion"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectvisitorrule"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectworkspacemigration"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/relayinstance"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/rolebinding"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/roledefinition"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/ruleproposal"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/runattribution"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/runtimebroker"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/runtimeorphan"
@@ -105,6 +118,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/scheduledevent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/scheduledexecpollcursor"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/scheduledexecrun"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/scimtoken"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/secretrequest"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/skill"
@@ -119,13 +133,20 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/testinframarker"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/threadgroup"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/threadgroupmember"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/trajectoryharvest"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/trajectorysegment"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/triggerevent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/triggerfire"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/triggersubjectclaim"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/uploadsession"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagebudgetstate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usageevent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagegroupbudgetseed"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagegrouprollupdaily"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagereservation"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagerollupdaily"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagerolluphourly"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagescopecounterdaily"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/user"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/useraccesstoken"
@@ -206,6 +227,7 @@ func checkColumn(t, c string) error {
 			agentidentitykey.Table:              agentidentitykey.ValidColumn,
 			agentlifecyclecursor.Table:          agentlifecyclecursor.ValidColumn,
 			agentlifecycleoutbox.Table:          agentlifecycleoutbox.ValidColumn,
+			agentreadinessstreak.Table:          agentreadinessstreak.ValidColumn,
 			agentrecovery.Table:                 agentrecovery.ValidColumn,
 			agentreincarnation.Table:            agentreincarnation.ValidColumn,
 			agentserviceaccountassignment.Table: agentserviceaccountassignment.ValidColumn,
@@ -213,6 +235,7 @@ func checkColumn(t, c string) error {
 			agentsuspendscreen.Table:            agentsuspendscreen.ValidColumn,
 			allowlistentry.Table:                allowlistentry.ValidColumn,
 			apikey.Table:                        apikey.ValidColumn,
+			appsnapshot.Table:                   appsnapshot.ValidColumn,
 			brokerdispatch.Table:                brokerdispatch.ValidColumn,
 			brokerjointoken.Table:               brokerjointoken.ValidColumn,
 			brokerreportedrun.Table:             brokerreportedrun.ValidColumn,
@@ -222,6 +245,7 @@ func checkColumn(t, c string) error {
 			chatlinkcode.Table:                  chatlinkcode.ValidColumn,
 			chatretentioncursor.Table:           chatretentioncursor.ValidColumn,
 			chatretentionrun.Table:              chatretentionrun.ValidColumn,
+			chattriggerbinding.Table:            chattriggerbinding.ValidColumn,
 			commandrequest.Table:                commandrequest.ValidColumn,
 			commandrun.Table:                    commandrun.ValidColumn,
 			conduitprincipalepoch.Table:         conduitprincipalepoch.ValidColumn,
@@ -253,6 +277,9 @@ func checkColumn(t, c string) error {
 			integrationconfig.Table:             integrationconfig.ValidColumn,
 			integrationupdate.Table:             integrationupdate.ValidColumn,
 			invitecode.Table:                    invitecode.ValidColumn,
+			jiraprojectbinding.Table:            jiraprojectbinding.ValidColumn,
+			jiraprojectlink.Table:               jiraprojectlink.ValidColumn,
+			jiraserviceaccount.Table:            jiraserviceaccount.ValidColumn,
 			launchreaperstate.Table:             launchreaperstate.ValidColumn,
 			lifecyclehook.Table:                 lifecyclehook.ValidColumn,
 			lifecyclehookagentphase.Table:       lifecyclehookagentphase.ValidColumn,
@@ -271,18 +298,26 @@ func checkColumn(t, c string) error {
 			notificationsubscription.Table:      notificationsubscription.ValidColumn,
 			pendingsecret.Table:                 pendingsecret.ValidColumn,
 			policybinding.Table:                 policybinding.ValidColumn,
+			pricingalias.Table:                  pricingalias.ValidColumn,
+			pricingconfigrevision.Table:         pricingconfigrevision.ValidColumn,
+			pricingoverride.Table:               pricingoverride.ValidColumn,
 			project.Table:                       project.ValidColumn,
+			projectappbinding.Table:             projectappbinding.ValidColumn,
 			projectcontributor.Table:            projectcontributor.ValidColumn,
+			projectgitsshkey.Table:              projectgitsshkey.ValidColumn,
 			projectprestarthook.Table:           projectprestarthook.ValidColumn,
 			projectsyncstate.Table:              projectsyncstate.ValidColumn,
 			projectvisitorexclusion.Table:       projectvisitorexclusion.ValidColumn,
 			projectvisitorrule.Table:            projectvisitorrule.ValidColumn,
+			projectworkspacemigration.Table:     projectworkspacemigration.ValidColumn,
 			relayinstance.Table:                 relayinstance.ValidColumn,
 			rolebinding.Table:                   rolebinding.ValidColumn,
 			roledefinition.Table:                roledefinition.ValidColumn,
+			ruleproposal.Table:                  ruleproposal.ValidColumn,
 			runattribution.Table:                runattribution.ValidColumn,
 			runtimebroker.Table:                 runtimebroker.ValidColumn,
 			runtimeorphan.Table:                 runtimeorphan.ValidColumn,
+			scimtoken.Table:                     scimtoken.ValidColumn,
 			schedule.Table:                      schedule.ValidColumn,
 			scheduledevent.Table:                scheduledevent.ValidColumn,
 			scheduledexecpollcursor.Table:       scheduledexecpollcursor.ValidColumn,
@@ -301,13 +336,20 @@ func checkColumn(t, c string) error {
 			testinframarker.Table:               testinframarker.ValidColumn,
 			threadgroup.Table:                   threadgroup.ValidColumn,
 			threadgroupmember.Table:             threadgroupmember.ValidColumn,
+			trajectoryharvest.Table:             trajectoryharvest.ValidColumn,
+			trajectorysegment.Table:             trajectorysegment.ValidColumn,
 			trigger.Table:                       trigger.ValidColumn,
 			triggerevent.Table:                  triggerevent.ValidColumn,
 			triggerfire.Table:                   triggerfire.ValidColumn,
 			triggersubjectclaim.Table:           triggersubjectclaim.ValidColumn,
+			uploadsession.Table:                 uploadsession.ValidColumn,
+			usagebudgetstate.Table:              usagebudgetstate.ValidColumn,
 			usageevent.Table:                    usageevent.ValidColumn,
+			usagegroupbudgetseed.Table:          usagegroupbudgetseed.ValidColumn,
+			usagegrouprollupdaily.Table:         usagegrouprollupdaily.ValidColumn,
 			usagereservation.Table:              usagereservation.ValidColumn,
 			usagerollupdaily.Table:              usagerollupdaily.ValidColumn,
+			usagerolluphourly.Table:             usagerolluphourly.ValidColumn,
 			usagescopecounterdaily.Table:        usagescopecounterdaily.ValidColumn,
 			user.Table:                          user.ValidColumn,
 			useraccesstoken.Table:               useraccesstoken.ValidColumn,

@@ -22,8 +22,8 @@ full app, point the person to `scion tunnel` (below).
 1. Build the page as **one self-contained HTML file** (see Build settings),
    or, if the person confirms that the Hub's page view is on, as an app that
    uses only relative URLs (see With the Hub's page view on).
-2. Serve it on `127.0.0.1` on a free port (1024 or above; 9810 and 18380
-   cannot be exposed), as `index.html` so the root URL opens it:
+2. Serve it on `127.0.0.1` on a free port (1024 or above; 9810, 18380, and
+   18381 cannot be exposed), as `index.html` so the root URL opens it:
    `python3 -m http.server <port> --bind 127.0.0.1 --directory <folder>`
 3. Run: `scion expose <port> --label "<what it is>"`
 4. Verify it (see Verifying honestly).
@@ -81,7 +81,12 @@ For a full multi-file app, a backend API or a dev server, the human can use
 `scion tunnel` turned on. Keep the port exposed with `scion expose <port>`
 (the tunnel only reaches exposed ports), then suggest:
 
-    scion tunnel <agent> --port <port>
+    scion tunnel <agent> --port <port> --local-port <port>
+
+Without `--local-port`, `scion tunnel` binds a random free port on `127.0.0.1`;
+pass `--local-port` when the person or app expects a fixed local URL.
+`scion tunnel` is not available in agent mode, so you cannot test the tunnel
+command from inside your container.
 
 The app then opens on a local port on their machine and works as it does
 inside the agent. See

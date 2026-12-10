@@ -71,16 +71,6 @@ type agentCreateWrite struct {
 	OnCommitTx func(ctx context.Context, tx store.Store) error
 }
 
-// agentAssignedServiceAccountID returns the service account ID of agent's
-// assign-mode GCP identity, or "" when the agent has none.
-func agentAssignedServiceAccountID(agent *store.Agent) string {
-	if agent == nil || agent.AppliedConfig == nil || agent.AppliedConfig.GCPIdentity == nil ||
-		agent.AppliedConfig.GCPIdentity.MetadataMode != store.GCPMetadataModeAssign {
-		return ""
-	}
-	return agent.AppliedConfig.GCPIdentity.ServiceAccountID
-}
-
 // agentHasAssignModeIdentity reports whether agent's applied GCP identity is
 // in assign mode.
 func agentHasAssignModeIdentity(agent *store.Agent) bool {
@@ -187,7 +177,37 @@ func (s *Server) commitAgentCreate(ctx context.Context, w agentCreateWrite) erro
 			if err := stampAgent(ctx, tx, agent, creator); err != nil {
 				return err
 			}
+			// Lock the project row (FOR UPDATE on Postgres) so this create
+			// serializes against CommitProjectWorkspaceMigration, then verify
+			// the project's sharing mode still matches the mode AppliedConfig
+			// was resolved for.
+			if agent.ProjectID != "" {
+				lockedProj, projErr := tx.GetProjectForUpdate(ctx, agent.ProjectID)
+				if projErr != nil && !errors.Is(projErr, store.ErrNotFound) {
+					return projErr
+				}
+				if lockedProj != nil {
+					if err := checkWorkspaceMigrationClaimInStore(ctx, tx, agent.ProjectID); err != nil {
+						return err
+					}
+					if agent.AppliedConfig != nil {
+						resolvedForShared := agent.AppliedConfig.Workspace != "" && agent.AppliedConfig.GitClone == nil
+						resolvedForClone := agent.AppliedConfig.GitClone != nil
+						if resolvedForShared && !mountsHubProjectWorkspace(lockedProj) {
+							return fmt.Errorf("project workspace mode changed during agent create: %w", store.ErrVersionConflict)
+						}
+						if resolvedForClone && mountsHubProjectWorkspace(lockedProj) {
+							return fmt.Errorf("project workspace mode changed during agent create: %w", store.ErrVersionConflict)
+						}
+					}
+				}
+			}
 			if err := tx.CreateAgent(ctx, agent); err != nil {
+				return err
+			}
+			// §4 start double-check: after inserting the new agent row, verify
+			// no active workspace migration claim holds the project.
+			if err := checkWorkspaceMigrationClaimInStore(ctx, tx, agent.ProjectID); err != nil {
 				return err
 			}
 			// The caller sets Name to the slug, so IdentityKeysFor collapses to

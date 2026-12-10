@@ -14,6 +14,8 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,7 +35,7 @@ import (
 // usageDeriverFlushTimeout bounds how long ProcessResourceLogs waits for the
 // loopback ForceFlush to land in metricStreams. It never blocks the caller
 // indefinitely.
-const usageDeriverFlushTimeout = 5 * time.Second
+var usageDeriverFlushTimeout = 5 * time.Second
 
 // usageDedupeCapacity and usageDedupeTTL bound the dedupe LRU (design §3.3).
 const (
@@ -628,6 +630,43 @@ const (
 	grokBuildAPIErrorEvent   = "grok_code.api_error"
 )
 
+// GrokBuildVerifiedVersions lists the Grok Build (`grok`) CLI versions whose
+// native OTLP log schema and token semantics have been verified against live
+// captures and pinned by testdata/usage/grok-build-*.pb.json fixtures.
+//
+// Keep in sync with harnesses/grok-build/Dockerfile (ARG GROK_VERSION). See
+// docs-site/src/content/docs/contributing/harness-cli-version-bump.md for the
+// bump and re-verification process.
+var GrokBuildVerifiedVersions = []string{
+	"1.0.92",
+}
+
+// grokVersionTokenRe extracts a complete version token (optional leading "v",
+// X.Y.Z, plus any extra numeric segments, prerelease "-...", or build metadata
+// "+...") bounded by whitespace or parentheses/commas. Capturing the full token
+// ensures prereleases ("1.0.92-rc.1"), extra segments ("1.0.92.1"), and build
+// metadata ("1.0.92+build.1") are preserved verbatim and never silently
+// normalized to a verified "1.0.92".
+var grokVersionTokenRe = regexp.MustCompile(`(?:^|[\s(])v?(\d+\.\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:$|[\s),])`)
+
+// matchGrokBuildVerifiedVersion extracts the version token from raw (for
+// example "1.0.92 (b06756fd6256)" -> "1.0.92", "v1.0.92\n" -> "1.0.92",
+// "grok v1.0.93" -> "1.0.93") and reports whether it matches an entry in
+// GrokBuildVerifiedVersions exactly. Prereleases, extra version segments, and
+// build metadata are not stripped and do not match a release entry. Empty or
+// unparseable inputs return ("", false).
+func matchGrokBuildVerifiedVersion(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	m := grokVersionTokenRe.FindStringSubmatch(s)
+	if len(m) != 2 {
+		return "", false
+	}
+	return m[1], slices.Contains(GrokBuildVerifiedVersions, m[1])
+}
+
 type grokBuildUsageRule struct{}
 
 func (grokBuildUsageRule) Harness() string { return "grok-build" }
@@ -739,6 +778,7 @@ type UsageDeriver struct {
 
 	derived, duplicate, malformed atomic.Int64
 	malformedWarnOnce             sync.Once
+	unverifiedVersionWarnOnce     sync.Once
 
 	// WP3 population counters (wp3-design.md section 1.1): raw log
 	// records seen and matched by a log rule; metric batches walked, those
@@ -767,6 +807,16 @@ type UsageDeriver struct {
 	// (WP2 design section 2). Set by the Pipeline before the deriver is
 	// published, only when the GCP exporter is active.
 	analytics *UsageAnalytics
+
+	// suppressFlushFailed counts ForceFlush failures/timeouts before a
+	// suppression switch (best-effort flip proceeded without confirming flush).
+	suppressFlushFailed atomic.Int64
+
+	// suppressGuard, if set by the Pipeline, holds the pipeline's suppression
+	// read lock across the in-memory recordAnalytics + record pair so a
+	// concurrent suppression switch flushes pending counter deltas under the
+	// old decision before flipping the flag. Never held across ForceFlush.
+	suppressGuard func(func())
 }
 
 // UsageDiagnostics are fixed-cardinality usage-derivation counters, exposed
@@ -802,6 +852,7 @@ type UsageDiagnostics struct {
 	MetricBatchesMalformed                   int64
 	MetricIncrements                         int64
 	Ignored                                  int64
+	SuppressFlushFailed                      int64
 	// HarnessVersion is the last harness version seen on a recognized
 	// record, "" if none.
 	HarnessVersion string
@@ -969,7 +1020,7 @@ func (d *UsageDeriver) ProcessResourceMetrics(ctx context.Context, resourceMetri
 	matched := make(map[string]bool)
 	recorded := false
 	for _, rm := range resourceMetrics {
-		if rm == nil {
+		if rm == nil || isOnlyUsageDeriverScope(rm) {
 			continue
 		}
 		for _, br := range batchRules {
@@ -1031,8 +1082,10 @@ func (d *UsageDeriver) observeMetricBatch(ctx context.Context, rule metricBatchD
 			d.recordAnalytics(obs)
 			continue
 		}
-		d.recordAnalytics(obs)
-		d.record(ctx, increment)
+		d.withSuppressGuard(func() {
+			d.recordAnalytics(obs)
+			d.record(ctx, increment)
+		})
 		d.derived.Add(1)
 		recorded = true
 	}
@@ -1063,6 +1116,26 @@ func (d *UsageDeriver) observe(ctx context.Context, scopeName string, record *lo
 	return d.observeRecord(ctx, scopeName, nil, record)
 }
 
+// warnIfUnverifiedGrokVersion logs a one-time operator warning when a
+// recognized grok-build OTLP record reports a parseable CLI version outside
+// GrokBuildVerifiedVersions. Empty or unparseable versions are ignored silently
+// so missing metadata never produces false-positive warnings or burns the
+// sync.Once guard.
+func (d *UsageDeriver) warnIfUnverifiedGrokVersion(rawVersion string) {
+	ver, ok := matchGrokBuildVerifiedVersion(rawVersion)
+	if ver == "" || ok {
+		return
+	}
+	d.unverifiedVersionWarnOnce.Do(func() {
+		slog.Warn(
+			"grok-build CLI version differs from verified usage-decoding versions; usage reporting may silently degrade or miscount tokens — see docs-site/src/content/docs/contributing/harness-cli-version-bump.md",
+			"harness", "grok-build",
+			"installed_version", ver,
+			"verified_versions", strings.Join(GrokBuildVerifiedVersions, ","),
+		)
+	})
+}
+
 // observeRecord is observe with the record's resource attributes, which
 // the analytics event reads the harness version from.
 func (d *UsageDeriver) observeRecord(ctx context.Context, scopeName string, resourceAttrs []*commonpb.KeyValue, record *logspb.LogRecord) bool {
@@ -1079,6 +1152,9 @@ func (d *UsageDeriver) observeRecord(ctx context.Context, scopeName string, reso
 		d.logRecognized.Add(1)
 		if v := harnessVersionFromAttrs(record.GetAttributes(), resourceAttrs); v != "" {
 			d.lastHarnessVersion.Store(v)
+			if rule.Harness() == "grok-build" {
+				d.warnIfUnverifiedGrokVersion(v)
+			}
 		}
 		if err != nil {
 			d.malformed.Add(1)
@@ -1117,8 +1193,10 @@ func (d *UsageDeriver) observeRecord(ctx context.Context, scopeName string, reso
 			return false
 		}
 		// Outbox first, then counters (design section 2).
-		d.recordAnalytics(obs)
-		d.record(ctx, increment)
+		d.withSuppressGuard(func() {
+			d.recordAnalytics(obs)
+			d.record(ctx, increment)
+		})
 		d.derived.Add(1)
 		if d.apiOutcome != nil && increment.Calls != 0 {
 			d.apiOutcome(apiOutcomeFromRecord(record, increment, time.Now()))
@@ -1236,6 +1314,7 @@ func (d *UsageDeriver) Diagnostics() UsageDiagnostics {
 		MetricBatchesMalformed: d.metricMalformed.Load(),
 		MetricIncrements:       d.metricIn.Load(),
 		Ignored:                d.ignored.Load(),
+		SuppressFlushFailed:    d.suppressFlushFailed.Load(),
 	}
 	if v, ok := d.lastHarnessVersion.Load().(string); ok {
 		diag.HarnessVersion = v
@@ -1265,6 +1344,49 @@ func (d *UsageDeriver) HasMetricRule() bool {
 		}
 	}
 	return false
+}
+
+func (d *UsageDeriver) withSuppressGuard(fn func()) {
+	if d != nil && d.suppressGuard != nil {
+		d.suppressGuard(fn)
+		return
+	}
+	fn()
+}
+
+// isOnlyUsageDeriverScope reports whether every ScopeMetrics in rm comes from
+// UsageDeriver's own canonical-counter scope. Skipping these in
+// ProcessResourceMetrics guarantees a flushed canonical-counter batch can never
+// re-enter metric derivation or acquire suppressMu.
+func isOnlyUsageDeriverScope(rm *metricpb.ResourceMetrics) bool {
+	if rm == nil || len(rm.ScopeMetrics) == 0 {
+		return false
+	}
+	for _, sm := range rm.ScopeMetrics {
+		if sm.GetScope().GetName() != usageMetricScope {
+			return false
+		}
+	}
+	return true
+}
+
+// recordSuppressFlushFailure increments the diagnostic counter when a
+// pre-flip ForceFlush fails or times out.
+func (d *UsageDeriver) recordSuppressFlushFailure() {
+	if d == nil {
+		return
+	}
+	d.suppressFlushFailed.Add(1)
+}
+
+// ForceFlush flushes any pending canonical-counter deltas in the deriver's
+// loopback MeterProvider through the receiver's handleMetrics path. Safe on a
+// nil or no-op deriver.
+func (d *UsageDeriver) ForceFlush(ctx context.Context) error {
+	if d == nil || d.providers == nil || d.providers.MeterProvider == nil {
+		return nil
+	}
+	return d.providers.MeterProvider.ForceFlush(ctx)
 }
 
 // Shutdown releases the deriver's loopback providers, if any were created.

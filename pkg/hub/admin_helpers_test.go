@@ -15,8 +15,10 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +28,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/require"
 )
@@ -139,6 +142,28 @@ func putServerConfigDB(t *testing.T, srv *Server, ops *OperationalSettings, body
 	return rr
 }
 
+// putServerConfigFile sends a file-mode server-config PUT. If srv is nil, a
+// zero-value Server is used.
+func putServerConfigFile(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	if srv == nil {
+		srv = &Server{}
+	}
+	rr := httptest.NewRecorder()
+	srv.handlePutServerConfig(rr, adminRequest(http.MethodPut, "/api/v1/admin/server-config", body))
+	return rr
+}
+
+// captureWarnLogs routes the default slog logger to a buffer for the test.
+func captureWarnLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
 // sdsWriteGlobalNFSBlock writes a global settings file whose
 // server.shared_dir_storage carries a complete nfs block (backend local).
 func sdsWriteGlobalNFSBlock(t *testing.T) {
@@ -232,23 +257,30 @@ func fileModePutServerConfig(t *testing.T, srv *Server, body string) (*httptest.
 // when the server is built (newTestDBServerWithStore, or store: in the
 // Server literal).
 type settingsAuditStore struct {
-	store.Store
+	hook *hubstorefakes.HookStore
 	mu   sync.Mutex
 	recs []*store.MutationAuditRecord
 }
 
-func (s *settingsAuditStore) CreateMutationAudit(_ context.Context, rec *store.MutationAuditRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.recs = append(s.recs, rec)
-	return nil
+func newSettingsAuditStore() *settingsAuditStore {
+	s := &settingsAuditStore{}
+	s.hook = &hubstorefakes.HookStore{
+		OnCreateMutationAudit: func(_ context.Context, rec *store.MutationAuditRecord) error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.recs = append(s.recs, rec)
+			return nil
+		},
+		// ListRuntimeBrokers reports no brokers: the admin settings GET lists
+		// them for the image_registry provenance (ptone/scion#3916).
+		OnListRuntimeBrokers: func(context.Context, store.RuntimeBrokerFilter, store.ListOptions) (*store.ListResult[store.RuntimeBroker], error) {
+			return &store.ListResult[store.RuntimeBroker]{}, nil
+		},
+	}
+	return s
 }
 
-// ListRuntimeBrokers reports no brokers: the admin settings GET lists them
-// for the image_registry provenance (ptone/scion#3916).
-func (s *settingsAuditStore) ListRuntimeBrokers(context.Context, store.RuntimeBrokerFilter, store.ListOptions) (*store.ListResult[store.RuntimeBroker], error) {
-	return &store.ListResult[store.RuntimeBroker]{}, nil
-}
+func (s *settingsAuditStore) asStore() store.Store { return s.hook }
 
 // records returns the audit records written so far.
 func (s *settingsAuditStore) records() []*store.MutationAuditRecord {

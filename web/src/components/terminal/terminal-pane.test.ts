@@ -16,11 +16,35 @@ const zeroJitter = { random: () => 0 };
 const showToast = vi.fn();
 vi.mock('../../utils/toast.js', () => ({ showToast }));
 
+type MockBufferCell = {
+  getChars: () => string;
+  getFgColorMode: () => number;
+  getFgColor: () => number;
+  getBgColorMode: () => number;
+  getBgColor: () => number;
+  isBgDefault: () => boolean;
+  isInverse: () => number;
+};
 type MockTerminal = Record<'dispose' | 'reset' | 'focus' | 'blur', ReturnType<typeof vi.fn>> & {
+  cols: number;
+  rows: number;
   element: HTMLElement | undefined;
   input: Mock<(data: string) => void>;
   modes: { applicationCursorKeysMode: boolean; mouseTrackingMode: string };
   textarea: HTMLTextAreaElement | undefined;
+  buffer: {
+    active: {
+      type: 'normal' | 'alternate';
+      viewportY: number;
+      getLine: (y: number) => { getCell: (x: number) => MockBufferCell | undefined } | undefined;
+      getNullCell: () => MockBufferCell;
+    };
+  };
+  emitWriteParsed: () => void;
+  setRow0: (
+    text: string,
+    options?: { bufferType?: 'normal' | 'alternate'; styledAt?: number; bgColor?: number }
+  ) => void;
 };
 const terminal = vi.hoisted(() => ({
   instances: [] as MockTerminal[],
@@ -55,6 +79,69 @@ vi.mock('@xterm/xterm', () => ({
       for (const handler of this.dataHandlers) handler(data);
     });
     onBinary = vi.fn();
+    writeParsedHandlers: Array<() => void> = [];
+    onWriteParsed = vi.fn((handler: () => void) => {
+      this.writeParsedHandlers.push(handler);
+      return { dispose: vi.fn() };
+    });
+    emitWriteParsed = (): void => {
+      for (const handler of this.writeParsedHandlers) handler();
+    };
+    private row0Cells: MockBufferCell[] = [];
+    private bufferType: 'normal' | 'alternate' = 'alternate';
+    buffer = {
+      active: {
+        get type(): 'normal' | 'alternate' {
+          return this._owner.bufferType;
+        },
+        viewportY: 0,
+        _owner: this,
+        getLine: (y: number) =>
+          y === 0
+            ? {
+                getCell: (x: number) =>
+                  x >= 0 && x < this.cols
+                    ? (this.row0Cells[x] ?? this.makePlainCell(' '))
+                    : undefined,
+              }
+            : undefined,
+        getNullCell: () => this.makePlainCell(''),
+      },
+    };
+    private makePlainCell(ch: string): MockBufferCell {
+      return {
+        getChars: () => ch,
+        getFgColorMode: () => 0,
+        getFgColor: () => 0,
+        getBgColorMode: () => 0,
+        getBgColor: () => 0,
+        isBgDefault: () => true,
+        isInverse: () => 0,
+      };
+    }
+    setRow0 = (
+      text: string,
+      options?: { bufferType?: 'normal' | 'alternate'; styledAt?: number; bgColor?: number }
+    ): void => {
+      this.bufferType = options?.bufferType ?? 'alternate';
+      const styledAt = options?.styledAt;
+      const bgColor = options?.bgColor ?? 3;
+      this.row0Cells = Array.from({ length: this.cols }, (_, i) => {
+        const ch = i < text.length ? text[i] : ' ';
+        const styled = styledAt !== undefined && i >= styledAt;
+        return styled
+          ? {
+              getChars: () => ch,
+              getFgColorMode: () => 1,
+              getFgColor: () => 0,
+              getBgColorMode: () => 1,
+              getBgColor: () => bgColor,
+              isBgDefault: () => false,
+              isInverse: () => 0,
+            }
+          : this.makePlainCell(ch);
+      });
+    };
     attachCustomKeyEventHandler = vi.fn();
     constructor() {
       terminal.instances.push(this);
@@ -135,6 +222,7 @@ beforeEach(() => {
         name: 'test',
         phase: 'running',
         exposedPorts: [3000, 3001, 3002, 3003].map((port) => ({ port })),
+        _capabilities: { actions: ['read', 'attach', 'port_access'] },
       })
     )
   );
@@ -1871,6 +1959,50 @@ describe('compact pane header (ptone/scion#4324)', () => {
     expect(bar.querySelector('.pane-action-btn')).not.toBeNull();
   });
 
+  it('applies compact class and tightened spacing rules to the toolbar in compact mode (ptone/scion#4430)', async () => {
+    await withProject(false);
+    expect(toolbar().classList.contains('compact')).toBe(false);
+
+    page.compactHeader = true;
+    await page.updateComplete;
+    expect(toolbar().classList.contains('compact')).toBe(true);
+    expect(toolbar().classList.contains('phone')).toBe(false);
+
+    // Loading state also preserves the compact class on .toolbar.
+    (page as unknown as { loading: boolean }).loading = true;
+    await page.updateComplete;
+    expect(toolbar().classList.contains('compact')).toBe(true);
+    (page as unknown as { loading: boolean }).loading = false;
+    await page.updateComplete;
+
+    // Phone chrome keeps its own class alongside compact, and compact CSS is
+    // scoped to :not(.phone) so phone touch targets stay unchanged.
+    page.phoneChrome = true;
+    await page.updateComplete;
+    expect(toolbar().classList.contains('phone')).toBe(true);
+    expect(toolbar().classList.contains('compact')).toBe(true);
+    page.phoneChrome = false;
+    await page.updateComplete;
+
+    const styles = (
+      customElements.get('scion-terminal-pane') as unknown as {
+        styles: { cssText: string };
+      }
+    ).styles.cssText.replace(/\s+/g, ' ');
+    expect(styles).toMatch(
+      /\.toolbar\.compact:not\(\.phone\) \{[^}]*gap: 0\.375rem;[^}]*padding-inline: 0\.5rem;/
+    );
+    expect(styles).toMatch(
+      /\.toolbar\.compact:not\(\.phone\) \.toolbar-tail \{[^}]*gap: 0\.375rem;/
+    );
+    expect(styles).toMatch(
+      /\.toolbar\.compact:not\(\.phone\) \.back-link\.compact, \.toolbar\.compact:not\(\.phone\) \.pane-action-btn \{[^}]*width: 28px;[^}]*height: 28px;/
+    );
+    expect(styles).toMatch(
+      /\.toolbar\.compact:not\(\.phone\) \.toggle-group button \{[^}]*width: 32px;[^}]*height: 28px;/
+    );
+  });
+
   it('defines narrow-container toolbar rules and renders overflow menu items (ptone/scion#9406)', async () => {
     await withProject(true);
     const styles = (
@@ -1900,6 +2032,7 @@ describe('compact pane header (ptone/scion#4324)', () => {
       phase: 'running',
       harnessAuth: 'none',
       resolvedHarness: 'claude',
+      _capabilities: { actions: ['read', 'attach', 'port_access'] },
     };
     internal.agentPhase = 'running';
     page.requestUpdate();
@@ -3242,6 +3375,524 @@ describe('touch key bar', () => {
       );
     } finally {
       removeWindowSpy.mockRestore();
+    }
+  });
+});
+
+describe('Terminal help overlay (ptone/scion#383)', () => {
+  function helpButton(): HTMLButtonElement | null {
+    return (
+      page.shadowRoot?.querySelector<HTMLButtonElement>('[data-testid="terminal-help-btn"]') ?? null
+    );
+  }
+
+  function helpDialog(): HTMLElement | null {
+    return page.shadowRoot?.querySelector<HTMLElement>('sl-dialog.terminal-help-dialog') ?? null;
+  }
+
+  it('renders a help button in the toolbar and keeps the dialog closed initially', async () => {
+    await mountConnected();
+    const btn = helpButton();
+    expect(btn).not.toBeNull();
+    expect(btn?.getAttribute('aria-label')).toBe('Terminal help');
+    expect(btn?.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(btn?.querySelector('sl-icon')?.getAttribute('name')).toBe('question-circle');
+    expect(helpDialog()).toBeNull();
+  });
+
+  it('opens the help dialog on button click, dispatches dialog-open event, and renders accurate help content', async () => {
+    await mountConnected();
+    const events: Event[] = [];
+    const onOpen = (e: Event) => events.push(e);
+    document.addEventListener(TERMINAL_PANE_DIALOG_OPEN_EVENT, onOpen);
+    try {
+      helpButton()!.click();
+      await page.updateComplete;
+
+      const dialog = helpDialog();
+      expect(dialog).not.toBeNull();
+      expect(dialog?.hasAttribute('open')).toBe(true);
+      expect(dialog?.getAttribute('label')).toBe('Terminal Help');
+      expect(events).toHaveLength(1);
+
+      const text = dialog?.textContent ?? '';
+      // Switching views & windows
+      expect(text).toContain('Agent');
+      expect(text).toContain('Shell');
+      expect(text).toContain('Ctrl+B A');
+      expect(text).toContain('Ctrl+B S');
+      expect(text).toContain('Ctrl+1');
+      expect(text).toContain('Console, Chat, and Terminals');
+      expect(text).not.toContain('Dashboard');
+      // Text selection & tmux copy-mode
+      expect(text).toContain('Shift');
+      expect(text).toContain('copy-mode');
+      expect(text).toContain('Ctrl+B [');
+      expect(text).toContain('Ctrl+B m');
+      // Keyboard shortcuts
+      expect(text).toContain('Shift+Enter');
+      expect(text).toContain('Ctrl+Shift+C');
+      expect(text).toContain('Ctrl+Shift+V');
+      expect(text).toContain('Ctrl+K');
+    } finally {
+      document.removeEventListener(TERMINAL_PANE_DIALOG_OPEN_EVENT, onOpen);
+    }
+  });
+
+  it('closes the help dialog via the footer Close button and returns focus to the terminal', async () => {
+    await mountConnected();
+    helpButton()!.click();
+    await page.updateComplete;
+    expect(helpDialog()).not.toBeNull();
+
+    const latestTerm = terminal.instances.at(-1)!;
+    latestTerm.focus.mockClear();
+
+    const closeBtn = helpDialog()!.querySelector<HTMLElement>('sl-button[slot="footer"]');
+    expect(closeBtn).not.toBeNull();
+    closeBtn!.dispatchEvent(new Event('click', { bubbles: true, composed: true }));
+    await page.updateComplete;
+
+    expect(helpDialog()).toBeNull();
+    expect(latestTerm.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes on sl-request-close from the dialog itself and ignores bubbled child events', async () => {
+    await mountConnected();
+    helpButton()!.click();
+    await page.updateComplete;
+    const dialog = helpDialog()!;
+    expect(dialog).not.toBeNull();
+
+    // Bubbled event from a nested element must be ignored.
+    const child = dialog.querySelector('h3')!;
+    child.dispatchEvent(new CustomEvent('sl-request-close', { bubbles: true, composed: true }));
+    await page.updateComplete;
+    expect(helpDialog()).not.toBeNull();
+
+    // Event directly on the dialog closes it.
+    dialog.dispatchEvent(new CustomEvent('sl-request-close', { bubbles: true, composed: true }));
+    await page.updateComplete;
+    expect(helpDialog()).toBeNull();
+  });
+
+  it('opens the help dialog from the toolbar overflow menu', async () => {
+    await mountConnected();
+    const menu = page.shadowRoot?.querySelector('sl-dropdown.toolbar-overflow sl-menu');
+    expect(menu?.querySelector('sl-menu-item[value="help"]')).not.toBeNull();
+
+    menu!.dispatchEvent(new CustomEvent('sl-select', { detail: { item: { value: 'help' } } }));
+    await page.updateComplete;
+    expect(helpDialog()).not.toBeNull();
+  });
+
+  it('renders and closes the help dialog from phone-chrome overflow in the loading branch', async () => {
+    await mountConnected();
+    const internal = page as unknown as { loading: boolean; phoneChrome: boolean };
+    internal.phoneChrome = true;
+    internal.loading = true;
+    await page.updateComplete;
+
+    const menu = page.shadowRoot?.querySelector('sl-dropdown.toolbar-overflow sl-menu') ?? null;
+    expect(menu).not.toBeNull();
+    expect(menu!.querySelector('sl-menu-item[value="help"]')).not.toBeNull();
+
+    menu!.dispatchEvent(new CustomEvent('sl-select', { detail: { item: { value: 'help' } } }));
+    await page.updateComplete;
+    expect(helpDialog()).not.toBeNull();
+
+    helpDialog()!
+      .querySelector<HTMLElement>('sl-button[slot="footer"]')!
+      .dispatchEvent(new Event('click', { bubbles: true, composed: true }));
+    await page.updateComplete;
+    expect(helpDialog()).toBeNull();
+  });
+
+  it('renders and closes the help dialog from phone-chrome overflow in the error branch', async () => {
+    await mountConnected();
+    const internal = page as unknown as {
+      phoneChrome: boolean;
+      terminal: unknown;
+      error: string | null;
+    };
+    const realTerminal = internal.terminal;
+    Object.defineProperty(page, 'session', {
+      configurable: true,
+      get: () => ({ state: { agentId, error: 'Agent stopped' } }),
+    });
+    try {
+      internal.phoneChrome = true;
+      internal.terminal = null;
+      internal.error = 'Agent stopped';
+      page.requestUpdate();
+      await page.updateComplete;
+
+      expect(page.shadowRoot?.querySelector('.error-state')).not.toBeNull();
+      const menu = page.shadowRoot?.querySelector('sl-dropdown.toolbar-overflow sl-menu') ?? null;
+      expect(menu).not.toBeNull();
+      expect(menu!.querySelector('sl-menu-item[value="help"]')).not.toBeNull();
+
+      menu!.dispatchEvent(new CustomEvent('sl-select', { detail: { item: { value: 'help' } } }));
+      await page.updateComplete;
+      expect(helpDialog()).not.toBeNull();
+
+      helpDialog()!
+        .querySelector<HTMLElement>('sl-button[slot="footer"]')!
+        .dispatchEvent(new Event('click', { bubbles: true, composed: true }));
+      await page.updateComplete;
+      expect(helpDialog()).toBeNull();
+    } finally {
+      internal.terminal = realTerminal;
+      delete (page as unknown as { session?: unknown }).session;
+    }
+  });
+});
+
+describe('tmux copy-mode jump-to-live affordance (ptone/scion#9407)', () => {
+  const jumpButton = (): HTMLButtonElement | null =>
+    page.shadowRoot?.querySelector<HTMLButtonElement>('[data-testid="terminal-jump-to-live"]') ??
+    null;
+
+  function setCopyModeBadge(term: MockTerminal, badge: string): void {
+    const start = term.cols - badge.length;
+    const padded = ' '.repeat(start) + badge;
+    term.setRow0(padded, { bufferType: 'alternate', styledAt: start });
+    term.emitWriteParsed();
+  }
+
+  it('is hidden in live mode and appears when tmux copy-mode is active', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    expect(jumpButton()).toBeNull();
+
+    setCopyModeBadge(term, '[5/22]');
+    await page.updateComplete;
+
+    const btn = jumpButton();
+    expect(btn).not.toBeNull();
+    expect(btn!.tagName).toBe('BUTTON');
+    expect(btn!.type).toBe('button');
+    // Accessible name starts with the visible text ("Jump to live")
+    expect(btn!.textContent?.trim()).toContain('Jump to live');
+    const ariaLabel = btn!.getAttribute('aria-label') ?? btn!.textContent?.trim() ?? '';
+    expect(ariaLabel.startsWith('Jump to live')).toBe(true);
+    // Decorative icon hidden from screen readers
+    expect(btn!.querySelector('sl-icon')?.getAttribute('aria-hidden')).toBe('true');
+    // Container is a polite status live region
+    const banner = btn!.closest('.copy-mode-banner');
+    expect(banner?.getAttribute('role')).toBe('status');
+    expect(banner?.getAttribute('aria-live')).toBe('polite');
+  });
+
+  it('does not show for plain unstyled [offset/total] text in normal output', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const badge = '[5/22]';
+    term.setRow0(' '.repeat(term.cols - badge.length) + badge, { bufferType: 'alternate' });
+    term.emitWriteParsed();
+    await page.updateComplete;
+
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('clicking Jump to live sends q to exit copy-mode, hides the affordance, and focuses the terminal', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const socket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[12/40]');
+    await page.updateComplete;
+    const btn = jumpButton();
+    expect(btn).not.toBeNull();
+
+    socket.send.mockClear();
+    term.focus.mockClear();
+    btn!.click();
+    await page.updateComplete;
+
+    const sentPayloads = socket.send.mock.calls.map(
+      ([raw]) => JSON.parse(raw as string) as unknown
+    );
+    expect(sentPayloads).toContainEqual({ type: 'data', data: btoa('q') });
+    expect(jumpButton()).toBeNull();
+    expect(term.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('rapid double-click on Jump to live before re-render sends q only once', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const socket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[12/40]');
+    await page.updateComplete;
+    const btn = jumpButton();
+    expect(btn).not.toBeNull();
+
+    socket.send.mockClear();
+    btn!.click();
+    btn!.click();
+    await page.updateComplete;
+
+    const sentPayloads = socket.send.mock.calls.map(
+      ([raw]) => JSON.parse(raw as string) as { type: string; data?: string }
+    );
+    expect(sentPayloads).toEqual([{ type: 'data', data: btoa('q') }]);
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('clicking Jump to live after copy-mode has already exited in the buffer sends nothing', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const socket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[12/40]');
+    await page.updateComplete;
+    const btn = jumpButton();
+    expect(btn).not.toBeNull();
+
+    // Underlying buffer exited copy-mode before Lit unmounted the button.
+    term.setRow0('user@host:~$ ', { bufferType: 'alternate' });
+    socket.send.mockClear();
+    term.focus.mockClear();
+    btn!.click();
+    await page.updateComplete;
+
+    expect(socket.send).not.toHaveBeenCalled();
+    expect(term.focus).not.toHaveBeenCalled();
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('hides automatically when tmux exits copy-mode (e.g. q/Esc or message delivery)', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+
+    setCopyModeBadge(term, '[3/15]');
+    await page.updateComplete;
+    expect(jumpButton()).not.toBeNull();
+
+    // Tmux redraws live pane without the copy-mode badge
+    term.setRow0('user@host:~$ ', { bufferType: 'alternate' });
+    term.emitWriteParsed();
+    await page.updateComplete;
+
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('hides when the terminal session disconnects', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const socket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[2/10]');
+    await page.updateComplete;
+    expect(jumpButton()).not.toBeNull();
+
+    socket.onclose?.({ code: 1006 });
+    await page.updateComplete;
+
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('clears stale copy-mode state across reconnect/reset and re-detects after redraw', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const firstSocket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[4/20]');
+    await page.updateComplete;
+    expect(jumpButton()).not.toBeNull();
+
+    firstSocket.readyState = 3;
+    firstSocket.onclose?.({ code: 1006 });
+    await page.updateComplete;
+    expect(jumpButton()).toBeNull();
+
+    const beforeCount = FakeSocket.instances.length;
+    void page.session!.connect();
+    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(beforeCount + 1));
+    const reconnected = FakeSocket.instances.at(-1)!;
+    reconnected.open();
+    reconnected.data();
+    await page.updateComplete;
+
+    expect(term.reset).toHaveBeenCalled();
+    expect(jumpButton()).toBeNull();
+
+    // Tmux redraws the copy-mode badge on the reconnected session.
+    setCopyModeBadge(term, '[4/20]');
+    await page.updateComplete;
+    expect(jumpButton()).not.toBeNull();
+  });
+
+  it('sends plain q (or nothing if copy-mode exited) while sticky Ctrl/Alt touch modifiers are armed', async () => {
+    window.__SCION_FEATURES__ = { 'web.terminal_key_bar': true };
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, String(v)),
+      removeItem: (k: string) => void store.delete(k),
+    });
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({
+        media: '(hover: none) and (pointer: coarse)',
+        matches: true,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }))
+    );
+
+    try {
+      await mountConnected();
+      const term = terminal.instances[0];
+      const socket = FakeSocket.instances[0];
+
+      const ctrlBtn = page.shadowRoot!.querySelector<HTMLButtonElement>(
+        '.key-bar button[aria-label^="Ctrl"]'
+      )!;
+      const altBtn = page.shadowRoot!.querySelector<HTMLButtonElement>(
+        '.key-bar button[aria-label^="Alt"]'
+      )!;
+      ctrlBtn.click();
+      altBtn.click();
+      await page.updateComplete;
+      expect(ctrlBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(altBtn.getAttribute('aria-pressed')).toBe('true');
+
+      setCopyModeBadge(term, '[8/30]');
+      await page.updateComplete;
+      socket.send.mockClear();
+      jumpButton()!.click();
+      await page.updateComplete;
+
+      const sentPayloads = socket.send.mock.calls.map(
+        ([raw]) => JSON.parse(raw as string) as { type: string; data?: string }
+      );
+      expect(sentPayloads).toEqual([{ type: 'data', data: btoa('q') }]);
+      expect(jumpButton()).toBeNull();
+
+      // With modifiers still armed, clicking after copy-mode already exited sends nothing.
+      setCopyModeBadge(term, '[2/10]');
+      await page.updateComplete;
+      expect(ctrlBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(altBtn.getAttribute('aria-pressed')).toBe('true');
+      term.setRow0('user@host:~$ ', { bufferType: 'alternate' });
+      socket.send.mockClear();
+      jumpButton()!.click();
+      await page.updateComplete;
+
+      expect(socket.send).not.toHaveBeenCalled();
+      expect(jumpButton()).toBeNull();
+    } finally {
+      delete window.__SCION_FEATURES__;
+    }
+  });
+});
+
+describe('Exposed port links capability gate (ptone/scion#2939)', () => {
+  async function mountAgentWithPorts(overrides: Record<string, unknown>): Promise<void> {
+    page.dispose();
+    page.remove();
+    FakeSocket.instances = [];
+    FakeEventSource.instances = [];
+    terminal.instances.length = 0;
+    frames = [];
+
+    fetcher.mockImplementation(() =>
+      Promise.resolve(
+        json({
+          id: agentId,
+          name: 'test',
+          phase: 'running',
+          exposedPorts: [{ port: 8080, label: 'web' }, { port: 3000 }],
+          ...overrides,
+        })
+      )
+    );
+
+    registry = new TerminalSessionRegistry(
+      { hubUrl: window.location.origin, accountId: 'account-1' },
+      zeroJitter
+    );
+    page = document.createElement('scion-terminal-pane');
+    page.open(registry, agentId);
+    await mountConnected();
+  }
+
+  it('preserves _capabilities from the agent fetch and shows port links when port_access is granted', async () => {
+    await mountAgentWithPorts({ _capabilities: { actions: ['read', 'attach', 'port_access'] } });
+
+    const internal = page as unknown as {
+      agent: { _capabilities?: { actions: string[] } } | null;
+    };
+    expect(internal.agent?._capabilities).toEqual({
+      actions: ['read', 'attach', 'port_access'],
+    });
+
+    const links = Array.from(page.shadowRoot!.querySelectorAll<HTMLAnchorElement>('a.port-btn'));
+    expect(links.map((a) => a.getAttribute('href'))).toEqual([
+      `/api/v1/agents/${agentId}/ports/8080/proxy/`,
+      `/api/v1/agents/${agentId}/ports/3000/proxy/`,
+    ]);
+    const overflowPorts = Array.from(
+      page.shadowRoot!.querySelectorAll('sl-dropdown.toolbar-overflow sl-menu-item[value^="port:"]')
+    ).map((el) => el.getAttribute('value'));
+    expect(overflowPorts).toEqual(['port:8080', 'port:3000']);
+  });
+
+  it('renders the ports dropdown for 4+ ports when port_access is granted', async () => {
+    await mountAgentWithPorts({
+      exposedPorts: [3000, 3001, 3002, 3003].map((port) => ({ port })),
+      _capabilities: { actions: ['read', 'attach', 'port_access'] },
+    });
+
+    expect(page.shadowRoot!.querySelector('.port-dropdown-trigger')).not.toBeNull();
+    expect(page.shadowRoot!.querySelectorAll('.port-dropdown-menu a')).toHaveLength(4);
+  });
+
+  it('hides port links and overflow port items when port_access is missing', async () => {
+    await mountAgentWithPorts({ _capabilities: { actions: ['read', 'attach'] } });
+
+    const internal = page as unknown as {
+      agent: { _capabilities?: { actions: string[] } } | null;
+    };
+    expect(internal.agent?._capabilities).toEqual({ actions: ['read', 'attach'] });
+
+    expect(page.shadowRoot!.querySelectorAll('a.port-btn')).toHaveLength(0);
+    expect(page.shadowRoot!.querySelector('.port-dropdown')).toBeNull();
+    expect(
+      page.shadowRoot!.querySelectorAll('sl-dropdown.toolbar-overflow sl-menu-item[value^="port:"]')
+    ).toHaveLength(0);
+  });
+
+  it('hides the 4+ ports dropdown when port_access is missing', async () => {
+    await mountAgentWithPorts({
+      exposedPorts: [3000, 3001, 3002, 3003].map((port) => ({ port })),
+      _capabilities: { actions: ['read', 'attach'] },
+    });
+
+    expect(page.shadowRoot!.querySelector('.port-dropdown')).toBeNull();
+    expect(page.shadowRoot!.querySelectorAll('a.port-btn')).toHaveLength(0);
+  });
+
+  it('fails closed when _capabilities is absent from the fetched agent', async () => {
+    await mountAgentWithPorts({});
+
+    expect(page.shadowRoot!.querySelectorAll('a.port-btn')).toHaveLength(0);
+    expect(page.shadowRoot!.querySelector('.port-dropdown')).toBeNull();
+    expect(
+      page.shadowRoot!.querySelectorAll('sl-dropdown.toolbar-overflow sl-menu-item[value^="port:"]')
+    ).toHaveLength(0);
+
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    try {
+      const menu = page.shadowRoot!.querySelector('sl-dropdown.toolbar-overflow sl-menu')!;
+      menu.dispatchEvent(
+        new CustomEvent('sl-select', { detail: { item: { value: 'port:8080' } } })
+      );
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
     }
   });
 });

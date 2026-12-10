@@ -79,6 +79,7 @@ func TestUserMeInboxSummary_FlagOffAndMethodCheck(t *testing.T) {
 func TestUserMeInboxSummary_AuthAndValidation(t *testing.T) {
 	f := newChatFixture(t)
 	setInboxDashboardExperiment(t, f.srv, true)
+	setServerExperimentDefault(t, f.srv, experiments.Artifacts, false)
 	ctx := context.Background()
 
 	memberUser, err := f.s.GetUser(ctx, f.member)
@@ -139,7 +140,7 @@ func TestUserMeInboxSummary_AuthAndValidation(t *testing.T) {
 	uatHubResp := decodeInboxSummary(t, uatHubRec)
 	assert.Equal(t, "no-store", uatHubRec.Header().Get("Cache-Control"))
 	assert.Equal(t, 0, uatHubResp.Total)
-	require.Len(t, uatHubResp.Categories, 6)
+	require.Len(t, uatHubResp.Categories, 7)
 	assert.Equal(t, InboxStateUnavailable, uatHubResp.Categories[InboxCategoryPendingSecrets].State)
 	assert.Equal(t, 0, uatHubResp.Categories[InboxCategoryPendingSecrets].Count)
 	assert.False(t, uatHubResp.Categories[InboxCategoryPendingSecrets].CountsTowardTotal, "unavailable category must not count toward total")
@@ -158,7 +159,7 @@ func TestUserMeInboxSummary_AuthAndValidation(t *testing.T) {
 	assert.NotEmpty(t, sessResp.GeneratedAt)
 	assert.Equal(t, 1, sessResp.Total)
 	assert.False(t, sessResp.TotalCapped)
-	for _, key := range []string{InboxCategoryDecisions, InboxCategoryAgentSecrets, InboxCategoryWaiting, InboxCategoryReviews, InboxCategoryPendingSecrets, InboxCategoryChat} {
+	for _, key := range []string{InboxCategoryDecisions, InboxCategoryAgentSecrets, InboxCategoryAgentExecutions, InboxCategoryWaiting, InboxCategoryReviews, InboxCategoryPendingSecrets, InboxCategoryChat} {
 		assert.Contains(t, sessResp.Categories, key)
 	}
 	assert.Equal(t, InboxStateOK, sessResp.Categories[InboxCategoryPendingSecrets].State)
@@ -176,7 +177,7 @@ func TestUserMeInboxSummary_AuthAndValidation(t *testing.T) {
 	assert.Equal(t, InboxStateOK, chatCat.State)
 	assert.Equal(t, 0, chatCat.Count)
 	assert.Empty(t, chatCat.Previews)
-	assert.Equal(t, map[string]int{"dms": 0, "mentions": 0, "unreadConversations": 0}, chatCat.Breakdown)
+	assert.Equal(t, map[string]int{"dms": 0, "mentions": 0, "projects": 0, "starredMessages": 0, "unreadConversations": 0}, chatCat.Breakdown)
 
 	// Verify raw JSON wire shape: waiting always emits "agentIds": [] when state=="ok"
 	// and count==0, while other categories omit "agentIds".
@@ -836,8 +837,7 @@ func TestUserMeInboxSummary_WaitingCategory(t *testing.T) {
 		if deleted {
 			got, gErr := f.s.GetAgent(ctx, a.ID)
 			require.NoError(t, gErr)
-			got.DeletedAt = time.Now().UTC()
-			require.NoError(t, f.s.UpdateAgent(ctx, got))
+			markAgentSoftDeletedAt(t, ctx, f.s, got.ID, time.Now().UTC())
 		}
 		return a
 	}

@@ -470,4 +470,250 @@ describe('StateManager resync on a stale SSE reconnect', () => {
     // listeners and timers do not outlive the test.
     (sm as unknown as { sseClient: { disconnect(): void } }).sseClient.disconnect();
   });
+
+  it('resets connectedGeneration when setCurrentUserId reopens SSE so sseConnected waits for the new stream', async () => {
+    const sm = new StateManager();
+    sm.setScope({ type: 'dashboard' });
+    expect(FakeEventSource.instances).toHaveLength(1);
+    latest().open();
+    await expect(sm.sseConnected(sm.scopeGeneration)).resolves.toBeUndefined();
+
+    sm.setCurrentUserId('user-42');
+    expect(FakeEventSource.instances).toHaveLength(2);
+    const secondStream = latest();
+    expect(secondStream.readyState).toBe(FakeEventSource.CONNECTING);
+
+    let resolved = false;
+    const waitPromise = sm.sseConnected(sm.scopeGeneration).then(() => {
+      resolved = true;
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+
+    secondStream.open();
+    await waitPromise;
+    expect(resolved).toBe(true);
+
+    sm.disconnect();
+  });
+
+  it('skips SSE reconnect when setCurrentUserId leaves subjects unchanged (agent-feed)', async () => {
+    const sm = new StateManager();
+    const resync = vi.fn();
+    sm.addEventListener('agents-resync', resync);
+    sm.setScope({ type: 'agent-feed' });
+    expect(FakeEventSource.instances).toHaveLength(1);
+    latest().open();
+    await expect(sm.sseConnected(sm.scopeGeneration)).resolves.toBeUndefined();
+
+    sm.setCurrentUserId('user-42');
+    expect(FakeEventSource.instances).toHaveLength(1);
+    await expect(sm.sseConnected(sm.scopeGeneration)).resolves.toBeUndefined();
+    expect(resync).not.toHaveBeenCalled();
+
+    sm.disconnect();
+  });
+
+  it('emits agents-resync once when setCurrentUserId reopens a live stream so missed events are caught up', () => {
+    const sm = new StateManager();
+    sm.setScope({ type: 'dashboard' });
+    latest().open();
+
+    // Seed an agent while the first stream is live.
+    const token = sm.beginSeedEpoch();
+    sm.seedAgents(
+      [
+        {
+          id: 'agent-1',
+          name: 'alpha',
+          projectId: 'proj-1',
+          phase: 'running',
+        } as unknown as Parameters<StateManager['seedAgents']>[0][number],
+      ],
+      { token }
+    );
+    sm.endSeedEpoch(token);
+    expect(sm.getAgent('agent-1')?.phase).toBe('running');
+
+    // Consumer listens for agents-resync to refetch latest server state.
+    let serverPhase: 'running' | 'stopped' = 'running';
+    const resync = vi.fn(() => {
+      sm.seedAgents([
+        {
+          id: 'agent-1',
+          name: 'alpha',
+          projectId: 'proj-1',
+          phase: serverPhase,
+        } as unknown as Parameters<StateManager['seedAgents']>[0][number],
+      ]);
+    });
+    sm.addEventListener('agents-resync', resync);
+
+    // Switch user: closes stream 1 and opens stream 2 with the new user subjects.
+    const firstStream = latest();
+    sm.setCurrentUserId('user-42');
+    expect(firstStream.readyState).toBe(FakeEventSource.CLOSED);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    const secondStream = latest();
+    expect(secondStream.readyState).toBe(FakeEventSource.CONNECTING);
+
+    // Server publishes a state change during the reconnect gap (never delivered over SSE).
+    serverPhase = 'stopped';
+    expect(resync).not.toHaveBeenCalled();
+    expect(sm.getAgent('agent-1')?.phase).toBe('running');
+
+    // Replacement stream connects: agents-resync fires once and catches up the missed state.
+    secondStream.open();
+    expect(resync).toHaveBeenCalledTimes(1);
+    expect(sm.getAgent('agent-1')?.phase).toBe('stopped');
+
+    // Server's own connected acknowledgement on the same stream does not re-trigger resync.
+    secondStream.dispatchEvent(
+      new MessageEvent('connected', { data: JSON.stringify({ connectionId: 'c2', subjects: [] }) })
+    );
+    expect(resync).toHaveBeenCalledTimes(1);
+
+    // Switching to another user reopens again and fires one more agents-resync on connect.
+    sm.setCurrentUserId('user-99');
+    expect(FakeEventSource.instances).toHaveLength(3);
+    latest().open();
+    expect(resync).toHaveBeenCalledTimes(2);
+
+    sm.disconnect();
+  });
+
+  it('does not emit agents-resync when setCurrentUserId reopens before the first stream ever connected', () => {
+    const sm = new StateManager();
+    const resync = vi.fn();
+    sm.addEventListener('agents-resync', resync);
+
+    // Scope starts connecting, but has not opened yet when bootstrap sets the user ID.
+    sm.setScope({ type: 'dashboard' });
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(latest().readyState).toBe(FakeEventSource.CONNECTING);
+
+    sm.setCurrentUserId('user-42');
+    expect(FakeEventSource.instances).toHaveLength(2);
+
+    // First actual connect in this scope generation is not a reconnect resync.
+    latest().open();
+    expect(resync).not.toHaveBeenCalled();
+
+    sm.disconnect();
+  });
+
+  it('preserves pending resync across a second setCurrentUserId before the replacement stream opens', () => {
+    const sm = new StateManager();
+    const resync = vi.fn();
+    sm.addEventListener('agents-resync', resync);
+
+    sm.setScope({ type: 'dashboard' });
+    latest().open();
+
+    // First switch tears down the live stream; second switch fires before stream 2 opens.
+    sm.setCurrentUserId('user-42');
+    sm.setCurrentUserId('user-99');
+    expect(FakeEventSource.instances).toHaveLength(3);
+    expect(resync).not.toHaveBeenCalled();
+
+    latest().open();
+    expect(resync).toHaveBeenCalledTimes(1);
+
+    sm.disconnect();
+  });
+});
+
+describe('StateManager chat.message.reactions routing & reaction-row defense in depth', () => {
+  const dispatchUpdate = (sm: StateManager, subject: string, data: unknown): void => {
+    (sm as unknown as { handleUpdate(u: { subject: string; data: unknown }): void }).handleUpdate({
+      subject,
+      data,
+    });
+  };
+
+  it('routes user.<id>.chat.message.reactions to chat-message-reactions and never chat-message-received', () => {
+    const sm = new StateManager();
+    const reactionsEvents: unknown[] = [];
+    const messageEvents: unknown[] = [];
+    sm.addEventListener('chat-message-reactions', (e) => {
+      reactionsEvents.push((e as CustomEvent<{ data: unknown }>).detail.data);
+    });
+    sm.addEventListener('chat-message-received', (e) => {
+      messageEvents.push((e as CustomEvent<{ data: unknown }>).detail.data);
+    });
+
+    const payload = {
+      conversationKey: 'dm:u1:u2',
+      conversationId: 'conv-1',
+      messageId: 'msg-1',
+      rev: 3,
+      op: 'add',
+      emoji: '👍',
+      actor: { kind: 'user', id: 'u2', name: 'Bob' },
+      reactions: { rev: 3, items: [] },
+    };
+    dispatchUpdate(sm, 'user.u1.chat.message.reactions', payload);
+
+    expect(reactionsEvents).toEqual([payload]);
+    expect(messageEvents).toHaveLength(0);
+  });
+
+  it('routes project.<id>.chat.message.reactions to chat-message-reactions with projectId and never chat-message-received', () => {
+    const sm = new StateManager();
+    const reactionsEvents: unknown[] = [];
+    const messageEvents: unknown[] = [];
+    sm.addEventListener('chat-message-reactions', (e) => {
+      reactionsEvents.push((e as CustomEvent<{ data: unknown }>).detail.data);
+    });
+    sm.addEventListener('chat-message-received', (e) => {
+      messageEvents.push((e as CustomEvent<{ data: unknown }>).detail.data);
+    });
+
+    const payload = {
+      conversationKey: 'topic-1',
+      conversationId: 'conv-2',
+      messageId: 'msg-2',
+      rev: 5,
+      op: 'clear',
+      reactions: { rev: 5, items: [] },
+    };
+    dispatchUpdate(sm, 'project.proj-1.chat.message.reactions', payload);
+
+    expect(reactionsEvents).toEqual([{ projectId: 'proj-1', ...payload }]);
+    expect(messageEvents).toHaveLength(0);
+  });
+
+  it('drops reaction and reaction-notice rows on both user and project message events', () => {
+    const sm = new StateManager();
+    const messageEvents: unknown[] = [];
+    sm.addEventListener('chat-message-received', (e) => {
+      messageEvents.push((e as CustomEvent<{ data: unknown }>).detail.data);
+    });
+
+    dispatchUpdate(sm, 'user.u1.chat.dm', { id: 'r1', type: 'reaction', msg: 'Alice reacted 👍' });
+    dispatchUpdate(sm, 'user.u1.chat.message', {
+      id: 'r2',
+      type: 'reaction-notice',
+      msg: 'Alice reacted 👍',
+    });
+    dispatchUpdate(sm, 'project.proj-1.chat.message', {
+      id: 'r3',
+      type: 'reaction',
+      msg: 'Alice reacted 👍',
+    });
+    dispatchUpdate(sm, 'project.proj-1.chat.message', {
+      id: 'r4',
+      type: 'reaction-notice',
+      msg: 'Alice reacted 👍',
+    });
+    expect(messageEvents).toHaveLength(0);
+
+    // Ordinary chat messages still pass through.
+    dispatchUpdate(sm, 'project.proj-1.chat.message', {
+      id: 'm1',
+      type: 'chat',
+      msg: 'hello',
+    });
+    expect(messageEvents).toHaveLength(1);
+  });
 });

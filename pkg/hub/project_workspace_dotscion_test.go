@@ -34,10 +34,12 @@ func TestProjectWorkspaceWrite_DotScionPathRefused(t *testing.T) {
 	project, workspacePath := createTestHubManagedProject(t, srv, "WS Write DotScion")
 
 	existingSettingsPath := filepath.Join(workspacePath, ".scion", "settings.yaml")
-	beforeSettings, err := os.ReadFile(existingSettingsPath)
-	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(existingSettingsPath), 0o755))
+	const beforeSettings = "schema_version: \"1\"\n"
+	require.NoError(t, os.WriteFile(existingSettingsPath, []byte(beforeSettings), 0o644))
 
 	for name, p := range map[string]string{
+		"dir":          ".scion",
 		"top":          ".scion/settings.yaml",
 		"uppercase":    ".SCION/x",
 		"trailing_dot": ".scion./x",
@@ -48,10 +50,10 @@ func TestProjectWorkspaceWrite_DotScionPathRefused(t *testing.T) {
 			rec := doRequest(t, srv, http.MethodPut, fmt.Sprintf("/api/v1/projects/%s/workspace/files/%s", project.ID, p), body)
 			assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
 			assert.Contains(t, rec.Body.String(), ".scion component")
-			if name == "top" {
+			if name == "top" || name == "dir" {
 				afterSettings, readErr := os.ReadFile(existingSettingsPath)
 				require.NoError(t, readErr)
-				assert.Equal(t, string(beforeSettings), string(afterSettings), ".scion/settings.yaml must not be modified")
+				assert.Equal(t, beforeSettings, string(afterSettings), ".scion/settings.yaml must not be modified")
 			} else {
 				assertNoEntry(t, workspacePath, p)
 				assertNoEntry(t, workspacePath, strings.SplitN(p, "/", 2)[0])
@@ -65,10 +67,12 @@ func TestProjectWorkspaceUpload_DotScionPathRefused(t *testing.T) {
 	project, workspacePath := createTestHubManagedProject(t, srv, "WS Upload DotScion")
 
 	existingSettingsPath := filepath.Join(workspacePath, ".scion", "settings.yaml")
-	beforeSettings, err := os.ReadFile(existingSettingsPath)
-	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(existingSettingsPath), 0o755))
+	const beforeSettings = "schema_version: \"1\"\n"
+	require.NoError(t, os.WriteFile(existingSettingsPath, []byte(beforeSettings), 0o644))
 
 	for name, badPath := range map[string]string{
+		"dir":          ".scion",
 		"top":          ".scion/settings.yaml",
 		"uppercase":    ".SCION/x",
 		"trailing_dot": ".scion./x",
@@ -82,10 +86,10 @@ func TestProjectWorkspaceUpload_DotScionPathRefused(t *testing.T) {
 			rec := doMultipartRequest(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/workspace/files", project.ID), files)
 			assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
 			assert.Contains(t, rec.Body.String(), ".scion component")
-			if name == "top" {
+			if name == "top" || name == "dir" {
 				afterSettings, readErr := os.ReadFile(existingSettingsPath)
 				require.NoError(t, readErr)
-				assert.Equal(t, string(beforeSettings), string(afterSettings), ".scion/settings.yaml must not be modified")
+				assert.Equal(t, beforeSettings, string(afterSettings), ".scion/settings.yaml must not be modified")
 			} else {
 				assertNoEntry(t, workspacePath, badPath)
 			}
@@ -106,7 +110,7 @@ func TestProjectWorkspaceDelete_DotScionPathRefused(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(nestedCfg), 0o755))
 	require.NoError(t, os.WriteFile(nestedCfg, []byte("keep\n"), 0o644))
 
-	for _, p := range []string{".scion/settings.yaml", "sub/.scion/x", ".SCION/x", ".scion./x"} {
+	for _, p := range []string{".scion", ".scion/settings.yaml", "sub/.scion/x", ".SCION/x", ".scion./x"} {
 		rec := doRequest(t, srv, http.MethodDelete, fmt.Sprintf("/api/v1/projects/%s/workspace/files/%s", project.ID, p), nil)
 		assert.Equal(t, http.StatusBadRequest, rec.Code, "path %s body: %s", p, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), ".scion component")
@@ -126,6 +130,7 @@ func TestProjectWorkspaceWriteAndDelete_SymlinkToDotScionRefused(t *testing.T) {
 	srv, _ := testServer(t)
 	project, workspacePath := createTestHubManagedProject(t, srv, "WS Symlink DotScion")
 
+	// Create a .scion/ directory to test symlink traversal into .scion/.
 	cfg := filepath.Join(workspacePath, ".scion", "settings.yaml")
 	require.NoError(t, os.MkdirAll(filepath.Dir(cfg), 0o755))
 	require.NoError(t, os.WriteFile(cfg, []byte("schema_version: \"1\"\n"), 0o644))
@@ -151,6 +156,7 @@ func TestProjectWorkspaceReadAndList_DotScionAllowed(t *testing.T) {
 	srv, _ := testServer(t)
 	project, workspacePath := createTestHubManagedProject(t, srv, "WS Read DotScion")
 
+	// Create a .scion/ directory to test reading .scion/settings.yaml.
 	const settingsContent = "schema_version: \"1\"\ndefault_template: claude\n"
 	cfg := filepath.Join(workspacePath, ".scion", "settings.yaml")
 	require.NoError(t, os.MkdirAll(filepath.Dir(cfg), 0o755))

@@ -100,9 +100,30 @@ func commandRequiresProject(cmd *cobra.Command) bool {
 		if isTopLevel(cmd) {
 			return false
 		}
+	case "login":
+		// Top-level 'login' (alias of 'hub auth login') acts on user credentials and hub list.
+		if isTopLevel(cmd) {
+			return false
+		}
 	}
 	// Hub login and connection commands (ptone/scion#3317).
 	if parentName == "auth" && commandInSubtree(cmd, "hub") {
+		return false
+	}
+	// Hub user access token commands act on the user's tokens on the Hub,
+	// not on a local project (ptone/scion#8001).
+	if parentName == "token" && commandInSubtree(cmd, "hub") {
+		return false
+	}
+	// 'hub projects create' creates a project on the Hub and needs no local
+	// project (ptone/scion#11518).
+	if cmdName == "create" && parentName == "projects" && commandInSubtree(cmd, "hub") {
+		return false
+	}
+	// 'hub experiments' subcommands (list, enable, disable, reset) act on
+	// hub-wide experiment overrides and need no local project
+	// (ptone/scion#11518, ptone/scion#11532).
+	if parentName == "experiments" && commandInSubtree(cmd, "hub") {
 		return false
 	}
 	if parentName == "hub" && isTopLevel(cmd.Parent()) && hubUserLevelCommands[cmdName] {

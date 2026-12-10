@@ -412,7 +412,7 @@ describe('scion-page-admin-users — invited users and role filter', () => {
     expect(dialog).not.toBeNull();
     expect(
       dialog!.querySelector('.invite-role-hint')?.textContent?.replace(/\s+/g, ' ').trim()
-    ).toBe('Role is assigned at first sign-in using the hub default (Admin > Server Config).');
+    ).toBe('Role is assigned at first sign-in using the hub default (Admin > Access Settings).');
     expect(dialog!.querySelector('sl-select, sl-radio-group')).toBeNull();
     expect(dialog!.textContent).not.toContain('Viewer');
   });
@@ -1470,6 +1470,7 @@ describe('scion-page-admin-users — forced delete and deletion panel', () => {
   });
 
   it('offers no force delete while the experiment is off', async () => {
+    setForceFlag(false);
     element = (await createComponent([makeUser()])) as PageEl;
     vi.stubGlobal('fetch', vi.fn(handler([makeUser()], () => new Response(null, { status: 204 }))));
     const dialog = await openDeleteDialog(element);
@@ -2560,5 +2561,80 @@ describe('scion-page-admin-users — Invite Codes tab permission gating (ptone/s
     await element.updateComplete;
 
     expect(inviteCodesTab(element)).not.toBeNull();
+  });
+});
+
+describe('admin-users avatar error fallback', () => {
+  let element: (HTMLElement & { updateComplete: Promise<boolean> }) | undefined;
+
+  beforeAll(async () => {
+    vi.stubGlobal('fetch', vi.fn(createFetchHandler([])));
+    mod = await import('./admin-users.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = undefined;
+    vi.restoreAllMocks();
+    clearAdminStatus();
+  });
+
+  it('falls back to initials in the table row and confirm dialog when an avatar image fails', async () => {
+    const user = makeUser({
+      id: 'u-entra',
+      displayName: 'Entra User',
+      email: 'entra@example.com',
+      avatarUrl: 'https://graph.microsoft.com/v1.0/me/photo/$value',
+    });
+    element = await createComponent([user]);
+
+    const rowAvatar = element.shadowRoot?.querySelector<HTMLElement>('tbody .user-avatar');
+    const rowImg = rowAvatar?.querySelector('img');
+    expect(rowImg).not.toBeNull();
+    expect(rowImg?.getAttribute('src')).toBe('https://graph.microsoft.com/v1.0/me/photo/$value');
+
+    rowImg?.dispatchEvent(new Event('error'));
+    await element.updateComplete;
+
+    expect(rowAvatar?.querySelector('img')).toBeNull();
+    expect(rowAvatar?.textContent?.trim()).toBe('EU');
+
+    // Opening the confirm dialog for the same user should also show initials instead of a broken image.
+    const deleteItem = queryAll(element, 'sl-menu-item').find((item) =>
+      item.textContent?.includes('Delete')
+    );
+    expect(deleteItem).toBeDefined();
+    deleteItem?.click();
+    await element.updateComplete;
+
+    const confirmAvatar = element.shadowRoot?.querySelector<HTMLElement>(
+      '.confirm-user .user-avatar'
+    );
+    expect(confirmAvatar?.querySelector('img')).toBeNull();
+    expect(confirmAvatar?.textContent?.trim()).toBe('EU');
+  });
+
+  it('renders a new avatar image when the user avatarUrl changes after a previous error', async () => {
+    const brokenUrl = 'https://graph.microsoft.com/v1.0/me/photo/$value';
+    const workingUrl = 'https://cdn.example.com/entra.png';
+    const user = makeUser({
+      id: 'u-entra',
+      displayName: 'Entra User',
+      email: 'entra@example.com',
+      avatarUrl: brokenUrl,
+    });
+    element = await createComponent([user]);
+
+    element.shadowRoot?.querySelector('tbody .user-avatar img')?.dispatchEvent(new Event('error'));
+    await element.updateComplete;
+    expect(element.shadowRoot?.querySelector('tbody .user-avatar img')).toBeNull();
+
+    // Update the user's avatarUrl and trigger a re-render.
+    (element as unknown as { users: AdminUser[] }).users = [{ ...user, avatarUrl: workingUrl }];
+    await element.updateComplete;
+
+    const img = element.shadowRoot?.querySelector<HTMLImageElement>('tbody .user-avatar img');
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute('src')).toBe(workingUrl);
   });
 });

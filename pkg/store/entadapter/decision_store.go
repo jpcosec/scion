@@ -103,6 +103,7 @@ func validateDecisionPromptInput(in *store.DecisionPromptInput) error {
 // keyState is what one key of a prompt finds in the agent's rows.
 type keyState struct {
 	maxVersion int
+	latest     *ent.Decision // the highest surviving version
 	active     *ent.Decision // the highest version, unless it is replaced
 }
 
@@ -158,6 +159,9 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 			Version: st.maxVersion,
 			Status:  store.DecisionStatusReplaced,
 		}
+		if st.latest != nil {
+			h.Key = st.latest.Key
+		}
 		if st.active != nil {
 			h.RowID = st.active.ID.String()
 			h.Key = st.active.Key
@@ -187,6 +191,9 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 			}
 			if _, planErr := msgaction.PlanRepost(msgaction.DecisionKindSpec, headFor(d.Key, st), false); planErr != nil {
 				ek := store.ExistingDecisionKey{Key: d.Key, Version: st.maxVersion, Status: store.DecisionStatusReplaced}
+				if st.latest != nil {
+					ek.Key = st.latest.Key
+				}
 				if st.active != nil {
 					ek.Key = st.active.Key
 					ek.Status = string(st.active.Status)
@@ -245,7 +252,12 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 				keyed[i].Key = plan.DisplayKey
 			}
 			if plan.ReplacesRowID != "" && st.active != nil {
-				prev := &store.ReplacedDecision{RowID: st.active.ID.String(), Version: st.active.Version, Status: string(st.active.Status)}
+				prev := &store.ReplacedDecision{
+					RowID:     st.active.ID.String(),
+					MessageID: st.active.MessageID.String(),
+					Version:   st.active.Version,
+					Status:    string(st.active.Status),
+				}
 				if st.active.Status == decision.StatusDecided {
 					prev.Answer = effectiveAnswer(decided[st.active.ID])
 				}
@@ -294,7 +306,7 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 	}
 
 	// 6. The message, with the markdown fallback as its text.
-	msgText, introLen := messages.RenderDecisionFallback(in.Intro, keyed, in.AnswerURL)
+	msgText, introLen := messages.RenderDecisionFallback(in.Intro, keyed, in.AnswerURL, in.ArtifactRefs...)
 	in.Message.Msg = msgText
 	in.Message.Type = messages.TypeDecisionPrompt
 	if err := c.CreateMessage(ctx, in.Message); err != nil {
@@ -303,12 +315,18 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 	messageID, _ := parseUUID(in.Message.ID)
 	projectID, _ := parseUUID(in.Message.ProjectID)
 	var conversationID *uuid.UUID
+	chatKey := in.ChatKey
 	if in.Message.ConversationID != "" {
 		cid, err := parseUUID(in.Message.ConversationID)
 		if err != nil {
 			return nil, err
 		}
 		conversationID = &cid
+		if chatKey == "" {
+			if conv, err := client.Conversation.Get(ctx, cid); err == nil && conv != nil {
+				chatKey = decisionChatKeyFromConversation(string(conv.Kind), conv.ExternalRef)
+			}
+		}
 	}
 
 	// 7. The decision rows.
@@ -318,7 +336,7 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 			SetID(rowIDs[i]).
 			SetProjectID(projectID).
 			SetNillableConversationID(conversationID).
-			SetNillableChatKey(nullableString(in.Message.ThreadID)).
+			SetNillableChatKey(nullableString(chatKey)).
 			SetMessageID(messageID).
 			SetPosition(i).
 			SetAskerAgentID(agentID).
@@ -331,6 +349,7 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 			SetChoices(d.Choices).
 			SetNillableDefaultChoiceID(nullableString(d.DefaultChoiceID)).
 			SetFacetIndexed(true).
+			// All rows of a prompt must share created_at; decisionRetentionSweeper.Preview's bounded dedup relies on it.
 			SetCreatedAt(now)
 		if d.Other != nil {
 			cr.SetAllowOther(true).
@@ -346,10 +365,10 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 	if _, err := client.Decision.CreateBulk(creates...).Save(ctx); err != nil {
 		return nil, markMessageActionRace(err)
 	}
-	if in.Message.ThreadID != "" {
+	if chatKey != "" {
 		if err := applyDecisionFacetDeltas(ctx, client, []facetEntryDelta{{
 			ProjectID: projectID,
-			ChatKey:   in.Message.ThreadID,
+			ChatKey:   chatKey,
 			Kind:      decisionfacetentry.KindAsker,
 			ActorID:   agentID.String(),
 			Name:      in.AskerAgentName,
@@ -360,6 +379,20 @@ func (c *CompositeStore) createDecisionPromptTx(ctx context.Context, in *store.D
 		}
 	}
 	return &store.DecisionPromptResult{Decisions: results, IntroLength: introLen}, nil
+}
+
+// decisionChatKeyFromConversation derives the web chat key (topic ID or dm:
+// key) from a conversation's kind and external_ref.
+func decisionChatKeyFromConversation(kind, externalRef string) string {
+	if kind == "direct" && strings.HasPrefix(externalRef, "dm:") {
+		return externalRef
+	}
+	if rest, ok := strings.CutPrefix(externalRef, "thread:"); ok {
+		if _, topicID, ok := strings.Cut(rest, ":"); ok && topicID != "" {
+			return topicID
+		}
+	}
+	return ""
 }
 
 // reserveDecisionNumbers takes need numbers from the agent's counter and
@@ -426,13 +459,66 @@ func loadKeyStates(ctx context.Context, client *ent.Client, agentID uuid.UUID, d
 		}
 		if r.Version > st.maxVersion {
 			st.maxVersion = r.Version
+			st.latest = r
 			st.active = nil
 			if r.Status != decision.StatusReplaced && r.ReplacedByID == nil {
 				st.active = r
 			}
 		}
 	}
+	for _, norm := range norms {
+		st := states[norm]
+		if st == nil || st.active != nil || st.latest == nil {
+			continue
+		}
+		// The highest surviving row is already replaced (status=replaced or
+		// replaced_by_id set). Check in a fresh statement snapshot whether a
+		// newer version actually exists (e.g. concurrent --update hidden by
+		// Postgres READ COMMITTED EvalPlanQual). If it does, retry so the next
+		// transaction locks and replaces it; if it was purged (dangling
+		// replaced_by_id), advance maxVersion past the purged replacement so
+		// the next repost does not reuse its version number.
+		exists, err := decisionReplacementExists(ctx, client, st.latest)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			return nil, fmt.Errorf("%w: %s was replaced concurrently", errMessageActionRace, st.latest.Key)
+		}
+		st.maxVersion = st.latest.Version + 1
+	}
 	return states, nil
+}
+
+// decisionReplacementExists reports whether a newer version of latest exists
+// in the database in a fresh statement snapshot. Under Postgres READ COMMITTED,
+// EvalPlanQual can return an updated v1 (status=replaced, replaced_by_id=v2)
+// without scanning the concurrently inserted v2 in the same FOR UPDATE query;
+// a follow-up read sees v2 so callers retry, whereas a purged/dangling
+// replacement returns false.
+func decisionReplacementExists(ctx context.Context, client *ent.Client, latest *ent.Decision) (bool, error) {
+	if latest.ReplacedByID != nil {
+		exists, err := client.Decision.Query().
+			Where(decision.ID(*latest.ReplacedByID)).
+			Exist(ctx)
+		if err != nil {
+			return false, mapError(err)
+		}
+		if exists {
+			return true, nil
+		}
+	}
+	exists, err := client.Decision.Query().
+		Where(
+			decision.AskerAgentID(latest.AskerAgentID),
+			decision.KeyNorm(latest.KeyNorm),
+			decision.VersionGT(latest.Version),
+		).
+		Exist(ctx)
+	if err != nil {
+		return false, mapError(err)
+	}
+	return exists, nil
 }
 
 // loadAnswers returns the answers of the given decision rows, oldest first.
@@ -672,6 +758,9 @@ func validateRecordAnswerInput(in *store.RecordAnswerInput) error {
 	if _, verr := messages.NormalizeOtherText(in.ChoiceID, in.OtherText); verr != nil {
 		return fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
 	}
+	if _, verr := messages.NormalizeDecisionComment(in.Comment); verr != nil {
+		return fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
 	if err := decisionanswer.ProvenanceValidator(decisionanswer.Provenance(in.Provenance)); err != nil {
 		return fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
 	}
@@ -697,8 +786,8 @@ func validateRecordAnswerInput(in *store.RecordAnswerInput) error {
 }
 
 // sameAnswer reports whether an existing row is the answer in describes:
-// same (choice_id, other_text), non-dismiss outcome, and same answerer.
-func sameAnswer(row *ent.DecisionAnswer, in *store.RecordAnswerInput, otherText string) bool {
+// same (choice_id, other_text, comment), non-dismiss outcome, and same answerer.
+func sameAnswer(row *ent.DecisionAnswer, in *store.RecordAnswerInput, otherText, comment string) bool {
 	if row.Outcome == decisionanswer.OutcomeDismiss {
 		return false
 	}
@@ -712,6 +801,13 @@ func sameAnswer(row *ent.DecisionAnswer, in *store.RecordAnswerInput, otherText 
 	if rowOther != otherText {
 		return false
 	}
+	rowComment := ""
+	if row.Comment != nil {
+		rowComment = *row.Comment
+	}
+	if rowComment != comment {
+		return false
+	}
 	if in.AnsweredByUserID != "" || row.AnsweredByUserID != nil {
 		return row.AnsweredByUserID != nil && *row.AnsweredByUserID == in.AnsweredByUserID
 	}
@@ -723,6 +819,10 @@ func sameAnswer(row *ent.DecisionAnswer, in *store.RecordAnswerInput, otherText 
 // ErrDecisionAnswerConflict when the key names a different answer.
 func (c *CompositeStore) replayableAnswer(ctx context.Context, in *store.RecordAnswerInput) (*store.DecisionAnswer, bool, error) {
 	otherText, verr := messages.NormalizeOtherText(in.ChoiceID, in.OtherText)
+	if verr != nil {
+		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
+	comment, verr := messages.NormalizeDecisionComment(in.Comment)
 	if verr != nil {
 		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
 	}
@@ -743,7 +843,7 @@ func (c *CompositeStore) replayableAnswer(ctx context.Context, in *store.RecordA
 	if err != nil {
 		return nil, false, mapError(err)
 	}
-	if !sameAnswer(row, in, otherText) {
+	if !sameAnswer(row, in, otherText, comment) {
 		return nil, false, fmt.Errorf("%w: the idempotency key was used for a different answer", store.ErrDecisionAnswerConflict)
 	}
 	return answerToStore(row), true, nil
@@ -753,6 +853,10 @@ func (c *CompositeStore) replayableAnswer(ctx context.Context, in *store.RecordA
 func (c *CompositeStore) recordAnswerTx(ctx context.Context, in *store.RecordAnswerInput) (*store.DecisionAnswer, bool, error) {
 	client := c.client
 	otherText, verr := messages.NormalizeOtherText(in.ChoiceID, in.OtherText)
+	if verr != nil {
+		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
+	comment, verr := messages.NormalizeDecisionComment(in.Comment)
 	if verr != nil {
 		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
 	}
@@ -836,6 +940,7 @@ func (c *CompositeStore) recordAnswerTx(ctx context.Context, in *store.RecordAns
 		SetChoiceID(in.ChoiceID).
 		SetChoiceLabel(label).
 		SetNillableOtherText(nullableString(otherText)).
+		SetNillableComment(nullableString(comment)).
 		SetNillableAnsweredByUserID(nullableString(in.AnsweredByUserID)).
 		SetAnsweredByName(in.AnsweredByName).
 		SetAnsweredByEmail(in.AnsweredByEmail).
@@ -954,6 +1059,9 @@ func validateRecordAnswerSetInput(in *store.RecordAnswerSetInput) error {
 		if err := decisionanswer.SurfaceValidator(decisionanswer.Surface(in.Surface)); err != nil {
 			return fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
 		}
+	}
+	if _, verr := messages.NormalizeDecisionComment(in.Comment); verr != nil {
+		return fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
 	}
 	seen := make(map[string]bool, len(in.Answers))
 	for _, a := range in.Answers {
@@ -1139,6 +1247,10 @@ func (c *CompositeStore) recordAnswerSetTx(ctx context.Context, in *store.Record
 	if surface == "" {
 		surface = store.DecisionSurfaceNative
 	}
+	comment, verr := messages.NormalizeDecisionComment(in.Comment)
+	if verr != nil {
+		return nil, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
 	res := &store.AnswerSetResult{BatchID: batchID.String()}
 	var facetDeltas []facetEntryDelta
 	for _, r := range rows {
@@ -1156,6 +1268,7 @@ func (c *CompositeStore) recordAnswerSetTx(ctx context.Context, in *store.Record
 			SetChoiceID(a.ChoiceID).
 			SetChoiceLabel(labels[a.DecisionRowID]).
 			SetNillableOtherText(nullableString(otherTexts[a.DecisionRowID])).
+			SetNillableComment(nullableString(comment)).
 			SetAnsweredByUserID(in.AnsweredByUserID).
 			SetAnsweredByName(in.AnsweredByName).
 			SetAnsweredByEmail(in.AnsweredByEmail).
@@ -1275,6 +1388,10 @@ func replayableAnswerSet(ctx context.Context, client *ent.Client, rows []*ent.De
 		}
 		want[a.DecisionRowID] = setAnswerWant{choiceID: a.ChoiceID, otherText: otherText}
 	}
+	comment, verr := messages.NormalizeDecisionComment(in.Comment)
+	if verr != nil {
+		return nil, false, fmt.Errorf("%w: %s", store.ErrInvalidInput, verr.Error())
+	}
 	batch := *found[0].BatchID
 	for _, f := range found {
 		if f.AnsweredByUserID == nil || *f.AnsweredByUserID != in.AnsweredByUserID || f.BatchID == nil || *f.BatchID != batch {
@@ -1284,7 +1401,11 @@ func replayableAnswerSet(ctx context.Context, client *ent.Client, rows []*ent.De
 		if f.OtherText != nil {
 			fOther = *f.OtherText
 		}
-		if w, ok := want[f.DecisionRowID.String()]; !ok || w.choiceID != f.ChoiceID || w.otherText != fOther {
+		fComment := ""
+		if f.Comment != nil {
+			fComment = *f.Comment
+		}
+		if w, ok := want[f.DecisionRowID.String()]; !ok || w.choiceID != f.ChoiceID || w.otherText != fOther || fComment != comment {
 			return nil, false, mismatch
 		}
 	}
@@ -1427,6 +1548,9 @@ func answerToStore(r *ent.DecisionAnswer) *store.DecisionAnswer {
 	}
 	if r.OtherText != nil {
 		a.OtherText = *r.OtherText
+	}
+	if r.Comment != nil {
+		a.Comment = *r.Comment
 	}
 	if r.AnsweredByUserID != nil {
 		a.AnsweredByUserID = *r.AnsweredByUserID
@@ -1600,7 +1724,7 @@ func dismissalReasonContainsFold(q string) predicate.Decision {
 // effectiveAnswerLabelContainsFold matches decisions whose effective answer
 // (Decision.EffectiveAnswer: the direct answer when present, otherwise the
 // agent-interpreted answer, skipping dismissed decisions and outcome=dismiss
-// rows) has a choice_label or other_text containing q case-insensitively.
+// rows) has a choice_label, other_text or comment containing q case-insensitively.
 func effectiveAnswerLabelContainsFold(q string) predicate.Decision {
 	return func(s *entsql.Selector) {
 		ta := entsql.Table(decisionanswer.Table).As("da_eff")
@@ -1624,6 +1748,7 @@ func effectiveAnswerLabelContainsFold(q string) predicate.Decision {
 						entsql.Or(
 							entsql.ContainsFold(ta.C(decisionanswer.FieldChoiceLabel), q),
 							entsql.ContainsFold(ta.C(decisionanswer.FieldOtherText), q),
+							entsql.ContainsFold(ta.C(decisionanswer.FieldComment), q),
 						),
 						entsql.Or(
 							entsql.EQ(ta.C(decisionanswer.FieldProvenance), decisionanswer.ProvenanceDirect),
@@ -2289,11 +2414,20 @@ func (c *CompositeStore) withdrawDecisionsTx(ctx context.Context, in *store.With
 	// Under Postgres READ COMMITTED, if a concurrent --update replaced v1 with
 	// v2 while FOR UPDATE waited on v1, EvalPlanQual returns updated v1 without
 	// scanning newly inserted v2. Retry so the next transaction snapshots and
-	// locks v2 (and its prompt's siblings when WholeSet is set).
+	// locks v2 (and its prompt's siblings when WholeSet is set) — but only if
+	// a replacement row actually exists; if v2 was already purged (dangling
+	// replaced_by_id), tolerate it and fall through to WithdrawReasonNotFound
+	// instead of retrying permanently into ErrTransient/503.
 	for _, norm := range norms {
 		latest := latestByNorm[norm]
 		if latest != nil && activeByNorm[norm] == nil && (latest.Status == decision.StatusReplaced || latest.ReplacedByID != nil) {
-			return nil, fmt.Errorf("%w: %s was replaced concurrently", errMessageActionRace, latest.Key)
+			exists, err := decisionReplacementExists(ctx, client, latest)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				return nil, fmt.Errorf("%w: %s was replaced concurrently", errMessageActionRace, latest.Key)
+			}
 		}
 		if in.WholeSet {
 			if active := activeByNorm[norm]; active != nil && !peekedMsgSet[active.MessageID] {

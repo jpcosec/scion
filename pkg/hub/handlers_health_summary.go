@@ -88,6 +88,11 @@ type HealthSummaryResponse struct {
 	// health_summary_triggers.go.
 	Triggers *HealthSummaryTriggers `json:"triggers,omitempty"`
 
+	// ReadinessStreaks lists active running agents with repeated not_ready
+	// delivery failures the caller may read; nil when they could not be
+	// listed. See health_summary_readiness.go.
+	ReadinessStreaks *HealthSummaryReadinessStreaks `json:"readiness_streaks"`
+
 	// Links holds operator-configured links for the Health page. It is
 	// omitted when no link is configured. The route requires
 	// hub.health.read, so only those callers receive it.
@@ -184,6 +189,9 @@ type HealthSummaryBroker struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Version string `json:"version"`
+	// HostOS is the broker's self-reported host operating system (runtime.GOOS),
+	// normalised to a bounded lowercase ASCII token. Compatibility metadata only.
+	HostOS string `json:"host_os,omitempty"`
 	// VersionStatus compares Version with hub.version: match, mismatch or
 	// unknown (no version reported, or no single hub version).
 	VersionStatus string `json:"version_status"`
@@ -391,6 +399,7 @@ func (s *Server) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		hubInstances = buildHealthSummaryHubInstances(instanceRows, storeNow, s.InstanceID())
 	}
 	integrations := mergeHealthSummaryIntegrations(instanceRows, storeNow, instancesErr == nil, pluginRecordNames)
+	applyHealthSummaryIntegrationVersionStatus(integrations, hubSummary.Version)
 
 	// When no store read succeeded, the serving replica cannot read the
 	// database at all: answer 503 with a fixed body and no partial data.
@@ -432,6 +441,7 @@ func (s *Server) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		HubInstances:        hubInstances,
 		Schedules:           s.healthSummaryScheduleSection(r),
 		Triggers:            s.healthSummaryTriggerSection(r),
+		ReadinessStreaks:    s.healthSummaryReadinessStreakSection(r),
 		Links:               s.healthSummaryLinks(),
 	}
 	// The policy sees the full integration list, so the status does not
@@ -681,6 +691,7 @@ func healthSummaryBroker(b *store.RuntimeBroker, agentAgg *store.AgentHealthAggr
 		Name: b.Name,
 		// Bounded on read too, for rows stored before the bound existed.
 		Version:          brokerVersionToken(b.Version),
+		HostOS:           api.NormalizeBrokerHostOS(b.HostOS),
 		VersionStatus:    brokerVersionStatus(hubVersion, b.Version),
 		Status:           b.Status,
 		Runtime:          brokerRuntimeSummary(b),

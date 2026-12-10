@@ -27,6 +27,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/gcp"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
 	"github.com/GoogleCloudPlatform/scion/pkg/labels"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -114,8 +115,9 @@ type HeadlessCreate struct {
 	// ladder capped by projectSettingMaxAgentRole, the edge ceiling, and (for
 	// agent principals) the parent agent's role; if no role fits the ceiling,
 	// the create fails with errHeadlessNoUsableRole.
-	AgentRole AgentRole
-	NoAuth    bool
+	AgentRole       AgentRole
+	AgentRoleSource string
+	NoAuth          bool
 
 	// resolvedRole, when populated by dispatchAgentAction.Authorize, supplies
 	// the exact pre-cap role tuple approved by CanDelegate so Fire never
@@ -158,6 +160,11 @@ type HeadlessCreate struct {
 	NotifyBlocked func(ctx context.Context, existing *store.Agent, placementRefused bool)
 }
 
+// errHeadlessTokenDecisionMismatch is returned by createAgentHeadless when the
+// carried Authorize token/role-ladder decision is inconsistent with the create
+// inputs or attached parent record (ptone/scion#10515 L-1).
+var errHeadlessTokenDecisionMismatch = errors.New("headless agent create refused: token authorization decision mismatch")
+
 // headlessResolvedRole carries the pre-cap role tuple resolved during
 // dispatchAgentAction.Authorize so createAgentHeadless writes the exact role
 // approved by CanDelegate without a second store lookup of role defaults.
@@ -165,6 +172,30 @@ type headlessResolvedRole struct {
 	preCapRole        AgentRole
 	roleExplicit      bool
 	parentMessageMode string
+	capSource         string
+	roleLadder        string
+	tokenSource       string
+	parentUsesInst    bool
+	parentInstDecided bool
+}
+
+const (
+	roleLadderInstallation      = "installation"
+	roleLadderGeneral           = "general"
+	tokenSourcePayload          = "payload"
+	tokenSourceParentInjection  = "parent_injection"
+	tokenSourceParentPreference = "parent_preference"
+)
+
+func headlessDispatchKindLabel(kind string) string {
+	switch kind {
+	case hubfire.DefinitionKindTrigger:
+		return "trigger dispatch"
+	case hubfire.DefinitionKindSchedule, hubfire.DefinitionKindScheduledEvent:
+		return "scheduled dispatch"
+	default:
+		return "headless dispatch"
+	}
 }
 
 func validateHeadlessEventEnv(env map[string]string) error {
@@ -205,6 +236,36 @@ func (s *Server) projectDefaultAgentRole(project *store.Project) AgentRole {
 		}
 	}
 	return AgentRoleFull
+}
+
+// projectDefaultInstallationAgentRole returns the installation-agent default
+// role ladder (ptone/scion#9837): project default-installation-agent-role
+// setting (projectSettingDefaultInstallationAgentRole) -> hub
+// agent_defaults.default_installation_agent_role -> baseline.
+func (s *Server) projectDefaultInstallationAgentRole(project *store.Project) AgentRole {
+	if project != nil && project.Annotations != nil {
+		if defStr, ok := project.Annotations[projectSettingDefaultInstallationAgentRole]; ok && defStr != "" {
+			if ValidAgentRole(AgentRole(defStr)) {
+				return AgentRole(defStr)
+			}
+		}
+	}
+	if hubDefault := s.hubAgentDefaults().DefaultInstallationAgentRole; hubDefault != "" {
+		if ValidAgentRole(AgentRole(hubDefault)) {
+			return AgentRole(hubDefault)
+		}
+	}
+	return AgentRoleBaseline
+}
+
+// effectiveMaxAgentRole returns the effective maximum agent role cap for a
+// project: min(projectSettingMaxAgentRole, hub agent_defaults.default_max_agent_role).
+func (s *Server) effectiveMaxAgentRole(project *store.Project) AgentRole {
+	maxRole := projectMaxAgentRole(project)
+	if hubMax := s.hubAgentDefaults().DefaultMaxAgentRole; hubMax != "" && ValidAgentRole(AgentRole(hubMax)) {
+		maxRole = minRole(maxRole, AgentRole(hubMax))
+	}
+	return maxRole
 }
 
 func (s *Server) resolveHeadlessOwnerAndAncestry(ctx context.Context, hc HeadlessCreate) (ownerID string, ancestry []string, err error) {
@@ -256,41 +317,104 @@ func (s *Server) resolveHeadlessPreCapRole(
 	requestedRole AgentRole,
 	noAuth bool,
 ) (preCapRole AgentRole, roleExplicit bool, parentMessageMode string, err error) {
-	projectMax := projectMaxAgentRole(project)
+	preCapRole, roleExplicit, parentMessageMode, _, err = s.resolveHeadlessPreCapRoleForToken(ctx, project, auth, requestedRole, noAuth, "", "")
+	return preCapRole, roleExplicit, parentMessageMode, err
+}
+
+func (s *Server) resolveHeadlessPreCapRoleForToken(
+	ctx context.Context,
+	project *store.Project,
+	auth FireAuthority,
+	requestedRole AgentRole,
+	noAuth bool,
+	githubToken string,
+	roleSource string,
+) (preCapRole AgentRole, roleExplicit bool, parentMessageMode string, capSource string, err error) {
+	isInstallation := githubToken == DispatchAgentGitHubTokenInstallation
+	isDefaulted := !noAuth && (roleSource == AgentRoleSourceInstallationDefault || roleSource == AgentRoleSourceLadder)
+	projMaxOnly := projectMaxAgentRole(project)
+	var projectMax AgentRole
+	if isInstallation || isDefaulted {
+		projectMax = s.effectiveMaxAgentRole(project)
+	} else {
+		projectMax = projMaxOnly
+	}
 	defaultAgentRole := s.projectDefaultAgentRole(project)
+	if isInstallation {
+		defaultAgentRole = s.projectDefaultInstallationAgentRole(project)
+	}
 	if requestedRole != "" {
 		if !ValidAgentRole(requestedRole) {
-			return "", false, "", fmt.Errorf("invalid agent role %q", requestedRole)
+			return "", false, "", "", fmt.Errorf("invalid agent role %q", requestedRole)
 		}
-		roleExplicit = true
+		if !isDefaulted {
+			roleExplicit = true
+		}
 	}
 	if noAuth {
 		if requestedRole != "" && requestedRole != AgentRoleNone {
-			return "", false, "", fmt.Errorf("cannot request agent role %q together with noAuth", requestedRole)
+			return "", false, "", "", fmt.Errorf("cannot request agent role %q together with noAuth", requestedRole)
 		}
 		requestedRole = AgentRoleNone
 		roleExplicit = true
+	}
+	// ptone/scion#10412 R1 (ruling A): when the effective token at fire is
+	// installation and the stored role was defaulted by the general ladder
+	// (source "ladder"), re-classify under the installation ladder without
+	// ever raising above the stored role.
+	if isInstallation && !noAuth && roleSource == AgentRoleSourceLadder && requestedRole != "" {
+		lowered := minRole(requestedRole, defaultAgentRole)
+		if CompareRoles(lowered, requestedRole) < 0 {
+			capSource = AgentRoleSourceInstallationDefault
+		}
+		requestedRole = lowered
 	}
 
 	if auth.PrincipalKind == store.DelegationPrincipalAgent {
 		parentRole, msgMode := s.fireParentAgentRoleCeiling(ctx, auth)
 		parentMessageMode = msgMode
-		if !roleExplicit {
-			requestedRole = parentRole
+		if !roleExplicit && requestedRole == "" {
+			if isInstallation {
+				requestedRole = minRole(defaultAgentRole, parentRole)
+			} else {
+				requestedRole = parentRole
+			}
 		}
 		if roleExplicit && CompareRoles(requestedRole, parentRole) > 0 {
-			return "", false, "", fmt.Errorf("cannot grant sub-agent role %q: parent agent role is %q", requestedRole, parentRole)
+			return "", false, "", "", fmt.Errorf("cannot grant sub-agent role %q: parent agent role is %q", requestedRole, parentRole)
 		}
-		return minRole(requestedRole, parentRole, projectMax), roleExplicit, parentMessageMode, nil
+		if roleExplicit && CompareRoles(requestedRole, projectMax) > 0 {
+			return "", false, "", "", fmt.Errorf("cannot grant agent role %q: project maximum is %q", requestedRole, projectMax)
+		}
+		capped := minRole(requestedRole, parentRole, projectMax)
+		if isDefaulted && CompareRoles(capped, requestedRole) < 0 {
+			switch {
+			case CompareRoles(parentRole, projectMax) < 0 && CompareRoles(parentRole, requestedRole) < 0:
+				capSource = "parent_agent"
+			case CompareRoles(projMaxOnly, requestedRole) < 0 && CompareRoles(projMaxOnly, projectMax) <= 0:
+				capSource = "project_max"
+			default:
+				capSource = "hub_max"
+			}
+		}
+		return capped, roleExplicit, parentMessageMode, capSource, nil
 	}
 
-	if !roleExplicit {
+	if !roleExplicit && requestedRole == "" {
 		requestedRole = defaultAgentRole
 	}
 	if roleExplicit && CompareRoles(requestedRole, projectMax) > 0 {
-		return "", false, "", fmt.Errorf("cannot grant agent role %q: project maximum is %q", requestedRole, projectMax)
+		return "", false, "", "", fmt.Errorf("cannot grant agent role %q: project maximum is %q", requestedRole, projectMax)
 	}
-	return minRole(requestedRole, projectMax), roleExplicit, "", nil
+	capped := minRole(requestedRole, projectMax)
+	if isDefaulted && CompareRoles(capped, requestedRole) < 0 {
+		if CompareRoles(projMaxOnly, requestedRole) < 0 && CompareRoles(projMaxOnly, projectMax) <= 0 {
+			capSource = "project_max"
+		} else {
+			capSource = "hub_max"
+		}
+	}
+	return capped, roleExplicit, "", capSource, nil
 }
 
 // createAgentHeadless creates and starts an agent non-interactively under
@@ -400,12 +524,16 @@ func (s *Server) createAgentHeadless(ctx context.Context, hc HeadlessCreate) (*s
 	preCapRole := hc.resolvedRole.preCapRole
 	roleExplicit := hc.resolvedRole.roleExplicit
 	parentMessageMode := hc.resolvedRole.parentMessageMode
+	roleCapSource := hc.resolvedRole.capSource
 	fireID := hc.Authority.Recorded.FireID
 	childRole, cause, fits := childRoleWithinCeiling(
 		uatHopEffectCeiling(edgeProvenance.SourcePrincipalKind, edgeProvenance.SourcePrincipalID, edgeProvenance, edgeCeiling),
 		preCapRole,
 		roleExplicit,
 	)
+	if fits && CompareRoles(childRole, preCapRole) < 0 {
+		roleCapSource = "delegation_ceiling"
+	}
 	if !fits {
 		slog.Warn("Scheduler: headless agent create denied by recorded authority ceiling",
 			"eventID", fireID,
@@ -504,13 +632,40 @@ func (s *Server) createAgentHeadless(ctx context.Context, hc HeadlessCreate) (*s
 		NoAuth: effectiveNoAuth,
 	}, creatorName, childRole)
 	pinResolvedCreateProfile(agent, project, scheduledBroker, false)
+	// ptone/scion#10515 L-1: use the parent-injection decision carried from
+	// Authorize rather than re-reading the store. When an attached parent
+	// record is present, verify it is still consistent with the carried
+	// decision; if any carried role-ladder/token-source field disagrees with
+	// effectiveGitHubToken, fail closed with a content-free error.
 	effectiveGitHubToken := hc.GitHubToken
-	parentUsesInst, err := s.parentAgentUsesInstallationGitHubToken(ctx, hc.Authority)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", errAgentCreatorUnreadable, hc.Authority.PrincipalID, err)
+	var parentUsesInst bool
+	if hc.resolvedRole.parentInstDecided {
+		parentUsesInst = hc.resolvedRole.parentUsesInst
+		if hc.Authority.PrincipalKind == store.DelegationPrincipalAgent && hc.Authority.agent != nil {
+			if usesInstallationGitHubToken(hc.Authority.agent) != parentUsesInst {
+				return nil, errHeadlessTokenDecisionMismatch
+			}
+		}
+	} else {
+		var err error
+		parentUsesInst, err = s.parentAgentUsesInstallationGitHubToken(ctx, hc.Authority)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %w", errAgentCreatorUnreadable, hc.Authority.PrincipalID, err)
+		}
 	}
 	if parentUsesInst {
 		effectiveGitHubToken = DispatchAgentGitHubTokenInstallation
+	}
+	if hc.resolvedRole.roleLadder != "" {
+		if effectiveGitHubToken == DispatchAgentGitHubTokenInstallation && hc.resolvedRole.roleLadder != roleLadderInstallation {
+			return nil, errHeadlessTokenDecisionMismatch
+		}
+		if hc.resolvedRole.roleLadder == roleLadderInstallation && effectiveGitHubToken != DispatchAgentGitHubTokenInstallation {
+			return nil, errHeadlessTokenDecisionMismatch
+		}
+	}
+	if hc.resolvedRole.tokenSource == tokenSourceParentInjection && (!parentUsesInst || effectiveGitHubToken != DispatchAgentGitHubTokenInstallation) {
+		return nil, errHeadlessTokenDecisionMismatch
 	}
 	if effectiveGitHubToken != "" {
 		agent.AppliedConfig.GitHubTokenPreference = effectiveGitHubToken
@@ -671,6 +826,23 @@ func (s *Server) createAgentHeadless(ctx context.Context, hc HeadlessCreate) (*s
 		saOrigin = ""
 	}
 
+	// Raw-token budget & unmeasured-harness admission gate (Tokenomics P3.2 B1)
+	// before committing the agent row or dispatching to the broker.
+	if err := s.checkTokenBudgetAdmission(ctx, agent, project); err != nil {
+		return nil, fmt.Errorf("%s of agent %q: %w", headlessDispatchKindLabel(hc.Authority.Recorded.DefinitionKind), slug, err)
+	}
+	// GCP service account admissibility gate (ptone/scion#3177): confirm any
+	// resolved assign-mode GCP identity passes the token-mint admissibility
+	// rule before committing the agent row or dispatching to the broker.
+	if err := s.checkAgentGCPIdentityStartAdmissible(ctx, agent, "start"); err != nil {
+		var refusal *gcp.GCPIdentityStartRefusalError
+		if errors.As(err, &refusal) {
+			slog.Warn("headless dispatch refused: GCP identity assignment is not admissible",
+				"project_id", project.ID, "agent", slug, "sa_id", refusal.ServiceAccountID, "reason", refusal.Reason)
+		}
+		return nil, fmt.Errorf("%s of agent %q: %w", headlessDispatchKindLabel(hc.Authority.Recorded.DefinitionKind), slug, err)
+	}
+
 	// Inject allow-listed event data environment variables after deriveAgentConfig
 	// so neither template nor project defaults overwrite hub-assigned trigger IDs.
 	if len(hc.EventEnv) > 0 {
@@ -701,10 +873,35 @@ func (s *Server) createAgentHeadless(ctx context.Context, hc HeadlessCreate) (*s
 		CanDelegateResult:  "allow",
 		AfterSummary:       createAuditAfterSummaryWithSecrets(validatedSecrets),
 	}
-	if effectiveGitHubToken != "" {
-		if summaryBytes, mErr := json.Marshal(map[string]string{
-			"github_token_preference": effectiveGitHubToken,
-		}); mErr == nil {
+	if effectiveGitHubToken != "" || hc.AgentRoleSource != "" || hc.resolvedRole.roleLadder != "" || hc.resolvedRole.tokenSource != "" {
+		summary := map[string]any{}
+		if scheduledDispatchAudit.AfterSummary != "" {
+			_ = json.Unmarshal([]byte(scheduledDispatchAudit.AfterSummary), &summary)
+		}
+		if effectiveGitHubToken != "" {
+			summary["github_token_preference"] = effectiveGitHubToken
+		}
+		if childRole != "" {
+			summary["agent_role"] = string(childRole)
+		}
+		if hc.AgentRoleSource != "" {
+			summary["agent_role_source"] = hc.AgentRoleSource
+		}
+		if hc.resolvedRole.roleLadder != "" {
+			summary["role_ladder"] = hc.resolvedRole.roleLadder
+		}
+		if hc.resolvedRole.tokenSource != "" {
+			summary["token_source"] = hc.resolvedRole.tokenSource
+		}
+		isDefaulted := hc.AgentRoleSource == AgentRoleSourceInstallationDefault || hc.AgentRoleSource == AgentRoleSourceLadder
+		if isDefaulted && hc.AgentRole != "" && CompareRoles(childRole, hc.AgentRole) < 0 {
+			summary["agent_role_effective"] = string(childRole)
+			summary["agent_role_capped"] = true
+			if roleCapSource != "" {
+				summary["agent_role_cap_source"] = roleCapSource
+			}
+		}
+		if summaryBytes, mErr := json.Marshal(summary); mErr == nil {
 			scheduledDispatchAudit.AfterSummary = string(summaryBytes)
 		}
 	}
@@ -801,7 +998,13 @@ func (s *Server) createAgentHeadless(ctx context.Context, hc HeadlessCreate) (*s
 		return agent, nil
 	}
 
-	created, err := s.createUnderClaim(ctx, agent, func(ctx context.Context) (*CreateDispatchResult, error) {
+	created, err := s.createUnderClaim(withKeepCredentialOnUnknownOutcome(ctx), agent, createClaimOpts{
+		ReserveQuota:     true,
+		PreserveTerminal: true,
+		SkipPersistSync: func(ctx context.Context) bool {
+			return !s.scheduledChildLive(ctx, agent)
+		},
+	}, func(ctx context.Context) (*CreateDispatchResult, error) {
 		if len(hc.EventFile) > 0 {
 			ctx = WithCreateHomeFiles(ctx, []api.HomeFile{{
 				Path:    HeadlessEventFilePath,
@@ -825,9 +1028,11 @@ func (s *Server) createAgentHeadless(ctx context.Context, hc HeadlessCreate) (*s
 	var held *store.ClaimHeldError
 	if errors.As(err, &held) {
 		if len(hc.EventFile) > 0 {
-			slog.Warn("Scheduler: start claim held during homeFiles create; rolling back pending agent",
+			// V3-2: another caller holds a start claim on this row — never
+			// invoke cleanupFailedCreate/releaseAgentQuotas out from under it.
+			slog.Warn("Scheduler: start claim held during homeFiles create; keeping row for holder",
 				"eventID", fireID, "agent_id", agent.ID, "holder", string(held.Kind))
-			return nil, rollback(createRollback{Stage: createStageRunIntent, Cause: err})
+			return nil, fmt.Errorf("failed to dispatch agent %q: %w", slug, err)
 		}
 		slog.Info("Scheduler: agent already starting; event skipped",
 			"eventID", fireID, "agent_id", agent.ID, "holder", string(held.Kind))
@@ -842,12 +1047,24 @@ func (s *Server) createAgentHeadless(ctx context.Context, hc HeadlessCreate) (*s
 	if errors.Is(err, errStartClaimWrite) {
 		return nil, rollback(createRollback{Stage: createStageRunIntent, Cause: err})
 	}
+	if err != nil && !errors.Is(err, store.ErrDeleteInProgress) && errors.Is(err, errStartClaimLost) {
+		// Sweep S1: a lost claim after dispatch belongs to the superseding
+		// stop/reaper; never delete the row or release quotas unconditionally.
+		return nil, fmt.Errorf("failed to dispatch agent %q: %w", slug, err)
+	}
 	if err != nil && !errors.Is(err, store.ErrDeleteInProgress) &&
-		(errors.Is(err, errStartingWrite) || errors.Is(err, store.ErrClaimPredicate) || errors.Is(err, errStartClaimLost)) {
+		(errors.Is(err, errStartingWrite) || errors.Is(err, store.ErrClaimPredicate)) {
 		if len(hc.EventFile) > 0 {
 			return nil, rollback(createRollback{Stage: createStageRunIntent, Cause: err})
 		}
 		return nil, fmt.Errorf("failed to dispatch agent %q: %w", slug, err)
+	}
+	if err != nil && isUnknownDispatchOutcome(err) && !errors.Is(err, store.ErrDeleteInProgress) {
+		// V2-1: keep agent row, credential, StartClaimUnconfirmed, and both
+		// quota reservations for the start-claim reaper.
+		slog.Warn("Scheduler: headless agent create outcome unknown; keeping for start-claim reaper",
+			"eventID", fireID, "agent_id", agent.ID, "error", err)
+		return agent, nil
 	}
 	if err != nil {
 		slog.Error("Scheduler: failed to dispatch agent creation",
@@ -857,10 +1074,14 @@ func (s *Server) createAgentHeadless(ctx context.Context, hc HeadlessCreate) (*s
 			"error", err,
 			"executor_kind", dispatchExecutor.Kind,
 			"executor_id", dispatchExecutor.ID)
+		var deleteRuntime func(context.Context) error
+		if !isStartQuotaError(err) {
+			deleteRuntime = dispatchDeleteFailedCreate(s.store, dispatcher, agent)
+		}
 		return nil, rollback(createRollback{
 			Stage:         createStageDispatch,
 			Cause:         err,
-			DeleteRuntime: dispatchDeleteFailedCreate(s.store, dispatcher, agent),
+			DeleteRuntime: deleteRuntime,
 		})
 	}
 
@@ -914,15 +1135,6 @@ func (s *Server) createAgentHeadless(ctx context.Context, hc HeadlessCreate) (*s
 		}
 	} else if !s.scheduledChildLive(ctx, agent) {
 		return nil, fmt.Errorf("scheduled dispatch of agent %q: %w", slug, errScheduledChildDeletedDuringCreate)
-	} else if !s.preserveTerminalPhase(ctx, agent) {
-		// Persist the broker's synchronous create echo (including the
-		// resolved Profile recorded by store.ApplyBrokerAgentConfig) so
-		// subsequent starts and reincarnations read it from the store
-		// (ptone/scion#5149).
-		if err := s.updateAgentAfterDispatch(ctx, agent); err != nil {
-			slog.Warn("Scheduler: failed to persist agent after dispatch",
-				"eventID", fireID, "agent_id", agent.ID, "error", err)
-		}
 	}
 
 	slog.Info("Scheduler: agent dispatched successfully",

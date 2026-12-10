@@ -147,6 +147,9 @@ type BrokerCapabilities struct {
 	// max_turns or max_model_calls of 0 as "no limit" over an inherited one
 	// (ptone/scion#5605).
 	UnlimitedCountLimits bool `json:"unlimitedCountLimits,omitempty"`
+	// LimitCeilings indicates this broker enforces Hub-supplied LimitCeilings
+	// on create, start and restart.
+	LimitCeilings bool `json:"limitCeilings,omitempty"`
 	// ClearedResourceSubfields indicates this broker applies the resources
 	// sub-field entries of cleared_fields (api.ResourceSubPaths) at start
 	// (ptone/scion#5676).
@@ -172,6 +175,27 @@ type BrokerCapabilities struct {
 	// passthrough and non-Hub config/bundle injection for blocked GitHub token
 	// keys (ptone/scion#8058).
 	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+	// HubGHCredentialRef indicates this broker populates githubCredentialRef
+	// on Hub-resolved gh:// skills so it resolves GH_* project PATs locally
+	// when the Hub omits DownloadToken (ptone/scion#9549).
+	HubGHCredentialRef bool `json:"hubGhCredentialRef,omitempty"`
+	// AppSnapshots indicates this broker can realize immutable Scion Application
+	// snapshot mounts and SCION_APP_* environment variables (ptone/scion#11027).
+	AppSnapshots bool `json:"appSnapshots,omitempty"`
+	// GitSSHKey indicates this broker accepts ProvisionGitSSH over dispatch
+	// and clones SSH project remotes using the project key without host SSH
+	// fallback (ptone/scion#1421).
+	GitSSHKey bool `json:"gitSshKey,omitempty"`
+	// SCMSkillProviders lists the non-GitHub SCM providers whose skill refs
+	// this broker resolves directly via SCMSkillResolver (e.g. "gitlab",
+	// "azuredevops", "bitbucket"; ptone/scion#1421). The hub refuses to
+	// dispatch an agent with a matching skill ref to a broker that does not
+	// advertise the provider.
+	SCMSkillProviders []string `json:"scmSkillProviders,omitempty"`
+	// CaptureHold indicates this broker honours the captureHold delete query
+	// parameter and retains agent files with 409 capture_pending when
+	// unshipped trajectory capture remains (ptone/scion#10610).
+	CaptureHold bool `json:"captureHold,omitempty"`
 }
 
 // ProjectInfo is a summary of a project registered on this broker.
@@ -271,14 +295,16 @@ type AgentResponse struct {
 	// addendum v12 section 5): the template content hash, the harness and
 	// the effective model Start resolved, and the broker build. Older
 	// brokers omit them, and the hub then records nothing.
-	TemplateHash    string   `json:"templateHash,omitempty"`
-	Harness         string   `json:"harness,omitempty"`
-	Model           string   `json:"model,omitempty"`
-	BrokerBuild     string   `json:"brokerBuild,omitempty"`
-	MaxTurns        int      `json:"maxTurns,omitempty"`
-	MaxModelCalls   int      `json:"maxModelCalls,omitempty"`
-	MaxDuration     string   `json:"maxDuration,omitempty"`
-	LimitsClampedBy []string `json:"limitsClampedBy,omitempty"`
+	TemplateHash       string                       `json:"templateHash,omitempty"`
+	Harness            string                       `json:"harness,omitempty"`
+	Model              string                       `json:"model,omitempty"`
+	BrokerBuild        string                       `json:"brokerBuild,omitempty"`
+	MaxTurns           int                          `json:"maxTurns,omitempty"`
+	MaxModelCalls      int                          `json:"maxModelCalls,omitempty"`
+	MaxDuration        string                       `json:"maxDuration,omitempty"`
+	RunDeadline        string                       `json:"runDeadline,omitempty"`
+	LimitsClampedBy    []string                     `json:"limitsClampedBy,omitempty"`
+	KubernetesIdentity *api.AgentKubernetesIdentity `json:"kubernetesIdentity,omitempty"`
 }
 
 // AgentConfig contains agent configuration details.
@@ -485,6 +511,10 @@ type CreateAgentRequest struct {
 	// so it can provision host-side directories and inject volume mounts.
 	SharedDirs []api.SharedDir `json:"sharedDirs,omitempty"`
 
+	// AppSnapshot carries the bound Scion Application snapshot to mount
+	// read-only into the agent container (ptone/scion#11027).
+	AppSnapshot *api.AppSnapshotMount `json:"appSnapshot,omitempty"`
+
 	// WorkspaceMode is the resolved workspace sharing mode for the project
 	// (e.g. "shared", "per-agent", "worktree-per-agent"). Threaded from the
 	// Hub so the broker can branch dispatch without re-deriving from labels.
@@ -532,6 +562,16 @@ type CreateAgentRequest struct {
 	// token env keys from broker host-env passthrough and non-Hub config layers
 	// (Stage 2 §5.1a, ptone/scion#8058).
 	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+
+	// GitHubInstallationID identifies the GitHub App installation that minted
+	// ResolvedEnv["GITHUB_TOKEN"], so the broker can key skill rate-limit
+	// cooldowns by installation across per-create token mints (ptone/scion#2664).
+	GitHubInstallationID int64 `json:"githubInstallationId,omitempty"`
+
+	// GitSSH carries the project's verified SSH private key and pinned
+	// known_hosts lines for an SSH project remote (design §3.9.3, P7b).
+	// Held in memory only and never logged.
+	GitSSH *api.ProvisionGitSSH `json:"git_ssh,omitempty"`
 }
 
 // CreateAgentConfig contains configuration for agent creation.
@@ -814,6 +854,16 @@ func effectiveBrokerBuild(info api.AgentInfo) string {
 	return version.Short()
 }
 
+// effectiveKubernetesIdentity echoes the resolved Kubernetes pod identity
+// only when the start that produced info resolved the agent's configuration
+// (matching effectiveBrokerBuild: omitted on already-running and list responses).
+func effectiveKubernetesIdentity(info api.AgentInfo) *api.AgentKubernetesIdentity {
+	if !info.ConfigResolved {
+		return nil
+	}
+	return info.KubernetesIdentity.Clone()
+}
+
 // AgentInfoToResponse converts an api.AgentInfo to an AgentResponse.
 func AgentInfoToResponse(info api.AgentInfo) AgentResponse {
 	phase := info.Phase
@@ -873,7 +923,9 @@ func AgentInfoToResponse(info api.AgentInfo) AgentResponse {
 		MaxTurns:              info.EffectiveMaxTurns,
 		MaxModelCalls:         info.EffectiveMaxModelCalls,
 		MaxDuration:           info.EffectiveMaxDuration,
+		RunDeadline:           info.EffectiveRunDeadline,
 		LimitsClampedBy:       append([]string(nil), info.LimitsClampedBy...),
+		KubernetesIdentity:    effectiveKubernetesIdentity(info),
 		Image:                 info.Image,
 		RuntimeType:           info.Runtime,
 		Profile:               info.Profile,

@@ -20,6 +20,8 @@ import { owningSection } from './__fixtures__/settings-registry.js';
 import type { ScionAdminGitHubAppConfig } from '../admin/admin-github-app-config.js';
 import type { ScionAdminGitHubInstallations } from '../admin/admin-github-installations.js';
 import type { ScionAdminGitHubAssociations } from '../admin/admin-github-associations.js';
+import type { ScionAdminGitHubExtraReposPolicy } from '../admin/admin-github-extra-repos-policy.js';
+import { setFeatureFlag, resetServerFlagStateForTests } from '../../utils/feature-flags.js';
 
 function jsonResponse(body: unknown, status = 200): Promise<Response> {
   return Promise.resolve(
@@ -59,18 +61,22 @@ const LOADED_APP = {
 };
 
 describe('GITHUB_ADMIN_SECTIONS registry', () => {
-  it('registers app, installations, associations, and routing in order', () => {
+  it('registers app, installations, readiness, associations, routing, and extra-repos-policy in order', () => {
     expect(GITHUB_ADMIN_SECTIONS.map((s) => s.id)).toEqual([
       'app',
       'installations',
+      'readiness',
       'associations',
       'routing',
+      'extra-repos-policy',
     ]);
     expect(GITHUB_ADMIN_SECTIONS.map((s) => s.tag)).toEqual([
       'scion-admin-github-app-config',
       'scion-admin-github-installations',
+      'scion-admin-github-readiness',
       'scion-admin-github-associations',
       'scion-admin-github-routing',
+      'scion-admin-github-extra-repos-policy',
     ]);
   });
 
@@ -108,8 +114,10 @@ describe('GITHUB_ADMIN_SECTIONS registry', () => {
     expect(mounted.map((m) => m.getAttribute('data-github-section'))).toEqual([
       'app',
       'installations',
+      'readiness',
       'associations',
       'routing',
+      'extra-repos-policy',
     ]);
 
     // Initial mount loads installations once (no duplicate fetch when appConfigured flips true).
@@ -542,9 +550,7 @@ describe('scion-admin-github-app-config', () => {
       return jsonResponse(LOADED_APP);
     });
 
-    await vi.waitFor(() => {
-      expect(query(element!, '.env-badge')).not.toBeNull();
-    });
+    expect(query(element, '.env-badge')).toBeNull();
     expect(query(element, '.read-only-value')).toBeNull();
     expect(query(element, 'sl-input[inputmode="numeric"]')).not.toBeNull();
 
@@ -559,7 +565,7 @@ describe('scion-admin-github-app-config', () => {
     { name: 'workstation DB (layer0_editable: true)', settings_tier: 'db', layer0_editable: true },
     { name: 'file tier (settings_tier: file)', settings_tier: 'file', layer0_editable: false },
   ] as const) {
-    it(`R1/R3(a): ${tierCase.name} with env_overrides renders App ID read-only with env badge and omits app_id on save`, async () => {
+    it(`R1/R3(a): ${tierCase.name} ignores env_overrides for Layer-1 App ID and sends app_id on save`, async () => {
       const puts: Array<Record<string, unknown>> = [];
       element = await mount((url, init) => {
         const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
@@ -586,22 +592,15 @@ describe('scion-admin-github-app-config', () => {
         return jsonResponse(LOADED_APP);
       });
 
-      await vi.waitFor(() => {
-        expect(query(element!, '.read-only-value.env-value-primary')).not.toBeNull();
-      });
-      expect(query(element, '.read-only-value.env-value-primary')?.textContent?.trim()).toBe(
-        '999999'
-      );
-      expect(query(element, '.env-badge')?.textContent).toContain('Overridden by environment');
-      expect(query(element, '.read-only-badge')?.textContent).toContain(
-        'Set via environment variable'
-      );
+      expect(query(element, '.read-only-value')).toBeNull();
+      expect(query(element, '.env-badge')).toBeNull();
+      expect(query(element, 'sl-input[inputmode="numeric"]')).not.toBeNull();
 
       saveButton(element).click();
       await vi.waitFor(() => {
         expect(puts).toHaveLength(1);
       });
-      expect('app_id' in puts[0]!).toBe(false);
+      expect(puts[0]!.app_id).toBe(123);
       expect(puts[0]!.api_base_url).toBe('https://ghe.example.com/api/v3');
     });
   }
@@ -624,12 +623,12 @@ describe('scion-admin-github-app-config', () => {
       updateComplete: Promise<boolean>;
     };
     const proto = Object.getPrototypeOf(el);
-    const spy = vi.spyOn(proto, 'readOnlyReason');
+    const spy = vi.spyOn(proto, 'renderFieldValue');
     el.requestUpdate();
     await el.updateComplete;
     const shown = new Set<string>();
-    spy.mock.calls.forEach((call, i) => {
-      if (spy.mock.results[i]?.value === null) shown.add(call[0] as string);
+    spy.mock.calls.forEach((call) => {
+      shown.add(call[0] as string);
     });
     spy.mockRestore();
 
@@ -847,6 +846,7 @@ describe('scion-admin-github-associations', () => {
               authorized: true,
               basis: 'admin binding',
               write_allowed: true,
+              extra_repos_count: 3,
             },
             {
               project_id: 'p-2',
@@ -855,6 +855,7 @@ describe('scion-admin-github-associations', () => {
               installation_id: 4412,
               authorized: false,
               write_allowed: false,
+              extra_repos_count: 0,
               reason: 'creator token lacks access',
             },
           ],
@@ -883,8 +884,17 @@ describe('scion-admin-github-associations', () => {
     const text = shadowText(element);
     expect(text).toContain('api');
     expect(text).toContain('admin binding');
+    expect(text).toContain('Extra repos');
+    expect(text).toContain('3');
     expect(text).toContain('authorized');
     expect(text).toContain('creator token lacks access');
+
+    const rows = queryAll(element, 'tbody tr');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].querySelector('td a')?.getAttribute('href')).toBe('/projects/p-1/github');
+    expect(rows[1].querySelector('td a')?.getAttribute('href')).toBe('/projects/p-2/github');
+    expect(rows[0].querySelectorAll('td')[4]?.textContent?.trim()).toBe('3');
+    expect(rows[1].querySelectorAll('td')[4]?.textContent?.trim()).toBe('—');
 
     const refreshBtn = queryAll(element, 'sl-button').find((b) =>
       b.textContent?.includes('Refresh')
@@ -893,5 +903,123 @@ describe('scion-admin-github-associations', () => {
     await vi.waitFor(() => {
       expect(urls).toContain('/api/v1/github-app/installations/association-report?refresh=true');
     });
+  });
+});
+
+describe('scion-admin-github-extra-repos-policy', () => {
+  let element: ScionAdminGitHubExtraReposPolicy | null = null;
+
+  beforeAll(async () => {
+    await import('../admin/admin-github-extra-repos-policy.js');
+  });
+
+  afterEach(() => {
+    element?.remove();
+    element = null;
+    resetServerFlagStateForTests();
+    delete window.__SCION_FEATURES__;
+    vi.restoreAllMocks();
+  });
+
+  it('stays hidden when hub.github_extra_repos experiment is off', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    element = document.createElement(
+      'scion-admin-github-extra-repos-policy'
+    ) as ScionAdminGitHubExtraReposPolicy;
+    document.body.appendChild(element);
+    await element.updateComplete;
+
+    expect(element.hidden).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('loads the current policy and saves updates via PUT /api/v1/github-app', async () => {
+    setFeatureFlag('hub.github_extra_repos', true);
+    const putBodies: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request, init?: RequestInit) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.includes('/api/v1/github-app') && init?.method === 'PUT') {
+          const parsed = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<
+            string,
+            unknown
+          >;
+          putBodies.push(parsed);
+          return jsonResponse({ extra_repos_policy: parsed.extra_repos_policy });
+        }
+        if (path.includes('/api/v1/github-app')) {
+          return jsonResponse({ extra_repos_policy: 'project_admin' });
+        }
+        return jsonResponse({});
+      })
+    );
+
+    element = document.createElement(
+      'scion-admin-github-extra-repos-policy'
+    ) as ScionAdminGitHubExtraReposPolicy;
+    document.body.appendChild(element);
+
+    await vi.waitFor(() => {
+      expect(element!.hidden).toBe(false);
+      expect(query(element!, 'sl-radio-group')).not.toBeNull();
+    });
+
+    const saveBtn = query(
+      element,
+      'sl-button[data-action="save-extra-repos-policy"]'
+    ) as HTMLElement;
+    expect(saveBtn.hasAttribute('disabled')).toBe(true);
+
+    const group = query(element, 'sl-radio-group') as HTMLElement & { value: string };
+    group.value = 'hub_admin';
+    group.dispatchEvent(new Event('sl-change', { bubbles: true }));
+    await element.updateComplete;
+
+    expect(saveBtn.hasAttribute('disabled')).toBe(false);
+    saveBtn.click();
+
+    await vi.waitFor(() => {
+      expect(putBodies).toEqual([{ extra_repos_policy: 'hub_admin' }]);
+      expect(shadowText(element!)).toContain('Extra repositories policy saved.');
+    });
+  });
+
+  it('displays unknown policy values as disabled (fail-closed) rather than project_admin', async () => {
+    setFeatureFlag('hub.github_extra_repos', true);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL | Request) => {
+        const path = typeof url === 'string' ? url : url instanceof URL ? url.pathname : url.url;
+        if (path.includes('/api/v1/github-app')) {
+          return jsonResponse({ extra_repos_policy: 'OFF' });
+        }
+        return jsonResponse({});
+      })
+    );
+
+    element = document.createElement(
+      'scion-admin-github-extra-repos-policy'
+    ) as ScionAdminGitHubExtraReposPolicy;
+    document.body.appendChild(element);
+
+    await vi.waitFor(() => {
+      expect(element!.hidden).toBe(false);
+      expect(query(element!, 'sl-radio-group')).not.toBeNull();
+    });
+
+    const group = query(element, 'sl-radio-group') as HTMLElement & { value: string };
+    expect(group.value).toBe('off');
+    expect(shadowText(element)).toContain('Unrecognized policy value "OFF"');
+
+    const saveBtn = query(
+      element,
+      'sl-button[data-action="save-extra-repos-policy"]'
+    ) as HTMLElement;
+    expect(saveBtn.hasAttribute('disabled')).toBe(false);
   });
 });

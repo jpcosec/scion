@@ -16,7 +16,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -28,7 +27,30 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
 )
+
+// fakeClock is a settable clock for githubfetch.Cooldown tests.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
 
 // serveTestCommit registers the commits/main handler for owner/repo.
 func serveTestCommit(mux *http.ServeMux, owner, repo string, calls *atomic.Int64) {
@@ -64,7 +86,7 @@ func newCooldownTestResolver(t *testing.T, mux *http.ServeMux, clock *fakeClock)
 	}
 	r := newTestGitHubResolver(server)
 	r.resolutionCache = cache
-	r.cooldown = NewGitHubCooldown(clock.Now)
+	r.cooldown = githubfetch.NewCooldown(clock.Now)
 	return r
 }
 
@@ -84,7 +106,7 @@ func TestGitHubSkillResolver_CooldownServesStaleWithoutRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cacheKey := resolutionCacheKey(ghRef, r.token)
+	cacheKey := r.cacheKey(ghRef, brokerCredential(r.token))
 	now := time.Now()
 	r.resolutionCache.mu.Lock()
 	r.resolutionCache.entries[cacheKey] = &resolutionCacheEntry{
@@ -95,7 +117,7 @@ func TestGitHubSkillResolver_CooldownServesStaleWithoutRefresh(t *testing.T) {
 	}
 	r.resolutionCache.mu.Unlock()
 
-	r.cooldown.record(GitHubCooldownIdentity(r.token), clock.Now().Add(time.Minute))
+	r.cooldown.RecordUntil(brokerCredential(r.token).EffectiveScope(), clock.Now().Add(time.Minute))
 
 	var served, started atomic.Int64
 	hook := func(_ string, refreshStarted bool) {
@@ -135,14 +157,14 @@ func TestGitHubSkillResolver_CooldownMissFailsFast(t *testing.T) {
 	serveTestSkill(mux, "owner", "repo", "s", &calls)
 	clock := newFakeClock()
 	r := newCooldownTestResolver(t, mux, clock)
-	r.cooldown.record(GitHubCooldownIdentity(r.token), clock.Now().Add(time.Minute))
+	r.cooldown.RecordUntil(brokerCredential(r.token).EffectiveScope(), clock.Now().Add(time.Minute))
 
 	const uri = "gh://owner/repo/s@main"
 	res, err := r.Resolve(context.Background(), []api.SkillReference{{URI: uri}}, ResolveOpts{})
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if len(res.Errors) != 1 || res.Errors[0].Code != GitHubRateLimitedCode {
+	if len(res.Errors) != 1 || res.Errors[0].Code != SkillErrCodeRateLimited {
 		t.Fatalf("expected one rate_limited error, got %+v", res.Errors)
 	}
 	if !strings.Contains(res.Errors[0].Message, uri) {
@@ -161,7 +183,7 @@ func TestGitHubSkillResolver_CooldownMissFailsFast(t *testing.T) {
 	if err != nil || len(res.Errors) != 0 || len(res.Resolved) != 1 {
 		t.Fatalf("expected success after the cooldown, got err=%v res=%+v", err, res)
 	}
-	if _, active := r.cooldown.Active(GitHubCooldownIdentity(r.token)); active {
+	if _, active := r.cooldown.Active(brokerCredential(r.token).EffectiveScope()); active {
 		t.Error("cooldown must be over after T")
 	}
 }
@@ -210,7 +232,7 @@ func TestGitHubSkillResolver_ProvisionBatchWithRateLimitedRef(t *testing.T) {
 	if len(res.Resolved) != 18 {
 		t.Errorf("expected the 18 other refs to resolve, got %d (errors %+v)", len(res.Resolved), res.Errors)
 	}
-	if len(res.Errors) != 1 || res.Errors[0].URI != limitedURI || res.Errors[0].Code != GitHubRateLimitedCode {
+	if len(res.Errors) != 1 || res.Errors[0].URI != limitedURI || res.Errors[0].Code != SkillErrCodeRateLimited {
 		t.Fatalf("expected one rate_limited error for %s, got %+v", limitedURI, res.Errors)
 	}
 	if !strings.Contains(res.Errors[0].Message, limitedURI) {
@@ -227,7 +249,7 @@ func TestGitHubSkillResolver_ProvisionBatchWithRateLimitedRef(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if len(res.Resolved) != 18 || len(res.Errors) != 1 || res.Errors[0].Code != GitHubRateLimitedCode {
+	if len(res.Resolved) != 18 || len(res.Errors) != 1 || res.Errors[0].Code != SkillErrCodeRateLimited {
 		t.Fatalf("second batch: unexpected result %+v", res)
 	}
 	if limitedCalls.Load() != 1 {
@@ -273,8 +295,8 @@ func TestGitHubSkillResolver_SharedIdentityRateLimitFailsRestFast(t *testing.T) 
 		t.Fatalf("expected 2 errors, got %+v", res.Errors)
 	}
 	for _, e := range res.Errors {
-		if e.Code != GitHubRateLimitedCode {
-			t.Errorf("%s: code %q, want %q", e.URI, e.Code, GitHubRateLimitedCode)
+		if e.Code != SkillErrCodeRateLimited {
+			t.Errorf("%s: code %q, want %q", e.URI, e.Code, SkillErrCodeRateLimited)
 		}
 	}
 	if limitedCalls.Load() != 1 {
@@ -297,7 +319,7 @@ func TestGitHubSkillResolver_SharedIdentityRateLimitHoldsBackParallelRefs(t *tes
 	clock := newFakeClock()
 	r := newCooldownTestResolver(t, mux, clock)
 	r.maxConcurrent = 2
-	identity := GitHubCooldownIdentity(r.token)
+	identity := brokerCredential(r.token).EffectiveScope()
 
 	// Ref b's rate limit is answered only once ref c's commit lookup has
 	// arrived, and c's lookup is answered only once that rate limit has
@@ -344,8 +366,8 @@ func TestGitHubSkillResolver_SharedIdentityRateLimitHoldsBackParallelRefs(t *tes
 		t.Fatalf("expected 4 errors, got %+v", res.Errors)
 	}
 	for _, e := range res.Errors {
-		if e.Code != GitHubRateLimitedCode {
-			t.Errorf("%s: code %q, want %q", e.URI, e.Code, GitHubRateLimitedCode)
+		if e.Code != SkillErrCodeRateLimited {
+			t.Errorf("%s: code %q, want %q", e.URI, e.Code, SkillErrCodeRateLimited)
 		}
 	}
 	if limitedCalls.Load() != 1 {
@@ -379,7 +401,7 @@ func TestGitHubSkillResolver_CooldownWritesNothingToDisk(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return resolutionCacheKey(ref, r.token)
+		return r.cacheKey(ref, brokerCredential(r.token))
 	}
 	const (
 		staleURI     = "gh://owner/repo/stale@main"
@@ -404,7 +426,7 @@ func TestGitHubSkillResolver_CooldownWritesNothingToDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.resolutionCache = cache
-	r.cooldown.record(GitHubCooldownIdentity(r.token), clock.Now().Add(time.Minute))
+	r.cooldown.RecordUntil(brokerCredential(r.token).EffectiveScope(), clock.Now().Add(time.Minute))
 
 	res, err := r.Resolve(context.Background(), []api.SkillReference{
 		{URI: staleURI}, {URI: noContentURI}, {URI: missURI},
@@ -419,8 +441,8 @@ func TestGitHubSkillResolver_CooldownWritesNothingToDisk(t *testing.T) {
 		t.Fatalf("expected two errors, got %+v", res.Errors)
 	}
 	for _, e := range res.Errors {
-		if e.Code != GitHubRateLimitedCode {
-			t.Errorf("expected %s, got %+v", GitHubRateLimitedCode, e)
+		if e.Code != SkillErrCodeRateLimited {
+			t.Errorf("expected %s, got %+v", SkillErrCodeRateLimited, e)
 		}
 	}
 	if calls.Load() != 0 {
@@ -443,30 +465,8 @@ func TestGitHubSkillResolver_CooldownWritesNothingToDisk(t *testing.T) {
 	}
 }
 
-// TestGitHubResolveError_UnwrapReachesRateLimitError: a rate-limit error
-// wrapped in a githubResolveError is still found by errors.As and errors.Is,
-// withRateLimitRef still names the ref, and Resolve's classification would
-// report it as rate_limited.
-func TestGitHubResolveError_UnwrapReachesRateLimitError(t *testing.T) {
-	rl := &GitHubRateLimitError{RetryAt: time.Now().Add(time.Minute), Sent: true}
-	wrapped := fmt.Errorf("failed to resolve ref: %w",
-		&githubResolveError{code: SkillErrCodeUpstreamUnavailable, msg: "outer", err: rl})
-
-	var got *GitHubRateLimitError
-	if !errors.As(wrapped, &got) || got != rl {
-		t.Fatalf("errors.As must reach the rate-limit error, got %v", got)
-	}
-	if !errors.Is(wrapped, rl) {
-		t.Error("errors.Is must reach the rate-limit error")
-	}
-	named := withRateLimitRef(wrapped, "gh://o/r/s@main")
-	if !strings.Contains(named.Error(), "gh://o/r/s@main") {
-		t.Errorf("expected the ref in %q", named.Error())
-	}
-}
-
 // TestGitHubSkillResolver_CooldownDuringBackoffFailsWithoutSleeping: a 503
-// is normally retried after a backoff. If a cooldown for the same identity
+// is normally retried after a backoff. If a cooldown for the same scope
 // starts in the meantime (here, while the 503 is served), the retry is not
 // sent and the call fails at once with a rate-limit error instead of
 // sleeping the backoff first.
@@ -477,7 +477,7 @@ func TestGitHubSkillResolver_CooldownDuringBackoffFailsWithoutSleeping(t *testin
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/owner/repo/commits/main", func(w http.ResponseWriter, _ *http.Request) {
 		commitCalls.Add(1)
-		r.cooldown.record(GitHubCooldownIdentity(r.token), clock.Now().Add(time.Minute))
+		r.cooldown.RecordUntil(brokerCredential(r.token).EffectiveScope(), clock.Now().Add(time.Minute))
 		w.Header().Set("Retry-After", "10")
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
@@ -489,7 +489,7 @@ func TestGitHubSkillResolver_CooldownDuringBackoffFailsWithoutSleeping(t *testin
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if len(res.Errors) != 1 || res.Errors[0].Code != GitHubRateLimitedCode || res.Errors[0].RetryAfter != "60" {
+	if len(res.Errors) != 1 || res.Errors[0].Code != SkillErrCodeRateLimited || res.Errors[0].RetryAfter != "60" {
 		t.Fatalf("expected one rate_limited error with RetryAfter 60, got %+v", res.Errors)
 	}
 	if n := commitCalls.Load(); n != 1 {
@@ -500,24 +500,127 @@ func TestGitHubSkillResolver_CooldownDuringBackoffFailsWithoutSleeping(t *testin
 	}
 }
 
-// TestGitHubSkillResolver_CooldownRetryAfterRoundsUpWithFloor pins how
-// cooldownRetryAfter renders the time left on a cooldown: a fraction of a
-// second rounds up, and the result is never below 1, even when RetryAt has
-// already passed by the tracker's clock.
-func TestGitHubSkillResolver_CooldownRetryAfterRoundsUpWithFloor(t *testing.T) {
+// TestGitHubSkillResolver_InstallationCooldownCarriesAcrossMints: a GitHub App
+// token minted per agent create has a new token string (and fingerprint) each
+// time. When the resolver knows the installation ID, the cooldown is keyed by
+// installation ("app:<id>") so a 429 on create #1 holds back create #2's fresh
+// token for the same installation, without blocking other installations or
+// named PAT credentials, while keeping on-disk cache keys isolated per token.
+func TestGitHubSkillResolver_InstallationCooldownCarriesAcrossMints(t *testing.T) {
+	const (
+		instA = int64(424242)
+		instB = int64(999999)
+	)
 	clock := newFakeClock()
-	r := &GitHubSkillResolver{cooldown: NewGitHubCooldown(clock.Now)}
-	now := clock.Now()
-	for _, tc := range []struct {
-		left time.Duration
-		want string
-	}{
-		{30*time.Second + 200*time.Millisecond, "31"},
-		{100 * time.Millisecond, "1"},
-		{-time.Second, "1"},
-	} {
-		if got := r.cooldownRetryAfter(&GitHubRateLimitError{RetryAt: now.Add(tc.left)}); got != tc.want {
-			t.Errorf("RetryAt = now + (%v): got %q, want %q", tc.left, got, tc.want)
+	sharedCooldown := githubfetch.NewCooldown(clock.Now)
+
+	var limitedCalls, otherCalls atomic.Int64
+	var rateLimited atomic.Bool
+	rateLimited.Store(true)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/owner/repo/commits/main", func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if auth == "Bearer ghs_instA_mint1" || auth == "Bearer ghs_instA_mint2" {
+			limitedCalls.Add(1)
+			if rateLimited.Load() {
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_, _ = w.Write([]byte(testCommitSHA))
+			return
 		}
+		otherCalls.Add(1)
+		_, _ = w.Write([]byte(testCommitSHA))
+	})
+	serveTestSkill(mux, "owner", "repo", "s1", &otherCalls)
+	serveTestSkill(mux, "owner", "repo", "s2", &otherCalls)
+
+	server, srvMux := newTestGitHubServer(t)
+	srvMux.Handle("/", mux)
+	cache, err := newTestResolutionCache(t.TempDir(), time.Hour)
+	if err != nil {
+		t.Fatalf("newTestResolutionCache: %v", err)
+	}
+
+	newResolver := func(token string, instID int64, provCreds map[string]string) *GitHubSkillResolver {
+		r := newTestGitHubResolver(server)
+		r.token = token
+		r.provisionCredentials = provCreds
+		r.resolutionCache = cache
+		r.cooldown = sharedCooldown
+		r.SetInstallationID(instID)
+		return r
+	}
+
+	// 1. Create #1 for installation A gets a 429 from GitHub.
+	r1 := newResolver("ghs_instA_mint1", instA, nil)
+	res1, err := r1.Resolve(context.Background(), []api.SkillReference{{URI: "gh://owner/repo/s1@main"}}, ResolveOpts{})
+	if err != nil {
+		t.Fatalf("r1.Resolve: %v", err)
+	}
+	if len(res1.Errors) != 1 || res1.Errors[0].Code != SkillErrCodeRateLimited {
+		t.Fatalf("expected rate_limited on create #1, got %+v", res1)
+	}
+	if limitedCalls.Load() != 1 {
+		t.Fatalf("expected 1 upstream call on create #1, got %d", limitedCalls.Load())
+	}
+
+	// 2. Create #2 for the same installation A with a brand new minted token
+	// fails fast with 0 upstream requests.
+	r2 := newResolver("ghs_instA_mint2", instA, nil)
+	res2, err := r2.Resolve(context.Background(), []api.SkillReference{{URI: "gh://owner/repo/s2@main"}}, ResolveOpts{})
+	if err != nil {
+		t.Fatalf("r2.Resolve: %v", err)
+	}
+	if len(res2.Errors) != 1 || res2.Errors[0].Code != SkillErrCodeRateLimited {
+		t.Fatalf("expected rate_limited on create #2 for same installation, got %+v", res2)
+	}
+	if limitedCalls.Load() != 1 {
+		t.Errorf("expected no upstream request during installation cooldown, got %d", limitedCalls.Load())
+	}
+
+	// Verify cache keys remain isolated per token fingerprint despite shared installation cooldown.
+	ghRef, err := ParseGitHubSkillURI("gh://owner/repo/s1@main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.cacheKey(ghRef, brokerCredential("ghs_instA_mint1")) == r2.cacheKey(ghRef, brokerCredential("ghs_instA_mint2")) {
+		t.Error("distinct installation tokens must retain distinct broker cache keys")
+	}
+
+	// 3. A different installation (instB) is not blocked by instA's cooldown.
+	r3 := newResolver("ghs_instB_mint1", instB, nil)
+	res3, err := r3.Resolve(context.Background(), []api.SkillReference{{URI: "gh://owner/repo/s1@main"}}, ResolveOpts{})
+	if err != nil {
+		t.Fatalf("r3.Resolve: %v", err)
+	}
+	if len(res3.Errors) != 0 || len(res3.Resolved) != 1 {
+		t.Fatalf("expected installation B to resolve normally, got %+v", res3)
+	}
+
+	// 4. A named convention PAT on the same installation is not blocked by instA's cooldown.
+	r4 := newResolver("ghs_instA_mint3", instA, map[string]string{"GH_OWNER": "ghp_owner_pat"})
+	res4, err := r4.Resolve(context.Background(), []api.SkillReference{{URI: "gh://owner/repo/s2@main"}}, ResolveOpts{})
+	if err != nil {
+		t.Fatalf("r4.Resolve: %v", err)
+	}
+	if len(res4.Errors) != 0 || len(res4.Resolved) != 1 {
+		t.Fatalf("expected named PAT to resolve normally, got %+v", res4)
+	}
+
+	// 5. After Retry-After elapses, create #2's token resolves and clears the cooldown.
+	rateLimited.Store(false)
+	clock.Advance(60 * time.Second)
+	res2After, err := r2.Resolve(context.Background(), []api.SkillReference{{URI: "gh://owner/repo/s2@main"}}, ResolveOpts{})
+	if err != nil {
+		t.Fatalf("r2.Resolve after cooldown: %v", err)
+	}
+	if len(res2After.Errors) != 0 || len(res2After.Resolved) != 1 {
+		t.Fatalf("expected create #2 to resolve after cooldown expiry, got %+v", res2After)
+	}
+	if _, active := sharedCooldown.Active("app:424242"); active {
+		t.Error("installation cooldown must be cleared after successful post-expiry resolution")
 	}
 }
