@@ -5,6 +5,7 @@ Documentation for the Scion project lives in three places:
 - **Design docs** — [`.design/`](../.design/) in this repo
 - **User-facing docs** — [`docs-site/`](../docs-site/) (rendered documentation)
 - **Repository & contributor docs** — [`docs-repo`](../docs-repo)
+- **Fork jpcosec/scion** — [`FORK.md`](../FORK.md): what this fork adds, how it merges upstream, robocop2 setup and pending work
 
 ## Reference Documentation
 

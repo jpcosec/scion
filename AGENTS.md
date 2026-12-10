@@ -14,6 +14,7 @@ Alpha: changing or removing behavior needs no deprecation path.
 | Helm chart or Terraform under `deploy/` | `docs-repo/agents/deploy-gates.md` |
 | Documentation site | `docs-site/AGENTS.md` |
 | Naming a concept | `GLOSSARY.md` |
+| Anything specific to this fork (remotes, upstream merges, pi harness changes, robocop2 setup, pending work) | `FORK.md` |
 | CLI command agent-mode availability | `.design/cli-modes.md` |
 | Experimental features | `docs-site/src/content/docs/reference/experiments.md` |
 | Workspace or worktree provisioning | `docs-site/src/content/docs/local/workspace.md` ("Linked git projects") |

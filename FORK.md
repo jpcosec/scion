@@ -1,0 +1,79 @@
+# Fork jpcosec/scion
+
+Este repositorio es el fork de [GoogleCloudPlatform/scion](https://github.com/GoogleCloudPlatform/scion) que usa el workspace SLDB_1. Corre **solo en robocop2** (`/mnt/ssd/proyectos/SLDB_1/scion`); la laptop no tiene checkout, binario ni `~/.scion`.
+
+Lo que sigue es lo propio del fork. Todo lo demás es scion de upstream y se documenta en `docs-site/`.
+
+## Remotos
+
+| Remoto | URL | Uso |
+|---|---|---|
+| `origin` | `https://github.com/jpcosec/scion.git` | El fork. `main` se empuja aquí. |
+| `upstream` | `https://github.com/GoogleCloudPlatform/scion.git` | Solo lectura: de aquí se mergea. |
+
+La cuenta `jpruizAntonIA` es la de AntonIA y no se usa desde SLDB_1: ni remoto, ni push, ni registro de imágenes. Hasta el 2026-12-09 el `origin` apuntaba por error a `jpruizAntonIA/scion`; ese remoto se borró y el fork se recreó en `jpcosec`. Las imágenes siguen en esa cuenta (ver "Pendiente").
+
+## Merge desde upstream
+
+Se mergea, no se rebasea: el fork tiene historia propia (desk, store, harness de pi).
+
+```bash
+git fetch upstream
+git merge-tree --write-tree --name-only main upstream/main   # vista previa de conflictos
+git merge --no-ff upstream/main
+```
+
+Después del merge, en robocop2 y con `TMPDIR=/dev/shm` (el disco raíz es un HDD lento):
+
+```bash
+export PATH=$HOME/.local/bin:$HOME/.local/go/bin:$PATH
+go build -buildvcs=false ./... && go vet ./cmd/...
+make test-fast-ci        # usa -tags no_sqlite
+```
+
+Un test que falla se compara contra `upstream/main` puro en un worktree temporal, en la misma máquina: si falla igual, es del entorno, no del merge.
+
+Último merge: **2026-12-09**, commit `42efce67b` (1361 commits de upstream). Conflictos: `.gitignore` (se conservan ambos bloques) y `cmd/server_foreground.go` (buffer de 8 de upstream). Arreglos que hizo falta agregar encima: `0a1978f30` (build tag `!no_sqlite` en `cmd/server_agent_api_test.go`) y `3a816dca2` (provisionador de pi solo DeepSeek, ver abajo).
+
+Fallan también en upstream puro sobre robocop2, y por eso no se consideran del merge: tests que necesitan tmux o una PTY, binarios que deben ser de root, zona horaria/tzdata con Go 1.27, algunas esperas con tiempo, y 6 tests de `pkg/agent`.
+
+## Qué agrega el fork
+
+`git log --no-merges upstream/main..main` lista lo propio (62 commits al 2026-12-10). Por área:
+
+- **Desk y store** (`desk/`, `.sldb/`): el fork es un repo con desk de deskops (identidad `scion`). Las tareas del fork viven ahí. Los cambios al desk se hacen con `deskops`, nunca a mano.
+- **Plantillas y hook de deskops** (`45c4dbbaf`, `49ca174b3`, `6595bfd2c`, `27663bb2e`, `2c45fb93a`, `hooks/pre-start-deskops.sh`): plantillas de ejecutor y coordinador de desk; el hook pre-start instala sldb y deskops editables en el contenedor como el usuario del agente y arma el venv de tests de la tarea.
+- **`scion build` por stdin** (`f6e623c69`): el contexto pasa por stdin porque el docker de snap no lee `~/.scion`.
+- **Listener de agentes del hub** (`fc771c045`, `d355127db`, `7bd8862a9`, `27ea36b86`): `--agent-api-host/--agent-api-port` abren un listener solo de Hub API para los agentes, sin web ni dev-auth.
+- **Harness de pi**:
+  - `7163525f9`: bundle de harness-config de pi (DeepSeek Flash por defecto).
+  - `1318fb842` y `3a816dca2`: pi acepta **solo `DEEPSEEK_API_KEY`**, tanto en `config.yaml` como en `provision.py`. Con la lista de upstream, Anthropic iba primero y un secreto `DEEPSEEK_API_KEY` terminaba enviado a Anthropic. Los tests de consistencia de upstream exigen que ambas listas coincidan.
+  - `7b6a39cdc`: **Agent Plugins para pi** (upstream no lo soporta). Ver la sección "pi" de `docs-site/src/content/docs/local/agent-plugins.md` y `harnesses/pi/README.md`. Resumen: las skills del bundle van a `~/.pi/agent/skills/<plugin>/<skill>/` (se llaman `/skill:<plugin>:<skill>`), los servidores MCP a `~/.pi/agent/mcp.json` como `<plugin>-<servidor>`, leído por la extensión `mcp` que pi trae desde 0.99.0. Probado con pi 1.6.1 fuera de scion; falta una prueba dentro de un agente pi provisionado por scion.
+
+## robocop2
+
+| Pieza | Dónde | Nota |
+|---|---|---|
+| Go | `~/.local/go` (1.27.3) | No hay sudo; PATH no-login: `export PATH=$HOME/.local/bin:$HOME/.local/go/bin:$PATH` |
+| git | `~/.local/bin/git` (2.56.1) | **Requerido**: scion usa `git worktree add --relative-paths` (git ≥ 2.48). El `/usr/bin/git` 2.43 falla al crear el worktree de cada agente. El servidor debe arrancar con `~/.local/bin` primero en el PATH. |
+| Binario | `~/.local/bin/scion` | Hoy es `1318fb84` (2026-11-28): **anterior al merge**. Ver "Pendiente". |
+| Servidor | `scion server start --foreground --enable-hub --enable-runtime-broker ...` | Hub en `http://127.0.0.1:8080`. |
+| Settings | `~/.scion/settings.yaml` | `image_registry: ghcr.io/jpruizantonia` (líneas 34 y 43). Broker de mensajes: `telegram`. |
+| Broker Telegram | `~/.local/bin/scion-plugin-telegram`, config `~/.scion/scion-telegram.yaml` | Configurado a medias; ver la tarea del desk. |
+| Bridge A2A | `~/.local/bin/scion-a2a-bridge` | Compilado desde `extras/scion-a2a-bridge` el 2026-12-10. **No corre**: falta su `scion-a2a-bridge.yaml` (claves de cliente, proyectos expuestos) y TLS delante. Expone agentes a clientes A2A externos; entre agentes de scion se usa la mensajería del hub. |
+| Imágenes | docker local | `ghcr.io/jpruizantonia/scion-base` y `scion-claude` (`f6e623c69`); de pi solo locales: `scion-pi:f6e623c69`, `local.scion/pi-autonomy:e9ba9e2-r2`, y en `localhost:5000` `scion-pi-fork` y `scion-pi-autonomy` (`e9ba9e2`). |
+
+### herdr
+
+- robocop2 tiene herdr **0.9.5** (actualizado el 2026-12-10 con `herdr update --handoff`, que conserva los paneles vivos).
+- Plugin **`herdr-scion`** enlazado desde este repo: `herdr plugin link /mnt/ssd/proyectos/SLDB_1/scion/extras/herdr-scion`. Acciones: Attach, Start, Dashboard (pide herdr ≥ 0.9.1) y Refresh. Al ser un `link`, sigue el código de `extras/herdr-scion` en `main`.
+- Para verlo desde la laptop: `herdr --remote robocop2`, con el herdr local en la misma versión.
+
+## Pendiente
+
+- **Binario y servidor desde `main`**: compilar `./cmd/scion` desde el `main` actual (merge + Agent Plugins de pi), instalarlo en `~/.local/bin` y reiniciar el servidor con git 2.56 en el PATH.
+- **Imágenes fuera de la cuenta de AntonIA**: correr `.github/workflows/build-images.yml` en `jpcosec/scion` (publica en `ghcr.io/jpcosec`), recompilar las imágenes de pi sobre la base nueva y cambiar `image_registry` (y la imagen explícita de la línea 43) en `~/.scion/settings.yaml`.
+- **Prueba de Agent Plugins dentro de un agente pi** de scion, después de los dos puntos anteriores.
+- **Brokers**: tareas `task-iniciar-el-broker-de-telegram-del-hub-en-robocop2` y `task-iniciar-el-broker-de-discord-del-hub-en-robocop2` (esta depende también de `task-decision-de-jp-que-canales-de-discord-...`).
+- **Decisión ya tomada, tarea sin cerrar**: `task-decision-de-jp-fusionar-el-fork-de-scion-entero-...`. JP eligió la opción A el 2026-12-09 (fusionar upstream entero, hecho en `42efce67b`) y herdr en la última versión (0.9.5).
+- **agent-viz** (`extras/agent-viz`) solo lee logs exportados de Google Cloud Logging; usarlo con el hub local requiere adaptar su parser.

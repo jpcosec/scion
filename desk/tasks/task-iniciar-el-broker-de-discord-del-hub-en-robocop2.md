@@ -1,9 +1,9 @@
 ---
 sldb:
   by: agent
-  at: '2026-12-10T03:17:59Z'
+  at: '2026-12-10T03:33:59Z'
   authority: generated
-  via: create_document
+  via: save_document_payload
 id: task-iniciar-el-broker-de-discord-del-hub-en-robocop2
 status: draft
 summary: ''
@@ -13,6 +13,7 @@ history: []
 references: []
 depends_on:
 - task-iniciar-el-broker-de-telegram-del-hub-en-robocop2
+- task-decision-de-jp-que-canales-de-discord-se-enlazan-y-si-extras-scion-discord-va-al-hub-de-produccion-d
 pills: []
 files: []
 pointers: []
