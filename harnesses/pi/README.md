@@ -141,7 +141,7 @@ not parsed shell, so:
 
 ```
 pi/
-  agent-plugins.yaml # Native Agent Plugins support (no); kept out of config.yaml
+  agent-plugins.yaml # Native Agent Plugins support (partial); kept out of config.yaml
   config.yaml        # Harness configuration (provisioner, capabilities, auth)
   provision.py       # Container-side provisioner (pre-start hook)
   scion_harness.py   # Generated copy of ../scion_harness.py (go generate ./harnesses/)
@@ -190,6 +190,16 @@ SCIONTOOL_BIN=/path/to/sciontool node --test scion-bridge.test.mjs
 
 - **MCP:** pi supports stdio and streamable HTTP; SSE servers are skipped
   with a warning.
+- **Agent Plugins (`hub.agent_plugins`):** `PiPluginInstaller` in
+  `provision.py` copies each plugin skill to
+  `~/.pi/agent/skills/<plugin>/<skill>/` with the name `<plugin>:<skill>`,
+  and writes its MCP servers to `~/.pi/agent/mcp.json` as
+  `<plugin>-<server>`, which pi's built-in `mcp` extension starts. Servers run
+  from `~/.scion/agent-plugins/bundles/<plugin>/`. SSE servers and `~` in a
+  command or arg are skipped. Only recorded, unchanged files and entries are
+  removed. See the pi notes on the Agent Plugins docs page. Checked against
+  pi 1.6.1 outside Scion (`pi mcp list`, pi's skill loader); not yet run in a
+  Scion-provisioned agent.
 - **Usage/tokens:** `SCION_USAGE_SOURCE` is set to `hooks` via the
   `scion-bridge.js` assistant `message_end` hook (input, output, cache read,
   cache write, reasoning, and failed calls); compaction and branch-summary

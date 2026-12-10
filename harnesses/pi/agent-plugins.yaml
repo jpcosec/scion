@@ -1,5 +1,5 @@
 # Native Agent Plugins install support of this bundle's provision.py: yes,
 # partial or no, with a reason. Kept out of config.yaml so binaries built
 # before Agent Plugins can still validate config.yaml (ptone/scion#5196).
-support: "no"
-reason: "Native Agent Plugins install is not supported for this harness"
+support: "partial"
+reason: "Skills copied into the skills dir as <plugin>:<skill>; MCP servers written to ~/.pi/agent/mcp.json for pi's built-in mcp extension; sse servers are skipped"

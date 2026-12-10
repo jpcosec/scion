@@ -166,7 +166,8 @@ func TestEmbeddedHarnessConfigs_ValuesMatchLegacyTable(t *testing.T) {
 // sidecar (config.yaml must not carry it; ptone/scion#5196): codex installs
 // natively (partial: sse skipped), copilot installs natively (yes), muse-code
 // installs natively (partial), claude installs a skills-dir plugin (partial:
-// wrapper and skip rule); the harnesses without native support say no.
+// wrapper and skip rule), pi copies skills and writes mcp.json (partial: sse
+// skipped); the harnesses without native support say no.
 func TestEmbeddedHarnessConfigs_AgentPluginsCapability(t *testing.T) {
 	want := map[string]api.SupportLevel{
 		"codex":       api.SupportPartial,
@@ -178,7 +179,7 @@ func TestEmbeddedHarnessConfigs_AgentPluginsCapability(t *testing.T) {
 		"antigravity": api.SupportNo,
 		"hermes":      api.SupportNo,
 		"opencode":    api.SupportNo,
-		"pi":          api.SupportNo,
+		"pi":          api.SupportPartial,
 	}
 	for name, level := range want {
 		_, entry := loadEmbeddedEntry(t, name)

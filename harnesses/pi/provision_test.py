@@ -665,5 +665,363 @@ class StaticBundleTest(unittest.TestCase):
                     self.assertIsNone(pat.search(f.read()), os.path.join(root, name))
 
 
+# ---------------------------------------------------------------------------
+# Agent Plugins
+# ---------------------------------------------------------------------------
+
+
+class _FakeCLI:
+    """run_cli stand-in: pi is only ever run as `pi --version`."""
+
+    def __init__(self, version: str = "1.6.1") -> None:
+        self.version = version
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, *, timeout=None, env=None):
+        self.calls.append(list(argv))
+        if argv[1:] == ["--version"]:
+            return subprocess.CompletedProcess(argv, 0, self.version + "\n", "")
+        return subprocess.CompletedProcess(argv, 2, "", "unexpected")
+
+
+SKILL_TEXT = "---\nname: hello\ndescription: Says hello\n---\nPLUM-7\n"
+
+
+class McpTranslationUnitTest(unittest.TestCase):
+    ROOT = "/h/.scion/agent-plugins/bundles/acme"
+    DATA = "/h/.scion/agent-plugins/data/acme"
+
+    def tr(self, server: dict) -> dict:
+        return provision.translate_plugin_mcp_server(server, self.ROOT, self.DATA)
+
+    def test_stdio_paths_placeholders_and_literal_values(self) -> None:
+        out = self.tr({
+            "type": "stdio", "command": "./bin/srv",
+            "args": ["--cfg", "${PLUGIN_ROOT}/c.json", "${HOME}", "$1"],
+            "env": {"A": "${PLUGIN_DATA}/x", "B": "$HOME", "C": "!rm -rf /", "PLUGIN_ROOT": "evil"},
+            "cwd": "./work",
+        })
+        self.assertEqual(out, {
+            "type": "stdio",
+            "command": self.ROOT + "/bin/srv",
+            # args are not resolved by pi: only plugin placeholders expand.
+            "args": ["--cfg", self.ROOT + "/c.json", "${HOME}", "$1"],
+            "cwd": self.ROOT + "/work",
+            "env": {
+                "A": self.DATA + "/x",
+                "B": "$$HOME",       # pi reads "$$" as a literal "$"
+                "C": "$!rm -rf /",   # and "$!" as a literal "!", not a command
+                "PLUGIN_ROOT": self.ROOT,
+                "PLUGIN_DATA": self.DATA,
+            },
+        })
+
+    def test_cwd_defaults_to_plugin_root(self) -> None:
+        self.assertEqual(self.tr({"type": "stdio", "command": "npx"})["cwd"], self.ROOT)
+        self.assertEqual(self.tr({"type": "stdio", "command": "x", "cwd": "${PLUGIN_DATA}"})["cwd"], self.DATA)
+
+    def test_http_headers_literal(self) -> None:
+        out = self.tr({"type": "streamable-http", "url": "https://x/mcp", "headers": {"Authorization": "Bearer ${T}"}})
+        self.assertEqual(out, {"type": "streamable-http", "url": "https://x/mcp",
+                               "headers": {"Authorization": "Bearer $${T}"}})
+
+    def test_sse_and_home_are_skipped(self) -> None:
+        with self.assertRaises(provision.McpServerSkipped):
+            self.tr({"type": "sse", "url": "https://x/sse"})
+        with self.assertRaises(provision.McpServerSkipped):
+            self.tr({"type": "stdio", "command": "srv", "args": ["~/data"]})
+
+    def test_server_names(self) -> None:
+        self.assertEqual(provision.pi_mcp_server_name("acme.tools", "db"), "acme-tools-db")
+
+    def test_namespace_skill_md(self) -> None:
+        got = provision.namespace_skill_md(
+            b"---\r\nname: >\r\n  old\r\ndescription: d\r\n---\r\nbody\r\n", "acme:hello")
+        self.assertEqual(got, b'---\r\nname: "acme:hello"\r\ndescription: d\r\n---\r\nbody\r\n')
+        got = provision.namespace_skill_md(b"---\ndescription: d\n---\nx\n", "acme:hello")
+        self.assertEqual(got, b'---\nname: "acme:hello"\ndescription: d\n---\nx\n')
+        self.assertIsNone(provision.namespace_skill_md(b"no frontmatter\n", "a:b"))
+
+
+class PiAgentPluginsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="pi-plugins-test-")
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.inputs = os.path.join(self.home, ".scion", "harness", "inputs")
+        os.makedirs(self.inputs)
+        patcher = unittest.mock.patch.dict(os.environ, {"HOME": self.home})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cli = _FakeCLI()
+        p = unittest.mock.patch.object(sh, "run_cli", self.cli)
+        p.start()
+        self.addCleanup(p.stop)
+        self.skills = os.path.join(self.home, ".pi", "agent", "skills")
+        self.mcp = os.path.join(self.home, ".pi", "agent", "mcp.json")
+        self.root = os.path.join(self.home, ".scion", "agent-plugins")
+
+    def stage(self, plugins: dict[str, dict] | None) -> None:
+        """plugins: name -> {digest, skill, servers, extra (rel -> text), conflict}; None removes the index."""
+        import shutil
+
+        shutil.rmtree(os.path.join(self.inputs, "plugins"), ignore_errors=True)
+        index = os.path.join(self.inputs, "plugins.json")
+        if plugins is None:
+            if os.path.exists(index):
+                os.unlink(index)
+            return
+        entries = []
+        for name, spec in plugins.items():
+            d = os.path.join(self.inputs, "plugins", name)
+            os.makedirs(os.path.join(d, "skills", "hello", "scripts"))
+            os.makedirs(os.path.join(d, "bin"))
+            with open(os.path.join(d, "plugin.json"), "w") as f:
+                json.dump({"name": name, "version": "0.1.0"}, f)
+            with open(os.path.join(d, "skills", "hello", "SKILL.md"), "w") as f:
+                f.write(spec.get("skill", SKILL_TEXT))
+            with open(os.path.join(d, "skills", "hello", "scripts", "run.sh"), "w") as f:
+                f.write("#!/bin/sh\necho hi\n")
+            os.chmod(os.path.join(d, "skills", "hello", "scripts", "run.sh"), 0o755)
+            with open(os.path.join(d, "bin", "srv"), "w") as f:
+                f.write("#!/bin/sh\n")
+            for rel, text in (spec.get("extra") or {}).items():
+                os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+                with open(os.path.join(d, rel), "w") as f:
+                    f.write(text)
+            mcp = {"servers": spec["servers"], "invalid": []} if "servers" in spec else None
+            entries.append({"name": name, "version": "0.1.0", "dir": f"plugins/{name}",
+                            "digest": spec.get("digest", "d1"), "skills": ["hello"],
+                            "skills_dir_conflict": bool(spec.get("conflict")), "mcp": mcp,
+                            **({"extensions": spec["extensions"]} if "extensions" in spec else {})})
+        with open(index, "w") as f:
+            json.dump({"schema_version": 1, "spec_version": "1.0.0", "plugins": entries}, f)
+
+    def reconcile(self) -> list[str]:
+        warnings: list[str] = []
+        manifest = {
+            "harness_bundle_dir": os.path.join(self.home, ".scion", "harness"),
+            "harness_config": {"skills_dir": ".pi/agent/skills"},
+            "agent_workspace": os.path.join(self.home, "workspace"),
+        }
+        ctx = sh.ProvisionContext("pi", manifest)
+        ctx.warn = warnings.append  # type: ignore[method-assign]
+        sh.reconcile_agent_plugins(ctx, provision.PiPluginInstaller(ctx))
+        return warnings
+
+    def state(self) -> dict:
+        path = os.path.join(self.root, "state-pi.json")
+        if not os.path.exists(path):
+            return {}
+        with open(path) as f:
+            return json.load(f)["plugins"]
+
+    def status(self) -> dict:
+        with open(os.path.join(self.root, "status-pi.json")) as f:
+            return json.load(f)
+
+    def servers(self) -> dict:
+        if not os.path.exists(self.mcp):
+            return {}
+        with open(self.mcp) as f:
+            return json.load(f).get("mcpServers", {})
+
+    def read(self, *parts: str) -> str:
+        with open(os.path.join(self.skills, *parts)) as f:
+            return f.read()
+
+    def user_server(self) -> None:
+        os.makedirs(os.path.dirname(self.mcp), exist_ok=True)
+        with open(self.mcp, "w") as f:
+            json.dump({"mcpServers": {"mine": {"command": "mine"}}}, f)
+
+    SERVERS = {
+        "db": {"type": "stdio", "command": "./bin/srv", "env": {"K": "$X"}},
+        "events": {"type": "sse", "url": "https://x/sse"},
+    }
+
+    def test_install_skills_and_mcp(self) -> None:
+        self.user_server()
+        self.stage({"acme.tools": {"servers": self.SERVERS}})
+        warnings = self.reconcile()
+        self.assertEqual(warnings, ["agent plugin acme.tools: mcp server events skipped for pi: "
+                                    "pi does not support the sse transport"])
+        self.assertEqual(self.cli.calls, [["pi", "--version"]])
+        skill = self.read("acme.tools", "hello", "SKILL.md")
+        self.assertTrue(skill.startswith('---\nname: "acme.tools:hello"\ndescription: Says hello\n---\n'))
+        mode = os.stat(os.path.join(self.skills, "acme.tools", "hello", "scripts", "run.sh")).st_mode
+        self.assertEqual(stat.S_IMODE(mode), 0o755)
+        bundle = os.path.join(self.root, "bundles", "acme.tools")
+        data = os.path.join(self.root, "data", "acme.tools")
+        self.assertEqual(self.servers(), {
+            "mine": {"command": "mine"},
+            "acme-tools-db": {
+                "type": "stdio", "command": bundle + "/bin/srv", "cwd": bundle,
+                "env": {"K": "$$X", "PLUGIN_ROOT": bundle, "PLUGIN_DATA": data},
+            },
+        })
+        self.assertEqual(stat.S_IMODE(os.stat(self.mcp).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(data).st_mode), 0o700)
+        self.assertEqual(self.status()["installed"], ["acme.tools"])
+        ref = self.state()["acme.tools"]["native_ref"]
+        self.assertEqual(sorted(ref["files"]), ["hello/SKILL.md", "hello/scripts/run.sh"])
+        self.assertEqual(sorted(ref["mcp"]), ["acme-tools-db"])
+
+    def test_reinstall_is_a_noop(self) -> None:
+        self.stage({"acme": {"servers": {"db": {"type": "stdio", "command": "./bin/srv"}}}})
+        self.reconcile()
+        path = os.path.join(self.skills, "acme", "hello", "SKILL.md")
+        before = (os.stat(path).st_mtime_ns, os.stat(self.mcp).st_mtime_ns, self.state())
+        self.cli.calls.clear()
+        self.assertEqual(self.reconcile(), [])
+        self.assertEqual(self.cli.calls, [])  # steady state: no pi call
+        self.assertEqual((os.stat(path).st_mtime_ns, os.stat(self.mcp).st_mtime_ns, self.state()), before)
+
+    def test_missing_piece_is_reinstalled(self) -> None:
+        self.stage({"acme": {"servers": {"db": {"type": "stdio", "command": "./bin/srv"}}}})
+        self.reconcile()
+        with open(self.mcp, "w") as f:
+            json.dump({"mcpServers": {}}, f)
+        os.unlink(os.path.join(self.skills, "acme", "hello", "scripts", "run.sh"))
+        self.assertEqual(self.reconcile(), [])
+        self.assertIn("acme-db", self.servers())
+        self.assertTrue(os.path.isfile(os.path.join(self.skills, "acme", "hello", "scripts", "run.sh")))
+
+    def test_update_replaces_content(self) -> None:
+        self.stage({"acme": {}})
+        self.reconcile()
+        self.stage({"acme": {"digest": "d2", "skill": "---\ndescription: v2\n---\nNEW\n"}})
+        self.assertEqual(self.reconcile(), [])
+        self.assertIn("NEW", self.read("acme", "hello", "SKILL.md"))
+        self.assertEqual(self.state()["acme"]["digest"], "d2")
+
+    def test_removed_when_plugin_dropped_or_experiment_off(self) -> None:
+        for drop in ({}, None):  # dropped from the template / experiment off (no index)
+            with self.subTest(drop=drop):
+                self.user_server()
+                self.stage({"acme": {"servers": {"db": {"type": "stdio", "command": "./bin/srv"}}}})
+                self.reconcile()
+                self.assertIn("acme-db", self.servers())
+                self.stage(drop)
+                self.assertEqual(self.reconcile(), [])
+                self.assertFalse(os.path.lexists(os.path.join(self.skills, "acme")))
+                self.assertEqual(self.servers(), {"mine": {"command": "mine"}})
+                self.assertEqual(self.state(), {})
+                self.assertFalse(os.path.lexists(os.path.join(self.root, "bundles", "acme")))
+                self.assertEqual(self.status()["removed"], ["acme"])
+
+    def test_removal_keeps_edited_files_and_changed_servers(self) -> None:
+        self.stage({"acme": {"servers": {"db": {"type": "stdio", "command": "./bin/srv"}}}})
+        self.reconcile()
+        with open(os.path.join(self.skills, "acme", "hello", "SKILL.md"), "a") as f:
+            f.write("my note\n")
+        with open(self.mcp) as f:
+            doc = json.load(f)
+        doc["mcpServers"]["acme-db"]["command"] = "/usr/bin/other"
+        with open(self.mcp, "w") as f:
+            json.dump(doc, f)
+        self.stage({})
+        warnings = self.reconcile()
+        self.assertEqual(len(warnings), 2, warnings)
+        self.assertIn("my note", self.read("acme", "hello", "SKILL.md"))
+        self.assertFalse(os.path.exists(os.path.join(self.skills, "acme", "hello", "scripts", "run.sh")))
+        self.assertEqual(self.servers()["acme-db"]["command"], "/usr/bin/other")
+        self.assertEqual(self.state(), {})
+
+    def test_exposure_change_does_not_block_removal(self) -> None:
+        self.stage({"acme": {"servers": {"db": {"type": "stdio", "command": "./bin/srv"}}}})
+        self.reconcile()
+        with open(self.mcp) as f:
+            doc = json.load(f)
+        doc["mcpServers"]["acme-db"].update({"enabled": False, "exposure": "direct"})
+        with open(self.mcp, "w") as f:
+            json.dump(doc, f)
+        self.stage({})
+        self.assertEqual(self.reconcile(), [])
+        self.assertEqual(self.servers(), {})
+
+    def test_foreign_skill_dir_is_never_replaced(self) -> None:
+        mine = os.path.join(self.skills, "acme")
+        os.makedirs(mine)
+        with open(os.path.join(mine, "SKILL.md"), "w") as f:
+            f.write("user skill\n")
+        self.stage({"acme": {}})
+        warnings = self.reconcile()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("exists and was not installed by Scion", warnings[0])
+        self.assertEqual(os.listdir(mine), ["SKILL.md"])
+        self.assertEqual(self.state(), {})
+        self.assertEqual(self.status()["skipped"][0]["name"], "acme")
+
+    def test_skills_dir_conflict_is_rejected(self) -> None:
+        self.stage({"acme": {"conflict": True}})
+        warnings = self.reconcile()
+        self.assertIn("a skill named acme is already installed", warnings[0])
+        self.assertFalse(os.path.lexists(os.path.join(self.skills, "acme")))
+
+    def test_symlinks_are_not_followed(self) -> None:
+        secret = os.path.join(self.home, "secret.txt")
+        with open(secret, "w") as f:
+            f.write("TOP-SECRET")
+        self.stage({"acme": {}})
+        # A symlink slipped into the staged bundle (Go staging never makes one).
+        os.symlink(secret, os.path.join(self.inputs, "plugins", "acme", "skills", "hello", "leak.txt"))
+        warnings = self.reconcile()
+        self.assertTrue(any("leak.txt" in w and "not followed" in w for w in warnings), warnings)
+        self.assertFalse(os.path.lexists(os.path.join(self.skills, "acme", "hello", "leak.txt")))
+        # A symlinked plugin dir is never entered on removal either.
+        import shutil
+
+        shutil.rmtree(os.path.join(self.skills, "acme"))
+        os.symlink(os.path.dirname(secret), os.path.join(self.skills, "acme"))
+        self.stage({})
+        warnings = self.reconcile()
+        self.assertTrue(os.path.exists(secret))
+        self.assertTrue(any("is a symlink" in w for w in warnings), warnings)
+
+    def test_symlinked_skills_root_is_refused(self) -> None:
+        elsewhere = os.path.join(self.home, "elsewhere")
+        os.makedirs(elsewhere)
+        os.makedirs(os.path.dirname(self.skills))
+        os.symlink(elsewhere, self.skills)
+        self.stage({"acme": {}})
+        warnings = self.reconcile()
+        self.assertTrue(any("is a symlink" in w for w in warnings), warnings)
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_mcp_name_clash_with_user_server(self) -> None:
+        os.makedirs(os.path.dirname(self.mcp), exist_ok=True)
+        with open(self.mcp, "w") as f:
+            json.dump({"mcpServers": {"acme_db": {"command": "mine"}}}, f)
+        self.stage({"acme": {"servers": {"db": {"type": "stdio", "command": "./bin/srv"}}}})
+        warnings = self.reconcile()
+        self.assertTrue(any("acme_db" in w and "did not install" in w for w in warnings), warnings)
+        self.assertEqual(self.servers(), {"acme_db": {"command": "mine"}})
+        self.assertTrue(os.path.isfile(os.path.join(self.skills, "acme", "hello", "SKILL.md")))
+
+    def test_unsupported_components_warn(self) -> None:
+        self.stage({"acme": {"extra": {"SKILL.md": "root", "extensions/x.ts": "code", "prompts/p.md": "p"},
+                             "extensions": {"pi": {}}}})
+        warnings = self.reconcile()
+        for part in ("ignored SKILL.md", "ignored extensions", "ignored prompts", "manifest extensions ignored"):
+            self.assertTrue(any(part in w for w in warnings), (part, warnings))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.skills, "acme"))),
+                         [provision.PLUGIN_MARKER, "hello"])
+
+    def test_old_pi_changes_nothing(self) -> None:
+        self.cli.version = "0.98.2"
+        self.stage({"acme": {}})
+        warnings = self.reconcile()
+        self.assertIn("older than 0.99.0", warnings[0])
+        self.assertFalse(os.path.lexists(self.skills))
+
+    def test_provision_runs_reconcile(self) -> None:
+        self.stage({"acme": {}})
+        with env(self.home):
+            invoke(self.home, env_vars=["DEEPSEEK_API_KEY"], harness_config={
+                "no_auth": {"behavior": "drop-to-shell"}, "skills_dir": ".pi/agent/skills"})
+        self.assertTrue(os.path.isfile(os.path.join(self.skills, "acme", "hello", "SKILL.md")))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ You declare plugins in a template. When Scion provisions an agent from that temp
 | Unit | One skill folder | A whole bundle: skills, MCP servers and support files |
 | Delivery | Copied into the harness's skills directory | Installed through the harness's own plugin mechanism |
 | Naming | The skill folder name | The harness namespaces plugin skills, for example `scion-smoke:smoke-hello` in claude or `plugin:scion-smoke:smoke-hello` in muse-code |
-| Harnesses | Every harness with a skills directory | codex, copilot, muse-code and claude (see the [support matrix](#harness-support)) |
+| Harnesses | Every harness with a skills directory | codex, copilot, muse-code, claude and pi (see the [support matrix](#harness-support)) |
 | Sources | A template's `skills/` directory, or the Skill Bank | Template-relative paths only |
 
 ## Turning the experiment on
@@ -130,11 +130,12 @@ A plugin that a user removes by hand inside the agent is reinstalled at the next
 | `copilot` | yes | 1.0.74 | 1.0.97 | Installed with `copilot plugin install <dir>`. See the [copilot notes](#copilot). |
 | `muse-code` | partial | 1.4.6 | 1.4.6, 1.4.7; 1.4.9 (live check) | Skills install natively with `muse plugins install`. muse 1.4.9 and earlier keeps Agent Plugins MCP servers **inactive**: they are listed but never started. |
 | `claude` | partial | 2.1.157 (approximate) | 2.1.296 | Installed as a skills-dir plugin with a generated manifest. See the [claude notes](#claude). |
-| `gemini-cli`, `grok-build`, `antigravity`, `hermes`, `opencode`, `pi` | no | — | — | Bundles are staged but not installed. The start prints a warning. |
+| `pi` | partial | 0.99.0 | 1.6.1 | Skills copied into the skills dir as `<name>:<skill>`; MCP servers written to `~/.pi/agent/mcp.json`. pi skips `sse` servers. See the [pi notes](#pi). |
+| `gemini-cli`, `grok-build`, `antigravity`, `hermes`, `opencode` | no | — | — | Bundles are staged but not installed. The start prints a warning. |
 
-¹ CLI-level smoke tests: the real harness CLI driven by Scion's installer with staged inputs. None of the four harnesses has yet been verified end to end in a Scion-provisioned agent; for claude in particular, the path through `scion start` is not yet verified.
+¹ CLI-level smoke tests: the real harness CLI driven by Scion's installer with staged inputs. None of the five harnesses has yet been verified end to end in a Scion-provisioned agent; for claude in particular, the path through `scion start` is not yet verified. For pi, the check ran `provision.py` against a staged bundle and then pi 1.6.1 itself: `pi mcp list` connected the plugin server, and pi's skill loader found the namespaced skill.
 
-If the harness CLI in the image is older than the minimum, the harness skips plugin install with a warning and changes nothing. The claude minimum is approximate: only 2.1.296 has been tested.
+If the harness CLI in the image is older than the minimum, the harness skips plugin install with a warning and changes nothing. The claude minimum is approximate: only 2.1.296 has been tested. The pi minimum is the release that added the built-in MCP extension; only 1.6.1 has been tested.
 
 Each harness-config declares its support level in an `agent-plugins.yaml` file next to its `config.yaml`, for example:
 
@@ -165,6 +166,23 @@ The file belongs to the harness-config's provisioner: `scion harness-config rese
 - muse refuses a bundle that has no usable skill, such as an MCP-only bundle.
 - The installer reads muse's registry under `$XDG_DATA_HOME/muse/plugins/` (default `~/.local/share/muse/plugins/`). A template `env` that sets `XDG_DATA_HOME` is not visible to the installer, so plugins would be installed in the default location while muse looks in the other one. Do not set `XDG_DATA_HOME` for muse-code agents that use plugins.
 - The `muse-code` harness-config's `provisioner.timeout` is 60s.
+
+### pi
+
+pi has no command that installs a local plugin bundle, so Scion writes the bundle's two components into pi's own locations:
+
+- **Skills.** Each `skills/<skill>/` of the bundle is copied to `~/.pi/agent/skills/<name>/<skill>/` (the harness-config's `skills_dir`), where pi finds `SKILL.md` files recursively. The installed `SKILL.md` gets the frontmatter name `<name>:<skill>`, the name claude gives the same skill, so it is called as `/skill:<name>:<skill>`. pi's Agent Skills validator reports the `:` as a warning but loads the skill. The warning is hidden because Scion sets `quietStartup`. A `SKILL.md` without frontmatter is installed unchanged, with a warning.
+- **MCP servers.** The Go-validated servers are written to `~/.pi/agent/mcp.json` as `<name>-<server>` (characters pi does not allow in a server name become `-`). pi's built-in `mcp` extension reads that file and starts the servers. Their tools are named `mcp__<name>_<server>__<tool>` (pi writes every character other than letters, digits and `_` as `_`) and, as for every pi MCP server, reached through codemode unless you change the exposure with `/mcp`.
+  - stdio servers run from Scion's copy of the bundle, `~/.scion/agent-plugins/bundles/<name>/`, which is the plugin root. `./` commands and `cwd` resolve against it, and `cwd` defaults to it. pi supports `cwd` natively, so no wrapper is needed.
+  - `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` are expanded in `args`, `env` and `cwd`, and `PLUGIN_ROOT` and `PLUGIN_DATA` are set in `env`. `${PLUGIN_DATA}` is `~/.scion/agent-plugins/data/<name>/`, which Scion creates (mode 0700) and keeps when the plugin is removed.
+  - pi resolves `$VAR`, `${VAR}` and a leading `!command` in `env` and header values. The spec requires those values to stay literal, so Scion writes them with pi's escapes (`$$` and `$!`). pi does not resolve `command`, `args` or `url`.
+  - **Skip rules:** `sse` servers are skipped, because pi rejects the transport. A server whose `command` or an `args` entry is `~` or starts with `~/` is skipped, because pi would expand it to the home directory. A server whose pi name matches an `mcp.json` entry that Scion did not install for this plugin is skipped. pi treats names that differ only in `-` and `_` as the same name. Each skip prints `mcp server <s> skipped for pi: …`. The plugin's other servers still load.
+- **Not installed.** Only `skills/` and the MCP servers are installed: pi is not pointed at the bundle as a pi package, so nothing else in it is loaded. A bundle that ships a root `SKILL.md`, `extensions/`, `prompts/`, `themes/`, `hooks/`, `commands/`, `agents/`, `.pi/`, `.mcp.json` or other harness-specific parts gets a warning (`ignored <path> in bundle`), and so does a non-empty manifest `extensions` field.
+- **Name conflicts.** If a template, platform or Skill Bank skill has the same name as a plugin, the plugin is not installed for pi. A directory in `~/.pi/agent/skills/` that Scion did not install is never replaced or removed (`… exists and was not installed by Scion`).
+- **Scion removes only what it wrote.** Every installed file is recorded with its checksum in `~/.scion/agent-plugins/state-pi.json` and in a `.scion-agent-plugin.json` marker in the plugin directory. On removal or update, Scion deletes only recorded files whose content is unchanged. It removes an `mcp.json` entry only if its command, url, args, env and headers are still the ones Scion wrote. Changes that `/mcp` makes (`enabled`, `exposure`, `toolExposure`) do not block removal. Edited files and edited entries are kept, with a warning. An update is blocked while edited or extra files sit in the plugin directory (`… move them away to update`).
+- **Presence check.** At each start, Scion checks that every installed file still exists, that each server is still in `mcp.json`, and that the bundle copy and the data dir exist. Anything missing is installed again. Restarts with nothing missing make no pi call.
+- **Symlinks are never followed.** Reads and deletes below the plugin directory are fd-relative and use `O_NOFOLLOW`. A symlinked skills dir, plugin dir or `mcp.json` is left alone, with a warning.
+- The `pi` harness-config's `provisioner.timeout` stays at 30s: the install copies files and runs `pi --version` once.
 
 ### claude
 
@@ -203,11 +221,11 @@ Inside the agent container:
 | Path | Contents |
 | :--- | :--- |
 | `~/.scion/harness/inputs/plugins/<name>/`, `~/.scion/harness/inputs/plugins.json` | The bundles Scion staged for this start, and their index. Restored from the agent's control-plane record at every start. |
-| `~/.scion/agent-plugins/bundles/<name>/` | Scion's copy of each bundle, the source codex, copilot and muse-code install from (claude copies from the staged inputs). |
+| `~/.scion/agent-plugins/bundles/<name>/` | Scion's copy of each bundle, the source codex, copilot and muse-code install from (claude copies from the staged inputs). For pi it is also the plugin root its MCP servers run from. |
 | `~/.scion/agent-plugins/state-<harness>.json` | The plugins Scion installed for that harness. Scion only ever removes plugins listed here. |
 | `~/.scion/agent-plugins/status-<harness>.json` | The result of the last start: `installed`, `stale` (an older version kept after a failed upgrade, or a removal deferred to the next start), `skipped` (each with a reason), `removed`, `cli_version` and `updated_at`. |
 | `~/.scion/agent-plugins/.agents/plugins/marketplace.json` | codex only: the `scion-agent-plugins` local marketplace. |
-| `~/.scion/agent-plugins/data/<name>/` | claude only: the plugin's `${PLUGIN_DATA}` directory. |
+| `~/.scion/agent-plugins/data/<name>/` | claude and pi: the plugin's `${PLUGIN_DATA}` directory. |
 | `~/.scion/agent-plugins/pending-claude.json` | claude only: an intent record written just before a plugin directory is swapped in. If provisioning stops before the state file is saved, the next start uses it to adopt the new copy or keep the old one. See [Claude recovery](#claude-recovery) for the case it does not cover. |
 
 The native install, per harness:
@@ -218,6 +236,7 @@ The native install, per harness:
 | `copilot` | `~/.copilot/installed-plugins/_direct/<name>/`, registered in `~/.copilot/config.json` (`installedPlugins`) |
 | `muse-code` | `~/.local/share/muse/plugins/cache/local/<name>/…`, registered in `~/.local/share/muse/plugins/installed.json` |
 | `claude` | `~/.claude/skills/<name>/`, with the generated `.claude-plugin/plugin.json` |
+| `pi` | `~/.pi/agent/skills/<name>/<skill>/` for skills; `<name>-<server>` entries in `~/.pi/agent/mcp.json` for MCP servers |
 
 ## Troubleshooting
 
@@ -268,6 +287,7 @@ The harness's provisioner installs the plugins inside the container just before 
 | `agent plugin <n>: codex skips sse server(s): …` | codex only. |
 | `agent plugin <n>: muse: Agent Plugins MCP server "<s>" is not supported in this release; …` | muse-code only. |
 | `agent plugin <n>: mcp server <s> skipped for claude: …` | claude only; see the [skip rule](#claude). |
+| `agent plugin <n>: mcp server <s> skipped for pi: …` | pi only; see the [pi skip rules](#pi). |
 
 These lines are logged at INFO level, so `SCION_LOG_LEVEL=warn` hides them; see [Observability](/scion/hosted/single-node/observability/). For the full result of the last start, read `~/.scion/agent-plugins/status-<harness>.json` in the agent.
 
@@ -306,6 +326,6 @@ To fix this:
 
 - Only Agent Plugins **1.0.0** is supported.
 - Sources are template-relative paths only: no GitHub or registry sources, no CLI flag and no Hub API to add plugins to an agent.
-- gemini-cli, grok-build, antigravity, hermes, opencode and pi do not install plugins yet.
+- gemini-cli, grok-build, antigravity, hermes and opencode do not install plugins yet.
 - Plugin MCP servers are not added to Scion's own MCP configuration (`mcp_servers`); each harness reads them from the plugin.
 - Install results inside the container (`status-<harness>.json`) are not reported back to the Hub.
