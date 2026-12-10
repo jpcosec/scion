@@ -3,7 +3,7 @@
   "resolved_auth": {
     "method": "api-key",
     "harness": "pi",
-    "env_var": "ANTHROPIC_API_KEY"
+    "env_var": "DEEPSEEK_API_KEY"
   },
   "env": {
     "PI_SKIP_VERSION_CHECK": "1",

@@ -107,7 +107,7 @@ AUTH = (".pi", "agent", "auth.json")
 class AuthTest(unittest.TestCase):
     def test_api_key_selected_writes_no_auth_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
-            out = invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            out = invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             self.assertFalse(os.path.exists(os.path.join(tmp, *AUTH)))
         self.assertEqual(out["PI_SKIP_VERSION_CHECK"], "1")
         self.assertEqual(out["PI_TELEMETRY"], "0")
@@ -116,7 +116,7 @@ class AuthTest(unittest.TestCase):
     def test_usage_source_hooks_declared_for_all_auth_modes(self) -> None:
         body = json.dumps({"anthropic": {"type": "api_key", "key": SECRET}})
         for label, kwargs in (
-            ("api-key", {"env_vars": ["ANTHROPIC_API_KEY"]}),
+            ("api-key", {"env_vars": ["DEEPSEEK_API_KEY"]}),
             ("auth-file", {"auth_secret": body}),
             ("no-auth", {}),
         ):
@@ -125,8 +125,8 @@ class AuthTest(unittest.TestCase):
                 self.assertEqual(out["SCION_USAGE_SOURCE"], "hooks")
 
     def test_env_json_never_contains_the_secret(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, env(tmp, ANTHROPIC_API_KEY=SECRET):
-            out = invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+        with tempfile.TemporaryDirectory() as tmp, env(tmp, DEEPSEEK_API_KEY=SECRET):
+            out = invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
         self.assertNotIn(SECRET, json.dumps(out))
 
     def test_auth_file_written_0600(self) -> None:
@@ -166,7 +166,7 @@ class AuthTest(unittest.TestCase):
     def test_unknown_explicit_type_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
             with self.assertRaises(sh.ProvisionError):
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"], explicit_type="vertex-ai")
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"], explicit_type="vertex-ai")
 
     def test_no_credentials_with_no_auth_declared_is_not_fatal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
@@ -178,14 +178,14 @@ class AuthTest(unittest.TestCase):
                 invoke(tmp, harness_config={})
 
     def test_api_key_vars_cover_anthropic_first(self) -> None:
-        self.assertEqual(provision.API_KEY_VARS[0], "ANTHROPIC_API_KEY")
+        self.assertEqual(provision.API_KEY_VARS, ["DEEPSEEK_API_KEY"])
         self.assertEqual(len(provision.API_KEY_VARS), len(set(provision.API_KEY_VARS)))
 
 
 class SettingsTest(unittest.TestCase):
     def test_safe_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             s = read_json(tmp, *SETTINGS)
         self.assertEqual(s["defaultProjectTrust"], "never")
         self.assertIs(s["quietStartup"], True)
@@ -197,9 +197,9 @@ class SettingsTest(unittest.TestCase):
             os.makedirs(os.path.dirname(path))
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"theme": "light", "quietStartup": False}, f)
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             first = read_json(tmp, *SETTINGS)
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             second = read_json(tmp, *SETTINGS)
         self.assertEqual(first, second)
         self.assertEqual(first["theme"], "light")
@@ -212,31 +212,31 @@ class SettingsTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 f.write("{nope")
             with self.assertRaises(sh.ProvisionError):
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
 
     def test_trust_env_values(self) -> None:
         for value in ("never", "ask", "always"):
             with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_PROJECT_TRUST=value):
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
                 self.assertEqual(read_json(tmp, *SETTINGS)["defaultProjectTrust"], value)
 
     def test_trust_env_invalid_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_PROJECT_TRUST="yes"):
             with self.assertRaises(sh.ProvisionError):
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
 
     def test_trust_env_beats_settings_overlay(self) -> None:
         overlay = json.dumps({"defaultProjectTrust": "always"})
         with tempfile.TemporaryDirectory() as tmp, env(
             tmp, SCION_PI_SETTINGS=overlay, SCION_PI_PROJECT_TRUST="ask"
         ):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             self.assertEqual(read_json(tmp, *SETTINGS)["defaultProjectTrust"], "ask")
 
     def test_settings_overlay_deep_merges(self) -> None:
         overlay = json.dumps({"theme": "dark", "compaction": {"enabled": False}})
         with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_SETTINGS=overlay):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             s = read_json(tmp, *SETTINGS)
         self.assertEqual(s["theme"], "dark")
         self.assertEqual(s["compaction"], {"enabled": False})
@@ -246,7 +246,7 @@ class SettingsTest(unittest.TestCase):
         overlay = json.dumps({"providers": {"x": {"apiKey": SECRET}}})
         with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_SETTINGS=overlay):
             with self.assertRaises(sh.ProvisionError) as cm:
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
         self.assertNotIn(SECRET, str(cm.exception))
         self.assertIn("apiKey", str(cm.exception))
 
@@ -254,7 +254,7 @@ class SettingsTest(unittest.TestCase):
         for raw in ("{bad " + SECRET, "[1]"):
             with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_SETTINGS=raw):
                 with self.assertRaises(sh.ProvisionError) as cm:
-                    invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                    invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
                 self.assertNotIn(SECRET, str(cm.exception))
 
     def test_overlay_credential_name_variants_rejected(self) -> None:
@@ -262,40 +262,40 @@ class SettingsTest(unittest.TestCase):
             overlay = json.dumps({"providers": {name: "x"}})
             with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_SETTINGS=overlay):
                 with self.assertRaises(sh.ProvisionError, msg=name):
-                    invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                    invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
 
     def test_overlay_benign_token_named_settings_allowed(self) -> None:
         overlay = json.dumps({"compaction": {"reserveTokens": 1, "keepRecentTokens": 2}, "keybindings": {}})
         with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_SETTINGS=overlay):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             self.assertEqual(read_json(tmp, *SETTINGS)["compaction"]["reserveTokens"], 1)
 
     def test_provider_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_PROVIDER="openai"):
-            invoke(tmp, env_vars=["OPENAI_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             self.assertEqual(read_json(tmp, *SETTINGS)["defaultProvider"], "openai")
 
     def test_provider_env_invalid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_PROVIDER="a b;rm"):
             with self.assertRaises(sh.ProvisionError):
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
 
     def test_concrete_model_sets_provider_and_model(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_MODEL="anthropic/claude-sonnet-4-5:high"):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             s = read_json(tmp, *SETTINGS)
         self.assertEqual(s["defaultProvider"], "anthropic")
         self.assertEqual(s["defaultModel"], "claude-sonnet-4-5")
 
     def test_tier_alias_not_written(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_MODEL="large"):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             s = read_json(tmp, *SETTINGS)
         self.assertNotIn("defaultModel", s)
 
     def _model_settings_for(self, model: str, **extra: str) -> dict:
         with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_MODEL=model, **extra):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             return read_json(tmp, *SETTINGS)
 
     def test_provider_env_overrides_model_provider(self) -> None:
@@ -368,16 +368,16 @@ class TrustPolicyTest(unittest.TestCase):
 
     def test_default_is_never(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             self.assertEqual(self._trust(tmp), "never")
 
     def test_env_removal_reverts_to_never(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with env(tmp, SCION_PI_PROJECT_TRUST="always"):
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
                 self.assertEqual(self._trust(tmp), "always")
             with env(tmp):
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
                 self.assertEqual(self._trust(tmp), "never")
 
     def test_hand_edited_always_in_settings_is_not_sticky(self) -> None:
@@ -386,14 +386,14 @@ class TrustPolicyTest(unittest.TestCase):
             os.makedirs(os.path.dirname(path))
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"defaultProjectTrust": "always"}, f)
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             self.assertEqual(self._trust(tmp), "never")
 
     def test_overlay_alone_cannot_raise_trust(self) -> None:
         for value in ("always", "ask", "whatever"):
             overlay = json.dumps({"defaultProjectTrust": value})
             with tempfile.TemporaryDirectory() as tmp, env(tmp, SCION_PI_SETTINGS=overlay):
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
                 self.assertEqual(self._trust(tmp), "never", value)
 
     def test_overlay_does_not_lower_explicit_env(self) -> None:
@@ -401,7 +401,7 @@ class TrustPolicyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, env(
             tmp, SCION_PI_SETTINGS=overlay, SCION_PI_PROJECT_TRUST="ask"
         ):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             self.assertEqual(self._trust(tmp), "ask")
 
 
@@ -429,7 +429,7 @@ class FileModeTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 f.write("{}")
             os.chmod(path, 0o644)
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"], mcp_servers=servers)
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"], mcp_servers=servers)
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
 
@@ -517,7 +517,7 @@ class McpAndPromptTest(unittest.TestCase):
             "bad name": {"transport": "stdio", "command": "x"},
         }
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"], mcp_servers=servers)
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"], mcp_servers=servers)
             cfg = read_json(tmp, ".pi", "agent", "mcp.json")["mcpServers"]
         self.assertEqual(sorted(cfg), ["fs", "web"])
         self.assertEqual(cfg["fs"], {"command": "npx", "args": ["-y", "x"], "env": {"A": "b"}})
@@ -525,13 +525,13 @@ class McpAndPromptTest(unittest.TestCase):
 
     def test_system_prompt_written_to_append_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"], system_prompt="be careful\n")
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"], system_prompt="be careful\n")
             with open(os.path.join(tmp, ".pi", "agent", "APPEND_SYSTEM.md"), encoding="utf-8") as f:
                 self.assertEqual(f.read(), "be careful\n")
 
     def test_no_system_prompt_no_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             self.assertFalse(os.path.exists(os.path.join(tmp, ".pi", "agent", "APPEND_SYSTEM.md")))
 
     def test_empty_system_prompt_removes_stale_append_file(self) -> None:
@@ -543,21 +543,21 @@ class McpAndPromptTest(unittest.TestCase):
                 os.makedirs(os.path.dirname(path))
                 with open(path, "w", encoding="utf-8") as f:
                     f.write("old prompt\n")
-                invoke(tmp, env_vars=["ANTHROPIC_API_KEY"], system_prompt=staged)
+                invoke(tmp, env_vars=["DEEPSEEK_API_KEY"], system_prompt=staged)
                 self.assertFalse(os.path.exists(path), repr(staged))
 
     def test_system_prompt_removed_on_a_later_start_without_one(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
             path = os.path.join(tmp, ".pi", "agent", "APPEND_SYSTEM.md")
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"], system_prompt="first\n")
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"], system_prompt="first\n")
             self.assertTrue(os.path.exists(path))
             os.remove(os.path.join(tmp, ".scion", "harness", "inputs", "system-prompt.md"))
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"])
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"])
             self.assertFalse(os.path.exists(path))
 
     def test_instructions_written_to_agents_md(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp):
-            invoke(tmp, env_vars=["ANTHROPIC_API_KEY"], instructions="use sciontool\n")
+            invoke(tmp, env_vars=["DEEPSEEK_API_KEY"], instructions="use sciontool\n")
             with open(os.path.join(tmp, ".pi", "agent", "AGENTS.md"), encoding="utf-8") as f:
                 self.assertIn("use sciontool", f.read())
 

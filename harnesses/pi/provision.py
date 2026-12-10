@@ -94,40 +94,10 @@ _CREDENTIAL_KEY_RE = re.compile(
 _CAMEL_KEY_RE = re.compile(r"[a-z0-9]Key$")
 
 # Provider variables mirror config.yaml's auth.types.api-key.required_env.
-# Anthropic is listed first and wins when several are present.
+# Fork (jpcosec): DeepSeek only. With upstream's list, Anthropic came first and a
+# DEEPSEEK_API_KEY project secret was sent to Anthropic (see 1318fb842).
 API_KEY_VARS = [
-    "ANTHROPIC_API_KEY",
-    "AI_GATEWAY_API_KEY",
-    "ANT_LING_API_KEY",
-    "BASETEN_API_KEY",
-    "CEREBRAS_API_KEY",
-    "CLOUDFLARE_API_KEY",
     "DEEPSEEK_API_KEY",
-    "FIREWORKS_API_KEY",
-    "GEMINI_API_KEY",
-    "GROQ_API_KEY",
-    "KIMI_API_KEY",
-    "META_API_KEY",
-    "MINIMAX_API_KEY",
-    "MINIMAX_CN_API_KEY",
-    "MISTRAL_API_KEY",
-    "MOONSHOT_API_KEY",
-    "NVIDIA_API_KEY",
-    "OPENAI_API_KEY",
-    "OPENCODE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "QWEN_TOKEN_PLAN_API_KEY",
-    "QWEN_TOKEN_PLAN_CN_API_KEY",
-    "RADIUS_API_KEY",
-    "TOGETHER_API_KEY",
-    "TYPESAFE_API_KEY",
-    "XAI_API_KEY",
-    "XIAOMI_API_KEY",
-    "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
-    "XIAOMI_TOKEN_PLAN_CN_API_KEY",
-    "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
-    "ZAI_API_KEY",
-    "ZAI_CODING_CN_API_KEY",
 ]
 
 AUTH = sh.AuthSpec(
@@ -136,7 +106,7 @@ AUTH = sh.AuthSpec(
         sh.env_method(
             "api-key",
             any_of=API_KEY_VARS,
-            hint="set ANTHROPIC_API_KEY (or another pi provider API key variable)",
+            hint="set DEEPSEEK_API_KEY (project secret)",
         ),
         sh.file_method("auth-file", path=PI_AUTH_FILE, secret_key="PI_AUTH"),
     ],
