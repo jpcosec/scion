@@ -58,7 +58,7 @@ Fallan también en upstream puro sobre robocop2, y por eso no se consideran del 
 | Go | `~/.local/go` (1.27.3) | No hay sudo; PATH no-login: `export PATH=$HOME/.local/bin:$HOME/.local/go/bin:$PATH` |
 | git | `~/.local/bin/git` (2.56.1) | **Requerido**: scion usa `git worktree add --relative-paths` (git ≥ 2.48). El `/usr/bin/git` 2.43 falla al crear el worktree de cada agente. El servidor debe arrancar con `~/.local/bin` primero en el PATH. |
 | Binario | `~/.local/bin/scion` | `61a41213` (main, instalado el 2026-12-13; el anterior queda en `~/.local/bin/scion.1318fb84`). Se compila con `make web` y luego `go build -buildvcs=false -ldflags "$(./hack/version.sh)" ./cmd/scion`. |
-| Servidor | `scion server start --foreground --enable-hub --enable-runtime-broker ...` | Hub en `http://127.0.0.1:8080`. |
+| Servidor | `scion server start --enable-hub --enable-runtime-broker --enable-web` | Hub en `http://127.0.0.1:8080`, log `~/.scion/server.log`. **No sobrevive un reinicio de robocop2**: no hay unidad systemd; cayó con el reinicio del 2026-12-10 13:32 y sigue detenido. |
 | Settings | `~/.scion/settings.yaml` | `image_registry: ghcr.io/jpruizantonia` (líneas 34 y 43). Broker de mensajes: `telegram`. |
 | Broker Telegram | `~/.local/bin/scion-plugin-telegram`, config `~/.scion/scion-telegram.yaml` | Configurado a medias; ver la tarea del desk. |
 | Bridge A2A | `~/.local/bin/scion-a2a-bridge` | Compilado desde `extras/scion-a2a-bridge` el 2026-12-10. **No corre**: falta su `scion-a2a-bridge.yaml` (claves de cliente, proyectos expuestos) y TLS delante. Expone agentes a clientes A2A externos; entre agentes de scion se usa la mensajería del hub. |
@@ -73,6 +73,7 @@ Fallan también en upstream puro sobre robocop2, y por eso no se consideran del 
 ## Pendiente
 
 - **Servidor con el binario de `main`**: el binario ya está instalado (2026-12-13); falta arrancar `scion server` (estaba detenido) con `~/.local/bin` primero en el PATH y probar start/stop/resume/reincarnate. Tarea `task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor`.
+- **Binario e imágenes del mismo commit**: el binario instalado (`61a41213`) ya no coincide con las imágenes (`f6e623c69`). Antes de lanzar agentes con el binario nuevo hay que recompilar las imágenes desde el mismo commit (punto siguiente).
 - **Imágenes fuera de la cuenta de AntonIA**: correr `.github/workflows/build-images.yml` en `jpcosec/scion` (publica en `ghcr.io/jpcosec`), recompilar las imágenes de pi sobre la base nueva y cambiar `image_registry` (y la imagen explícita de la línea 43) en `~/.scion/settings.yaml`.
 - **Prueba de Agent Plugins dentro de un agente pi** de scion, después de los dos puntos anteriores.
 - **Brokers**: tareas `task-iniciar-el-broker-de-telegram-del-hub-en-robocop2` y `task-iniciar-el-broker-de-discord-del-hub-en-robocop2` (esta depende también de `task-decision-de-jp-que-canales-de-discord-...`).
