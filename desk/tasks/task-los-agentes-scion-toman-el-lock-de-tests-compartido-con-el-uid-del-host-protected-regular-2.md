@@ -1,24 +1,26 @@
 ---
 sldb:
   by: agent
-  at: '2026-11-17T01:26:14Z'
+  at: '2026-12-13T04:03:01Z'
   authority: generated
   via: save_document_payload
 id: task-los-agentes-scion-toman-el-lock-de-tests-compartido-con-el-uid-del-host-protected-regular-2
 status: draft
-summary: ''
-tags:
-- workspace:desk
-- artifact:task
+summary: 'Verificado en código (main 61a412138, binario instalado 2026-12-13): el
+  runtime docker pasa SCION_HOST_UID/GID = uid/gid del broker (AdvertisedHostOwnerIDs,
+  pkg/runtime/common.go:974) para el backend local; no hace falta fijarlo en el template.
+  Falta la prueba en vivo con un agente (requiere OK de JP para lanzar ejecutores).'
+tags: []
 current_node: ritual-execution
 history: []
 references:
-- 68c35e329
-- runs/subagents/20261116-180814-template-ir-testing/result-summary.md
-- runs/subagents/20261116-180814-template-ir-lock-testing/result-summary.md
+- pkg/runtime/common.go:974
+- pkg/runtime/common.go:3242
+- 61a412138
 depends_on: []
 pills: []
 files: []
+pointers: []
 task_type: task.code
 inherits_from: []
 inherit_acceptance_context: false
