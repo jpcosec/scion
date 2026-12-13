@@ -164,6 +164,16 @@ include:
   - desk/lifecycle/execution-task_activates.md
   - desk/lifecycle/testing-task_hands_to_closeout.md
   - desk/lifecycle/testing-task_returns_to_execution.md
+  - desk/lifecycle/execution-task_hands_to_testing.md
+  - desk/lifecycle/execution-superseded.md
+  - desk/lifecycle/execution-resolved-by.md
+  - desk/lifecycle/execution-legacy-resolved.md
+  - desk/lifecycle/testing-superseded.md
+  - desk/lifecycle/testing-resolved-by.md
+  - desk/lifecycle/testing-legacy-resolved.md
+  - desk/lifecycle/closeout-superseded.md
+  - desk/lifecycle/closeout-resolved-by.md
+  - desk/lifecycle/closeout-legacy-resolved.md
 - model: RelationTypeDoc
   paths:
   - desk/lifecycle/type-task_activates.md
@@ -200,6 +210,10 @@ include:
   - path: sldb/relation_types/tagged_as.md
     name: reltype-tagged_as
   - desk/lifecycle/type-task_returns_to_execution.md
+  - desk/lifecycle/type-legacy-resolved.md
+  - desk/lifecycle/type-resolved-by.md
+  - desk/lifecycle/type-superseded.md
+  - desk/lifecycle/type-task_hands_to_testing.md
 - model: RelationTypeDoc
   paths:
   - path: sldb/relation_types/applies_to_source.md
@@ -487,6 +501,9 @@ include:
     name: run-deskops-e-c84637e8b566
   - path: runs/subagents/20261116-180814-template-ir-suite-testing/run.md
     name: run-deskops-t-746aca240a1f-a2
+- model: TaskDoc
+  glob: desk/drawer/tasks/task-*.md
+  name_prefix: drawer-
 graph_backend: networkx
 policy: {}
 project_graph:
