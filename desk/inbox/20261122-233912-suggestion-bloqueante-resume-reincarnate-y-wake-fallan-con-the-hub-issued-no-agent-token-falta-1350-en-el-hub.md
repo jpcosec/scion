@@ -1,5 +1,10 @@
 ---
-# unclear | suggestion
+sldb:
+  by: agent
+  at: '2026-12-13T03:45:33Z'
+  authority: generated
+  via: save_document_payload
+# unclear | suggestion | alert
 kind: suggestion
 # e.g., other_repo
 sender_project: deskops
@@ -8,11 +13,17 @@ target_project: scion
 # ISO 8601 timestamp
 created_at: '2026-11-22T23:39:12'
 # open | closed
-status: open
+status: closed
 # project identity that acknowledged the note
+acknowledged_by: scion
 # ISO 8601 timestamp, set when acknowledged
+acknowledged_at: '2026-12-13T00:45:33'
 # why the note was acknowledged; empty when no reason was given
-ack_reason: ''
+ack_reason: 'Arreglado en código: 27ea36b86 (hub: send the agent credential classification
+  on start and resume, #4338); ya no queda TODO(#1350) ni _ = envClassifications en
+  pkg/. El binario instalado (1318fb84) es anterior al merge: la verificación de resume/wake/reincarnate
+  va en task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor.'
+# conversation thread/message the note came from, e.g. #hilo/1234
 ---
 
 # Bloqueante: resume, reincarnate y wake fallan con 'the hub issued no agent token' (falta #1350 en el hub)

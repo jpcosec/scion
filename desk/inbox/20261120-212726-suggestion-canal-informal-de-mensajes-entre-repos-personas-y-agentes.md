@@ -1,5 +1,10 @@
 ---
-# unclear | suggestion
+sldb:
+  by: agent
+  at: '2026-12-13T03:45:32Z'
+  authority: generated
+  via: save_document_payload
+# unclear | suggestion | alert
 kind: suggestion
 # e.g., other_repo
 sender_project: repo-governance
@@ -8,11 +13,16 @@ target_project: scion
 # ISO 8601 timestamp
 created_at: '2026-11-20T21:27:26'
 # open | closed
-status: open
+status: closed
 # project identity that acknowledged the note
+acknowledged_by: scion
 # ISO 8601 timestamp, set when acknowledged
+acknowledged_at: '2026-12-13T00:45:32'
 # why the note was acknowledged; empty when no reason was given
-ack_reason: ''
+ack_reason: 'El canal informal es el FanOutBroker del hub: task-iniciar-el-broker-de-telegram-del-hub-en-robocop2
+  y task-iniciar-el-broker-de-discord-del-hub-en-robocop2. La lectura del canal por
+  el agente de cada desk queda para después de que un broker funcione.'
+# conversation thread/message the note came from, e.g. #hilo/1234
 ---
 
 # Canal informal de mensajes entre repos, personas y agentes

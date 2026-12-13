@@ -1,5 +1,10 @@
 ---
-# unclear | suggestion
+sldb:
+  by: agent
+  at: '2026-12-13T03:45:30Z'
+  authority: generated
+  via: save_document_payload
+# unclear | suggestion | alert
 kind: suggestion
 # e.g., other_repo
 sender_project: repo-governance
@@ -8,11 +13,16 @@ target_project: scion
 # ISO 8601 timestamp
 created_at: '2026-11-20T21:27:19'
 # open | closed
-status: open
+status: closed
 # project identity that acknowledged the note
+acknowledged_by: scion
 # ISO 8601 timestamp, set when acknowledged
+acknowledged_at: '2026-12-13T00:45:28'
 # why the note was acknowledged; empty when no reason was given
-ack_reason: ''
+ack_reason: 'Hecho el 2026-12-09/10: merge de upstream entero en 42efce67b (decisión
+  de JP: opción A); extras/herdr-scion enlazado en el herdr 0.9.5 de robocop2. Ver
+  FORK.md.'
+# conversation thread/message the note came from, e.g. #hilo/1234
 ---
 
 # Poner el fork al día con el original y traer extras/herdr-scion

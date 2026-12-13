@@ -1,5 +1,10 @@
 ---
-# unclear | suggestion
+sldb:
+  by: agent
+  at: '2026-12-13T03:45:33Z'
+  authority: generated
+  via: save_document_payload
+# unclear | suggestion | alert
 kind: suggestion
 # e.g., other_repo
 sender_project: wf-desks
@@ -8,11 +13,16 @@ target_project: scion
 # ISO 8601 timestamp
 created_at: '2026-11-23T01:49:20'
 # open | closed
-status: open
+status: closed
 # project identity that acknowledged the note
+acknowledged_by: scion
 # ISO 8601 timestamp, set when acknowledged
+acknowledged_at: '2026-12-13T00:45:33'
 # why the note was acknowledged; empty when no reason was given
-ack_reason: ''
+ack_reason: Upstream re-escribe el hook 30-project-custom en cada arranque (pkg/agent/run.go:1505,
+  WriteProjectPreStartHook) y la doc dice que los pre-start corren en cada start o
+  resume. Verificación en vivo en task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor.
+# conversation thread/message the note came from, e.g. #hilo/1234
 ---
 
 # Tras resume, wake o reincarnate no se vuelve a ejecutar el hook pre-start del proyecto

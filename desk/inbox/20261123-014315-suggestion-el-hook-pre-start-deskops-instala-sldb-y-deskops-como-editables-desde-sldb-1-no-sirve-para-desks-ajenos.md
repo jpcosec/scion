@@ -1,5 +1,10 @@
 ---
-# unclear | suggestion
+sldb:
+  by: agent
+  at: '2026-12-13T03:45:48Z'
+  authority: generated
+  via: save_document_payload
+# unclear | suggestion | alert
 kind: suggestion
 # e.g., other_repo
 sender_project: wf-desks
@@ -8,11 +13,14 @@ target_project: scion
 # ISO 8601 timestamp
 created_at: '2026-11-23T01:43:15'
 # open | closed
-status: open
+status: closed
 # project identity that acknowledged the note
+acknowledged_by: scion
 # ISO 8601 timestamp, set when acknowledged
+acknowledged_at: '2026-12-13T00:45:47'
 # why the note was acknowledged; empty when no reason was given
-ack_reason: ''
+ack_reason: Pasa a task-el-hook-pre-start-deskops-sirve-para-desks-fuera-de-sldb-1-sin-montar-sldb-1-en-escritura.
+# conversation thread/message the note came from, e.g. #hilo/1234
 ---
 
 # El hook pre-start-deskops instala sldb y deskops como editables desde SLDB_1: no sirve para desks ajenos
