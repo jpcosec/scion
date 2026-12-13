@@ -264,7 +264,6 @@ include:
   - desk/tasks/task-iniciar-el-broker-de-telegram-del-hub-en-robocop2.md
   - desk/tasks/task-iniciar-el-broker-de-discord-del-hub-en-robocop2.md
   - desk/tasks/task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor.md
-  - desk/tasks/task-el-hook-pre-start-deskops-sirve-para-desks-fuera-de-sldb-1-sin-montar-sldb-1-en-escritura.md
 - model: ReviewDoc
   paths:
   - path: desk/reviews/task-add-pi-harness-config-bundle-harnesses-pi/preflight-1.md

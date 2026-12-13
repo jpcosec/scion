@@ -1,7 +1,7 @@
 ---
 sldb:
   by: agent
-  at: '2026-12-13T03:45:47Z'
+  at: '2026-12-13T04:02:26Z'
   authority: generated
   via: save_document_payload
 # board-xxx
@@ -19,7 +19,6 @@ tasks:
 - desk/tasks/task-iniciar-el-broker-de-telegram-del-hub-en-robocop2.md
 - desk/tasks/task-iniciar-el-broker-de-discord-del-hub-en-robocop2.md
 - desk/tasks/task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor.md
-- desk/tasks/task-el-hook-pre-start-deskops-sirve-para-desks-fuera-de-sldb-1-sin-montar-sldb-1-en-escritura.md
 # List of pill-xxx paths
 pills:
 - desk/contexts/pills.md
@@ -62,4 +61,3 @@ _Generated from the task references above._
 - Iniciar el broker de Telegram del hub en robocop2 [draft] - Hablar con los agentes de scion desde un grupo de Telegram y recibir sus avisos (COMPLETED, WAITING_FOR_INPUT, ERROR).
 - Iniciar el broker de Discord del hub en robocop2 [draft] - Tener los agentes de scion en un servidor de Discord, un hilo por conversación, junto a Telegram en el FanOutBroker.
 - Instalar el binario de scion desde main y reiniciar el servidor [draft] - El servidor de robocop2 corre el binario de main, con git 2.56 en el PATH, y resume, wake y reincarnate funcionan.
-- El hook pre-start-deskops sirve para desks fuera de SLDB_1 sin montar SLDB_1 en escritura [draft] - Un agente de un desk ajeno arranca con sldb y deskops instalados sin acceso de escritura a SLDB_1.
