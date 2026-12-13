@@ -8,7 +8,17 @@
 #
 # The stock harness images ship Python 3.11 without pip; sldb and deskops need
 # 3.12+. So the hook installs `uv`, lets uv fetch a Python 3.13 of its own, and
-# installs both packages as editable uv tools from the workspace checkouts.
+# installs both packages as uv tools.
+#
+# Source of sldb and deskops (DESKOPS_TOOLS_SOURCE, default auto):
+#   workspace  editable installs from $SCION_WORKSPACE/{sldb,deskops}: the
+#              SLDB_1 root, where a task that edits sldb or deskops runs its
+#              own change on the next command.
+#   git        plain installs from the public GitHub repos at a fixed ref
+#              (SLDB_GIT_URL/SLDB_REF, DESKOPS_GIT_URL/DESKOPS_REF; refs default
+#              to main). For desks outside SLDB_1: the agent needs no SLDB_1
+#              checkout, let alone write access to it.
+#   auto       workspace when both checkouts are there, else git.
 # A non-zero exit aborts the agent start, on purpose: an executor without its
 # tools is not an executor, and a silent fallback would hide that.
 #
@@ -40,12 +50,33 @@ TOOL_BIN="$HOME/.local/bin"
 
 log() { printf '[pre-start-deskops] %s\n' "$*"; }
 
-for dir in "$SLDB_SRC" "$DESKOPS_SRC"; do
-  if [ ! -f "$dir/pyproject.toml" ]; then
-    log "missing $dir/pyproject.toml: the workspace must be the SLDB_1 root (shared-plain)"
-    exit 1
+SOURCE="${DESKOPS_TOOLS_SOURCE:-auto}"
+if [ "$SOURCE" = auto ]; then
+  if [ -f "$SLDB_SRC/pyproject.toml" ] && [ -f "$DESKOPS_SRC/pyproject.toml" ]; then
+    SOURCE=workspace
+  else
+    SOURCE=git
   fi
-done
+fi
+case "$SOURCE" in
+  workspace)
+    for dir in "$SLDB_SRC" "$DESKOPS_SRC"; do
+      if [ ! -f "$dir/pyproject.toml" ]; then
+        log "missing $dir/pyproject.toml: DESKOPS_TOOLS_SOURCE=workspace needs the SLDB_1 root as workspace"
+        exit 1
+      fi
+    done
+    ;;
+  git)
+    SLDB_GIT="git+${SLDB_GIT_URL:-https://github.com/jpcosec/sldb.git}@${SLDB_REF:-main}"
+    DESKOPS_GIT="git+${DESKOPS_GIT_URL:-https://github.com/jpcosec/deskops.git}@${DESKOPS_REF:-main}"
+    ;;
+  *)
+    log "DESKOPS_TOOLS_SOURCE must be auto, workspace or git (got '$SOURCE')"
+    exit 1
+    ;;
+esac
+log "tools source: $SOURCE"
 
 if ! command -v uv >/dev/null 2>&1 && [ ! -x "$UV_BIN" ]; then
   if command -v curl >/dev/null 2>&1; then
@@ -66,8 +97,14 @@ log "uv $("$UV" --version | awk '{print $2}')"
 # repos ignore it (.gitignore), so the checkouts stay clean for git.
 # uv tool install = one isolated venv per tool, entry points in $TOOL_BIN.
 # deskops imports sldb, so sldb goes into the deskops venv too, also editable.
-"$UV" tool install --quiet --python "$PYTHON_SPEC" --reinstall --editable "$SLDB_SRC"
-"$UV" tool install --quiet --python "$PYTHON_SPEC" --reinstall --editable "$DESKOPS_SRC" --with-editable "$SLDB_SRC"
+if [ "$SOURCE" = workspace ]; then
+  "$UV" tool install --quiet --python "$PYTHON_SPEC" --reinstall --editable "$SLDB_SRC"
+  "$UV" tool install --quiet --python "$PYTHON_SPEC" --reinstall --editable "$DESKOPS_SRC" --with-editable "$SLDB_SRC"
+else
+  # PEP 508 direct reference: sldb as a named dependency of the deskops venv.
+  "$UV" tool install --quiet --python "$PYTHON_SPEC" --reinstall "$SLDB_GIT"
+  "$UV" tool install --quiet --python "$PYTHON_SPEC" --reinstall "$DESKOPS_GIT" --with "structuredLanguageDB @ $SLDB_GIT"
+fi
 
 for tool in sldb deskops; do
   if [ ! -x "$TOOL_BIN/$tool" ]; then
@@ -95,11 +132,16 @@ print(next((name for name in ("test", "dev") if name in extras), ""))
     log "cannot read $TASK_ROOT/pyproject.toml to pick the test extra"
     exit 1
   fi
+  if [ "$SOURCE" = workspace ]; then
+    SLDB_DEP=(-e "${SLDB_SRC}[mcp,code]")
+  else
+    SLDB_DEP=("structuredLanguageDB[mcp,code] @ $SLDB_GIT")
+  fi
   TASK_SPEC="$TASK_ROOT"
-  [ -n "$EXTRA" ] && TASK_SPEC="$TASK_ROOT[$EXTRA]"
+  [ -n "$EXTRA" ] && TASK_SPEC="${TASK_ROOT}[$EXTRA]"
   if ! "$UV" venv --quiet --python "$PYTHON_SPEC" --allow-existing "$TASK_VENV" \
     || ! "$UV" pip install --quiet --python "$TASK_VENV/bin/python" \
-      -e "$TASK_SPEC" -e "$SLDB_SRC[mcp,code]" pytest-xdist==3.8.0; then
+      -e "$TASK_SPEC" "${SLDB_DEP[@]}" pytest-xdist==3.8.0; then
     log "test venv install failed for $TASK_SPEC in $TASK_VENV"
     exit 1
   fi

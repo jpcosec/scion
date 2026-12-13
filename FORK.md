@@ -43,6 +43,7 @@ Fallan también en upstream puro sobre robocop2, y por eso no se consideran del 
 
 - **Desk y store** (`desk/`, `.sldb/`): el fork es un repo con desk de deskops (identidad `scion`). Las tareas del fork viven ahí. Los cambios al desk se hacen con `deskops`, nunca a mano.
 - **Plantillas y hook de deskops** (`45c4dbbaf`, `49ca174b3`, `6595bfd2c`, `27663bb2e`, `2c45fb93a`, `hooks/pre-start-deskops.sh`): plantillas de ejecutor y coordinador de desk; el hook pre-start instala sldb y deskops editables en el contenedor como el usuario del agente y arma el venv de tests de la tarea.
+  El hook elige la fuente con `DESKOPS_TOOLS_SOURCE` (`auto` por defecto): `workspace` instala editable desde `$SCION_WORKSPACE/{sldb,deskops}` (SLDB_1); `git` instala desde `jpcosec/sldb` y `jpcosec/deskops` (públicos) en `SLDB_REF`/`DESKOPS_REF` (por defecto `main`), para desks fuera de SLDB_1 sin montar SLDB_1.
 - **`scion build` por stdin** (`f6e623c69`): el contexto pasa por stdin porque el docker de snap no lee `~/.scion`.
 - **Listener de agentes del hub** (`fc771c045`, `d355127db`, `7bd8862a9`, `27ea36b86`): `--agent-api-host/--agent-api-port` abren un listener solo de Hub API para los agentes, sin web ni dev-auth.
 - **Harness de pi**:
