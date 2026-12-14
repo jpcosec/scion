@@ -1,15 +1,20 @@
 ---
 sldb:
   by: agent
-  at: '2026-12-13T04:03:01Z'
+  at: '2026-12-14T05:33:50Z'
   authority: generated
   via: save_document_payload
 id: task-los-agentes-scion-toman-el-lock-de-tests-compartido-con-el-uid-del-host-protected-regular-2
 status: draft
-summary: 'Verificado en código (main 61a412138, binario instalado 2026-12-13): el
-  runtime docker pasa SCION_HOST_UID/GID = uid/gid del broker (AdvertisedHostOwnerIDs,
-  pkg/runtime/common.go:974) para el backend local; no hace falta fijarlo en el template.
-  Falta la prueba en vivo con un agente (requiere OK de JP para lanzar ejecutores).'
+summary: '2026-12-14, prueba en vivo (binario ef7c94f5a, imágenes 6bb122ff, agente
+  pi en sldb-1): uid 1001 confirmado; pero upstream ahora IGNORA volumes y env de
+  una plantilla (docs reference/settings-precedence.md, environment keys), así que
+  ir-executor ya no monta /dev/shm ni el workspace y el agente usaba un /dev/shm propio
+  (flock daba 0 con el host sosteniendo el lock). Con los volúmenes en la config inline
+  del agente (scion start --config con volumes /dev/shm) funciona: held rc=1, free
+  rc=0, el lock sigue siendo de robocop. Falta: que deskops runtime template / dispatch
+  pase volumes y env por config inline o harness-config, no por la plantilla (nota
+  enviada a deskops).'
 tags: []
 current_node: ritual-execution
 history: []

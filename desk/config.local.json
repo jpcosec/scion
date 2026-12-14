@@ -1,0 +1,7 @@
+{
+  "closeout_test_patterns": [
+    "pkg/**/*_test.go",
+    "cmd/**/*_test.go",
+    "hooks/*_test.py"
+  ]
+}
