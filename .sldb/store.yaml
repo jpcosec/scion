@@ -278,6 +278,7 @@ include:
   - desk/tasks/task-iniciar-el-broker-de-telegram-del-hub-en-robocop2.md
   - desk/tasks/task-iniciar-el-broker-de-discord-del-hub-en-robocop2.md
   - desk/tasks/task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor.md
+  - desk/tasks/task-tras-resume-el-hook-del-proyecto-no-se-re-instala-y-el-harness-pierde-deskops-y-sldb.md
 - model: ReviewDoc
   paths:
   - path: desk/reviews/task-fase-0-ir-scion-build-pasa-el-contexto-por-stdin-el-docker-snap-no-lee-scion/preflight-1.md

@@ -1,12 +1,16 @@
 ---
 sldb:
   by: agent
-  at: '2026-12-13T03:45:46Z'
+  at: '2026-12-14T03:44:41Z'
   authority: generated
-  via: create_document
+  via: save_document_payload
 id: task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor
 status: draft
-summary: ''
+summary: '2026-12-14: binario 61a41213 instalado; servidor arriba con imágenes ghcr.io/jpcosec:6bb122ff
+  (image_registry cambiado, settings.yaml.bak-20261214); hook deskops-tools actualizado
+  en el hub. Agente pi smoke-1214: start ok (deskops y sldb 0.1.16 vía hook), stop
+  + resume ok (ya no falla #1350). Falta: reincarnate con handoff. El hook no vuelve
+  a correr tras resume: tarea aparte (task-tras-resume-el-hook-del-proyecto-...).'
 tags: []
 current_node: ritual-execution
 history: []
