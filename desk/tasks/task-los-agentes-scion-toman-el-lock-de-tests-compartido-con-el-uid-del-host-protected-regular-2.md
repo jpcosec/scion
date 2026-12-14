@@ -1,20 +1,19 @@
 ---
 sldb:
   by: agent
-  at: '2026-12-14T05:33:50Z'
+  at: '2026-12-14T19:00:15Z'
   authority: generated
   via: save_document_payload
 id: task-los-agentes-scion-toman-el-lock-de-tests-compartido-con-el-uid-del-host-protected-regular-2
 status: draft
 summary: '2026-12-14, prueba en vivo (binario ef7c94f5a, imágenes 6bb122ff, agente
-  pi en sldb-1): uid 1001 confirmado; pero upstream ahora IGNORA volumes y env de
-  una plantilla (docs reference/settings-precedence.md, environment keys), así que
-  ir-executor ya no monta /dev/shm ni el workspace y el agente usaba un /dev/shm propio
-  (flock daba 0 con el host sosteniendo el lock). Con los volúmenes en la config inline
-  del agente (scion start --config con volumes /dev/shm) funciona: held rc=1, free
-  rc=0, el lock sigue siendo de robocop. Falta: que deskops runtime template / dispatch
-  pase volumes y env por config inline o harness-config, no por la plantilla (nota
-  enviada a deskops).'
+  pi en sldb-1): uid 1001 confirmado. Upstream ignora volumes y env de una plantilla;
+  deskops ya los pasa en scion-env.yaml con scion start --config (runtime template
+  + dispatch.env_config), pero la plantilla ir-executor de specir es anterior a eso
+  y no tiene scion-env.yaml, así que sola no monta /dev/shm. Con los volúmenes por
+  --config el lock funciona: held rc=1, free rc=0, el lock sigue siendo de robocop.
+  Falta: regenerar la plantilla de specir con deskops runtime template (desk de specir)
+  y repetir la prueba vía deskops dispatch.'
 tags: []
 current_node: ritual-execution
 history: []
