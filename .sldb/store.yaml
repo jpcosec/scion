@@ -280,10 +280,6 @@ include:
   - desk/tasks/task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor.md
 - model: ReviewDoc
   paths:
-  - path: desk/reviews/task-add-pi-harness-config-bundle-harnesses-pi/preflight-1.md
-    name: review-task-add-pi-harness-config-bundle-harnesses-pi-preflight-1
-  - path: desk/reviews/task-add-pi-harness-config-bundle-harnesses-pi/bundle-1.md
-    name: review-task-add-pi-harness-config-bundle-harnesses-pi-bundle-1
   - path: desk/reviews/task-fase-0-ir-scion-build-pasa-el-contexto-por-stdin-el-docker-snap-no-lee-scion/preflight-1.md
     name: review-task-fase-0-ir-scion-build-pasa-el-contexto-por-stdin-el-docker-snap-no-lee-scion-preflight-1
   - path: desk/reviews/task-fase-0-ir-hook-pre-start-deskops-tools-instala-sldb-y-deskops-editables-desde-workspace/preflight-1.md
@@ -306,12 +302,6 @@ include:
     name: review-task-fase-0-ir-raíz-de-docker-en-el-ssd-y-docker-snap-o-no-snap-decisión-de-jp-bundle-1
   - path: desk/reviews/task-fase-0-ir-raíz-de-docker-en-el-ssd-y-docker-snap-o-no-snap-decisión-de-jp/owner-1.md
     name: review-task-fase-0-ir-raíz-de-docker-en-el-ssd-y-docker-snap-o-no-snap-decisión-de-jp-owner-1
-  - path: desk/reviews/task-add-pi-harness-config-bundle-harnesses-pi/evidence-tests-1.md
-    name: review-task-add-pi-harness-config-bundle-harnesses-pi-evidence-tests-1
-  - path: desk/reviews/task-add-pi-harness-config-bundle-harnesses-pi/evidence-commit-1.md
-    name: review-task-add-pi-harness-config-bundle-harnesses-pi-evidence-commit-1
-  - path: desk/reviews/task-add-pi-harness-config-bundle-harnesses-pi/evidence-atom-1.md
-    name: review-task-add-pi-harness-config-bundle-harnesses-pi-evidence-atom-1
   - path: desk/reviews/task-fase-0-ir-binario-de-scion-e-imágenes-del-mismo-commit-del-fork-registry-ghcr-io-jpruizantonia/evidence-external-1.md
     name: review-task-fase-0-ir-binario-de-scion-e-imágenes-del-mismo-commit-del-fork-registry-ghcr-io-jpruizantonia-evidence-external-1
   - path: desk/reviews/task-fase-0-ir-hook-pre-start-deskops-tools-instala-sldb-y-deskops-editables-desde-workspace/evidence-tests-1.md
@@ -342,10 +332,6 @@ include:
     name: review-task-harness-pi-en-desk-real-red-bridge-para-ejecutores-imagen-con-pytest-dagster-spec2viz-sldb-en-el-wor-evidence-commit-1
   - path: desk/reviews/task-harness-pi-en-desk-real-red-bridge-para-ejecutores-imagen-con-pytest-dagster-spec2viz-sldb-en-el-wor/evidence-atom-1.md
     name: review-task-harness-pi-en-desk-real-red-bridge-para-ejecutores-imagen-con-pytest-dagster-spec2viz-sldb-en-el-wor-evidence-atom-1
-  - path: desk/reviews/task-add-pi-harness-config-bundle-harnesses-pi/evidence-tests-2.md
-    name: review-task-add-pi-harness-config-bundle-harnesses-pi-evidence-tests-2
-  - path: desk/reviews/task-add-pi-harness-config-bundle-harnesses-pi/evidence-commit-2.md
-    name: review-task-add-pi-harness-config-bundle-harnesses-pi-evidence-commit-2
   - path: desk/reviews/task-fase-0-ir-binario-de-scion-e-imágenes-del-mismo-commit-del-fork-registry-ghcr-io-jpruizantonia/evidence-external-2.md
     name: review-task-fase-0-ir-binario-de-scion-e-imágenes-del-mismo-commit-del-fork-registry-ghcr-io-jpruizantonia-evidence-external-2
   - path: desk/reviews/task-fase-0-ir-scion-build-pasa-el-contexto-por-stdin-el-docker-snap-no-lee-scion/evidence-commit-2.md
@@ -434,6 +420,14 @@ include:
     name: review-task-fase-0-ir-scion-build-pasa-el-contexto-por-stdin-el-docker-snap-no-lee-scion-evidence-tests-2
   - path: desk/reviews/task-hook-deskops-tools-venv-de-test-del-repo-de-la-tarea-pytest-pytest-xdist-y-extras-de-test-dentro-del/evidence-tests-2.md
     name: review-task-hook-deskops-tools-venv-de-test-del-repo-de-la-tarea-pytest-pytest-xdist-y-extras-de-test-dentro-del-evidence-tests-2
+  - path: desk/reviews/task-decision-de-jp-fusionar-el-fork-de-scion-entero-con-el-original-o-traer-solo-extras-herdr-scion-prim/owner-1.md
+    name: review-task-decision-de-jp-fusionar-el-fork-de-scion-entero-con-el-original-o-traer-solo-extras-herdr-scion-prim-owner-1
+  - path: desk/reviews/task-decision-de-jp-que-canales-de-discord-se-enlazan-y-si-extras-scion-discord-va-al-hub-de-produccion-d/owner-1.md
+    name: review-task-decision-de-jp-que-canales-de-discord-se-enlazan-y-si-extras-scion-discord-va-al-hub-de-produccion-d-owner-1
+  - path: desk/reviews/task-decision-de-jp-tope-de-agentes-del-concilio-y-de-las-pruebas-sin-contexto-en-paralelo-en-robocop2/owner-1.md
+    name: review-task-decision-de-jp-tope-de-agentes-del-concilio-y-de-las-pruebas-sin-contexto-en-paralelo-en-robocop2-owner-1
+  - path: desk/reviews/task-decision-de-jp-tope-de-agentes-del-concilio-y-de-las-pruebas-sin-contexto-en-paralelo-en-robocop2/owner-2.md
+    name: review-task-decision-de-jp-tope-de-agentes-del-concilio-y-de-las-pruebas-sin-contexto-en-paralelo-en-robocop2-owner-2
 - model: RuleDoc
   paths:
   - desk/lifecycle/rule-activation-task-aggregate.md
@@ -460,7 +454,6 @@ include:
 - model: TaskDecisionDoc
   paths:
   - desk/tasks/task-regla-ufw-que-abre-en-docker0-solo-el-listener-de-agentes-del-hub-de-scion-acción-de-jp-con-sudo.md
-  - desk/tasks/task-decision-de-jp-fusionar-el-fork-de-scion-entero-con-el-original-o-traer-solo-extras-herdr-scion-prim.md
   - desk/tasks/task-decision-de-jp-que-canales-de-discord-se-enlazan-y-si-extras-scion-discord-va-al-hub-de-produccion-d.md
   - desk/tasks/task-decision-de-jp-tope-de-agentes-del-concilio-y-de-las-pruebas-sin-contexto-en-paralelo-en-robocop2.md
 - model: RunDoc
