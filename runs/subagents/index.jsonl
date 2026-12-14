@@ -13,3 +13,4 @@
 {"task_id": "task-decision-de-jp-tope-de-agentes-del-concilio-y-de-las-pruebas-sin-contexto-en-paralelo-en-robocop2", "run_id": null, "run_dir": null, "session_sha256": null, "mode": "resolved-by", "commit": null}
 {"task_id": "task-decision-de-jp-que-canales-de-discord-se-enlazan-y-si-extras-scion-discord-va-al-hub-de-produccion-d", "run_id": null, "run_dir": null, "session_sha256": null, "mode": "resolved-by", "commit": null}
 {"task_id": "task-tras-resume-el-hook-del-proyecto-no-se-re-instala-y-el-harness-pierde-deskops-y-sldb", "run_id": null, "run_dir": null, "session_sha256": null, "mode": "resolved-by", "commit": null}
+{"task_id": "task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor", "run_id": null, "run_dir": null, "session_sha256": null, "mode": "resolved-by", "commit": null}
