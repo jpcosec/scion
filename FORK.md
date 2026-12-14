@@ -77,5 +77,13 @@ Fallan también en upstream puro sobre robocop2, y por eso no se consideran del 
 - **Imágenes fuera de la cuenta de AntonIA**: correr `.github/workflows/build-images.yml` en `jpcosec/scion` (publica en `ghcr.io/jpcosec`), recompilar las imágenes de pi sobre la base nueva y cambiar `image_registry` (y la imagen explícita de la línea 43) en `~/.scion/settings.yaml`.
 - **Prueba de Agent Plugins dentro de un agente pi** de scion, después de los dos puntos anteriores.
 - **Brokers**: tareas `task-iniciar-el-broker-de-telegram-del-hub-en-robocop2` y `task-iniciar-el-broker-de-discord-del-hub-en-robocop2` (esta depende también de `task-decision-de-jp-que-canales-de-discord-...`).
-- **Decisión ya tomada, tarea sin cerrar**: `task-decision-de-jp-fusionar-el-fork-de-scion-entero-...`. JP eligió la opción A el 2026-12-09 (fusionar upstream entero, hecho en `42efce67b`) y herdr en la última versión (0.9.5).
 - **agent-viz** (`extras/agent-viz`) solo lee logs exportados de Google Cloud Logging; usarlo con el hub local requiere adaptar su parser.
+
+## Decisiones de JP
+
+| Fecha | Decisión |
+|---|---|
+| 2026-12-09 | Fusionar upstream entero en el fork (no solo `extras/herdr-scion`); herdr en la última versión. Hecho en `42efce67b`; herdr 0.9.5. |
+| 2026-12-14 | `extras/scion-discord` se instala, en el hub de robocop2, junto a Telegram. Canales y credenciales del bot se definen al iniciar el broker. |
+| 2026-12-14 | Tope de **3 agentes** en paralelo para el concilio y las pruebas sin contexto en robocop2. |
+| 2026-12-14 | Telegram: JP crea un bot nuevo y escribe el token en `~/.scion/scion-telegram.yaml` de robocop2. |
