@@ -69,6 +69,7 @@ Fallan también en upstream puro sobre robocop2, y por eso no se consideran del 
 
 - start, stop y resume de un agente pi en `sldb-1`: funcionan, y el hook del proyecto vuelve a correr en cada start.
 - `reincarnate` **no aplica a `sldb-1`**: upstream lo exige así ("reincarnate requires a clone-per-agent, shared-workspace or hub-managed workspace") y `sldb-1` usa worktree por agente. Para cambiar la configuración de un agente ahí: borrarlo y crearlo de nuevo.
+- **Las plantillas ya no montan volúmenes**: upstream ignora `image`, `resources`, `volumes`, `kubernetes`, `hub` y `telemetry` en `scion-agent.yaml` (y `env` queda como último recurso). La plantilla `ir-executor` de specir declara `/mnt/ssd/proyectos/SLDB_1` y `/dev/shm` y hoy no se montan. Pasados con `scion start --config <inline.yaml>` sí: el agente corre con uid 1001 y respeta el lock `/dev/shm/sldb1-tests.lock` (rc 1 sostenido, rc 0 libre). Nota enviada a deskops para que `runtime template` y dispatch los pasen así.
 - El harness-config `pi` de robocop2 apunta a `ghcr.io/jpcosec/scion-pi:6bb122ff` (pi 1.6.1). Con el nombre corto `scion-pi:latest` Docker tomaba la imagen local vieja del 16-11 (pi 0.73.1, sin Agent Plugins). Respaldo en `~/.scion/harness-configs/pi/config.yaml.bak-20261214`; sincronizado al hub con `scion harness-config sync pi`.
 
 ### herdr
