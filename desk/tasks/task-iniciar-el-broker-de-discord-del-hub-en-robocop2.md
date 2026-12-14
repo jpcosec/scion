@@ -1,12 +1,16 @@
 ---
 sldb:
   by: agent
-  at: '2026-12-10T03:33:59Z'
+  at: '2026-12-14T06:09:24Z'
   authority: generated
   via: save_document_payload
 id: task-iniciar-el-broker-de-discord-del-hub-en-robocop2
 status: draft
-summary: ''
+summary: '2026-12-14: JP decidió Discord en el hub de robocop2 junto a Telegram. Binario
+  compilado desde extras/scion-discord (main d2285fb1c) e instalado en ~/.local/bin/scion-plugin-discord,
+  junto a scion-plugin-telegram. Falta: credenciales del bot (bot_token, application_id,
+  public_key, guild_ids opcional) y canales; luego entrada plugins.broker.discord
+  en settings.yaml y discord en server.message_broker.types.'
 tags: []
 current_node: ritual-execution
 history: []
