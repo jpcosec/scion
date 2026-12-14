@@ -50,6 +50,7 @@ Fallan también en upstream puro sobre robocop2, y por eso no se consideran del 
   - `7163525f9`: bundle de harness-config de pi (DeepSeek Flash por defecto).
   - `1318fb842` y `3a816dca2`: pi acepta **solo `DEEPSEEK_API_KEY`**, tanto en `config.yaml` como en `provision.py`. Con la lista de upstream, Anthropic iba primero y un secreto `DEEPSEEK_API_KEY` terminaba enviado a Anthropic. Los tests de consistencia de upstream exigen que ambas listas coincidan.
   - `7b6a39cdc`: **Agent Plugins para pi** (upstream no lo soporta). Ver la sección "pi" de `docs-site/src/content/docs/local/agent-plugins.md` y `harnesses/pi/README.md`. Resumen: las skills del bundle van a `~/.pi/agent/skills/<plugin>/<skill>/` (se llaman `/skill:<plugin>:<skill>`), los servidores MCP a `~/.pi/agent/mcp.json` como `<plugin>-<servidor>`, leído por la extensión `mcp` que pi trae desde 0.99.0. Probado con pi 1.6.1 fuera de scion; falta una prueba dentro de un agente pi provisionado por scion.
+- **Hook del proyecto en start y restart** (`ef7c94f5a`, 2026-12-14): upstream solo mandaba `ProjectPreStartHookScript` al crear el agente; en start/resume y restart `pkg/agent/run.go` lo re-escribía vacío y borraba `30-project-custom`, así que tras `scion resume` el harness perdía deskops y sldb. El fork lo reenvía desde `AppliedConfig`; tests en `pkg/runtimebroker/project_hook_restart_test.go` y `pkg/hub/project_hook_restart_dispatch_test.go` (shard 8). Candidato a PR upstream.
 
 ## robocop2
 
@@ -73,7 +74,6 @@ Fallan también en upstream puro sobre robocop2, y por eso no se consideran del 
 ## Pendiente
 
 - **Reincarnate con handoff** sin probar (start, stop y resume ya funcionan; prueba del 2026-12-14).
-- **El hook del proyecto no corre tras resume**: el harness pierde deskops y sldb. Tarea `task-tras-resume-el-hook-del-proyecto-no-se-re-instala-y-el-harness-pierde-deskops-y-sldb`.
 - **Imágenes de pi propias**: `scion-pi` ya sale de `ghcr.io/jpcosec`; `pi-autonomy` sigue siendo una imagen local vieja (`local.scion/pi-autonomy:e9ba9e2-r2`) sin la capacidad `netns-setup`.
 - **Prueba de Agent Plugins dentro de un agente pi** de scion, después de los dos puntos anteriores.
 - **Brokers**: tareas `task-iniciar-el-broker-de-telegram-del-hub-en-robocop2` y `task-iniciar-el-broker-de-discord-del-hub-en-robocop2` (esta depende también de `task-decision-de-jp-que-canales-de-discord-...`).
