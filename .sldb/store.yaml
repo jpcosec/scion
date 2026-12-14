@@ -278,7 +278,6 @@ include:
   - desk/tasks/task-iniciar-el-broker-de-telegram-del-hub-en-robocop2.md
   - desk/tasks/task-iniciar-el-broker-de-discord-del-hub-en-robocop2.md
   - desk/tasks/task-instalar-el-binario-de-scion-desde-main-y-reiniciar-el-servidor.md
-  - desk/tasks/task-tras-resume-el-hook-del-proyecto-no-se-re-instala-y-el-harness-pierde-deskops-y-sldb.md
 - model: ReviewDoc
   paths:
   - path: desk/reviews/task-fase-0-ir-scion-build-pasa-el-contexto-por-stdin-el-docker-snap-no-lee-scion/preflight-1.md
@@ -421,8 +420,6 @@ include:
     name: review-task-fase-0-ir-scion-build-pasa-el-contexto-por-stdin-el-docker-snap-no-lee-scion-evidence-tests-2
   - path: desk/reviews/task-hook-deskops-tools-venv-de-test-del-repo-de-la-tarea-pytest-pytest-xdist-y-extras-de-test-dentro-del/evidence-tests-2.md
     name: review-task-hook-deskops-tools-venv-de-test-del-repo-de-la-tarea-pytest-pytest-xdist-y-extras-de-test-dentro-del-evidence-tests-2
-  - path: desk/reviews/task-decision-de-jp-que-canales-de-discord-se-enlazan-y-si-extras-scion-discord-va-al-hub-de-produccion-d/owner-1.md
-    name: review-task-decision-de-jp-que-canales-de-discord-se-enlazan-y-si-extras-scion-discord-va-al-hub-de-produccion-d-owner-1
 - model: RuleDoc
   paths:
   - desk/lifecycle/rule-activation-task-aggregate.md
