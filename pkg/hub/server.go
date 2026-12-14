@@ -1178,11 +1178,15 @@ type WorkspaceDispatchSpec struct {
 // Zero value is valid and simply carries nothing extra, matching pre-#1960
 // behavior for callers (e.g. local/file-mode dispatch) that have none of this.
 type StartExtras struct {
-	HubEndpoint          string
-	UserID               string
-	ProvisionCredentials map[string]string
-	PreResolvedSkills    *ResolveSkillsResponse
-	Workspace            WorkspaceDispatchSpec
+	// ProjectPreStartHookScript re-sends the project pre-start hook captured
+	// at create time (AppliedConfig) on every start and restart, so the broker
+	// re-stages pre-start.d/30-project-custom instead of clearing it.
+	ProjectPreStartHookScript string
+	HubEndpoint               string
+	UserID                    string
+	ProvisionCredentials      map[string]string
+	PreResolvedSkills         *ResolveSkillsResponse
+	Workspace                 WorkspaceDispatchSpec
 	// RunID is the run identity the hub minted for this start or restart;
 	// the broker labels the new runtime entry with it (ptone/scion#2550).
 	RunID string
@@ -1375,6 +1379,9 @@ func applyStartExtras(payload map[string]interface{}, extras StartExtras) {
 	}
 	if extras.SharedWorkspace {
 		payload["sharedWorkspace"] = true
+	}
+	if extras.ProjectPreStartHookScript != "" {
+		payload["projectPreStartHookScript"] = extras.ProjectPreStartHookScript
 	}
 	if extras.TemplateName != "" && !transfer.IsContentHash(extras.TemplateName) {
 		payload["templateName"] = extras.TemplateName

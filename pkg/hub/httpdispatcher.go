@@ -4776,6 +4776,7 @@ func (d *HTTPAgentDispatcher) dispatchAgentStart(ctx context.Context, agent *sto
 		TelemetryPolicy:             tel.telemetryPolicy(),
 		Image:                       d.dispatchImageForBroker(agent, imageTag),
 		TemplateName:                agent.Template,
+		ProjectPreStartHookScript:   appliedProjectPreStartHook(agent),
 		PreviousProjectIDs:          d.previousProjectIDs(ctx, projectInfo),
 		NoAuth:                      launchesWithoutCredentials(agent),
 		PriorStatus:                 priorStatus,
@@ -5129,6 +5130,7 @@ func (d *HTTPAgentDispatcher) DispatchAgentRestart(ctx context.Context, agent *s
 		Image:                       d.dispatchImageForBroker(agent, imageTag),
 		SharedWorkspace:             projectInfo.sharedWorkspace,
 		TemplateName:                agent.Template,
+		ProjectPreStartHookScript:   appliedProjectPreStartHook(agent),
 		ProjectPath:                 projectInfo.projectPath,
 		ProjectSlug:                 projectInfo.projectSlug,
 		SharedDirs:                  projectInfo.sharedDirs,
@@ -6797,4 +6799,15 @@ func withRecordedRuntimeURL(ctx context.Context, endpoint string) string {
 		return endpoint + "&" + param
 	}
 	return endpoint + "?" + param
+}
+
+// appliedProjectPreStartHook is the project pre-start hook script stored on
+// the agent at create time, re-sent on start and restart so the broker
+// re-stages it (it rewrites 30-project-custom on every start and clears it
+// when the script is empty).
+func appliedProjectPreStartHook(agent *store.Agent) string {
+	if agent == nil || agent.AppliedConfig == nil {
+		return ""
+	}
+	return agent.AppliedConfig.ProjectPreStartHookScript
 }

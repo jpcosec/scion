@@ -219,6 +219,10 @@ type startContextInputs struct {
 	// never to locate or load a template; a create's Config.Template slug
 	// takes precedence. A content hash is ignored.
 	TemplateName string
+	// ProjectPreStartHookScript is the project pre-start hook the Hub re-sends
+	// on start and restart (create carries it in Config). Used when Config
+	// does not set one, so a restarted agent re-stages 30-project-custom.
+	ProjectPreStartHookScript string
 	// TemplateID and TemplateHash are the agent's Hub template identity as
 	// sent on start and restart (ptone/scion#2157). They are used only when
 	// the agent has to be provisioned again because its broker-side state
@@ -1212,6 +1216,9 @@ func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (
 		opts.Branch = in.Config.Branch
 		opts.SharedWorkspace = in.Config.SharedWorkspace
 		opts.ProjectPreStartHookScript = in.Config.ProjectPreStartHookScript
+	}
+	if opts.ProjectPreStartHookScript == "" {
+		opts.ProjectPreStartHookScript = in.ProjectPreStartHookScript
 	}
 	// The Hub-supplied project ID locates a shared-workspace project's
 	// broker-side external agents root; the project-id marker inside the

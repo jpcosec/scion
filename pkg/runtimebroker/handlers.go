@@ -4244,14 +4244,17 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 		//
 		// RunID is the hub-minted identity of the run this start begins
 		// (ptone/scion#2550); see CreateAgentRequest.RunID.
-		RunID                string                           `json:"runId,omitempty"`
-		TemplateName         string                           `json:"templateName,omitempty"` // naming only; never loaded
-		TemplateID           string                           `json:"templateId,omitempty"`   // hydrated only to provision again
-		TemplateHash         string                           `json:"templateHash,omitempty"` // with TemplateID
-		HubEndpoint          string                           `json:"hubEndpoint,omitempty"`
-		UserID               string                           `json:"userId,omitempty"`
-		ProvisionCredentials map[string]string                `json:"provisionCredentials,omitempty"`
-		PreResolvedSkills    *hubclient.ResolveSkillsResponse `json:"preResolvedSkills,omitempty"`
+		RunID        string `json:"runId,omitempty"`
+		TemplateName string `json:"templateName,omitempty"` // naming only; never loaded
+		// ProjectPreStartHookScript is the project hook captured at create
+		// time, re-sent by the Hub on every start.
+		ProjectPreStartHookScript string                           `json:"projectPreStartHookScript,omitempty"`
+		TemplateID                string                           `json:"templateId,omitempty"`   // hydrated only to provision again
+		TemplateHash              string                           `json:"templateHash,omitempty"` // with TemplateID
+		HubEndpoint               string                           `json:"hubEndpoint,omitempty"`
+		UserID                    string                           `json:"userId,omitempty"`
+		ProvisionCredentials      map[string]string                `json:"provisionCredentials,omitempty"`
+		PreResolvedSkills         *hubclient.ResolveSkillsResponse `json:"preResolvedSkills,omitempty"`
 		// Profile is the agent's settings profile as the Hub records it,
 		// sent on every start (even when empty); nil from an older Hub. It
 		// is used only for an agent without an image provenance record
@@ -4519,6 +4522,7 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 		WorkspaceMode:               startReq.WorkspaceMode,
 		RunID:                       startReq.RunID,
 		TemplateName:                startReq.TemplateName,
+		ProjectPreStartHookScript:   startReq.ProjectPreStartHookScript,
 		TelemetryPolicy:             startReq.TelemetryPolicy,
 		InitFirewall:                hubInitFirewall,
 		TemplateID:                  startReq.TemplateID,
@@ -5510,6 +5514,8 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 		GitSSH *api.ProvisionGitSSH `json:"git_ssh,omitempty"`
 		// TemplateName mirrors the same field on the start path.
 		TemplateName string `json:"templateName,omitempty"`
+		// ProjectPreStartHookScript mirrors the same field on the start path.
+		ProjectPreStartHookScript string `json:"projectPreStartHookScript,omitempty"`
 		// Profile mirrors the same field on the start path.
 		Profile *string `json:"profile,omitempty"`
 		// HubAgentDefaults mirrors the same field on the start path.
@@ -5715,6 +5721,7 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 		HubProfile:                  restartReq.Profile,
 		Persistence:                 restartReq.Persistence,
 		TemplateName:                restartReq.TemplateName,
+		ProjectPreStartHookScript:   restartReq.ProjectPreStartHookScript,
 		TelemetryPolicy:             restartReq.TelemetryPolicy,
 		InitFirewall:                hubInitFirewall,
 		TemplateID:                  restartReq.TemplateID,
