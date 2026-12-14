@@ -274,7 +274,6 @@ include:
 - model: TaskCodeDoc
   paths:
   - desk/tasks/task-ejecutores-pi-en-red-bridge-contra-el-listener-de-agentes-del-hub.md
-  - desk/tasks/task-los-agentes-scion-toman-el-lock-de-tests-compartido-con-el-uid-del-host-protected-regular-2.md
   - desk/tasks/task-iniciar-el-broker-de-telegram-del-hub-en-robocop2.md
   - desk/tasks/task-iniciar-el-broker-de-discord-del-hub-en-robocop2.md
 - model: ReviewDoc
