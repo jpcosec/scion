@@ -256,21 +256,6 @@ include:
     name: ritual-testing
   - path: desk/rituals/phase.md
     name: ritual-phase
-- model: InboxNoteDoc
-  paths:
-  - desk/inbox/20261104-233658-suggestion-sldb-el-store-pasa-a-sldb-versionado-y-sldb-cache-ignorada-journal-retirado.md
-  - desk/inbox/20261116-011045-suggestion-piloto-scion-fase-1-el-hook-deskops-tools-no-instala-los-extras-de-test-ni-pi.md
-  - desk/inbox/20261116-150500-suggestion-c-mo-declarar-tests-vitest-o-go-para-el-closeout-de-deskops-puente-de-pytest.md
-  - desk/inbox/20261116-182436-suggestion-deskops-la-evidencia-de-commit-repo-id-sha-resuelve-tambi-n-por-el-registro-del-ecosistema.md
-  - desk/inbox/20261116-202232-suggestion-ya-en-origin-la-evidencia-de-commit-repo-id-sha-resuelve-por-el-registro-del-ecosistema.md
-  - desk/inbox/20261116-230527-suggestion-aviso-el-alias-deskops-inbox-se-retir-usar-deskops-message.md
-  - desk/inbox/20261122-233912-suggestion-bloqueante-resume-reincarnate-y-wake-fallan-con-the-hub-issued-no-agent-token-falta-1350-en-el-hub.md
-  - desk/inbox/20261123-014315-suggestion-el-hook-pre-start-deskops-instala-sldb-y-deskops-como-editables-desde-sldb-1-no-sirve-para-desks-ajenos.md
-  - desk/inbox/20261123-014920-suggestion-tras-resume-wake-o-reincarnate-no-se-vuelve-a-ejecutar-el-hook-pre-start-del-proyecto.md
-  - desk/inbox/20261120-212719-suggestion-poner-el-fork-al-d-a-con-el-original-y-traer-extras-herdr-scion.md
-  - desk/inbox/20261120-212726-suggestion-canal-informal-de-mensajes-entre-repos-personas-y-agentes.md
-  - desk/inbox/20261120-212728-suggestion-un-solo-canal-entre-personas-y-agentes-con-el-plugin-de-discord.md
-  - desk/inbox/20261120-212731-suggestion-concilio-y-pruebas-sin-contexto-como-agentes-de-scion-con-plantilla-propia.md
 - model: TaskCodeDoc
   paths:
   - desk/tasks/task-ejecutores-pi-en-red-bridge-contra-el-listener-de-agentes-del-hub.md
